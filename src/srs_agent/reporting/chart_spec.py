@@ -70,18 +70,25 @@ def build_scatter_chart_spec(
     sentinels: list[int | float] | None = None,
     extreme_bounds: tuple[float, float] | None = None,
     drill_level: DrillLevel = DrillLevel.RESOURCE,
+    scs_khz: int = 30,
     max_points: int = 100_000,
 ) -> ChartSpec:
-    """严格遵循 ECharts 5 large:true 工程护栏：拆分为 normal / extreme / sentinel_top 三独立序列。"""
+    """严格遵循 ECharts 5 large:true 工程护栏：
+    1. 多小区场景下按 cell_key 拆分为独立子图（独立 grid_index），避免不同小区基线叠加遮挡；
+    2. 所有小区子图锁定统一帧级对齐横轴 shared_x_frame_bounds（按每帧 slot 数取整，如 30kHz 为 20 slot/帧），
+       实现跨小区同 SFN 帧垂直同步比对；
+    3. 每小区内拆分为 normal / extreme / sentinel_top 独立序列。
+    """
     mq = sql_ident(metric)
     sym_expr = "COALESCE(symIdx, 0)" if "symIdx" in available_cols else "0"
     bwp_expr = "bwpId" if "bwpId" in available_cols else "NULL"
     rb_expr = "freqUserRbNum" if "freqUserRbNum" in available_cols else "NULL"
     res_expr = "COALESCE(resourceId, 0)" if "resourceId" in available_cols else "0"
+    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if "cell_key" in available_cols else "'default_cell'"
 
     rows = con.execute(
         f"""
-        SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}
+        SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}, {cell_expr}
         FROM v_l1_srs_raw
         WHERE flow_status = 'VALID_FLOW' AND radio_slot IS NOT NULL AND {mq} IS NOT NULL
         ORDER BY radio_slot, file_row_id
@@ -90,91 +97,119 @@ def build_scatter_chart_spec(
     ).fetchall()
 
     sent_set = set(float(v) for v in (sentinels or []))
-    normal_by_res: dict[int, list[list[float]]] = {}
-    normal_ptrs_by_res: dict[int, list[list[int]]] = {}
-    extreme_pts: list[list[float]] = []
-    extreme_ptrs: list[list[int]] = []
-    sentinel_pts: list[list[float]] = []
-    sentinel_ptrs: list[list[int]] = []
+    cells_ordered = sorted({str(r[9]) for r in rows}) or ["default_cell"]
+    cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
+
+    # 按 (cell_key, resourceId) 组织正常点，按 cell_key 组织极端值与哨兵点
+    normal_buckets: dict[tuple[str, int], list[list[float]]] = {}
+    normal_ptrs: dict[tuple[str, int], list[list[int]]] = {}
+    extreme_by_cell: dict[str, list[list[float]]] = {}
+    extreme_ptrs: dict[str, list[list[int]]] = {}
+    sentinel_by_cell: dict[str, list[list[float]]] = {}
+    sentinel_ptrs: dict[str, list[list[int]]] = {}
     mark_lines: list[ChartMarkLine] = []
 
     file_idx_map: dict[str, int] = {}
-    prev_bwp: Any = None
-    prev_rb: Any = None
+    prev_bwp_by_cell: dict[str, Any] = {}
+    prev_rb_by_cell: dict[str, Any] = {}
+    min_slot: int | None = None
+    max_slot: int | None = None
 
-    for rec_id, fid, row_id, r_slot, sym_idx, val, res_id, bwp, rb_num in rows:
+    for rec_id, fid, row_id, r_slot, sym_idx, val, res_id, bwp, rb_num, cell_k in rows:
+        ck = str(cell_k)
+        rs = int(r_slot)
+        min_slot = rs if min_slot is None else min(min_slot, rs)
+        max_slot = rs if max_slot is None else max(max_slot, rs)
+
         f_idx = file_idx_map.setdefault(str(fid), len(file_idx_map))
-        x_val = round(float(r_slot) + float(sym_idx) / 14.0, 4)
-        ptr = [int(rec_id), f_idx, int(row_id), int(r_slot), int(sym_idx)]
+        x_val = round(float(rs) + float(sym_idx) / 14.0, 4)
+        ptr = [int(rec_id), f_idx, int(row_id), rs, int(sym_idx)]
         fv = float(val)
 
-        if prev_bwp is not None and bwp != prev_bwp:
-            mark_lines.append(ChartMarkLine(x_slot=x_val, kind="bwp_switch", label=f"bwpId:{prev_bwp}→{bwp}"))
-        if prev_rb is not None and rb_num != prev_rb:
-            mark_lines.append(ChartMarkLine(x_slot=x_val, kind="rb_num_change", label=f"RB:{prev_rb}→{rb_num}"))
-        prev_bwp, prev_rb = bwp, rb_num
+        if ck in prev_bwp_by_cell and bwp != prev_bwp_by_cell[ck]:
+            mark_lines.append(ChartMarkLine(x_slot=x_val, kind="bwp_switch", label=f"{ck} bwpId:{prev_bwp_by_cell[ck]}→{bwp}"))
+        if ck in prev_rb_by_cell and rb_num != prev_rb_by_cell[ck]:
+            mark_lines.append(ChartMarkLine(x_slot=x_val, kind="rb_num_change", label=f"{ck} RB:{prev_rb_by_cell[ck]}→{rb_num}"))
+        prev_bwp_by_cell[ck] = bwp
+        prev_rb_by_cell[ck] = rb_num
 
         if fv in sent_set:
-            sentinel_pts.append([x_val, 0.0, fv])
-            sentinel_ptrs.append(ptr)
+            sentinel_by_cell.setdefault(ck, []).append([x_val, 0.0, fv])
+            sentinel_ptrs.setdefault(ck, []).append(ptr)
         elif extreme_bounds and (fv < extreme_bounds[0] or fv > extreme_bounds[1]):
-            extreme_pts.append([x_val, round(fv, 4)])
-            extreme_ptrs.append(ptr)
+            extreme_by_cell.setdefault(ck, []).append([x_val, round(fv, 4)])
+            extreme_ptrs.setdefault(ck, []).append(ptr)
         else:
-            rk = int(res_id)
-            normal_by_res.setdefault(rk, []).append([x_val, round(fv, 4)])
-            normal_ptrs_by_res.setdefault(rk, []).append(ptr)
+            key = (ck, int(res_id))
+            normal_buckets.setdefault(key, []).append([x_val, round(fv, 4)])
+            normal_ptrs.setdefault(key, []).append(ptr)
+
+    # 计算帧级对齐的共享 X 轴边界（30 kHz 下每帧 20 slot，向下/向上取整至整 SFN 帧边界）
+    slots_per_frame = 10 * max(1, scs_khz // 15)
+    shared_frame_bounds: tuple[int, int] | None = None
+    if min_slot is not None and max_slot is not None:
+        aligned_min = (min_slot // slots_per_frame) * slots_per_frame
+        aligned_max = ((max_slot // slots_per_frame) + 1) * slots_per_frame
+        shared_frame_bounds = (aligned_min, aligned_max)
 
     series: list[ChartSeriesSpec] = []
-    for rk in sorted(normal_by_res.keys()):
-        series.append(
-            ChartSeriesSpec(
-                series_id=f"normal_res_{rk}",
-                name=f"resourceId={rk}",
-                grid_index=0,
-                channel_role="normal",
-                symbol="circle",
-                large=True,
-                data=normal_by_res[rk],
-                pointers=normal_ptrs_by_res[rk],
+    y_axes: list[dict[str, Any]] = []
+    for ck in cells_ordered:
+        g_idx = cell_to_grid[ck]
+        y_axes.append({"name": f"{metric} ({ck})", "grid_index": g_idx, "cell_key": ck})
+
+        for (_, rk) in sorted(k for k in normal_buckets.keys() if k[0] == ck):
+            series.append(
+                ChartSeriesSpec(
+                    series_id=f"normal_{ck}_res_{rk}",
+                    name=f"{ck} · resourceId={rk}",
+                    grid_index=g_idx,
+                    channel_role="normal",
+                    symbol="circle",
+                    large=True,
+                    data=normal_buckets[(ck, rk)],
+                    pointers=normal_ptrs[(ck, rk)],
+                )
             )
-        )
-    if extreme_pts:
-        series.append(
-            ChartSeriesSpec(
-                series_id="extreme_points",
-                name="物理极端值 (◇)",
-                grid_index=0,
-                channel_role="extreme",
-                symbol="diamond",
-                large=False,
-                data=extreme_pts,
-                pointers=extreme_ptrs,
+        if ck in extreme_by_cell:
+            series.append(
+                ChartSeriesSpec(
+                    series_id=f"extreme_{ck}",
+                    name=f"{ck} · 物理极端值 (◇)",
+                    grid_index=g_idx,
+                    channel_role="extreme",
+                    symbol="diamond",
+                    large=False,
+                    data=extreme_by_cell[ck],
+                    pointers=extreme_ptrs[ck],
+                )
             )
-        )
-    if sentinel_pts:
-        series.append(
-            ChartSeriesSpec(
-                series_id="sentinel_top_channel",
-                name="列级哨兵通道 (✕)",
-                grid_index=1,
-                channel_role="sentinel_top",
-                symbol="path_cross",
-                large=False,
-                data=sentinel_pts,
-                pointers=sentinel_ptrs,
+        if ck in sentinel_by_cell:
+            series.append(
+                ChartSeriesSpec(
+                    series_id=f"sentinel_{ck}",
+                    name=f"{ck} · 列级哨兵通道 (✕)",
+                    grid_index=g_idx,
+                    channel_role="sentinel_top",
+                    symbol="path_cross",
+                    large=False,
+                    data=sentinel_by_cell[ck],
+                    pointers=sentinel_ptrs[ck],
+                )
             )
-        )
 
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.SCATTER,
-        title=f"{metric} 纯散点时序图（三序列分离 · 含 BWP/带宽切换线）",
+        title=f"{metric} 分小区独立散点图（帧级 SFN 共享横轴对齐）",
         drill_level=drill_level,
+        scs_khz=scs_khz,
         dataset_labels=dataset_labels,
         file_map={v: k for k, v in file_idx_map.items()},
-        x_axis_name="radio_slot (+ symIdx/14)",
-        y_axes=[{"name": metric, "grid_index": 0}, {"name": "Sentinel", "grid_index": 1}],
+        facet_cells=cells_ordered,
+        shared_x_frame_bounds=shared_frame_bounds,
+        x_axis_name="SFN 无线帧 / radio_slot（多小区帧级对齐）",
+        y_axes=y_axes,
         mark_lines=mark_lines[:30],
         series=series,
     )

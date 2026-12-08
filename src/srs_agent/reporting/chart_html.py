@@ -46,30 +46,43 @@ const SPEC = {spec_json};
     option.yAxis = {{ type: "value", name: "CDF", min: 0, max: 1 }};
     option.series = SPEC.series.map(s => ({{ name: s.name, type: "line", showSymbol: false, data: s.data }}));
   }} else if (SPEC.chart_type === "scatter") {{
-    const hasSent = SPEC.series.some(s => s.channel_role === "sentinel_top");
-    option.grid = hasSent
-      ? [{{ left: 60, right: 24, top: 82, bottom: 52 }}, {{ left: 60, right: 24, top: 38, height: 28 }}]
-      : [{{ left: 60, right: 24, top: 44, bottom: 52 }}];
-    option.xAxis = hasSent
-      ? [{{ type: "value", gridIndex: 0, name: SPEC.x_axis_name }}, {{ type: "value", gridIndex: 1, show: false }}]
-      : [{{ type: "value", gridIndex: 0, name: SPEC.x_axis_name }}];
-    option.yAxis = hasSent
-      ? [{{ type: "value", gridIndex: 0, name: SPEC.y_axes[0]?.name || "" }}, {{ type: "value", gridIndex: 1, show: false, min: -1, max: 1 }}]
-      : [{{ type: "value", gridIndex: 0, name: SPEC.y_axes[0]?.name || "" }}];
-    option.dataZoom = [{{ type: "inside", xAxisIndex: hasSent ? [0, 1] : [0] }}, {{ type: "slider", xAxisIndex: hasSent ? [0, 1] : [0] }}];
-    option.series = SPEC.series.map((s, idx) => ({{
+    const cells = (SPEC.facet_cells && SPEC.facet_cells.length) ? SPEC.facet_cells : ["default_cell"];
+    const nCells = cells.length;
+    const spf = 10 * Math.max(1, Math.floor((SPEC.scs_khz || 30) / 15));
+    const xBounds = SPEC.shared_x_frame_bounds || null;
+    const topPad = 42, botPad = 54, gapPct = 6;
+    const availPct = 100 - 20;
+    const eachH = Math.floor((availPct - gapPct * (nCells - 1)) / nCells);
+    option.axisPointer = {{ link: [{{ xAxisIndex: "all" }}] }};
+    option.grid = cells.map((_, i) => ({{
+      left: 68, right: 24,
+      top: `${{10 + i * (eachH + gapPct)}}%`,
+      height: `${{eachH}}%`
+    }}));
+    option.xAxis = cells.map((_, i) => ({{
+      type: "value",
+      gridIndex: i,
+      min: xBounds ? xBounds[0] : undefined,
+      max: xBounds ? xBounds[1] : undefined,
+      name: i === nCells - 1 ? SPEC.x_axis_name : "",
+      axisLabel: {{ formatter: v => `F:${{Math.floor(v / spf)}}` }}
+    }}));
+    option.yAxis = cells.map((ck, i) => ({{
+      type: "value",
+      gridIndex: i,
+      name: SPEC.y_axes[i]?.name || ck
+    }}));
+    const allXIdx = cells.map((_, i) => i);
+    option.dataZoom = [{{ type: "inside", xAxisIndex: allXIdx }}, {{ type: "slider", xAxisIndex: allXIdx }}];
+    option.series = SPEC.series.map((s) => ({{
       name: s.name,
       type: "scatter",
-      xAxisIndex: s.channel_role === "sentinel_top" ? 1 : 0,
-      yAxisIndex: s.channel_role === "sentinel_top" ? 1 : 0,
+      xAxisIndex: s.grid_index || 0,
+      yAxisIndex: s.grid_index || 0,
       large: s.large,
       symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-      symbolSize: s.channel_role === "normal" ? 4 : 8,
-      data: s.data,
-      markLine: idx === 0 && SPEC.mark_lines.length ? {{
-        silent: true,
-        data: SPEC.mark_lines.map(m => ({{ xAxis: m.x_slot, name: m.label }}))
-      }} : undefined
+      symbolSize: s.channel_role === "normal" ? 5 : 9,
+      data: s.channel_role === "sentinel_top" ? s.data.map(p => [p[0], 0]) : s.data
     }}));
   }} else if (SPEC.chart_type === "heatmap") {{
     const pts = (SPEC.series[0]?.data || []);

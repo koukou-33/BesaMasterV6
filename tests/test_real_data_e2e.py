@@ -59,6 +59,9 @@ def test_stage1_real_csv_etl_and_all_six_tools(tmp_path: Path) -> None:
     assert art_sc.chart_html_path and Path(art_sc.chart_html_path).exists()
     spec_sc = rt.load_chart_spec(art_sc.artifact_id)
     assert spec_sc is not None and any(s["channel_role"] == "sentinel_top" for s in spec_sc["series"])
+    assert spec_sc["facet_cells"] == ["1_101", "2_302"]
+    assert spec_sc["shared_x_frame_bounds"] is not None
+    assert spec_sc["shared_x_frame_bounds"][0] % 20 == 0 and spec_sc["shared_x_frame_bounds"][1] % 20 == 0
 
     art_hm = run_render_chart(rt, chart_type=ChartType.HEATMAP, dataset_ids=["ds_real_b"], metric="srsUeNiDb", drill_level=DrillLevel.SYM_RB)
     assert art_hm.evidence_type.value == "heatmap_chart"

@@ -403,6 +403,8 @@ class ChartSpec(BaseModel):
     file_map: dict[int, str] = Field(default_factory=dict)
     x_axis_name: str = ""
     y_axes: list[dict[str, Any]] = Field(default_factory=list)
+    facet_cells: list[str] = Field(default_factory=list)
+    shared_x_frame_bounds: tuple[int, int] | None = None
     visual_map_bounds: tuple[float, float] | None = None
     mark_lines: list[ChartMarkLine] = Field(default_factory=list)
     series: list[ChartSeriesSpec] = Field(default_factory=list)
