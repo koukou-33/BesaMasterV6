@@ -1,0 +1,28 @@
+playbook_id: metric_coupling_v1
+title: 多指标同轴联动、时滞相关性与第一性原理物理预期校验
+default_grain: resource
+trigger_hints: [TA和DS同步变化, 是否符合预期, 跟NI或RSRP有关系吗, 相关性分析]
+required_steps:
+  - evidence_type: knowledge_retrieval
+    recommended_tool: search_knowledge
+    description: 读取 _concepts.yaml 第一性原理因果表与 v1.yaml 字段物理量纲/scale 注释（对 scale=null 的 raw 字段严禁臆造物理换算系数）
+  - evidence_type: metric_coupling
+    recommended_tool: analyze_series
+    recommended_op: coupling
+    description: 在同 (segment_id, resourceId, domain_id) 内计算双指标突变起点时滞 Δt_onset、互相关与分段 Spearman 秩相关
+  - evidence_type: stats_summary
+    recommended_tool: compute_stats
+    recommended_op: summary
+    description: 引入第三三角验证指标（如 userNum、freqUserRbNum、srsUeNiDb、usrRsrp）核查背景物理状态
+  - evidence_type: scatter_chart
+    recommended_tool: render_chart
+    recommended_chart_type: scatter
+    description: 绘制多 grid 共享 radio_slot X 轴的联动纯散点图（标注 bwpId 与 freqUserRbNum 跳变线）
+conditional_steps:
+  - when: "raw_scale_missing_or_principle_violated == true"
+    evidence_type: evidence_drilldown
+    recommended_tool: drilldown_and_sql
+    description: 抽样异常耦合区间原始宽表行，封装 CodeHandoffPayload 交接 Code Agent 核实基带定点 scale 或限幅滤波逻辑
+boundary_conditions:
+  - "关键指标 scale 为 null 需要源码定点系数才能做定量物理换算，或观测方向违背第一性原理标尺"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

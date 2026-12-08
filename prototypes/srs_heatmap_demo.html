@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>5G NR SRS 时频/分资源多联热力图与格子溯源样例（合成示意数据）</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-2: #0b1220;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --warn: #fbbf24;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .title-wrap h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .title-wrap .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    background: #13253d;
+    color: var(--accent);
+    margin-left: 6px;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  button, select {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  button:hover, select:hover { border-color: var(--accent); }
+  button.active { background: #0369a1; color: #fff; border-color: #0369a1; }
+  .btn-group {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .btn-group button { border: none; border-right: 1px solid var(--border); border-radius: 0; }
+  .btn-group button:last-child { border-right: none; }
+
+  .summary-strip {
+    padding: 7px 16px;
+    background: #131c31;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    font-size: 12px;
+    color: #cbd5e1;
+  }
+  .pill {
+    background: #1e293b;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11.5px;
+  }
+  .pill strong { color: var(--warn); }
+  .pill.hot strong { color: var(--danger); }
+
+  main {
+    flex: 1;
+    display: flex;
+    padding: 10px 14px 6px;
+    gap: 10px;
+    min-height: 0;
+  }
+  .panels-wrap {
+    flex: 1;
+    display: grid;
+    gap: 8px;
+    min-height: 0;
+  }
+  .panels-wrap.single { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+  .panels-wrap.grid2x2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
+
+  .chart-card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    position: relative;
+    overflow: hidden;
+    min-height: 0;
+  }
+  .panel-title {
+    position: absolute;
+    top: 5px;
+    left: 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+    background: rgba(15, 23, 42, 0.78);
+    padding: 1px 7px;
+    border-radius: 4px;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .panel-title.alert { color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.45); }
+  canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+
+  .legend-side {
+    width: 92px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .colorbar {
+    width: 18px;
+    flex: 1;
+    margin: 8px 0;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: linear-gradient(to top, #1d4ed8 0%, #06b6d4 35%, #facc15 70%, #ef4444 100%);
+  }
+  .null-swatch { display: flex; align-items: center; gap: 5px; font-size: 10.5px; margin-top: 6px; }
+  .null-box {
+    width: 14px;
+    height: 14px;
+    border: 1px solid #475569;
+    background: repeating-linear-gradient(45deg, #0f172a, #0f172a 3px, #1e293b 3px, #1e293b 6px);
+  }
+
+  #tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(15, 23, 42, 0.97);
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    display: none;
+    z-index: 50;
+    min-width: 255px;
+  }
+  .tt-row { display: flex; justify-content: space-between; gap: 14px; }
+  .tt-k { color: var(--muted); }
+  .tt-v { font-family: Consolas, Menlo, monospace; font-weight: 600; }
+  .tt-sep { border-top: 1px solid #334155; margin: 4px 0; }
+
+  footer {
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    padding: 8px 16px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    font-size: 12px;
+  }
+  .trace-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .trace-head { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; }
+  .cmd-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  code {
+    font-family: Consolas, Menlo, monospace;
+    font-size: 11.5px;
+    color: #7dd3fc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .copy-btn { padding: 3px 8px; font-size: 11px; flex-shrink: 0; background: #1e293b; }
+  @media (max-width: 860px) { footer { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-wrap">
+    <h1>5G NR SRS 时频/符号/分资源多联热力图样例（v6.1 · 含 TDD 大气波导 symIdx 指纹）<span class="badge">合成示意数据</span></h1>
+    <div class="sub">支持 4 资源分面、slot×RB 与 symIdx×RB 符号级衰减指纹｜并列 P50 稳态底噪防单脉冲绑架</div>
+  </div>
+  <div class="controls">
+    <span>热力视角：</span>
+    <select id="viewMode">
+      <option value="facet_res_time_rb" selected>分资源 4 联图：时间 × RB（facet_by=resourceId）</option>
+      <option value="sym_rb">大气波导/CLI 指纹：OFDM 符号 symIdx(0..13) × RB</option>
+      <option value="time_rb">单图总览：时间 × 频域 RB</option>
+      <option value="slot_rb">单图时隙：slot_in_frame(0..19) × RB</option>
+    </select>
+    <span>聚合口径：</span>
+    <select id="aggMode">
+      <option value="p50" selected>P50 稳态中位数 (dBm · 抗单脉冲绑架)</option>
+      <option value="linear_mean">线性功率均值 (dBm)</option>
+      <option value="p95">P95 尖峰 (dBm)</option>
+      <option value="count">样本数 (sample_cnt)</option>
+    </select>
+    <div class="btn-group">
+      <button id="btnClick" class="active">单击查格</button>
+      <button id="btnBox">框选时频块</button>
+    </div>
+    <button id="btnClear">清除选区</button>
+  </div>
+</header>
+
+<div class="summary-strip" id="summaryStrip"></div>
+
+<main>
+  <div class="panels-wrap grid2x2" id="panelsWrap"></div>
+  <div class="legend-side">
+    <div id="cbMax">-92 dBm</div>
+    <div class="colorbar"></div>
+    <div id="cbMin">-116 dBm</div>
+    <div class="null-swatch"><span class="null-box"></span>无数据(NULL)</div>
+  </div>
+</main>
+
+<div id="tooltip"></div>
+
+<footer>
+  <div class="trace-box">
+    <div class="trace-head">
+      <span>[单击热力格溯源] 精确锁定 (分面 + 时间窗 + RB 块) 回查原始行</span>
+      <span id="cellMeta">尚未点击网格</span>
+    </div>
+    <div class="cmd-row">
+      <code id="cellCmd">点击任意子图中的网格，生成该格子的 DuckDB 毫秒级回查命令...</code>
+      <button class="copy-btn" id="copyCell">一键复制</button>
+    </div>
+  </div>
+  <div class="trace-box">
+    <div class="trace-head">
+      <span>[框选矩形时频块] 切换“框选时频块”拖拽圈出干扰条带</span>
+      <span id="boxMeta">尚未框选区域</span>
+    </div>
+    <div class="cmd-row">
+      <code id="boxCmd">框选任意子图中的局部时频块，导出定向深挖命令...</code>
+      <button class="copy-btn" id="copyBox">一键复制</button>
+    </div>
+  </div>
+</footer>
+
+<script>
+let seed = 2026;
+function rand() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+
+function buildAllDatasets() {
+  const xTime = Array.from({ length: 28 }, (_, i) => {
+    const sec = 4 * 60 + i * 5;
+    return `09:${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+  });
+  const yRb = Array.from({ length: 17 }, (_, i) => `RB ${i * 16}-${Math.min(271, (i + 1) * 16 - 1)}`);
+
+  // 1) 分资源 4 联图：每个资源独立一张 (时间 × RB) 热力图，锁定同一色阶
+  const resPanels = [0, 1, 2, 3].map((resId) => {
+    const grid = [];
+    for (let yi = 0; yi < yRb.length; yi++) {
+      const row = [];
+      for (let xi = 0; xi < xTime.length; xi++) {
+        if (xi === 8 || xi === 9) { row.push(null); continue; } // 公共 DRX 空档
+        let base = -113.6 + [-0.3, -0.6, 0.5, -0.2][resId] + (rand() - 0.5) * 1.4;
+        let p95 = base + 1.8 + rand() * 1.1;
+        let cnt = 110 + Math.floor(rand() * 35);
+        let cov = (resId === 2 && xi === 21 && yi >= 13) ? "partial" : "complete";
+        // 所有 4 个资源共同受到 09:05:35~09:05:45 (xi=19,20) 的全频突发外干扰（纵向条纹）
+        if (xi === 19 || xi === 20) {
+          base += 8.2 + rand() * 1.8;
+          p95 += 11.5 + rand() * 2.2;
+        }
+        // 仅 resourceId = 2 在 RB 96-143 (yi=6,7,8) 自 09:05:00 (xi>=12) 起出现持续窄带异常（横向条纹）
+        if (resId === 2 && yi >= 6 && yi <= 8 && xi >= 12) {
+          base += 12.8 + rand() * 2.4;
+          p95 += 16.5 + rand() * 2.8;
+        }
+        let p50 = base - 0.3;
+        row.push({ p50: +p50.toFixed(1), linear_mean: +base.toFixed(1), p95: +p95.toFixed(1), count: cnt, coverage: cov });
+      }
+      grid.push(row);
+    }
+    return {
+      facetKey: `resourceId=${resId}`,
+      title: resId === 2 ? `resourceId = 2（检出独立窄带抬升）` : `resourceId = ${resId}`,
+      alert: resId === 2,
+      grid
+    };
+  });
+
+  // 2) 单图总览：合并 4 资源均值后的 时间 × RB
+  const mergedGrid = [];
+  for (let yi = 0; yi < yRb.length; yi++) {
+    const row = [];
+    for (let xi = 0; xi < xTime.length; xi++) {
+      const cells = resPanels.map(p => p.grid[yi][xi]).filter(Boolean);
+      if (!cells.length) { row.push(null); continue; }
+      const linAvg = 10 * Math.log10(cells.reduce((s, c) => s + Math.pow(10, c.linear_mean / 10), 0) / cells.length);
+      const medAvg = cells.reduce((s, c) => s + c.p50, 0) / cells.length;
+      const maxP95 = Math.max(...cells.map(c => c.p95));
+      const sumCnt = cells.reduce((s, c) => s + c.count, 0);
+      const cov = cells.some(c => c.coverage === "partial") ? "partial" : "complete";
+      row.push({ p50: +medAvg.toFixed(1), linear_mean: +linAvg.toFixed(1), p95: +maxP95.toFixed(1), count: sumCnt, coverage: cov });
+    }
+    mergedGrid.push(row);
+  }
+
+  // 3) 单图时隙：slot_in_frame(0..19) × RB
+  const xSlot = Array.from({ length: 20 }, (_, i) => `S${i}`);
+  const activeSlots = new Set([3, 4, 8, 9, 13, 14, 18, 19]);
+  const slotGrid = [];
+  for (let yi = 0; yi < yRb.length; yi++) {
+    const row = [];
+    for (let xi = 0; xi < 20; xi++) {
+      if (!activeSlots.has(xi)) { row.push(null); continue; }
+      let base = -113.2 + (rand() - 0.5) * 1.4;
+      let p95 = base + 1.9 + rand() * 1.1;
+      let cnt = 520 + Math.floor(rand() * 120);
+      if ((xi === 18 || xi === 19) && (yi === 12 || yi === 13)) {
+        base += 15.2 + rand() * 2.4;
+        p95 += 19.4 + rand() * 2.6;
+      }
+      row.push({ p50: +(base - 0.3).toFixed(1), linear_mean: +base.toFixed(1), p95: +p95.toFixed(1), count: cnt, coverage: "complete" });
+    }
+    slotGrid.push(row);
+  }
+
+  // 4) v6.1 新增：OFDM 符号 symIdx(0..13) × RB（捕获 TDD Special Slot 大气波导/远端 CLI 符号递减指纹）
+  const xSym = Array.from({ length: 14 }, (_, i) => `sym${i}`);
+  const activeSyms = [10, 11, 12, 13]; // Special Slot 末尾 4 个 SRS 符号，0..9 为 DL/GP 严格留空
+  const symDecayBoost = { 10: 17.5, 11: 11.2, 12: 4.8, 13: 0.6 };
+  const symGrid = [];
+  for (let yi = 0; yi < yRb.length; yi++) {
+    const row = [];
+    for (let xi = 0; xi < 14; xi++) {
+      if (!activeSyms.includes(xi)) { row.push(null); continue; }
+      let base = -113.4 + symDecayBoost[xi] + (rand() - 0.5) * 1.1;
+      let p95 = base + 2.2 + rand() * 1.0;
+      let cnt = 640 + Math.floor(rand() * 90);
+      row.push({ p50: +(base - 0.2).toFixed(1), linear_mean: +base.toFixed(1), p95: +p95.toFixed(1), count: cnt, coverage: "complete" });
+    }
+    symGrid.push(row);
+  }
+
+  return {
+    facet_res_time_rb: {
+      layout: "grid2x2",
+      xLabels: xTime, yLabels: yRb, xName: "时间窗 (5s)",
+      panels: resPanels,
+      patternTag: "4 资源同色阶比对：09:05:35 纵向全频冲击为【全资源共性】；RB 96-143 横向窄带抬升仅出现在【resourceId=2】(+12.8 dB)"
+    },
+    sym_rb: {
+      layout: "single",
+      xLabels: xSym, yLabels: yRb, xName: "OFDM 符号 symIdx (0..13)",
+      panels: [{ facetKey: "special_slot_srs", title: "TDD Special Slot 符号级底噪：sym10→sym13 全频带单调递减（大气波导/远端 CLI 铁证）", alert: true, grid: symGrid }],
+      patternTag: "检出【TDD 大气波导 / 远端交叉时隙干扰指纹】：GP 后首符号 sym10 全频抬升 +17.5 dB → sym11 (+11.2 dB) → sym12 (+4.8 dB) → sym13 恢复正常"
+    },
+    time_rb: {
+      layout: "single",
+      xLabels: xTime, yLabels: yRb, xName: "时间窗 (5s)",
+      panels: [{ facetKey: "all_resources", title: "全资源合并：时间 × 频域 RB", alert: false, grid: mergedGrid }],
+      patternTag: "总览可见 RB 96-143 横向抬升与 09:05:35 纵向冲击；切至【分资源 4 联图】可立即定位是否单资源劣化"
+    },
+    slot_rb: {
+      layout: "single",
+      xLabels: xSlot, yLabels: yRb, xName: "帧内时隙 slot_in_frame (0..19)",
+      panels: [{ facetKey: "all_slots", title: "时隙(0..19) × 频域 RB（下行时隙无 SRS 严格留空）", alert: false, grid: slotGrid }],
+      patternTag: "检出【孤立时隙/RB 碰撞热点】(S18-S19 × RB 192-223 抬升 +16.1 dB)"
+    }
+  };
+}
+
+const DATASETS = buildAllDatasets();
+const state = {
+  view: "facet_res_time_rb",
+  agg: "p50",
+  mode: "click",
+  hoverPos: null,        // { panelIdx, xi, yi } — 跨 4 个子图同步高亮同一 (xi, yi)
+  selectedCell: null,    // { panelIdx, xi, yi }
+  boxSelection: null,    // { panelIdx, x1, x2, y1, y2 }
+  dragStart: null,
+  dragEnd: null
+};
+
+const PAD_SINGLE = { left: 98, right: 14, top: 28, bottom: 38 };
+const PAD_FACET = { left: 82, right: 10, top: 26, bottom: 26 };
+
+function getPad() {
+  return DATASETS[state.view].layout === "grid2x2" ? PAD_FACET : PAD_SINGLE;
+}
+
+function getScaleBounds() {
+  if (state.agg === "count") {
+    return state.view === "facet_res_time_rb"
+      ? { min: 0, max: 180, unit: "条" }
+      : { min: 0, max: 700, unit: "条" };
+  }
+  if (state.agg === "p95") return { min: -115, max: -88, unit: "dBm" };
+  return { min: -116, max: -92, unit: "dBm" };
+}
+
+function valToColor(v, minV, maxV) {
+  const t = Math.max(0, Math.min(1, (v - minV) / Math.max(1e-6, maxV - minV)));
+  const stops = [
+    [0.00, [29, 78, 216]],
+    [0.35, [6, 182, 212]],
+    [0.70, [250, 204, 21]],
+    [1.00, [239, 68, 68]]
+  ];
+  for (let i = 0; i < stops.length - 1; i++) {
+    const [t0, c0] = stops[i], [t1, c1] = stops[i + 1];
+    if (t >= t0 && t <= t1) {
+      const f = (t - t0) / (t1 - t0);
+      return `rgb(${Math.round(c0[0] + f * (c1[0] - c0[0]))},${Math.round(c0[1] + f * (c1[1] - c0[1]))},${Math.round(c0[2] + f * (c1[2] - c0[2]))})`;
+    }
+  }
+  return "rgb(239,68,68)";
+}
+
+let activeCanvases = [];
+
+function rebuildPanels() {
+  const ds = DATASETS[state.view];
+  const wrap = document.getElementById("panelsWrap");
+  wrap.className = "panels-wrap " + ds.layout;
+  wrap.innerHTML = "";
+  activeCanvases = [];
+
+  ds.panels.forEach((panel, panelIdx) => {
+    const card = document.createElement("div");
+    card.className = "chart-card";
+    const title = document.createElement("div");
+    title.className = "panel-title" + (panel.alert ? " alert" : "");
+    title.textContent = panel.title;
+    const cv = document.createElement("canvas");
+    card.appendChild(title);
+    card.appendChild(cv);
+    wrap.appendChild(card);
+    activeCanvases.push({ canvas: cv, panelIdx });
+    bindCanvasEvents(cv, panelIdx);
+  });
+
+  updateSummary();
+  renderAll();
+}
+
+function updateSummary() {
+  const ds = DATASETS[state.view];
+  const { min, max, unit } = getScaleBounds();
+  document.getElementById("cbMax").textContent = `${max} ${unit}`;
+  document.getElementById("cbMin").textContent = `${min} ${unit}`;
+
+  let maxV = -Infinity, maxLabel = "";
+  ds.panels.forEach((p) => {
+    for (let yi = 0; yi < p.grid.length; yi++) {
+      for (let xi = 0; xi < p.grid[yi].length; xi++) {
+        const c = p.grid[yi][xi];
+        if (c && c[state.agg] > maxV) {
+          maxV = c[state.agg];
+          maxLabel = `${p.facetKey} ｜ ${ds.xLabels[xi]} × ${ds.yLabels[yi]}`;
+        }
+      }
+    }
+  });
+  document.getElementById("summaryStrip").innerHTML = `
+    <span class="pill hot"><strong>2D 分面摘要（喂给 LLM）：</strong>${ds.patternTag}</span>
+    <span class="pill">全局峰值格：<strong>${maxLabel} (${maxV} ${unit})</strong></span>
+  `;
+}
+
+function drawOnePanel(cv, panelIdx) {
+  const ds = DATASETS[state.view];
+  const panel = ds.panels[panelIdx];
+  const pad = getPad();
+  const { min, max } = getScaleBounds();
+
+  const dpr = window.devicePixelRatio || 1;
+  const rect = cv.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return;
+  if (cv.width !== Math.round(rect.width * dpr) || cv.height !== Math.round(rect.height * dpr)) {
+    cv.width = Math.round(rect.width * dpr);
+    cv.height = Math.round(rect.height * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  const plotW = W - pad.left - pad.right;
+  const plotH = H - pad.top - pad.bottom;
+  const nx = ds.xLabels.length, ny = ds.yLabels.length;
+  const cw = plotW / nx, ch = plotH / ny;
+
+  ctx.clearRect(0, 0, W, H);
+
+  for (let yi = 0; yi < ny; yi++) {
+    const drawY = pad.top + (ny - 1 - yi) * ch;
+    for (let xi = 0; xi < nx; xi++) {
+      const drawX = pad.left + xi * cw;
+      const cell = panel.grid[yi][xi];
+      if (!cell) {
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(drawX + 0.4, drawY + 0.4, cw - 0.8, ch - 0.8);
+        ctx.strokeStyle = "#1e293b";
+        ctx.beginPath();
+        ctx.moveTo(drawX + 1.5, drawY + ch - 1.5);
+        ctx.lineTo(drawX + cw - 1.5, drawY + 1.5);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = valToColor(cell[state.agg], min, max);
+        ctx.fillRect(drawX + 0.4, drawY + 0.4, cw - 0.8, ch - 0.8);
+        if (cell.coverage === "partial") {
+          ctx.strokeStyle = "#ffffff";
+          ctx.setLineDash([2, 2]);
+          ctx.strokeRect(drawX + 1, drawY + 1, cw - 2, ch - 2);
+          ctx.setLineDash([]);
+        }
+      }
+    }
+  }
+
+  // Y/X 刻度
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = ds.layout === "grid2x2" ? "10px Consolas, monospace" : "11px Consolas, monospace";
+  ctx.textAlign = "right";
+  const yStep = ds.layout === "grid2x2" ? 4 : 2;
+  for (let yi = 0; yi < ny; yi += yStep) {
+    const drawY = pad.top + (ny - 1 - yi) * ch + ch / 2 + 3;
+    ctx.fillText(ds.yLabels[yi], pad.left - 6, drawY);
+  }
+  ctx.textAlign = "center";
+  const xStep = ds.layout === "grid2x2" ? 5 : (nx > 20 ? 3 : 2);
+  for (let xi = 0; xi < nx; xi += xStep) {
+    const drawX = pad.left + xi * cw + cw / 2;
+    ctx.fillText(ds.xLabels[xi], drawX, H - (ds.layout === "grid2x2" ? 8 : 20));
+  }
+
+  // 框选区域（仅在所属子图高亮）
+  const activeBox = (state.mode === "box" && state.dragStart && state.dragEnd && state.dragStart.panelIdx === panelIdx)
+    ? {
+        x1: Math.min(state.dragStart.xi, state.dragEnd.xi),
+        x2: Math.max(state.dragStart.xi, state.dragEnd.xi),
+        y1: Math.min(state.dragStart.yi, state.dragEnd.yi),
+        y2: Math.max(state.dragStart.yi, state.dragEnd.yi)
+      }
+    : (state.boxSelection && state.boxSelection.panelIdx === panelIdx ? state.boxSelection : null);
+
+  if (activeBox) {
+    const bx = pad.left + activeBox.x1 * cw;
+    const by = pad.top + (ny - 1 - activeBox.y2) * ch;
+    const bw = (activeBox.x2 - activeBox.x1 + 1) * cw;
+    const bh = (activeBox.y2 - activeBox.y1 + 1) * ch;
+    ctx.fillStyle = "rgba(56, 189, 248, 0.2)";
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.lineWidth = 1;
+  }
+
+  // 跨 4 子图同步悬停十字定位：在所有子图的同一 (xi, yi) 画出定位框
+  if (state.hoverPos) {
+    const fx = pad.left + state.hoverPos.xi * cw;
+    const fy = pad.top + (ny - 1 - state.hoverPos.yi) * ch;
+    ctx.strokeStyle = state.hoverPos.panelIdx === panelIdx ? "#ffffff" : "rgba(255,255,255,0.55)";
+    ctx.lineWidth = state.hoverPos.panelIdx === panelIdx ? 2 : 1.2;
+    ctx.strokeRect(fx + 0.5, fy + 0.5, cw - 1, ch - 1);
+  }
+  if (state.selectedCell && state.selectedCell.panelIdx === panelIdx) {
+    const sx = pad.left + state.selectedCell.xi * cw;
+    const sy = pad.top + (ny - 1 - state.selectedCell.yi) * ch;
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(sx + 0.5, sy + 0.5, cw - 1, ch - 1);
+  }
+
+  ctx.restore();
+}
+
+function renderAll() {
+  activeCanvases.forEach(({ canvas, panelIdx }) => drawOnePanel(canvas, panelIdx));
+}
+
+function hitTest(cv, clientX, clientY) {
+  const ds = DATASETS[state.view];
+  const pad = getPad();
+  const rect = cv.getBoundingClientRect();
+  const mx = clientX - rect.left, my = clientY - rect.top;
+  const plotW = rect.width - pad.left - pad.right;
+  const plotH = rect.height - pad.top - pad.bottom;
+  if (mx < pad.left || mx > rect.width - pad.right || my < pad.top || my > rect.height - pad.bottom) return null;
+  const nx = ds.xLabels.length, ny = ds.yLabels.length;
+  const xi = Math.min(nx - 1, Math.max(0, Math.floor(((mx - pad.left) / plotW) * nx)));
+  const yi = ny - 1 - Math.min(ny - 1, Math.max(0, Math.floor(((my - pad.top) / plotH) * ny)));
+  return { xi, yi };
+}
+
+function bindCanvasEvents(cv, panelIdx) {
+  cv.addEventListener("mousemove", (e) => {
+    const hit = hitTest(cv, e.clientX, e.clientY);
+    const tip = document.getElementById("tooltip");
+    if (state.mode === "box" && state.dragStart && state.dragStart.panelIdx === panelIdx && e.buttons === 1 && hit) {
+      state.dragEnd = { panelIdx, ...hit };
+      renderAll();
+      return;
+    }
+    if (!hit) {
+      if (state.hoverPos && state.hoverPos.panelIdx === panelIdx) {
+        state.hoverPos = null;
+        tip.style.display = "none";
+        renderAll();
+      }
+      return;
+    }
+    state.hoverPos = { panelIdx, ...hit };
+    const ds = DATASETS[state.view];
+    const panel = ds.panels[panelIdx];
+    const cell = panel.grid[hit.yi][hit.xi];
+    const { unit } = getScaleBounds();
+
+    tip.style.display = "block";
+    tip.style.left = Math.min(window.innerWidth - 280, e.clientX + 14) + "px";
+    tip.style.top = Math.min(window.innerHeight - 210, e.clientY + 14) + "px";
+
+    let html = `
+      <div class="tt-row"><span class="tt-k">当前分面</span><span class="tt-v" style="color:#38bdf8">${panel.facetKey}</span></div>
+      <div class="tt-row"><span class="tt-k">时频网格</span><span class="tt-v">${ds.xLabels[hit.xi]} × ${ds.yLabels[hit.yi]}</span></div>
+    `;
+    if (!cell) {
+      html += `<div class="tt-row"><span class="tt-k">状态</span><span class="tt-v" style="color:#94a3b8">NULL（无数据，不补 0）</span></div>`;
+    } else {
+      html += `
+        <div class="tt-row"><span class="tt-k">线性均值 / P95</span><span class="tt-v">${cell.linear_mean} / ${cell.p95} dBm</span></div>
+        <div class="tt-row"><span class="tt-k">样本数 / 覆盖</span><span class="tt-v">${cell.count} 条 ｜ ${cell.coverage}</span></div>
+      `;
+    }
+    // 若为 4 联图，在浮窗底部同步给出 4 个资源在同一 (时间, RB) 格的横向对比
+    if (ds.panels.length > 1) {
+      html += `<div class="tt-sep"></div>`;
+      ds.panels.forEach((p, idx) => {
+        const c = p.grid[hit.yi][hit.xi];
+        const vStr = c ? `${c[state.agg]} ${unit}` : "NULL";
+        const hl = idx === panelIdx ? "color:#fbbf24" : "color:#cbd5e1";
+        html += `<div class="tt-row"><span class="tt-k">${p.facetKey}</span><span class="tt-v" style="${hl}">${vStr}</span></div>`;
+      });
+    }
+    tip.innerHTML = html;
+    renderAll();
+  });
+
+  cv.addEventListener("mouseleave", () => {
+    state.hoverPos = null;
+    document.getElementById("tooltip").style.display = "none";
+    renderAll();
+  });
+
+  cv.addEventListener("mousedown", (e) => {
+    const hit = hitTest(cv, e.clientX, e.clientY);
+    if (!hit) return;
+    if (state.mode === "box") {
+      state.dragStart = { panelIdx, ...hit };
+      state.dragEnd = { panelIdx, ...hit };
+      renderAll();
+    } else {
+      state.selectedCell = { panelIdx, ...hit };
+      const ds = DATASETS[state.view];
+      const panel = ds.panels[panelIdx];
+      const cell = panel.grid[hit.yi][hit.xi];
+      document.getElementById("cellMeta").textContent =
+        `${panel.facetKey} ｜ ${ds.xLabels[hit.xi]} × ${ds.yLabels[hit.yi]}` + (cell ? ` (${cell.count} 条)` : " (无数据)");
+      const slotStart = 474000 + hit.xi * 10000;
+      const slotEnd = slotStart + 10000;
+      const rbStart = hit.yi * 16;
+      const rbEnd = Math.min(271, rbStart + 15);
+      const covTag = cell ? cell.coverage : "empty";
+      document.getElementById("cellCmd").textContent =
+        state.view === "slot_rb"
+          ? `srs-agent explain --artifact art_hm_${state.view} --facet "${panel.facetKey}" --slot-in-frame ${hit.xi} --rb-range ${rbStart}:${rbEnd} --coverage ${covTag}`
+          : `srs-agent explain --artifact art_hm_${state.view} --facet "${panel.facetKey}" --slot-range ${slotStart}:${slotEnd} --rb-range ${rbStart}:${rbEnd} --coverage ${covTag}`;
+      renderAll();
+    }
+  });
+}
+
+window.addEventListener("mouseup", () => {
+  if (state.mode === "box" && state.dragStart && state.dragEnd) {
+    const ds = DATASETS[state.view];
+    const pIdx = state.dragStart.panelIdx;
+    const panel = ds.panels[pIdx];
+    const box = {
+      panelIdx: pIdx,
+      x1: Math.min(state.dragStart.xi, state.dragEnd.xi),
+      x2: Math.max(state.dragStart.xi, state.dragEnd.xi),
+      y1: Math.min(state.dragStart.yi, state.dragEnd.yi),
+      y2: Math.max(state.dragStart.yi, state.dragEnd.yi)
+    };
+    state.boxSelection = box;
+    let sumCnt = 0;
+    let hasPartial = false;
+    for (let y = box.y1; y <= box.y2; y++)
+      for (let x = box.x1; x <= box.x2; x++)
+        if (panel.grid[y][x]) {
+          sumCnt += panel.grid[y][x].count;
+          if (panel.grid[y][x].coverage === "partial") hasPartial = true;
+        }
+    const s1 = 474000 + box.x1 * 10000;
+    const s2 = 474000 + (box.x2 + 1) * 10000;
+    const r1 = box.y1 * 16;
+    const r2 = Math.min(271, (box.y2 + 1) * 16 - 1);
+    const covLabel = hasPartial ? "partial (含流控缺口)" : "complete";
+    document.getElementById("boxMeta").textContent =
+      `${panel.facetKey} ｜ slot[${s1}:${s2}) × RB[${r1}:${r2}] (${sumCnt.toLocaleString()} 条 · ${covLabel})`;
+    document.getElementById("boxCmd").textContent =
+      `srs-agent deep-dive --dataset ds_01 --facet "${panel.facetKey}" --slot-range ${s1}:${s2} --rb-range ${r1}:${r2} --coverage ${hasPartial ? "partial" : "complete"}`;
+    state.dragStart = null;
+    state.dragEnd = null;
+    renderAll();
+  }
+});
+
+document.getElementById("viewMode").onchange = (e) => {
+  state.view = e.target.value;
+  state.selectedCell = null;
+  state.boxSelection = null;
+  rebuildPanels();
+};
+document.getElementById("aggMode").onchange = (e) => {
+  state.agg = e.target.value;
+  updateSummary();
+  renderAll();
+};
+document.getElementById("btnClick").onclick = () => {
+  state.mode = "click";
+  document.getElementById("btnClick").classList.add("active");
+  document.getElementById("btnBox").classList.remove("active");
+};
+document.getElementById("btnBox").onclick = () => {
+  state.mode = "box";
+  document.getElementById("btnBox").classList.add("active");
+  document.getElementById("btnClick").classList.remove("active");
+};
+document.getElementById("btnClear").onclick = () => {
+  state.selectedCell = null;
+  state.boxSelection = null;
+  renderAll();
+};
+
+function setupCopy(btnId, codeId) {
+  document.getElementById(btnId).onclick = () => {
+    const txt = document.getElementById(codeId).textContent;
+    if (navigator.clipboard) navigator.clipboard.writeText(txt);
+    const btn = document.getElementById(btnId);
+    btn.textContent = "已复制";
+    setTimeout(() => (btn.textContent = "一键复制"), 1200);
+  };
+}
+setupCopy("copyCell", "cellCmd");
+setupCopy("copyBox", "boxCmd");
+window.addEventListener("resize", renderAll);
+
+rebuildPanels();
+</script>
+</body>
+</html>

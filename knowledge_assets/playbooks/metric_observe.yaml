@@ -1,0 +1,26 @@
+playbook_id: metric_observe_v1
+title: 单/多指标趋势、分布与波形特征客观观测
+default_grain: segment
+trigger_hints: [看看变化, 分布怎么样, 趋势如何, 画出曲线]
+required_steps:
+  - evidence_type: stats_summary
+    recommended_tool: compute_stats
+    recommended_op: summary
+    description: 计算目标指标线性均值、算术均值、分位数（P10/P50/P95）、脉冲毛刺度（P95-P50）与列级哨兵单列计数
+  - evidence_type: series_profile
+    recommended_tool: analyze_series
+    recommended_op: profile
+    description: 按字段 data_level 分线提取 6 维正交波形特征（抬升/毛刺/斜率/一阶抖动/双峰 IQR/断续率）
+  - evidence_type: scatter_chart
+    recommended_tool: render_chart
+    recommended_chart_type: scatter
+    description: 输出纯散点时序图（按 resourceId 分色、顶层独立哨兵通道、标出 bwpId 与 freqUserRbNum 跳变线；放大时叠加 symIdx/14 亚时隙偏移）
+conditional_steps:
+  - when: "cell_macro_distribution_requested == true"
+    evidence_type: cdf_chart
+    recommended_tool: render_chart
+    recommended_chart_type: cdf
+    description: 小区宏观视角补充按小区实例分色的 CDF 分布图
+boundary_conditions:
+  - "所查指标在当前数据集中全空（ALL_NULL_DROPPED）或不在表头中"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

@@ -1,0 +1,30 @@
+{"id":"E01","intent":"DATA_AUDIT","datasets":1,"question":"这份数据有哪些字段、流控丢了多少、有没有坏行或哨兵？","expect_status":"COMPLETED"}
+{"id":"E02","intent":"DATA_AUDIT","datasets":1,"question":"盘点一下小区覆盖、活跃列和质量体检结果","expect_status":"COMPLETED"}
+{"id":"E03","intent":"DATA_AUDIT","datasets":0,"question":"盘点当前数据集的流控丢弃情况","expect_status":"WAITING_HITL"}
+{"id":"E04","intent":"METRIC_OBSERVE","datasets":1,"question":"看下 TA 和 NI 的变化趋势怎么样？","expect_status":"COMPLETED"}
+{"id":"E05","intent":"METRIC_OBSERVE","datasets":1,"question":"画出 usrRsrp 和 preSinr 的分布曲线","expect_status":"COMPLETED"}
+{"id":"E06","intent":"METRIC_OBSERVE","datasets":0,"question":"看看 RSRP 趋势怎么样","expect_status":"WAITING_HITL"}
+{"id":"E07","intent":"ANOMALY_DIAGNOSE","datasets":1,"question":"什么时候开始恶化的？为什么 NI 出现局部毛刺？","expect_status":"COMPLETED"}
+{"id":"E08","intent":"ANOMALY_DIAGNOSE","datasets":1,"question":"排查 symIdx 符号级大气波导干扰和局部差异","expect_status":"COMPLETED"}
+{"id":"E09","intent":"ANOMALY_DIAGNOSE","datasets":0,"question":"为什么 10:05 附近掉坑了？","expect_status":"WAITING_HITL"}
+{"id":"E10","intent":"AB_COMPARISON","datasets":2,"question":"对比两份数据的 NI 和 preSinr 性能差异","expect_status":"COMPLETED"}
+{"id":"E11","intent":"AB_COMPARISON","datasets":2,"question":"A/B 对比两个版本的 usrRsrp 分布差异","expect_status":"COMPLETED"}
+{"id":"E12","intent":"AB_COMPARISON","datasets":1,"question":"对比关开关和开开关两个版本性能差异","expect_status":"WAITING_HITL"}
+{"id":"E13","intent":"MULTI_BENCHMARK","datasets":3,"question":"批量统计这几份路测数据的 NI 中位数、P95 排行","expect_status":"COMPLETED"}
+{"id":"E14","intent":"MULTI_BENCHMARK","datasets":3,"question":"横向对比多份数据的 usrRsrp 基准","expect_status":"COMPLETED"}
+{"id":"E15","intent":"MULTI_BENCHMARK","datasets":1,"question":"批量统计 10 份数据的中位数排行","expect_status":"WAITING_HITL"}
+{"id":"E16","intent":"FEATURE_AUDIT","datasets":1,"question":"SPF 生效比例多少？为什么 OFF 这么多？","expect_status":"COMPLETED"}
+{"id":"E17","intent":"FEATURE_AUDIT","datasets":1,"question":"核验 3D/4D 切换和 SPF 生效占比","expect_status":"COMPLETED"}
+{"id":"E18","intent":"FEATURE_AUDIT","datasets":0,"question":"统计 SPF 生效比例","expect_status":"WAITING_HITL"}
+{"id":"E19","intent":"METRIC_COUPLING","datasets":1,"question":"TA 和 NI 同步抬升是否符合预期？相关性怎么样？","expect_status":"COMPLETED"}
+{"id":"E20","intent":"METRIC_COUPLING","datasets":1,"question":"usrRsrp 和 preSinr 联动关系是否符合预期？","expect_status":"COMPLETED"}
+{"id":"E21","intent":"METRIC_COUPLING","datasets":0,"question":"TA 和 DS 同步变化是否符合预期？","expect_status":"WAITING_HITL"}
+{"id":"E22","intent":"MICRO_DRILLDOWN","datasets":1,"question":"回查 record_id=10000001 的原始行和长数组","expect_status":"COMPLETED"}
+{"id":"E23","intent":"MICRO_DRILLDOWN","datasets":1,"question":"展开 isRsrp 数组并回查原始行号","expect_status":"COMPLETED"}
+{"id":"E24","intent":"MICRO_DRILLDOWN","datasets":1,"question":"深挖框选区间内的原始行记录","expect_status":"COMPLETED"}
+{"id":"E25","intent":"SESSION_CONTROL","datasets":1,"question":"把 32767 设为 TA 哨兵","expect_status":"COMPLETED"}
+{"id":"E26","intent":"SESSION_CONTROL","datasets":2,"question":"把这份标成 B 组","expect_status":"COMPLETED"}
+{"id":"E27","intent":"SESSION_CONTROL","datasets":1,"question":"剔除 32767 后再看 TA 变化怎么样","expect_status":"COMPLETED"}
+{"id":"E28","intent":"EXPLORATORY_OR_OOS","datasets":1,"question":"查一下 L3 信令 RRC 重配失败原因","expect_status":"COMPLETED_FACT_ONLY"}
+{"id":"E29","intent":"EXPLORATORY_OR_OOS","datasets":1,"question":"基站风扇温度硬件告警是什么原因？","expect_status":"COMPLETED_FACT_ONLY"}
+{"id":"E30","intent":"EXPLORATORY_OR_OOS","datasets":1,"question":"光模块和天馈驻波比告警怎么排查？","expect_status":"COMPLETED_FACT_ONLY"}

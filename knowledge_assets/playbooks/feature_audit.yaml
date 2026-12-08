@@ -1,0 +1,30 @@
+playbook_id: feature_audit_v1
+title: 基带特性（如 SPF）三值生效占比、OFF 多因拆解与规格一致性审计
+default_grain: sounding_round
+trigger_hints: [SPF生效比例, 为什么OFF这么多, 3D/4D切换对不对, 特性核验]
+required_steps:
+  - evidence_type: knowledge_retrieval
+    recommended_tool: search_knowledge
+    description: 检索目标特性规格文档（如 features/spf.md），加载 DTX 排除规则、ETL 预补齐字段、必要条件 c1..cN 与三值异常象限定义
+  - evidence_type: activation_ratio
+    recommended_tool: compute_stats
+    recommended_op: activation_ratio
+    description: 隔离 DTX 后并列计算条目级(record)、轮发去重级(sounding_round)与连接段级(segment)的 ON/OFF/UNKNOWN 守恒占比，以及 OFF 非互斥失败条件与三值双异常象限（严格区分 FALSE 与 UNKNOWN）
+  - evidence_type: pie_chart
+    recommended_tool: render_chart
+    recommended_chart_type: pie
+    description: 绘制主三值守恒环形图，挂载 OFF 子面板（非互斥多条件拆解强制渲染横向条形图，切换粒度时父子分母严格同步）
+conditional_steps:
+  - when: "off_conditions_overlap == true"
+    evidence_type: bar_chart
+    recommended_tool: render_chart
+    recommended_chart_type: bar
+    description: 单独导出 OFF 群体非互斥多条件失败命中率条形图（并列占 OFF 内部 % 与占全量样本 % 双口径）
+  - when: "high_residual_or_unexpected_on == true"
+    evidence_type: evidence_drilldown
+    recommended_tool: drilldown_and_sql
+    description: 对高占比 residual_off_anomaly 或显式 FALSE 的 unexpected_on_anomaly 抽样回查筛选阶段字段（如 spfFreqEnFlag）与原始 CSV 行号，必要时生成 CodeHandoffPayload
+boundary_conditions:
+  - "存在 partial 流控截断窗口时禁报精确生效百分比，仅报已观测计数"
+  - "5 条件全满足仍未生效的残余异常高发且表内筛选字段无法解释时，转 FACT_ONLY_NEED_EXPERT 并交接 Code Agent"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

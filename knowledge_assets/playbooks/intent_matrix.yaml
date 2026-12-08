@@ -1,0 +1,118 @@
+schema_version: intent_matrix.v1_1
+routing_policy:
+  two_stage_hybrid: true
+  min_confidence_without_hitl: 0.70
+  composite_query_strategy: control_actions_first_then_primary_playbook_plus_extra_goals
+  alias_resolution_order:
+    - alias_in_session
+    - dataset_display_name
+    - role_arm
+
+intents:
+  - primary_intent: DATA_AUDIT
+    zh_name: 数据盘点与质量体检
+    default_depth: OBSERVE
+    required_cardinality: SINGLE
+    min_enabled_datasets: 1
+    playbook_id: data_audit_v1
+    required_evidence_types: [schema_overview, stats_summary]
+    default_chart_type: pie
+    hitl_rules:
+      - "当前会话无可用数据集时提示先挂载/入库"
+
+  - primary_intent: METRIC_OBSERVE
+    zh_name: 单/多指标趋势与分布观测
+    default_depth: OBSERVE
+    required_cardinality: SINGLE
+    min_enabled_datasets: 1
+    playbook_id: metric_observe_v1
+    required_evidence_types: [stats_summary, series_profile, scatter_chart]
+    default_chart_type: scatter
+    proactive_stop_on_goals_met: true
+    hitl_rules:
+      - "会话挂载多个启用数据集且未指明目标数据集时触发勾选"
+
+  - primary_intent: ANOMALY_DIAGNOSE
+    zh_name: 突变定位与局部异常深挖
+    default_depth: DIAGNOSE
+    required_cardinality: SINGLE
+    min_enabled_datasets: 1
+    playbook_id: changepoint_diagnose_v1
+    required_evidence_types: [changepoint_scan, subgroup_rank, scatter_chart]
+    default_chart_type: scatter
+    code_handoff_on_boundary: true
+
+  - primary_intent: AB_COMPARISON
+    zh_name: 两份数据非同期对照分析
+    default_depth: DIAGNOSE
+    required_cardinality: PAIR_AB
+    min_enabled_datasets: 2
+    max_auto_pair_datasets: 2
+    playbook_id: ab_comparison_v1
+    required_evidence_types: [schema_overview, group_comparison, confounder_check, cdf_chart]
+    default_chart_type: cdf
+    hitl_rules:
+      - "有效数据集 < 2 时严禁静默降级为单份分析，强制 WAITING_HITL"
+      - "有效数据集 >= 3 且未指明 A/B 配对时强制 WAITING_HITL 勾选两份"
+
+  - primary_intent: MULTI_BENCHMARK
+    zh_name: 多数据集（>=3份）批量横向对比
+    default_depth: OBSERVE
+    required_cardinality: MULTI_BATCH
+    min_enabled_datasets: 3
+    playbook_id: batch_benchmark_v1
+    required_evidence_types: [stats_summary, activation_ratio, bar_chart]
+    default_chart_type: bar
+    hitl_rules:
+      - "批量横向对比禁止画多饼图，自动输出排序条形图(bar_chart)"
+
+  - primary_intent: FEATURE_AUDIT
+    zh_name: 特性生效占比与规格核验（如 SPF）
+    default_depth: AUDIT
+    required_cardinality: SINGLE
+    min_enabled_datasets: 1
+    playbook_id: feature_audit_v1
+    required_evidence_types: [activation_ratio, pie_chart]
+    default_chart_type: pie
+    code_handoff_on_boundary: true
+
+  - primary_intent: METRIC_COUPLING
+    zh_name: 多指标联动与物理预期校验
+    default_depth: DIAGNOSE
+    required_cardinality: SINGLE
+    min_enabled_datasets: 1
+    playbook_id: metric_coupling_v1
+    required_evidence_types: [metric_coupling, stats_summary, scatter_chart]
+    default_chart_type: scatter
+    code_handoff_on_boundary: true
+
+  - primary_intent: MICRO_DRILLDOWN
+    zh_name: 定向溯源与框选精细核查
+    default_depth: OBSERVE
+    required_cardinality: SINGLE
+    min_enabled_datasets: 1
+    playbook_id: micro_drilldown_v1
+    required_evidence_types: [evidence_drilldown]
+    default_chart_type: heatmap
+    prefer_direct_api_drilldown: true
+
+  - primary_intent: SESSION_CONTROL
+    zh_name: 会话/数据集命名、角色与哨兵控制指令
+    default_depth: META_ONLY
+    required_cardinality: META_ONLY
+    min_enabled_datasets: 0
+    playbook_id: null
+    required_evidence_types: []
+    default_chart_type: null
+    can_chain_with_primary_analysis: true
+
+  - primary_intent: EXPLORATORY_OR_OOS
+    zh_name: 未知探索与超域边界拒答
+    default_depth: OBSERVE
+    required_cardinality: SINGLE
+    min_enabled_datasets: 0
+    playbook_id: null
+    required_evidence_types: []
+    default_chart_type: null
+    max_exploratory_steps: 5
+    fallback_output_mode: FACT_ONLY_NEED_EXPERT

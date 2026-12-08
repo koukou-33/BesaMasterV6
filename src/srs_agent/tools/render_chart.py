@@ -1,0 +1,165 @@
+"""原子工具 4：render_chart（产出统一 ECharts 5 ChartSpec JSON + 离线单文件 HTML）。"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..data.duckdb_session import open_session_duckdb
+from ..data.header_norm import sql_ident
+from ..reporting.chart_spec import (
+    build_cdf_chart_spec,
+    build_heatmap_chart_spec,
+    build_pie_or_bar_chart_spec,
+    build_scatter_chart_spec,
+)
+from ..schemas import (
+    CHART_TYPE_TO_EVIDENCE,
+    ChartType,
+    DrillLevel,
+    ScopeFilter,
+    SessionDatasetMount,
+    ToolArtifact,
+)
+from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+
+
+def run_render_chart(
+    rt: ToolRuntime,
+    *,
+    chart_type: ChartType | str,
+    dataset_ids: list[str],
+    metric: str = "srsUeNiDb",
+    drill_level: DrillLevel = DrillLevel.CELL,
+    agg_func: str = "p50",
+    category_field: str | None = None,
+    mutually_exclusive: bool = True,
+    mounts: list[SessionDatasetMount] | None = None,
+    scope: ScopeFilter | None = None,
+) -> ToolArtifact:
+    t0 = time.perf_counter()
+    req_ct = ChartType(chart_type)
+    qfp = compute_query_fingerprint(
+        {
+            "tool": "render_chart",
+            "chart_type": req_ct.value,
+            "ds": sorted(dataset_ids),
+            "metric": metric,
+            "grain": drill_level.value,
+            "agg_func": agg_func,
+            "cat": category_field,
+            "excl": mutually_exclusive,
+            "scope": scope.model_dump() if scope else {},
+        }
+    )
+    if (cached := rt.get_cached(qfp)) is not None:
+        return cached
+
+    labels = rt.get_dataset_labels(dataset_ids, mounts)
+    sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+    field_meta = rt.catalog.get_field_meta(metric, "l1_srs") or {}
+    ext_cfg = field_meta.get("extreme_bounds")
+    ext_bounds = (float(ext_cfg["low"]), float(ext_cfg["high"])) if isinstance(ext_cfg, dict) else None
+
+    with open_session_duckdb(
+        rt.db,
+        dataset_ids=dataset_ids,
+        mounts=mounts,
+        scope=scope,
+        catalog_sentinels=sentinels_map,
+        threads=rt.settings.duckdb_threads,
+        memory_limit=rt.settings.duckdb_memory_limit,
+    ) as (con, meta):
+        avail = set(meta["l1_columns"])
+        eff_metric = metric if metric in avail else next(
+            (m for m in ("srsUeNiDb", "usrRsrp", "preSinr", "taValue") if m in avail), metric
+        )
+
+        if req_ct == ChartType.CDF:
+            spec = build_cdf_chart_spec(
+                con, artifact_id="pending", metric=eff_metric, dataset_labels=labels, drill_level=drill_level
+            )
+            pts_cnt = sum(len(s.data) for s in spec.series)
+            hl = f"已生成 {eff_metric} CDF 分布图（{len(spec.series)} 条曲线）"
+
+        elif req_ct == ChartType.SCATTER:
+            spec = build_scatter_chart_spec(
+                con,
+                artifact_id="pending",
+                metric=eff_metric,
+                dataset_labels=labels,
+                available_cols=avail,
+                sentinels=sentinels_map.get(eff_metric),
+                extreme_bounds=ext_bounds,
+                drill_level=drill_level,
+            )
+            pts_cnt = sum(len(s.data) for s in spec.series)
+            hl = (
+                f"已生成 {eff_metric} 三序列纯散点图（共 {pts_cnt} 点，"
+                f"含 {len(spec.mark_lines)} 条 BWP/带宽参考线）"
+            )
+
+        elif req_ct == ChartType.HEATMAP:
+            spec = build_heatmap_chart_spec(
+                con,
+                artifact_id="pending",
+                metric=eff_metric,
+                dataset_labels=labels,
+                available_cols=avail,
+                drill_level=drill_level,
+                agg_func=agg_func,
+            )
+            pts_cnt = sum(len(s.data) for s in spec.series)
+            hl = f"已生成 {eff_metric} 2D 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
+
+        else:
+            # PIE 或 BAR：按 category_field 统计构成，若非互斥或 >=3 数据集自动降级为 BAR_CHART
+            cat_col = category_field or ("ueLayerNum" if "ueLayerNum" in avail else "cell_key")
+            categories: list[dict[str, Any]] = []
+            if cat_col in avail:
+                cq = sql_ident(cat_col)
+                rows = con.execute(
+                    f"SELECT COALESCE(CAST({cq} AS VARCHAR), 'NULL') AS k, COUNT(*) AS c FROM v_l1_srs_valid GROUP BY k ORDER BY c DESC LIMIT 20"
+                ).fetchall()
+                categories = [{"name": str(r[0]), "value": int(r[1])} for r in rows]
+            spec = build_pie_or_bar_chart_spec(
+                artifact_id="pending",
+                title=f"{cat_col} 构成统计",
+                categories=categories,
+                dataset_labels=labels,
+                drill_level=drill_level,
+                mutually_exclusive=mutually_exclusive,
+                force_bar=(req_ct == ChartType.BAR),
+            )
+            pts_cnt = sum(int(c["value"]) for c in categories)
+            hl = f"已生成 {cat_col} {'条形图(BAR)' if spec.chart_type == ChartType.BAR else '环形图(PIE)'}（{len(categories)} 类，总样本 {pts_cnt}）"
+
+    final_ev = CHART_TYPE_TO_EVIDENCE[spec.chart_type]
+    return rt.register_artifact(
+        tool_name="render_chart",
+        op=spec.chart_type.value,
+        evidence_type=final_ev,
+        grain=drill_level,
+        coverage_status=spec.coverage_status,
+        query_fingerprint=qfp,
+        semantic_fingerprint=compute_semantic_fingerprint(
+            tool_name="render_chart",
+            op=spec.chart_type.value,
+            dataset_ids=dataset_ids,
+            metrics=[eff_metric],
+            evidence_type=final_ev,
+            drill_level=drill_level,
+            scope=scope,
+        ),
+        row_count=pts_cnt,
+        brief_highlights=hl,
+        summary_dict={
+            "chart_type": spec.chart_type.value,
+            "metric": eff_metric,
+            "series_count": len(spec.series),
+            "mark_lines_count": len(spec.mark_lines),
+            "guardrail_downgraded_from": spec.guardrail_downgraded_from,
+        },
+        chart_spec=spec,
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+    )

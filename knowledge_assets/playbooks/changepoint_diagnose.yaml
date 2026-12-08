@@ -1,0 +1,26 @@
+playbook_id: changepoint_diagnose_v1
+title: 连续测试突变检测、时频/符号维下钻与局部异常归因
+default_grain: segment
+trigger_hints: [什么时候开始恶化, 为什么掉坑, 突发毛刺, 查局部差异]
+required_steps:
+  - evidence_type: changepoint_scan
+    recommended_tool: analyze_series
+    recommended_op: changepoint
+    description: 在同小区实例与同连续时钟域 domain_id 内扫描变点（自动剥离已知 bwpId 与 freqUserRbNum 带宽切换边界）
+  - evidence_type: subgroup_rank
+    recommended_tool: compute_stats
+    recommended_op: rank_subgroups
+    description: 对变点前后窗口按 cell -> segment -> resource -> freq_rb -> sym_rb 扫描局部高效应量子群（捕获单天线劣化、窄带外干扰或 TDD 大气波导符号递减特征）
+  - evidence_type: scatter_chart
+    recommended_tool: render_chart
+    recommended_chart_type: scatter
+    description: 绘制变点前后多指标共享 X 轴纯散点图并高亮突变区间
+conditional_steps:
+  - when: "freq_or_symbol_hotspot_detected == true"
+    evidence_type: heatmap_chart
+    recommended_tool: render_chart
+    recommended_chart_type: heatmap
+    description: 检出频域或符号维差异时，输出 4 资源 时间×RB 热力图或 symIdx×RB 符号级干扰指纹热力图（并列 P50 与 P95）
+boundary_conditions:
+  - "变点处无任何已映射维测字段发生解释性变化，或观测方向违背第一性原理（需交接 Code Agent 查基带源码限幅/滤波分支）"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

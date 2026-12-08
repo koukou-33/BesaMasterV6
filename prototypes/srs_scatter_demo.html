@@ -1,0 +1,852 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>5G NR SRS 指标散点观测与溯源样例（合成示意数据）</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-2: #0b1220;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .title-wrap h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+  }
+  .title-wrap .sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .btn-group {
+    display: inline-flex;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  button, select {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .btn-group button {
+    border: none;
+    border-right: 1px solid var(--border);
+    border-radius: 0;
+  }
+  .btn-group button:last-child { border-right: none; }
+  button:hover, select:hover { border-color: var(--accent); }
+  button.active {
+    background: #0369a1;
+    color: #fff;
+  }
+  .legend-bar {
+    padding: 6px 16px;
+    background: #131c31;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .legend-item.dim { opacity: 0.35; }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .diamond {
+    width: 9px;
+    height: 9px;
+    border: 2px solid #f43f5e;
+    transform: rotate(45deg);
+    display: inline-block;
+  }
+  .sentinel-x {
+    color: #e879f9;
+    font-weight: 800;
+    font-size: 13px;
+    line-height: 1;
+    display: inline-block;
+  }
+  main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    padding: 10px 14px 6px;
+    gap: 8px;
+    min-height: 0;
+    position: relative;
+  }
+  .chart-card {
+    flex: 1;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    position: relative;
+    min-height: 150px;
+    overflow: hidden;
+  }
+  .chart-label {
+    position: absolute;
+    top: 6px;
+    left: 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #cbd5e1;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .chart-hint {
+    position: absolute;
+    top: 6px;
+    right: 12px;
+    font-size: 11px;
+    color: var(--muted);
+    pointer-events: none;
+    z-index: 2;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: crosshair;
+  }
+  #tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    display: none;
+    z-index: 50;
+    min-width: 240px;
+  }
+  .tt-row { display: flex; justify-content: space-between; gap: 14px; }
+  .tt-k { color: var(--muted); }
+  .tt-v { font-family: Consolas, Menlo, monospace; font-weight: 600; }
+  footer {
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    padding: 8px 16px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    font-size: 12px;
+  }
+  .trace-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .trace-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  code {
+    font-family: Consolas, Menlo, monospace;
+    font-size: 11.5px;
+    color: #7dd3fc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .copy-btn {
+    padding: 3px 8px;
+    font-size: 11px;
+    flex-shrink: 0;
+    background: #1e293b;
+  }
+  .badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    background: #1e293b;
+    color: var(--accent);
+  }
+  @media (max-width: 860px) {
+    footer { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-wrap">
+    <h1>5G NR SRS 指标散点观测与高效溯源样例（v6.1 · 列级哨兵 + BWP/带宽切换线）<span class="badge">合成示意数据</span></h1>
+    <div class="sub">纯散点不连线（ECharts 5 large:true 三序列分离范式）｜上下双图共享 X 轴同步缩放｜标注 bwpId 与 freqUserRbNum 跳变线</div>
+  </div>
+  <div class="controls">
+    <span>分色维度：</span>
+    <select id="colorBy">
+      <option value="resourceId" selected>resourceId（轮发资源 0..3）</option>
+      <option value="srsSpfSwitch">srsSpfSwitch（开关 0 / 1）</option>
+      <option value="ueLayerNum">ueLayerNum（终端能力流数 2 / 4）</option>
+    </select>
+    <span>横轴刻度：</span>
+    <select id="xAxisMode">
+      <option value="dual" selected>时分秒 + 帧/时隙（自适应）</option>
+      <option value="hms">仅时分秒 (HH:MM:SS)</option>
+      <option value="sfn">仅帧/时隙 (SFN/Slot)</option>
+      <option value="slot">底层 radio_slot</option>
+    </select>
+    <div class="btn-group">
+      <button id="modePan" class="active" title="滚轮缩放 / 拖拽平移 / 单击选点溯源">缩放 / 点选</button>
+      <button id="modeBox" title="拖拽框选区间导出 radio_slot 范围">框选区间 (Box Select)</button>
+    </div>
+    <button id="toggleSentinel" class="active" title="显隐哨兵值（固定在图顶独立通道，不拉爆主 Y 轴）">显示哨兵点 (✕)</button>
+    <button id="resetZoom">重置视图</button>
+  </div>
+</header>
+
+<div class="legend-bar" id="legendBar"></div>
+
+<main>
+  <div class="chart-card">
+    <div class="chart-label">图 1：srsUeNiDb (dBm) — 底噪干扰（资源级，含开关切换线与 b2 异常毛刺）</div>
+    <div class="chart-hint" id="viewInfo1">滚轮缩放｜左键拖拽｜单击任意点溯源</div>
+    <canvas id="canvasNi"></canvas>
+  </div>
+  <div class="chart-card">
+    <div class="chart-label">图 2：preSinr (dB) — 预估 SINR（与图 1 共享 radio_slot X 轴同步缩放）</div>
+    <div class="chart-hint" id="viewInfo2">同步联动视图</div>
+    <canvas id="canvasSinr"></canvas>
+  </div>
+</main>
+
+<div id="tooltip"></div>
+
+<footer>
+  <div class="trace-box">
+    <div class="trace-head">
+      <span>[单击数据点溯源] 轻量指针：[record_id, file_idx, file_row_id, radio_slot]</span>
+      <span id="pointMeta">尚未点击数据点</span>
+    </div>
+    <div class="cmd-row">
+      <code id="pointCmd">点击图上任意散点，立即生成 DuckDB 毫秒级回查命令...</code>
+      <button class="copy-btn" id="copyPoint">一键复制</button>
+    </div>
+  </div>
+  <div class="trace-box">
+    <div class="trace-head">
+      <span>[框选区间深挖] 切换上方“框选区间”拖拽圈出 a2 / b2</span>
+      <span id="boxMeta">尚未框选区间</span>
+    </div>
+    <div class="cmd-row">
+      <code id="boxCmd">框选任意异常时间段，导出 radio_slot 区间用于定向深挖...</code>
+      <button class="copy-btn" id="copyBox">一键复制</button>
+    </div>
+  </div>
+</footer>
+
+<script>
+// 1. 轻量源文件字典（HTML 内绝不重复存长文件名）
+const FILE_MAP = {
+  0: "NR_SRS_11-26_09-00-00.csv",
+  1: "NR_SRS(1)_11-26_09-05-00.csv"
+};
+
+// 2. 合成 4,000 个 SRS 观测点（模拟 1T4R 四资源轮发、DRX 空档、开关切换与 resourceId=2 异常抬升）
+const POINTS = [];
+const SWITCH_SLOT = 482000;
+const BWP_SWITCH_SLOT = 480200; // 模拟 bwpId 切换边界参考线
+const GAP_START = 478200, GAP_END = 479400; // 模拟 DRX/流控空档期：散点图自然留白，不画虚假连线
+const B2_START = 484200, B2_END = 487200;   // 模拟局部异常段 b2
+
+let seed = 42;
+function rand() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+function randn() {
+  const u = Math.max(1e-7, rand());
+  const v = rand();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+let recId = 100001;
+for (let i = 0; i < 4200; i++) {
+  const slot = 474000 + i * 4; // 每 4 slot 一次观测
+  if (slot >= GAP_START && slot <= GAP_END) continue; // DRX 空档
+
+  const resId = i % 4; // 1T4R 四资源轮发
+  const sw = slot >= SWITCH_SLOT ? 1 : 0;
+  const layer = (slot >= B2_START - 600 && slot <= B2_END + 600) ? 4 : 2;
+  const fileIdx = slot >= SWITCH_SLOT ? 1 : 0;
+  const fileRowId = (fileIdx === 0 ? 12000 : 500) + i * 3;
+
+  // 各资源天然存在通道差异（不连线 + 分色可彻底消除假锯齿）
+  const resBiasNi = [0.0, -0.8, 0.9, -0.4][resId];
+  let ni = -113.0 + resBiasNi + randn() * 0.85;
+  let sinr = 18.5 - resBiasNi * 0.8 + randn() * 0.9;
+  let extreme = false;
+
+  // 开关切换后，在 b2 段内 resourceId=2 出现显著底噪抬升与毛刺，同步拉低 preSinr
+  if (sw === 1 && slot >= B2_START && slot <= B2_END && resId === 2) {
+    ni += 5.2 + Math.abs(randn()) * 3.1;
+    if (rand() < 0.08) {
+      ni += 14.0 + rand() * 8.0; // 偶发强脉冲干扰毛刺（触发 is_extreme_value）
+    }
+    sinr -= (ni - (-112.1)) * 0.72 + randn() * 0.6;
+  }
+  if (ni >= -80.0) extreme = true;
+
+  // v6.0 严格列级哨兵隔离：ni 出现 32767 哨兵值时，同行正常的 preSinr 绝不随之隐藏
+  const isNiSentinel = (sw === 1 && slot >= B2_START + 400 && slot <= B2_END - 400 && resId === 2 && rand() < 0.06);
+  const isSinrSentinel = (sw === 1 && slot >= B2_START + 1200 && slot <= B2_END - 600 && resId === 2 && rand() < 0.025);
+
+  POINTS.push({
+    // 4 整数轻量指针：[record_id, file_idx, file_row_id, radio_slot]
+    ptr: [recId++, fileIdx, fileRowId, slot],
+    resId,
+    sw,
+    layer,
+    ni: isNiSentinel ? 32767 : Number(ni.toFixed(2)),
+    sinr: isSinrSentinel ? 32767 : Number(sinr.toFixed(2)),
+    extreme: isNiSentinel ? false : extreme,
+    sentinels: { ni: isNiSentinel, sinr: isSinrSentinel }
+  });
+}
+
+// 3. 配色方案与状态
+const PALETTES = {
+  resourceId: {
+    0: { color: "#38bdf8", label: "resourceId = 0" },
+    1: { color: "#34d399", label: "resourceId = 1" },
+    2: { color: "#fb923c", label: "resourceId = 2（b2 异常）" },
+    3: { color: "#c084fc", label: "resourceId = 3" }
+  },
+  srsSpfSwitch: {
+    0: { color: "#60a5fa", label: "srsSpfSwitch = 0（切换前）" },
+    1: { color: "#f59e0b", label: "srsSpfSwitch = 1（切换后）" }
+  },
+  ueLayerNum: {
+    2: { color: "#34d399", label: "ueLayerNum = 2（2R 终端能力流数）" },
+    4: { color: "#f472b6", label: "ueLayerNum = 4（4R 终端能力流数）" }
+  }
+};
+
+const state = {
+  colorBy: "resourceId",
+  mode: "pan", // "pan" | "box"
+  xAxisMode: "dual",
+  showSentinel: true,
+  hiddenGroups: new Set(),
+  xMin: 473800,
+  xMax: 491000,
+  defaultXMin: 473800,
+  defaultXMax: 491000,
+  selectedPoint: null,
+  boxRange: null, // [slotA, slotB]
+  dragStart: null,
+  dragCurrent: null,
+  hoverPoint: null
+};
+
+const PAD = { left: 58, right: 18, top: 28, bottom: 36 };
+
+function getGroupVal(p) {
+  if (state.colorBy === "resourceId") return p.resId;
+  if (state.colorBy === "srsSpfSwitch") return p.sw;
+  return p.layer;
+}
+
+// 基准时钟锚点（来自时钟域首个校准点：09:04:00.000 对应 radio_slot 474000，每 slot = 0.5 ms）
+const EPOCH_ANCHOR = { baseSlot: 474000, baseSecOfDay: 9 * 3600 + 4 * 60 };
+
+function slotToSfnParts(slot) {
+  const r = Math.round(slot);
+  const inCycle = ((r % 20480) + 20480) % 20480;
+  return { frm: Math.floor(inCycle / 20), s: inCycle % 20 };
+}
+function slotToSfnLabel(slot) {
+  const { frm, s } = slotToSfnParts(slot);
+  return `SFN ${frm}/${s}`;
+}
+function slotToWallTime(slot, showMs = false) {
+  const totalMs = Math.round(EPOCH_ANCHOR.baseSecOfDay * 1000 + (slot - EPOCH_ANCHOR.baseSlot) * 0.5);
+  const dayMs = ((totalMs % 86400000) + 86400000) % 86400000;
+  const h = Math.floor(dayMs / 3600000);
+  const m = Math.floor((dayMs % 3600000) / 60000);
+  const s = Math.floor((dayMs % 60000) / 1000);
+  const ms = dayMs % 1000;
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const base = `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+  return showMs ? `${base}.${String(ms).padStart(3, "0")}` : base;
+}
+
+function buildLegend() {
+  const bar = document.getElementById("legendBar");
+  bar.innerHTML = "";
+  const pal = PALETTES[state.colorBy];
+  Object.entries(pal).forEach(([k, info]) => {
+    const key = Number(k);
+    const el = document.createElement("span");
+    el.className = "legend-item" + (state.hiddenGroups.has(key) ? " dim" : "");
+    el.innerHTML = `<span class="dot" style="background:${info.color}"></span>${info.label}`;
+    el.onclick = () => {
+      if (state.hiddenGroups.has(key)) state.hiddenGroups.delete(key);
+      else state.hiddenGroups.add(key);
+      buildLegend();
+      renderAll();
+    };
+    bar.appendChild(el);
+  });
+  const ext = document.createElement("span");
+  ext.className = "legend-item";
+  ext.style.marginLeft = "auto";
+  ext.innerHTML = `<span class="diamond"></span>物理极端值 ｜ <span class="sentinel-x">✕</span>哨兵值 (32767/测不到，顶部独立通道) ｜ <span style="color:#f87171">红虚线：开关切换</span> ｜ <span style="color:#22d3ee">青虚线：bwpId 切换</span>`;
+  bar.appendChild(ext);
+}
+
+function drawChart(canvas, metricKey, yMin, yMax, unit) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  const plotW = W - PAD.left - PAD.right;
+  const plotH = H - PAD.top - PAD.bottom;
+
+  ctx.clearRect(0, 0, W, H);
+
+  const toX = (s) => PAD.left + ((s - state.xMin) / (state.xMax - state.xMin)) * plotW;
+  const toY = (v) => PAD.top + ((yMax - v) / (yMax - yMin)) * plotH;
+
+  // 背景网格
+  ctx.strokeStyle = "#1e293b";
+  ctx.lineWidth = 1;
+  ctx.font = "11px Consolas, monospace";
+  ctx.fillStyle = "#64748b";
+  for (let i = 0; i <= 4; i++) {
+    const v = yMin + (i / 4) * (yMax - yMin);
+    const y = toY(v);
+    ctx.beginPath(); ctx.moveTo(PAD.left, y); ctx.lineTo(W - PAD.right, y); ctx.stroke();
+    ctx.textAlign = "right";
+    ctx.fillText(v.toFixed(0), PAD.left - 8, y + 4);
+  }
+  const spanSec = (state.xMax - state.xMin) * 0.0005;
+  const showMs = spanSec <= 2.0; // 放大到 <= 2秒时自动展开毫秒与精确时隙号
+  for (let i = 0; i <= 6; i++) {
+    const s = state.xMin + (i / 6) * (state.xMax - state.xMin);
+    const x = toX(s);
+    ctx.beginPath(); ctx.moveTo(x, PAD.top); ctx.lineTo(x, H - PAD.bottom); ctx.stroke();
+    ctx.textAlign = "center";
+    const { frm, s: slotInFrm } = slotToSfnParts(s);
+    if (state.xAxisMode === "dual") {
+      ctx.fillStyle = "#cbd5e1";
+      ctx.fillText(slotToWallTime(s, showMs), x, H - 20);
+      ctx.fillStyle = "#64748b";
+      ctx.fillText(showMs ? `F:${frm}/${slotInFrm}` : `F:${frm}`, x, H - 6);
+    } else if (state.xAxisMode === "hms") {
+      ctx.fillStyle = "#cbd5e1";
+      ctx.fillText(slotToWallTime(s, showMs), x, H - 14);
+    } else if (state.xAxisMode === "sfn") {
+      ctx.fillStyle = "#cbd5e1";
+      ctx.fillText(`F:${frm}/${slotInFrm}`, x, H - 14);
+    } else {
+      ctx.fillStyle = "#cbd5e1";
+      ctx.fillText(Math.round(s).toString(), x, H - 14);
+    }
+  }
+
+  // 裁剪绘图区
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(PAD.left, PAD.top, plotW, plotH);
+  ctx.clip();
+
+  // 标注 DRX 空档期
+  const gx1 = toX(GAP_START), gx2 = toX(GAP_END);
+  ctx.fillStyle = "rgba(148, 163, 184, 0.08)";
+  ctx.fillRect(gx1, PAD.top, gx2 - gx1, plotH);
+  if (gx2 - gx1 > 40) {
+    ctx.fillStyle = "#94a3b8";
+    ctx.textAlign = "center";
+    ctx.fillText("DRX 空档（无连线）", (gx1 + gx2) / 2, PAD.top + 18);
+  }
+
+  // 标注 b2 异常阴影段
+  const bx1 = toX(B2_START), bx2 = toX(B2_END);
+  ctx.fillStyle = "rgba(251, 191, 36, 0.09)";
+  ctx.fillRect(bx1, PAD.top, bx2 - bx1, plotH);
+
+  // 标注用户框选区间
+  if (state.boxRange) {
+    const s1 = toX(state.boxRange[0]), s2 = toX(state.boxRange[1]);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+    ctx.fillRect(s1, PAD.top, s2 - s1, plotH);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.strokeRect(s1, PAD.top, s2 - s1, plotH);
+  }
+  if (state.mode === "box" && state.dragStart && state.dragCurrent) {
+    const x1 = Math.min(state.dragStart.px, state.dragCurrent.px);
+    const x2 = Math.max(state.dragStart.px, state.dragCurrent.px);
+    ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+    ctx.fillRect(x1, PAD.top, x2 - x1, plotH);
+    ctx.strokeStyle = "#38bdf8";
+    ctx.strokeRect(x1, PAD.top, x2 - x1, plotH);
+  }
+
+  // 开关切换垂直虚线
+  const sx = toX(SWITCH_SLOT);
+  ctx.save();
+  ctx.strokeStyle = "#f87171";
+  ctx.setLineDash([5, 4]);
+  ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(sx, PAD.top); ctx.lineTo(sx, H - PAD.bottom); ctx.stroke();
+  ctx.restore();
+
+  // bwpId 切换垂直参考线（防误判信道突变）
+  const bwpx = toX(BWP_SWITCH_SLOT);
+  ctx.save();
+  ctx.strokeStyle = "#22d3ee";
+  ctx.setLineDash([4, 4]);
+  ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(bwpx, PAD.top); ctx.lineTo(bwpx, H - PAD.bottom); ctx.stroke();
+  ctx.fillStyle = "#22d3ee";
+  ctx.font = "10.5px Consolas, monospace";
+  ctx.textAlign = "left";
+  ctx.fillText("bwpId: 0→1", bwpx + 4, PAD.top + 32);
+  ctx.restore();
+
+  // 若开启哨兵显示，在绘图区顶部绘制独立哨兵通道线（绝不拉爆主 Y 轴）
+  const sentinelY = PAD.top + 10;
+  if (state.showSentinel) {
+    ctx.save();
+    ctx.fillStyle = "rgba(232, 121, 249, 0.07)";
+    ctx.fillRect(PAD.left, PAD.top, plotW, 20);
+    ctx.strokeStyle = "rgba(232, 121, 249, 0.35)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(PAD.left, PAD.top + 20); ctx.lineTo(W - PAD.right, PAD.top + 20); ctx.stroke();
+    ctx.restore();
+  }
+
+  // 绘制纯散点（mode = markers，不连线）
+  const pal = PALETTES[state.colorBy];
+  let visibleCount = 0;
+  for (let i = 0; i < POINTS.length; i++) {
+    const p = POINTS[i];
+    const slot = p.ptr[3];
+    if (slot < state.xMin || slot > state.xMax) continue;
+    const g = getGroupVal(p);
+    if (state.hiddenGroups.has(g)) continue;
+
+    if (p.sentinels[metricKey]) {
+      if (!state.showSentinel) continue;
+      visibleCount++;
+      const x = toX(slot);
+      ctx.strokeStyle = "#e879f9";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(x - 4, sentinelY - 4); ctx.lineTo(x + 4, sentinelY + 4);
+      ctx.moveTo(x + 4, sentinelY - 4); ctx.lineTo(x - 4, sentinelY + 4);
+      ctx.stroke();
+      continue;
+    }
+
+    visibleCount++;
+    const x = toX(slot);
+    const y = toY(p[metricKey]);
+    if (p.extreme && metricKey === "ni") {
+      ctx.strokeStyle = "#f43f5e";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(x, y - 5); ctx.lineTo(x + 5, y); ctx.lineTo(x, y + 5); ctx.lineTo(x - 5, y);
+      ctx.closePath();
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = pal[g].color;
+      ctx.globalAlpha = 0.78;
+      ctx.beginPath();
+      ctx.arc(x, y, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1.0;
+    }
+  }
+
+  // 高亮当前选中或悬停点
+  const focus = state.hoverPoint || state.selectedPoint;
+  if (focus && (!focus.sentinels[metricKey] || state.showSentinel)) {
+    const fx = toX(focus.ptr[3]);
+    const fy = focus.sentinels[metricKey] ? sentinelY : toY(focus[metricKey]);
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(fx, fy, 6, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  ctx.restore();
+  ctx.restore();
+  return visibleCount;
+}
+
+const canvasNi = document.getElementById("canvasNi");
+const canvasSinr = document.getElementById("canvasSinr");
+
+function renderAll() {
+  const n1 = drawChart(canvasNi, "ni", -120, -70, "dBm");
+  drawChart(canvasSinr, "sinr", -5, 25, "dB");
+  const spanSec = ((state.xMax - state.xMin) * 0.0005).toFixed(2);
+  document.getElementById("viewInfo1").textContent =
+    `当前视口: ${n1.toLocaleString()} 点 ｜ ${slotToWallTime(state.xMin, true)} ~ ${slotToWallTime(state.xMax, true)} (跨度 ${spanSec}s)`;
+}
+
+function findNearestPoint(canvas, metricKey, yMin, yMax, clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const mx = clientX - rect.left;
+  const my = clientY - rect.top;
+  const plotW = rect.width - PAD.left - PAD.right;
+  const plotH = rect.height - PAD.top - PAD.bottom;
+  if (mx < PAD.left || mx > rect.width - PAD.right || my < PAD.top || my > rect.height - PAD.bottom) return null;
+
+  const toX = (s) => PAD.left + ((s - state.xMin) / (state.xMax - state.xMin)) * plotW;
+  const toY = (v) => PAD.top + ((yMax - v) / (yMax - yMin)) * plotH;
+
+  let best = null, bestD2 = 144; // 12px 半径内
+  for (let i = 0; i < POINTS.length; i++) {
+    const p = POINTS[i];
+    const slot = p.ptr[3];
+    if (slot < state.xMin || slot > state.xMax) continue;
+    if (state.hiddenGroups.has(getGroupVal(p))) continue;
+    const isColSent = p.sentinels[metricKey];
+    if (isColSent && !state.showSentinel) continue;
+    const dx = toX(slot) - mx;
+    const dy = (isColSent ? (PAD.top + 10) : toY(p[metricKey])) - my;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD2) { bestD2 = d2; best = p; }
+  }
+  return best;
+}
+
+function bindInteraction(canvas, metricKey, yMin, yMax) {
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const plotW = rect.width - PAD.left - PAD.right;
+    const ratio = Math.max(0, Math.min(1, (mx - PAD.left) / plotW));
+    const center = state.xMin + ratio * (state.xMax - state.xMin);
+    const factor = e.deltaY > 0 ? 1.25 : 0.8;
+    const newSpan = Math.max(80, Math.min(state.defaultXMax - state.defaultXMin, (state.xMax - state.xMin) * factor));
+    state.xMin = center - ratio * newSpan;
+    state.xMax = center + (1 - ratio) * newSpan;
+    renderAll();
+  }, { passive: false });
+
+  canvas.addEventListener("mousedown", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    state.dragStart = { canvas, metricKey, yMin, yMax, px: e.clientX - rect.left, xMin: state.xMin, xMax: state.xMax, moved: false };
+    state.dragCurrent = { px: e.clientX - rect.left };
+  });
+
+  canvas.addEventListener("mousemove", (e) => {
+    if (state.dragStart) return;
+    const pt = findNearestPoint(canvas, metricKey, yMin, yMax, e.clientX, e.clientY);
+    const tip = document.getElementById("tooltip");
+    if (pt) {
+      state.hoverPoint = pt;
+      const [recId, fIdx, rowId, slot] = pt.ptr;
+      tip.style.display = "block";
+      tip.style.left = Math.min(window.innerWidth - 270, e.clientX + 14) + "px";
+      tip.style.top = Math.min(window.innerHeight - 170, e.clientY + 14) + "px";
+      tip.innerHTML = `
+        <div class="tt-row"><span class="tt-k">时间 / 帧隙</span><span class="tt-v">${slotToWallTime(slot, true)} ｜ ${slotToSfnLabel(slot)}</span></div>
+        <div class="tt-row"><span class="tt-k">radio_slot</span><span class="tt-v">${slot}</span></div>
+        <div class="tt-row"><span class="tt-k">resourceId / 流数</span><span class="tt-v">res=${pt.resId} / ${pt.layer}层 / sw=${pt.sw}</span></div>
+        <div class="tt-row"><span class="tt-k">srsUeNiDb</span><span class="tt-v" style="color:${pt.sentinels.ni ? '#e879f9' : (pt.extreme ? '#f43f5e' : '#38bdf8')}">${pt.sentinels.ni ? '32767 [列级哨兵/测不到]' : (pt.ni + ' dBm ' + (pt.extreme ? '[极端值]' : ''))}</span></div>
+        <div class="tt-row"><span class="tt-k">preSinr</span><span class="tt-v" style="color:${pt.sentinels.sinr ? '#e879f9' : '#38bdf8'}">${pt.sentinels.sinr ? '32767 [列级哨兵/测不到]' : (pt.sinr + ' dB')}</span></div>
+        <div class="tt-row"><span class="tt-k">原始文件:行号</span><span class="tt-v">${FILE_MAP[fIdx]}:${rowId}</span></div>
+        <div class="tt-row"><span class="tt-k">record_id</span><span class="tt-v">${recId}</span></div>
+      `;
+      renderAll();
+    } else if (state.hoverPoint && e.target === canvas) {
+      state.hoverPoint = null;
+      tip.style.display = "none";
+      renderAll();
+    }
+  });
+
+  canvas.addEventListener("mouseleave", () => {
+    if (!state.dragStart && state.hoverPoint) {
+      state.hoverPoint = null;
+      document.getElementById("tooltip").style.display = "none";
+      renderAll();
+    }
+  });
+}
+
+// 单一全局拖拽与释放监听（修复重复注册与拖出画布松开锁死 Bug）
+window.addEventListener("mousemove", (e) => {
+  if (!state.dragStart || e.buttons !== 1) return;
+  const rect = state.dragStart.canvas.getBoundingClientRect();
+  const px = e.clientX - rect.left;
+  if (Math.abs(px - state.dragStart.px) > 4) state.dragStart.moved = true;
+  state.dragCurrent = { px };
+  if (state.mode === "pan") {
+    const plotW = rect.width - PAD.left - PAD.right;
+    const dSlot = ((state.dragStart.px - px) / plotW) * (state.dragStart.xMax - state.dragStart.xMin);
+    state.xMin = state.dragStart.xMin + dSlot;
+    state.xMax = state.dragStart.xMax + dSlot;
+  }
+  renderAll();
+});
+
+window.addEventListener("mouseup", (e) => {
+  if (!state.dragStart) return;
+  const { canvas, metricKey, yMin, yMax, moved } = state.dragStart;
+  const rect = canvas.getBoundingClientRect();
+  const plotW = rect.width - PAD.left - PAD.right;
+  if (state.mode === "box" && moved && state.dragCurrent) {
+    const x1 = Math.min(state.dragStart.px, state.dragCurrent.px);
+    const x2 = Math.max(state.dragStart.px, state.dragCurrent.px);
+    const s1 = Math.round(state.xMin + ((x1 - PAD.left) / plotW) * (state.xMax - state.xMin));
+    const s2 = Math.round(state.xMin + ((x2 - PAD.left) / plotW) * (state.xMax - state.xMin));
+    state.boxRange = [s1, s2];
+    const cnt = POINTS.filter(p => p.ptr[3] >= s1 && p.ptr[3] < s2 && !state.hiddenGroups.has(getGroupVal(p))).length;
+    document.getElementById("boxMeta").textContent = `slot [${s1}, ${s2}) ｜ 约 ${((s2 - s1) * 0.0005).toFixed(2)}s ｜ ${cnt} 点`;
+    document.getElementById("boxCmd").textContent = `srs-agent deep-dive --dataset ds_01 --slot-range ${s1}:${s2} --color-by ${state.colorBy}`;
+  } else if (!moved) {
+    const pt = findNearestPoint(canvas, metricKey, yMin, yMax, e.clientX, e.clientY);
+    if (pt) {
+      state.selectedPoint = pt;
+      const [recId, fIdx, rowId, slot] = pt.ptr;
+      document.getElementById("pointMeta").textContent = `${FILE_MAP[fIdx]}:${rowId} (slot ${slot})`;
+      document.getElementById("pointCmd").textContent = `srs-agent explain --artifact art_demo_001 --record-id ${recId}`;
+    }
+  }
+  state.dragStart = null;
+  state.dragCurrent = null;
+  renderAll();
+});
+
+// 4. 控件绑定
+document.getElementById("xAxisMode").onchange = (e) => {
+  state.xAxisMode = e.target.value;
+  renderAll();
+};
+document.getElementById("colorBy").onchange = (e) => {
+  state.colorBy = e.target.value;
+  state.hiddenGroups.clear();
+  buildLegend();
+  renderAll();
+};
+document.getElementById("modePan").onclick = () => {
+  state.mode = "pan";
+  document.getElementById("modePan").classList.add("active");
+  document.getElementById("modeBox").classList.remove("active");
+};
+document.getElementById("modeBox").onclick = () => {
+  state.mode = "box";
+  document.getElementById("modeBox").classList.add("active");
+  document.getElementById("modePan").classList.remove("active");
+};
+document.getElementById("toggleSentinel").onclick = () => {
+  state.showSentinel = !state.showSentinel;
+  const btn = document.getElementById("toggleSentinel");
+  btn.classList.toggle("active", state.showSentinel);
+  btn.textContent = state.showSentinel ? "显示哨兵点 (✕)" : "隐藏哨兵点 (✕)";
+  renderAll();
+};
+document.getElementById("resetZoom").onclick = () => {
+  state.xMin = state.defaultXMin;
+  state.xMax = state.defaultXMax;
+  state.boxRange = null;
+  renderAll();
+};
+function setupCopy(btnId, codeId) {
+  document.getElementById(btnId).onclick = () => {
+    const txt = document.getElementById(codeId).textContent;
+    if (navigator.clipboard) navigator.clipboard.writeText(txt);
+    const btn = document.getElementById(btnId);
+    btn.textContent = "已复制";
+    setTimeout(() => (btn.textContent = "一键复制"), 1200);
+  };
+}
+setupCopy("copyPoint", "pointCmd");
+setupCopy("copyBox", "boxCmd");
+
+bindInteraction(canvasNi, "ni", -120, -70);
+bindInteraction(canvasSinr, "sinr", -5, 25);
+window.addEventListener("resize", renderAll);
+
+buildLegend();
+renderAll();
+</script>
+</body>
+</html>

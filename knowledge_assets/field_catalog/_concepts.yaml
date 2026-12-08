@@ -1,0 +1,77 @@
+# 存放路径：knowledge_assets/field_catalog/_concepts.yaml
+# 职责：跨数据源（L1 SRS / L2 537 / 信令）共享的系统坐标、物理角色本体与第一性原理因果图
+
+schema_version: concepts.v2_1
+
+# 1. 所有分源 Parquet 宽表统一携带的 8 个系统坐标列（由 ETL 注入，禁止被业务表头覆盖）
+system_coordinates:
+  - name: record_id
+    dtype: int64
+    description: 数据集内全局唯一原始记录标识（file_seq * 10_000_000 + file_row_id，跨多文件唯一）
+  - name: dataset_id
+    dtype: string
+    description: 所属全局物理数据集 ID（关联 datasets 表与 session_datasets 会话挂载关系，重命名不失效）
+  - name: file_id
+    dtype: string
+    description: 来源文件唯一短哈希 ID（关联 source_files 表，与 file_row_id 联合定位原始 CSV 行，防多目录同名覆盖）
+  - name: file_row_id
+    dtype: int64
+    description: 原始 CSV 内从 1 开始的逻辑非空数据行号（与预扫严格 1:1 对齐，损坏行保留在审计视图不导致后续行号偏移）
+  - name: domain_id
+    dtype: string
+    description: 分小区实例的连续无线时钟域标识（时钟重置、异常负跳或秒级 uwTime 跨长静默缺口存在半周期歧义时自动切分）
+  - name: radio_slot
+    dtype: int64
+    description: 按 (logicCellId, l2PhyCellInst) 分区 + 半周期迟滞状态机展开的统一无线时隙坐标（scs_khz 参数化，30kHz 默认 cycle_id*20480 + frm*20 + slot_in_frame，500us/slot；细粒度绘图叠加 symIdx/14 亚时隙偏移）
+  - name: cell_key
+    dtype: string
+    description: 标准化小区实例标识（映射自 logicCellId + '_' + l2PhyCellInst，隔离同文件多小区交错 TTI 块）
+  - name: segment_id
+    dtype: string
+    description: 观测连接段标识（按 dataset_id + cell_key + domain_id + crnti 与沉默间隔阈值切分，天然隔离双实例并发）
+
+# 2. 公共物理角色本体（CI 强校验白名单，各数据源字典 VERIFIED 字段与数组族的 physical_role 必须命中此处）
+physical_roles:
+  IDENTITY: 身份与归属标识（小区、物理实例、终端、资源）
+  TIME_COORD: 墙钟与无线帧/时隙/OFDM符号时间坐标
+  FREQ_RESOURCE: 频域 RB、BWP、梳齿与轮发资源配置
+  LAYER_COUNT: 空间流数配置（注意区分 L1 SRS 终端能力流数 ueLayerNum∈{1,2,4,8} 与 L2 537 实际调度流数 Rank）
+  TERMINAL_CAPABILITY: 终端收发天线能力 / 选发形态（如 1T4R / 2T4R 的 selLayerNum）
+  SERVING_STATE: 服务/协作态标志（如服务小区 compFlag=0 vs CoMP 非服务协作测量 compFlag!=0）
+  SIGNAL_POWER: 接收有用信号功率（如 RSRP；并列线性均值、P50 与算术 dB 均值，注意核查 freqUserRbNum 变带宽功率谱密度跳变）
+  INTERFERENCE_NOISE: 底噪与干扰功率（如 NI；并列线性功率均值、稳态中位数 P50 与脉冲毛刺度 P95-P50）
+  SINR: 信干噪比（依赖 SIGNAL_POWER 与 INTERFERENCE_NOISE）
+  PROPAGATION_DELAY: 传播时延 / 距离指示（如 TA；定点量纲 scale 由 Code Agent 结合基带源码核实补齐）
+  CHANNEL_DISPERSION: 信道时延扩展 / 多径 / 多普勒色散特征（定点量纲 scale 由 Code Agent 结合基带源码核实补齐）
+  BF_GAIN: 波束赋形增益及其分子/分母
+  FEATURE_SWITCH: 特性配置开关（小区级或用户级静态/半静态配置）
+  FEATURE_FLAG: 特性实际生效标志 / 状态标志（用于非零占比与三值归因）
+  THRESHOLD: 特性触发或保护门限
+  DIAGNOSTIC_ARRAY: 高维天线/波束/频域/PDP 数组（表头按最大规格展开、有效列填值、尾部留空，折叠为 LIST 存入附表）
+
+# 3. 第一性原理因果预期表（推导结果在报告中标记为 principle_inference，不替代源码精确公式）
+first_principles:
+  - rule_id: fp_sinr_from_rsrp_ni
+    condition: "SIGNAL_POWER up AND INTERFERENCE_NOISE stable"
+    expected: "SINR up"
+    note: "若反向下降，优先核查：① preSinr 历史滤波滞后；② 同频码分用户数(userNum)激增或邻区导频碰撞；③ SRS 占用带宽(freqUserRbNum)切换边界；④ 排除物理诱因后，提示可能存在高 RSRP 饱和限幅或算法回退，交接 Code Agent 核查源码"
+  - rule_id: fp_sinr_from_ni_spike
+    condition: "INTERFERENCE_NOISE up AND SIGNAL_POWER stable"
+    expected: "SINR down"
+    note: "底噪/干扰抬升导致信干噪比恶化，常伴随 BF_GAIN 下降；需对比 P50 与 P95-P50 区分宽带持续抬升 vs 突发脉冲干扰"
+  - rule_id: fp_srs_bandwidth_psd_shift
+    condition: "FREQ_RESOURCE(freqUserRbNum) step_down AND UE_AT_POWER_LIMIT"
+    expected: "SIGNAL_POWER(per_RE_RSRP) step_up"
+    note: "终端边缘满功率发射时，若 SRS 从宽带切窄带分簇跳频（freqUserRbNum 缩小），总功率集中到更少 RB 会使单 RE usrRsrp 阶跃抬升 6~9 dB，严禁误判为覆盖突然好转"
+  - rule_id: fp_tdd_remote_cli_symbol_decay
+    condition: "INTERFERENCE_NOISE high_on_early_symIdx AND monotonic_decay_across_symIdx"
+    expected: "TDD_ATMOSPHERIC_DUCTING_OR_REMOTE_CLI"
+    note: "5G TDD Special Slot 内若前序 SRS 符号(如 symIdx=10/11)底噪极高、后序符号(symIdx=12/13)明显回落，符合超过 GP 保护间隔的大气波导/远端下行交叉时隙干扰物理指纹"
+  - rule_id: fp_move_away_ta_rsrp
+    condition: "PROPAGATION_DELAY slow_up"
+    expected: "SIGNAL_POWER stable_or_slow_down"
+    note: "中近点开启上行功控(OLPC/CLPC)且未达满发功率前，TA 缓升时 RSRP 可保持平稳；进入边缘功率受限区后 RSRP 随拉远缓降。若 TA 瞬间大阶跃，需结合基带定点 scale 换算系数区分 L2 MAC CE TA Command 闭环调整、转角切径(NLOS↔LOS)与定时估计抓错径"
+  - rule_id: fp_dispersion_bf_gain
+    condition: "CHANNEL_DISPERSION sharp_up AND SIGNAL_POWER stable"
+    expected: "BF_GAIN down"
+    note: "多径时延扩展或高速多普勒骤增会削弱信道相关性与波束赋形增益"

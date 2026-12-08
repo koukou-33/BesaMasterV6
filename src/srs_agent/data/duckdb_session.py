@@ -1,0 +1,251 @@
+"""每次查询按需初始化的 `:memory:` DuckDB 临时安全视图（Windows 零锁 + 多 Session 零串扰）。"""
+
+from __future__ import annotations
+
+import hashlib
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+import duckdb
+
+from ..schemas import ScopeFilter, SessionDatasetMount
+from .header_norm import sql_ident
+from .metadata_db import MetadataDB
+
+# 进程内轻量 Schema 缓存：(parquet_files_hash) -> list[col_name]
+_SCHEMA_CACHE: dict[str, list[str]] = {}
+
+
+def _parquet_list_sql(paths: list[str]) -> str:
+    escaped = ["'" + p.replace("\\", "/").replace("'", "''") + "'" for p in paths]
+    return "[" + ", ".join(escaped) + "]"
+
+
+def _get_unified_columns(con: duckdb.DuckDBPyConnection, parquet_paths: list[str]) -> list[str]:
+    key = hashlib.sha1("|".join(sorted(parquet_paths)).encode("utf-8")).hexdigest()[:16]
+    cached = _SCHEMA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    plist = _parquet_list_sql(parquet_paths)
+    rows = con.execute(
+        f"DESCRIBE SELECT * FROM read_parquet({plist}, union_by_name=true) LIMIT 0"
+    ).fetchall()
+    cols = [str(r[0]) for r in rows]
+    _SCHEMA_CACHE[key] = cols
+    return cols
+
+
+def _build_scope_where(scope: ScopeFilter | None, cols_set: set[str]) -> str:
+    if scope is None:
+        return "TRUE"
+    clauses: list[str] = ["TRUE"]
+    if scope.cell_keys and "cell_key" in cols_set:
+        vals = ", ".join("'" + c.replace("'", "''") + "'" for c in scope.cell_keys)
+        clauses.append(f"cell_key IN ({vals})")
+    if scope.crntis and "crnti" in cols_set:
+        vals = ", ".join(str(int(c)) for c in scope.crntis)
+        clauses.append(f"crnti IN ({vals})")
+    if scope.segment_ids and "segment_id" in cols_set:
+        vals = ", ".join("'" + s.replace("'", "''") + "'" for s in scope.segment_ids)
+        clauses.append(f"segment_id IN ({vals})")
+    if scope.resource_ids and "resourceId" in cols_set:
+        vals = ", ".join(str(int(r)) for r in scope.resource_ids)
+        clauses.append(f"resourceId IN ({vals})")
+    if scope.sym_indices and "symIdx" in cols_set:
+        vals = ", ".join(str(int(s)) for s in scope.sym_indices)
+        clauses.append(f"symIdx IN ({vals})")
+    if scope.bwp_ids and "bwpId" in cols_set:
+        vals = ", ".join(str(int(b)) for b in scope.bwp_ids)
+        clauses.append(f"bwpId IN ({vals})")
+    if scope.serving_only and "compFlag" in cols_set:
+        clauses.append("(compFlag = 0 OR compFlag IS NULL)")
+    if scope.slot_range is not None and "radio_slot" in cols_set:
+        s0, s1 = int(scope.slot_range[0]), int(scope.slot_range[1])
+        clauses.append(f"(radio_slot >= {s0} AND radio_slot < {s1})")
+    if scope.rb_range is not None and "freqUserRbStart" in cols_set:
+        r0, r1 = int(scope.rb_range[0]), int(scope.rb_range[1])
+        if "freqUserRbNum" in cols_set:
+            clauses.append(f"(freqUserRbStart + COALESCE(freqUserRbNum, 1) - 1 >= {r0} AND freqUserRbStart <= {r1})")
+        else:
+            clauses.append(f"(freqUserRbStart >= {r0} AND freqUserRbStart <= {r1})")
+    return " AND ".join(clauses)
+
+
+@contextmanager
+def open_session_duckdb(
+    db: MetadataDB,
+    *,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None = None,
+    scope: ScopeFilter | None = None,
+    catalog_sentinels: dict[str, list[int | float]] | None = None,
+    threads: int = 2,
+    memory_limit: str = "2GB",
+) -> Iterator[tuple[duckdb.DuckDBPyConnection, dict[str, Any]]]:
+    """构建独立 `:memory:` DuckDB 实例并动态挂载 v_l1_srs_valid / v_l1_srs_raw / v_audit_rows（及可选 L2 537）。"""
+    l1_main_paths: list[str] = []
+    l1_arr_paths: list[str] = []
+    l2_main_paths: list[str] = []
+    file_map: dict[str, str] = {}
+
+    for did in dataset_ids:
+        for sf in db.get_source_files(did):
+            if sf["status"] != "READY":
+                continue
+            file_map[sf["file_id"]] = Path(sf["original_uri"]).name
+            mp = sf.get("main_parquet") or ""
+            ap = sf.get("arrays_parquet") or ""
+            if sf["source_type"] == "l2_537":
+                if mp and Path(mp).exists():
+                    l2_main_paths.append(mp)
+            else:
+                if mp and Path(mp).exists():
+                    l1_main_paths.append(mp)
+                if ap and Path(ap).exists():
+                    l1_arr_paths.append(ap)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(f"SET threads={int(threads)};")
+        con.execute(f"SET memory_limit='{memory_limit}';")
+
+        # 挂载 dataset_id -> role_arm / alias 映射表
+        con.execute("CREATE TEMP TABLE __ds_mounts(dataset_id VARCHAR, role_arm VARCHAR, alias_label VARCHAR);")
+        mount_by_id = {m.dataset_id: m for m in (mounts or [])}
+        mount_rows = []
+        for did in dataset_ids:
+            m = mount_by_id.get(did)
+            ds_obj = db.get_dataset(did)
+            alias = (m.alias_in_session if (m and m.alias_in_session) else (ds_obj.display_name if ds_obj else did))
+            arm = m.role_arm if m else "SINGLE"
+            mount_rows.append((did, arm, alias))
+        if mount_rows:
+            con.executemany("INSERT INTO __ds_mounts VALUES (?, ?, ?);", mount_rows)
+
+        meta: dict[str, Any] = {
+            "l1_columns": [],
+            "l2_columns": [],
+            "has_l1": bool(l1_main_paths),
+            "has_l1_arrays": bool(l1_arr_paths),
+            "has_l2": bool(l2_main_paths),
+            "file_map": file_map,
+        }
+
+        if l1_main_paths:
+            cols = _get_unified_columns(con, l1_main_paths)
+            cols_set = set(cols)
+            meta["l1_columns"] = cols
+            plist = _parquet_list_sql(l1_main_paths)
+            scope_where = _build_scope_where(scope, cols_set)
+
+            # 合并字典哨兵与会话级 exclude_values（仅对命中列生成 CASE WHEN，避免 400 列全拼）
+            merged_sentinels: dict[str, list[Any]] = {}
+            for col, vals in (catalog_sentinels or {}).items():
+                if col in cols_set and vals:
+                    merged_sentinels[col] = list(vals)
+            if scope and scope.exclude_values:
+                for col, vals in scope.exclude_values.items():
+                    if col in cols_set and vals:
+                        merged_sentinels[col] = list(set(merged_sentinels.get(col, [])) | set(vals))
+
+            valid_selects = ["m.role_arm", "m.alias_label"]
+            for c in cols:
+                q = sql_ident(c)
+                if c in merged_sentinels:
+                    s_vals = merged_sentinels[c]
+                    lit_list = ", ".join(
+                        ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
+                        for v in s_vals
+                    )
+                    valid_selects.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
+                else:
+                    valid_selects.append(f"src.{q}")
+
+            ue_layer_cond = "AND (src.ueLayerNum IN (1, 2, 4, 8) OR src.ueLayerNum IS NULL)" if "ueLayerNum" in cols_set else ""
+
+            con.execute(
+                f"""
+                CREATE TEMP VIEW v_l1_srs_raw AS
+                SELECT m.role_arm, m.alias_label, src.*
+                FROM read_parquet({plist}, union_by_name=true) AS src
+                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                WHERE {scope_where};
+                """
+            )
+
+            con.execute(
+                f"""
+                CREATE TEMP VIEW v_l1_srs_valid AS
+                SELECT {", ".join(valid_selects)}
+                FROM read_parquet({plist}, union_by_name=true) AS src
+                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                WHERE src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where});
+                """
+            )
+
+            con.execute(
+                f"""
+                CREATE TEMP VIEW v_audit_rows AS
+                SELECT m.role_arm, m.alias_label, src.*
+                FROM read_parquet({plist}, union_by_name=true) AS src
+                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                WHERE src.flow_status != 'VALID_FLOW'
+                   OR src.csv_structure_status != 'COMPLETE';
+                """
+            )
+
+            if l1_arr_paths:
+                aplist = _parquet_list_sql(l1_arr_paths)
+                con.execute(
+                    f"""
+                    CREATE TEMP VIEW v_l1_srs_arrays AS
+                    SELECT * FROM read_parquet({aplist}, union_by_name=true);
+                    """
+                )
+
+        if l2_main_paths:
+            l2_cols = _get_unified_columns(con, l2_main_paths)
+            meta["l2_columns"] = l2_cols
+            l2_plist = _parquet_list_sql(l2_main_paths)
+            con.execute(
+                f"""
+                CREATE TEMP VIEW v_l2_537_valid AS
+                SELECT m.role_arm, m.alias_label, src.*
+                FROM read_parquet({l2_plist}, union_by_name=true) AS src
+                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id;
+                """
+            )
+
+        if l1_main_paths and l2_main_paths:
+            # 跨源 ASOF JOIN：将每次 L2 537 调度关联至同 (dataset_id, cell_key, crnti) 前序最近一次有效 L1 SRS 测量
+            l1_pref = ", ".join(
+                f"l1.{sql_ident(c)} AS {sql_ident('l1_srs__' + c)}"
+                for c in ("radio_slot", "usrRsrp", "srsUeNiDb", "preSinr", "taValue", "ueLayerNum", "freqUserRbNum")
+                if c in set(meta["l1_columns"])
+            )
+            l2_pref = ", ".join(
+                f"l2.{sql_ident(c)} AS {sql_ident('l2_537__' + c)}"
+                for c in ("radio_slot", "schedRank", "ulMcs", "dlMcs", "rbNum", "harqNackFlag", "taCmd")
+                if c in set(meta["l2_columns"])
+            )
+            con.execute(
+                f"""
+                CREATE TEMP VIEW v_segment_window AS
+                SELECT
+                    l2.dataset_id,
+                    l2.cell_key,
+                    l2.crnti,
+                    {l2_pref}{(', ' + l1_pref) if l1_pref else ''}
+                FROM v_l2_537_valid l2
+                ASOF LEFT JOIN v_l1_srs_valid l1
+                  ON l2.dataset_id = l1.dataset_id
+                 AND l2.cell_key = l1.cell_key
+                 AND l2.crnti = l1.crnti
+                 AND l2.radio_slot >= l1.radio_slot;
+                """
+            )
+
+        yield con, meta
+    finally:
+        con.close()

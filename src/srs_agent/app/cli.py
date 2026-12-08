@@ -1,0 +1,140 @@
+"""5G NR SRS Agent 命令行入口（ingest / stats / chart / explain / diagnose / serve / validate / eval）。"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Iterable
+
+from ..agent.graph import SRSOrchestrator
+from ..config import load_settings
+from ..data.etl_srs import ingest_dataset
+from ..knowledge.validator import validate_knowledge_assets
+from ..schemas import ChartType, ComputeStatsOp, DrillLevel, SessionDatasetMount, safe_json_dumps
+from ..tools.compute_stats import run_compute_stats
+from ..tools.drilldown_and_sql import run_explain_result
+from ..tools.registry import ToolRuntime
+from ..tools.render_chart import run_render_chart
+
+
+def main(argv: Iterable[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="srs-agent", description="5G NR SRS 基带智能诊断 Agent CLI (v6.1)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_ing = sub.add_parser("ingest", help="极速无损入库 L1 SRS CSV 数据集")
+    p_ing.add_argument("inputs", nargs="+", help="CSV 文件、目录或 UNC 共享路径")
+    p_ing.add_argument("--dataset-id", default=None)
+    p_ing.add_argument("--name", default=None, help="数据集展示名称")
+    p_ing.add_argument("--scs-khz", type=int, default=30, choices=[15, 30, 60, 120])
+    p_ing.add_argument("--workers", type=int, default=1)
+
+    p_st = sub.add_parser("stats", help="零 LLM 确定性统计计算")
+    p_st.add_argument("--dataset", required=True, nargs="+", help="一个或多个 dataset_id")
+    p_st.add_argument("--op", default="summary", choices=[o.value for o in ComputeStatsOp])
+    p_st.add_argument("--metrics", nargs="+", default=["usrRsrp", "srsUeNiDb", "preSinr"])
+    p_st.add_argument("--grain", default="cell", choices=[g.value for g in DrillLevel])
+
+    p_ch = sub.add_parser("chart", help="生成 ECharts 5 ChartSpec 与离线单文件 HTML")
+    p_ch.add_argument("--dataset", required=True, nargs="+")
+    p_ch.add_argument("--type", required=True, choices=[c.value for c in ChartType])
+    p_ch.add_argument("--metric", default="srsUeNiDb")
+    p_ch.add_argument("--grain", default="resource", choices=[g.value for g in DrillLevel])
+
+    p_ex = sub.add_parser("explain", help="毫秒级单点或区间原始宽表与稀疏长数组回查")
+    p_ex.add_argument("--dataset", required=True)
+    p_ex.add_argument("--record-id", type=int, default=None)
+    p_ex.add_argument("--limit", type=int, default=10)
+
+    p_dg = sub.add_parser("diagnose", help="发起自然语言端到端智能诊断")
+    p_dg.add_argument("--dataset", required=True, nargs="+")
+    p_dg.add_argument("-q", "--question", required=True)
+    p_dg.add_argument("--session-name", default="CLI 诊断会话")
+
+    p_sv = sub.add_parser("serve", help="启动 FastAPI + 轻量 SPA 工作台")
+    p_sv.add_argument("--host", default=None)
+    p_sv.add_argument("--port", type=int, default=None)
+
+    sub.add_parser("validate", help="运行知识资产与 Playbook 静态契约门禁")
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    settings = load_settings()
+
+    if args.cmd == "validate":
+        errs = validate_knowledge_assets(settings.knowledge_dir)
+        if errs:
+            print("知识资产契约校验失败:")
+            for e in errs:
+                print("  -", e)
+            sys.exit(1)
+        print("知识资产契约校验 100% 通过。")
+        return
+
+    rt = ToolRuntime(settings)
+
+    if args.cmd == "ingest":
+        ds, res = ingest_dataset(
+            args.inputs,
+            settings=settings,
+            db=rt.db,
+            dataset_id=args.dataset_id,
+            display_name=args.name,
+            scs_khz=args.scs_khz,
+            workers=args.workers,
+        )
+        print(
+            safe_json_dumps(
+                {
+                    "dataset_id": ds.dataset_id,
+                    "display_name": ds.display_name,
+                    "status": ds.status,
+                    "files": len(res),
+                    "valid_rows": sum(r.valid_flow_rows for r in res),
+                },
+                indent=2,
+            )
+        )
+    elif args.cmd == "stats":
+        art = run_compute_stats(
+            rt,
+            op=args.op,
+            dataset_ids=args.dataset,
+            metrics=args.metrics,
+            drill_level=DrillLevel(args.grain),
+        )
+        print(safe_json_dumps({"artifact_id": art.artifact_id, "highlights": art.brief_highlights, "summary": art.summary_dict}, indent=2))
+    elif args.cmd == "chart":
+        art = run_render_chart(
+            rt,
+            chart_type=args.type,
+            dataset_ids=args.dataset,
+            metric=args.metric,
+            drill_level=DrillLevel(args.grain),
+        )
+        print(safe_json_dumps({"artifact_id": art.artifact_id, "chart_html": art.chart_html_path, "highlights": art.brief_highlights}, indent=2))
+    elif args.cmd == "explain":
+        art = run_explain_result(rt, dataset_ids=[args.dataset], record_id=args.record_id, limit=args.limit)
+        print(safe_json_dumps({"artifact_id": art.artifact_id, "row_count": art.row_count, "sample_rows": art.sample_rows[:5]}, indent=2))
+    elif args.cmd == "diagnose":
+        sess = rt.db.create_session(args.session_name)
+        for idx, did in enumerate(args.dataset):
+            arm = "A" if (len(args.dataset) == 2 and idx == 0) else ("B" if (len(args.dataset) == 2 and idx == 1) else "SINGLE")
+            rt.db.mount_dataset(
+                SessionDatasetMount(session_id=sess.session_id, dataset_id=did, role_arm=arm, enabled=True, mount_order=idx)  # type: ignore[arg-type]
+            )
+        orch = SRSOrchestrator(rt)
+        res = orch.run_turn(session_id=sess.session_id, question=args.question)
+        if res.get("report") and res["report"].get("rendered_markdown"):
+            print(res["report"]["rendered_markdown"])
+        else:
+            print(safe_json_dumps(res, indent=2))
+    elif args.cmd == "serve":
+        import uvicorn
+        from .api_server import create_app
+
+        app = create_app(settings)
+        uvicorn.run(app, host=args.host or settings.host, port=args.port or settings.port)
+
+
+if __name__ == "__main__":
+    main()

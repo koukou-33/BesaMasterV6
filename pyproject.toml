@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "srs-agent"
+version = "6.1.0"
+description = "5G NR SRS 基带智能诊断 Agent (BesaMasterV6)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.2.0",
+    "fastapi>=0.115.0",
+    "jinja2>=3.1.0",
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.27.0",
+    "pytest>=8.0.0",
+]
+llm = [
+    "langgraph>=0.2.0",
+    "openai>=1.50.0",
+]
+
+[project.scripts]
+srs-agent = "srs_agent.app.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+srs_agent = ["app/static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]

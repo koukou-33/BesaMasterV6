@@ -1,0 +1,344 @@
+"""原子工具 2：compute_stats（7 个显式 ComputeStatsOp，与 EvidenceType 严格 1:1 映射）。"""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..data.duckdb_session import open_session_duckdb
+from ..data.header_norm import sql_ident
+from ..data.metrics import (
+    check_ab_confounders,
+    compute_ab_comparison,
+    compute_activation_ratios_three_tier,
+    compute_metric_summary,
+    rank_subgroups_by_effect,
+)
+from ..schemas import (
+    COMPUTE_STATS_OP_TO_EVIDENCE,
+    ClaimableMetric,
+    ComputeStatsOp,
+    DrillLevel,
+    ScopeFilter,
+    SessionDatasetMount,
+    ToolArtifact,
+)
+from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+
+
+def run_compute_stats(
+    rt: ToolRuntime,
+    *,
+    op: ComputeStatsOp | str,
+    dataset_ids: list[str],
+    metrics: list[str] | None = None,
+    drill_level: DrillLevel = DrillLevel.CELL,
+    group_by: str | None = None,
+    stratify_by: str = "usrRsrp",
+    flag_field: str = "codeUsrSpfFlag",
+    window_slots: int = 2000,
+    mounts: list[SessionDatasetMount] | None = None,
+    scope: ScopeFilter | None = None,
+) -> ToolArtifact:
+    t0 = time.perf_counter()
+    op_enum = ComputeStatsOp(op)
+    ev_type = COMPUTE_STATS_OP_TO_EVIDENCE[op_enum]
+    target_metrics = metrics or ["usrRsrp", "srsUeNiDb", "preSinr"]
+
+    qfp = compute_query_fingerprint(
+        {
+            "tool": "compute_stats",
+            "op": op_enum.value,
+            "ds": sorted(dataset_ids),
+            "metrics": sorted(target_metrics),
+            "grain": drill_level.value,
+            "group_by": group_by,
+            "flag_field": flag_field,
+            "window_slots": window_slots,
+            "scope": scope.model_dump() if scope else {},
+        }
+    )
+    if (cached := rt.get_cached(qfp)) is not None:
+        return cached
+
+    labels = rt.get_dataset_labels(dataset_ids, mounts)
+    sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+
+    unmapped_queried: list[str] = []
+    for m in target_metrics:
+        meta_f = rt.catalog.get_field_meta(m, "l1_srs")
+        if meta_f is None or meta_f.get("status") != "VERIFIED":
+            unmapped_queried.append(m)
+
+    claims: dict[str, ClaimableMetric] = {}
+    suspected_hits: list[dict[str, Any]] = []
+    limitations: list[str] = []
+    summary_dict: dict[str, Any] = {"op": op_enum.value, "dataset_labels": labels}
+    row_count = 0
+    cov_status = "complete"
+    highlights = ""
+
+    with open_session_duckdb(
+        rt.db,
+        dataset_ids=dataset_ids,
+        mounts=mounts,
+        scope=scope,
+        catalog_sentinels=sentinels_map,
+        threads=rt.settings.duckdb_threads,
+        memory_limit=rt.settings.duckdb_memory_limit,
+    ) as (con, meta):
+        avail = set(meta["l1_columns"])
+        valid_metrics = [m for m in target_metrics if m in avail]
+        if not valid_metrics and op_enum not in (ComputeStatsOp.CHECK_CONFOUNDERS, ComputeStatsOp.ACTIVATION_RATIO):
+            limitations.append(f"所请求指标 {target_metrics} 在当前数据集中均不可用")
+
+        aud_total = con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()
+        if aud_total and int(aud_total[0] or 0) > 0:
+            cov_status = "partial"
+
+        if op_enum == ComputeStatsOp.SUMMARY:
+            per_metric: dict[str, Any] = {}
+            for m in valid_metrics:
+                st = compute_metric_summary(con, m, sentinels=sentinels_map.get(m))
+                per_metric[m] = st
+                row_count = max(row_count, st["total_rows"])
+                unit = rt.catalog.get_field_unit(m)
+                if st["p50"] is not None:
+                    claims[f"$.metrics.{m}.p50"] = ClaimableMetric(
+                        metric_path=f"$.metrics.{m}.p50", value=st["p50"], unit=unit, label=f"{m} P50 中位数"
+                    )
+                if st["p95"] is not None:
+                    claims[f"$.metrics.{m}.p95"] = ClaimableMetric(
+                        metric_path=f"$.metrics.{m}.p95", value=st["p95"], unit=unit, label=f"{m} P95"
+                    )
+                if st["linear_power_mean"] is not None:
+                    claims[f"$.metrics.{m}.linear_power_mean"] = ClaimableMetric(
+                        metric_path=f"$.metrics.{m}.linear_power_mean",
+                        value=st["linear_power_mean"],
+                        unit=unit,
+                        label=f"{m} 线性功率均值",
+                    )
+                if st["sentinel_cnt"] > 0:
+                    claims[f"$.metrics.{m}.sentinel_cnt"] = ClaimableMetric(
+                        metric_path=f"$.metrics.{m}.sentinel_cnt",
+                        value=st["sentinel_cnt"],
+                        unit="条",
+                        label=f"{m} 哨兵屏蔽条数",
+                    )
+                for sv in st.get("suspected_sentinels") or []:
+                    suspected_hits.append({"field": m, "value": sv})
+                    limitations.append(f"[SUSPECTED_SENTINEL] 未登记字段 {m} 命中疑似硬件边界值 {sv}")
+            summary_dict["metrics"] = per_metric
+            highlights = "; ".join(
+                f"{m}: P50={v['p50']}, P95={v['p95']}, valid={v['valid_cnt']}"
+                for m, v in per_metric.items()
+            ) or "无有效统计指标"
+
+        elif op_enum == ComputeStatsOp.COMPARE_GROUPS:
+            if len(dataset_ids) < 2:
+                limitations.append("compare_groups 至少需要 2 份数据集（A vs B）")
+                highlights = "缺少对照组数据集"
+            else:
+                ds_a, ds_b = dataset_ids[0], dataset_ids[1]
+                comps: dict[str, Any] = {}
+                for m in valid_metrics:
+                    c_res = compute_ab_comparison(
+                        con, m, dataset_a=ds_a, dataset_b=ds_b, sentinels=sentinels_map.get(m)
+                    )
+                    comps[m] = c_res
+                    row_count = max(row_count, c_res["arm_a"]["total_rows"] + c_res["arm_b"]["total_rows"])
+                    unit = rt.catalog.get_field_unit(m)
+                    d_p50 = c_res["delta_b_minus_a"]["p50"]
+                    d_p95 = c_res["delta_b_minus_a"]["p95"]
+                    if d_p50 is not None:
+                        claims[f"$.comparisons.{m}.delta_b_minus_a.p50"] = ClaimableMetric(
+                            metric_path=f"$.comparisons.{m}.delta_b_minus_a.p50",
+                            value=d_p50,
+                            unit="dB" if "dB" in unit else unit,
+                            label=f"{m} P50 差值 (B-A)",
+                        )
+                    if d_p95 is not None:
+                        claims[f"$.comparisons.{m}.delta_b_minus_a.p95"] = ClaimableMetric(
+                            metric_path=f"$.comparisons.{m}.delta_b_minus_a.p95",
+                            value=d_p95,
+                            unit="dB" if "dB" in unit else unit,
+                            label=f"{m} P95 差值 (B-A)",
+                        )
+                summary_dict["comparisons"] = comps
+                highlights = "; ".join(
+                    f"{m}: ΔP50={v['delta_b_minus_a']['p50']}, ΔP95={v['delta_b_minus_a']['p95']}"
+                    for m, v in comps.items()
+                )
+
+        elif op_enum == ComputeStatsOp.CHECK_CONFOUNDERS:
+            if len(dataset_ids) >= 2:
+                cf = check_ab_confounders(con, dataset_a=dataset_ids[0], dataset_b=dataset_ids[1], available_cols=avail)
+                summary_dict["confounders"] = cf
+                row_count = cf["arms"]["A"]["valid_rows"] + cf["arms"]["B"]["valid_rows"]
+                highlights = (
+                    f"混杂漂移={'检测到' if cf['confounder_drift_detected'] else '平稳'} | "
+                    + ("; ".join(cf["drift_notes"]) if cf["drift_notes"] else "各项基线一致")
+                )
+            else:
+                limitations.append("check_confounders 需要至少 2 份数据集")
+                highlights = "单数据集无需跨臂混杂对比"
+
+        elif op_enum == ComputeStatsOp.STRATIFY_COMPARE:
+            if len(dataset_ids) >= 2 and valid_metrics and stratify_by in avail:
+                m = valid_metrics[0]
+                mq, sq = sql_ident(m), sql_ident(stratify_by)
+                da, db_id = dataset_ids[0].replace("'", "''"), dataset_ids[1].replace("'", "''")
+                rows = con.execute(
+                    f"""
+                    WITH binned AS (
+                        SELECT dataset_id, FLOOR({sq} / 10.0) * 10 AS bin_val, {mq} AS val
+                        FROM v_l1_srs_valid
+                        WHERE {sq} IS NOT NULL AND {mq} IS NOT NULL
+                    )
+                    SELECT
+                        a.bin_val,
+                        COUNT(a.val) AS na, AVG(a.val) AS ma,
+                        COUNT(b.val) AS nb, AVG(b.val) AS mb
+                    FROM (SELECT * FROM binned WHERE dataset_id = '{da}') a
+                    FULL OUTER JOIN (SELECT * FROM binned WHERE dataset_id = '{db_id}') b
+                      ON a.bin_val = b.bin_val
+                    GROUP BY a.bin_val
+                    ORDER BY a.bin_val
+                    """
+                ).fetchall()
+                buckets = [
+                    {
+                        "bucket": r[0],
+                        "n_a": int(r[1] or 0),
+                        "mean_a": round(float(r[2]), 4) if r[2] is not None else None,
+                        "n_b": int(r[3] or 0),
+                        "mean_b": round(float(r[4]), 4) if r[4] is not None else None,
+                        "delta": round(float(r[4]) - float(r[2]), 4) if (r[2] is not None and r[4] is not None) else None,
+                    }
+                    for r in rows
+                    if r[0] is not None
+                ]
+                summary_dict["stratify_by"] = stratify_by
+                summary_dict["metric"] = m
+                summary_dict["buckets"] = buckets
+                row_count = sum(b["n_a"] + b["n_b"] for b in buckets)
+                highlights = f"按 {stratify_by} 分桶对比 {m}，共 {len(buckets)} 个可比区间"
+            else:
+                limitations.append("分层对比缺少双臂数据集或分桶列")
+                highlights = "分层对比条件不足"
+
+        elif op_enum == ComputeStatsOp.RANK_SUBGROUPS:
+            m = valid_metrics[0] if valid_metrics else None
+            grp_col = group_by or {
+                DrillLevel.CELL: "cell_key",
+                DrillLevel.SEGMENT: "segment_id",
+                DrillLevel.RESOURCE: "resourceId",
+                DrillLevel.FREQ_RB: "freqUserRbStart",
+                DrillLevel.SYM_RB: "symIdx",
+            }.get(drill_level, "cell_key")
+            if m and grp_col in avail:
+                ranked = rank_subgroups_by_effect(
+                    con,
+                    m,
+                    group_col=grp_col,
+                    dataset_a=dataset_ids[0] if len(dataset_ids) >= 2 else None,
+                    dataset_b=dataset_ids[1] if len(dataset_ids) >= 2 else None,
+                )
+                summary_dict["metric"] = m
+                summary_dict["group_col"] = grp_col
+                summary_dict["subgroups"] = ranked
+                row_count = len(ranked)
+                if ranked:
+                    top = ranked[0]
+                    claims["$.subgroups[0].effect_size"] = ClaimableMetric(
+                        metric_path="$.subgroups[0].effect_size",
+                        value=top["effect_size"],
+                        unit="",
+                        label=f"Top-1 异常子群 {grp_col}={top['group_value']} 效应量",
+                    )
+                    highlights = f"Top-1 局部差异子群: {grp_col}={top['group_value']} (effect_size={top['effect_size']})"
+                else:
+                    highlights = f"按 {grp_col} 未检出显著子群差异"
+            else:
+                limitations.append(f"子群扫描缺少指标或分组列 {grp_col}")
+                highlights = "子群扫描列不可用"
+
+        elif op_enum == ComputeStatsOp.ACTIVATION_RATIO:
+            per_ds: dict[str, Any] = {}
+            for did in dataset_ids:
+                ar = compute_activation_ratios_three_tier(con, flag_field, dataset_id=did, available_cols=avail)
+                per_ds[did] = ar
+                if ar.get("available"):
+                    row_count += int(ar["record"]["total"])
+                    for tier in ("record", "sounding_round", "segment"):
+                        t_info = ar[tier]
+                        claims[f"$.activation.{did}.{tier}.on_ratio"] = ClaimableMetric(
+                            metric_path=f"$.activation.{did}.{tier}.on_ratio",
+                            value=t_info["on_ratio"],
+                            unit="ratio",
+                            label=f"{labels[did]} {tier} 生效占比",
+                            is_exact_ratio=True,
+                            coverage_status=t_info["coverage_status"],
+                        )
+                        claims[f"$.activation.{did}.{tier}.on_cnt"] = ClaimableMetric(
+                            metric_path=f"$.activation.{did}.{tier}.on_cnt",
+                            value=t_info["on_cnt"],
+                            unit="条",
+                            label=f"{labels[did]} {tier} 生效条数",
+                            coverage_status=t_info["coverage_status"],
+                        )
+            summary_dict["activation"] = per_ds
+            highlights = f"三层粒度 ({flag_field}) 生效统计完成，覆盖状态={cov_status}"
+
+        elif op_enum == ComputeStatsOp.WINDOW_SERIES:
+            m = valid_metrics[0] if valid_metrics else None
+            if m:
+                mq = sql_ident(m)
+                w = max(1, int(window_slots))
+                rows = con.execute(
+                    f"""
+                    SELECT CAST(FLOOR(radio_slot / {w}) * {w} AS BIGINT) AS win_start,
+                           COUNT({mq}) AS n,
+                           QUANTILE_CONT({mq}, 0.50) AS p50,
+                           QUANTILE_CONT({mq}, 0.95) AS p95
+                    FROM v_l1_srs_valid
+                    WHERE radio_slot IS NOT NULL AND {mq} IS NOT NULL
+                    GROUP BY win_start
+                    ORDER BY win_start
+                    """
+                ).fetchall()
+                series = [
+                    {"win_start": int(r[0]), "n": int(r[1]), "p50": round(float(r[2]), 4), "p95": round(float(r[3]), 4)}
+                    for r in rows
+                ]
+                summary_dict["metric"] = m
+                summary_dict["window_slots"] = w
+                summary_dict["windows"] = series
+                row_count = len(series)
+                highlights = f"{m} 按 {w} slot 分窗聚合共 {len(series)} 个时间窗"
+
+    return rt.register_artifact(
+        tool_name="compute_stats",
+        op=op_enum.value,
+        evidence_type=ev_type,
+        grain=drill_level,
+        coverage_status=cov_status,
+        query_fingerprint=qfp,
+        semantic_fingerprint=compute_semantic_fingerprint(
+            tool_name="compute_stats",
+            op=op_enum.value,
+            dataset_ids=dataset_ids,
+            metrics=target_metrics,
+            evidence_type=ev_type,
+            drill_level=drill_level,
+            scope=scope,
+        ),
+        row_count=row_count,
+        brief_highlights=highlights,
+        summary_dict=summary_dict,
+        claimable_metrics=claims,
+        limitations=limitations,
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+        unmapped_fields_queried=unmapped_queried,
+        suspected_sentinels_hit=suspected_hits,
+    )

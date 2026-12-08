@@ -1,0 +1,26 @@
+playbook_id: batch_benchmark_v1
+title: 多数据集（>=3份）批量基线统计与生效占比横向排行
+default_grain: cell
+trigger_hints: [批量统计, 10份数据排行, 横向对比多份路测]
+required_steps:
+  - evidence_type: stats_summary
+    recommended_tool: compute_stats
+    recommended_op: summary
+    description: 按 dataset_id 批量汇总核心指标的线性均值、P50、P95 及流控覆盖完整性状态
+  - evidence_type: activation_ratio
+    recommended_tool: compute_stats
+    recommended_op: activation_ratio
+    description: 并列统计各数据集条目级(record)、轮发去重级(sounding_round，消除 1T4R vs 2T4R 权重偏差)与连接段级(segment)三值占比；partial 数据集精确比率置 NULL
+  - evidence_type: bar_chart
+    recommended_tool: render_chart
+    recommended_chart_type: bar
+    description: 批量横向对比严禁绘制多饼图，统一输出按会话别名标注的排序横向条形图
+conditional_steps:
+  - when: "outlier_dataset_detected == true"
+    evidence_type: subgroup_rank
+    recommended_tool: compute_stats
+    recommended_op: rank_subgroups
+    description: 对排行尾部异常数据集做小区/频域子群下钻定界
+boundary_conditions:
+  - "部分数据集为 partial 覆盖时仅输出已观测计数并在图表中显著标记，不参与精确比率排名"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

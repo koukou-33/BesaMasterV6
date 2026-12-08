@@ -1,0 +1,40 @@
+playbook_id: ab_comparison_v1
+title: 非同期 A/B 测试对比分析（同路段或小区不同时间）
+default_grain: cell
+trigger_hints: [A/B 对比, 两个版本差异, 参数修改前后对比, 同一路段不同时间测试对比]
+required_steps:
+  - evidence_type: schema_overview
+    recommended_tool: inspect_schema
+    description: 确认两份数据集（arm=A vs arm=B）公共字段、分小区时钟对齐、覆盖完整性与小区覆盖交集
+  - evidence_type: group_comparison
+    recommended_tool: compute_stats
+    recommended_op: compare_groups
+    description: 先在 cell 级对比主指标线性均值、稳态中位数 P50、脉冲毛刺度（P95-P50）与差值（B-A）；若涉及特性增益则按豁免总开关的 ab_eligible_cohort 取同质切片
+  - evidence_type: confounder_check
+    recommended_tool: compute_stats
+    recommended_op: check_confounders
+    description: 强制核查样本量、底噪 NI 基线、SRS 占用 RB 带宽(freqUserRbNum)、bwpId、梳齿(ktcIdx)、周期(srsPeriod)、服务态(compFlag=0)、终端能力形态(ueLayerNum/selLayerNum)及流控覆盖漂移
+  - evidence_type: cdf_chart
+    recommended_tool: render_chart
+    recommended_chart_type: cdf
+    description: 小区级默认输出按 role_arm / alias_in_session 分色的 CDF 分布对比图
+conditional_steps:
+  - when: "confounder_drift_detected == true"
+    evidence_type: stratified_comparison
+    recommended_tool: compute_stats
+    recommended_op: stratify_compare
+    description: 检测到 RSRP 或 SRS 带宽(freqUserRbNum)分布漂移时，必须按 (freqUserRbNum, RSRP 分桶) 做分层对比以剥离窄带跳频功率谱密度抬升假象
+  - when: "overall_diff_small_or_deep_dive == true"
+    evidence_type: subgroup_rank
+    recommended_tool: compute_stats
+    recommended_op: rank_subgroups
+    description: 整体差异小或要求深挖时，按 cell -> segment -> resource -> freq_rb -> sym_rb 扫描局部子群差异（如 a2 vs b2）
+  - when: "target_segment_isolated == true"
+    evidence_type: scatter_chart
+    recommended_tool: render_chart
+    recommended_chart_type: scatter
+    description: 下钻锁定异常用户段后，输出按 resourceId 分色且标注 bwpId/freqUserRbNum 切换线的纯散点图
+boundary_conditions:
+  - "两份数据集无重叠小区或公共指标字段缺失/全空"
+  - "关键窗口 coverage_status 为 partial 且无法计算精确比率"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

@@ -1,0 +1,21 @@
+playbook_id: data_audit_v1
+title: 数据集字段覆盖、流控完整性与哨兵质量体检
+default_grain: cell
+trigger_hints: [数据体检, 有哪些字段, 流控丢了多少, 有没有坏行或哨兵]
+required_steps:
+  - evidence_type: schema_overview
+    recommended_tool: inspect_schema
+    description: 盘点各启用数据集的小区实例、时钟域 domain_id、短行/流控丢弃审计、非空活跃列及稀疏长数组最大有效通道数（如 rxAntNum=64）
+  - evidence_type: stats_summary
+    recommended_tool: compute_stats
+    recommended_op: summary
+    description: 统计核心指标（usrRsrp, srsUeNiDb, preSinr, taValue）有效样本量、已登记哨兵占比与疑似未登记边界值（32767/-32768/65535）
+conditional_steps:
+  - when: "quality_breakdown_requested == true"
+    evidence_type: pie_chart
+    recommended_tool: render_chart
+    recommended_chart_type: pie
+    description: 绘制单指标测量质量构成环形图（有效值 / 已屏蔽哨兵 / 短行补空 / 流控截断，互斥守恒 100%）
+boundary_conditions:
+  - "所有输入文件均入库失败或无有效业务行（valid_flow_rows == 0）"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

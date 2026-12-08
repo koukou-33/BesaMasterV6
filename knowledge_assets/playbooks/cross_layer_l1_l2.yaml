@@ -1,0 +1,23 @@
+playbook_id: cross_layer_l1_l2_v1
+title: L1 SRS 与 L2 537 跨层联合诊断（ASOF JOIN 零重构扩展）
+default_grain: segment
+trigger_hints: [L1和L2联合排查, 为什么只调度2流, MCS下降, TA Command印证]
+required_steps:
+  - evidence_type: schema_overview
+    recommended_tool: inspect_schema
+    description: 确认当前会话同时具备 l1_srs 与 l2_537 双源数据及 v_segment_window ASOF JOIN 视图可用
+  - evidence_type: sql_exploration
+    recommended_tool: drilldown_and_sql
+    description: 基于 v_segment_window（l1_srs__* 与 l2_537__* 带源前缀）统计终端能力流数(l1_srs__ueLayerNum)与实际调度流数(l2_537__schedRank)差值及前序 SRS preSinr/NI 背景
+  - evidence_type: scatter_chart
+    recommended_tool: render_chart
+    recommended_chart_type: scatter
+    description: 绘制同 radio_slot 轴的 L1 SRS 信道指标与 L2 调度指标对照散点图
+conditional_steps:
+  - when: "ta_step_detected == true"
+    evidence_type: evidence_drilldown
+    recommended_tool: drilldown_and_sql
+    description: 回查 L1 taValue 阶跃前后最近 L2 MAC CE taCmd 下发记录以区分闭环调整与切径
+boundary_conditions:
+  - "当前数据集仅含单源 l1_srs、未挂载 l2_537 数据"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

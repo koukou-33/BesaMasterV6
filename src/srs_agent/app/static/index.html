@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>5G NR SRS 基带智能诊断 Agent 工作台（v6.1）</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+<style>
+  :root { --bg:#0b1120; --panel:#111827; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; height:100vh; display:flex; flex-direction:column; }
+  header { padding:10px 18px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
+  header h1 { margin:0; font-size:15px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#0c4a6e; color:var(--accent); margin-left:8px; }
+  main { flex:1; display:grid; grid-template-columns:280px 1fr 440px; gap:10px; padding:10px; min-height:0; }
+  .col { background:var(--panel); border:1px solid var(--border); border-radius:8px; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  .col-hd { padding:9px 12px; border-bottom:1px solid var(--border); font-size:13px; font-weight:600; display:flex; justify-content:space-between; align-items:center; }
+  .col-bd { flex:1; padding:10px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
+  button, input, select { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 9px; font-size:12px; }
+  button { cursor:pointer; }
+  button.primary { background:#0284c7; border-color:var(--accent); color:#fff; }
+  .item { padding:8px; background:var(--card); border:1px solid var(--border); border-radius:6px; font-size:12px; cursor:pointer; }
+  .item.active { border-color:var(--accent); }
+  .chat-in { padding:10px; border-top:1px solid var(--border); display:flex; gap:8px; }
+  .chat-in input { flex:1; }
+  #chartBox { height:320px; width:100%; background:#090f1d; border:1px solid var(--border); border-radius:6px; }
+  pre { margin:0; padding:10px; background:#090f1d; border:1px solid var(--border); border-radius:6px; font-size:11.5px; white-space:pre-wrap; overflow:auto; color:#cbd5e1; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>5G NR SRS 基带智能诊断工作台<span class="badge">v6.1 · FastAPI + ECharts 5</span></h1></div>
+  <div style="display:flex;gap:8px;align-items:center;font-size:12px;">
+    <span id="kpiSummary" style="color:var(--muted);">加载效能看板...</span>
+    <button onclick="refreshAll()">刷新</button>
+  </div>
+</header>
+<main>
+  <div class="col">
+    <div class="col-hd"><span>会话与 M:N 数据集挂载</span><button class="primary" onclick="newSession()">+ 新会话</button></div>
+    <div class="col-bd">
+      <div style="font-size:11px;color:var(--muted);">诊断会话</div>
+      <div id="sessionList" style="display:flex;flex-direction:column;gap:6px;"></div>
+      <div style="font-size:11px;color:var(--muted);margin-top:8px;">已入库物理数据集（勾选挂载至当前会话）</div>
+      <div id="datasetList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    </div>
+  </div>
+
+  <div class="col">
+    <div class="col-hd"><span id="curSessionTitle">请选择或新建诊断会话</span></div>
+    <div class="col-bd" id="turnStream"></div>
+    <div class="chat-in">
+      <input id="qInput" placeholder="输入诊断问题，如：盘点数据字段与流控质量 / 对比两份数据的底噪 NI 差异..." />
+      <button class="primary" onclick="sendQuestion()">发送</button>
+    </div>
+  </div>
+
+  <div class="col">
+    <div class="col-hd"><span>证据画布（ECharts 5）与冻结报告</span></div>
+    <div class="col-bd">
+      <div id="chartBox"></div>
+      <div style="font-size:11px;color:var(--muted);">Jinja2 确定性渲染报告</div>
+      <pre id="reportBox" style="flex:1;">发起诊断后在此展示已通过 verifier.py 核验的报告...</pre>
+    </div>
+  </div>
+</main>
+<script>
+let sessions = [], datasets = [], activeSessionId = null;
+
+async function api(path, opts) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function refreshAll() {
+  [sessions, datasets] = await Promise.all([api("/api/sessions"), api("/api/datasets")]);
+  const logs = await api("/api/logs/summary");
+  document.getElementById("kpiSummary").textContent =
+    `ETL 文件数: ${logs.metrics.etl_file_runs} ｜ 诊断轮次: ${logs.metrics.total_turns} ｜ 平均步数: ${logs.metrics.avg_steps}`;
+  if (!activeSessionId && sessions.length) activeSessionId = sessions[0].session_id;
+  renderSidebar();
+  if (activeSessionId) await loadTurns();
+}
+
+function renderSidebar() {
+  const sEl = document.getElementById("sessionList");
+  sEl.innerHTML = sessions.map(s => `
+    <div class="item ${s.session_id === activeSessionId ? 'active' : ''}" onclick="selectSession('${s.session_id}')">
+      <strong>${s.session_name}</strong>
+      <div style="color:var(--muted);font-size:11px;">${s.session_id} · 挂载 ${s.mounted_datasets.length} 份</div>
+    </div>
+  `).join("") || '<div style="color:var(--muted);font-size:12px;">暂无会话</div>';
+
+  const cur = sessions.find(s => s.session_id === activeSessionId);
+  const mountedMap = {};
+  if (cur) cur.mounted_datasets.forEach(m => { mountedMap[m.dataset_id] = m; });
+  document.getElementById("curSessionTitle").textContent = cur ? `${cur.session_name} (${cur.session_id})` : "请新建会话";
+
+  const dEl = document.getElementById("datasetList");
+  dEl.innerHTML = datasets.map(d => {
+    const m = mountedMap[d.dataset_id];
+    const checked = m && m.enabled ? "checked" : "";
+    const arm = m ? m.role_arm : "SINGLE";
+    return `
+      <div class="item">
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input type="checkbox" ${checked} onchange="toggleMount('${d.dataset_id}', this.checked, '${arm}')" />
+          <strong>${d.display_name}</strong>
+        </label>
+        <div style="color:var(--muted);font-size:11px;margin-top:3px;">${d.dataset_id} · ${d.status} · arm=${arm}</div>
+      </div>
+    `;
+  }).join("") || '<div style="color:var(--muted);font-size:12px;">请先通过 CLI 或 POST /api/datasets 入库</div>';
+}
+
+async function selectSession(sid) {
+  activeSessionId = sid;
+  renderSidebar();
+  await loadTurns();
+}
+
+async function newSession() {
+  const name = prompt("输入新诊断会话名称：", "L1 SRS 排查会话");
+  if (!name) return;
+  const s = await api("/api/sessions", { method: "POST", body: JSON.stringify({ session_name: name }) });
+  activeSessionId = s.session_id;
+  await refreshAll();
+}
+
+async function toggleMount(did, enabled, arm) {
+  if (!activeSessionId) return alert("请先创建会话");
+  await api(`/api/sessions/${activeSessionId}/datasets`, {
+    method: "PUT",
+    body: JSON.stringify({ dataset_id: did, role_arm: arm, enabled })
+  });
+  await refreshAll();
+}
+
+async function loadTurns() {
+  const turns = await api(`/api/sessions/${activeSessionId}/turns`);
+  const box = document.getElementById("turnStream");
+  box.innerHTML = turns.map(t => `
+    <div class="item">
+      <div><strong>Q:</strong> ${t.question} <span class="badge">${t.status}</span></div>
+      <div style="margin-top:6px;color:#cbd5e1;">${t.report?.direct_answer || t.checkpoint?.hitl_prompt || ""}</div>
+    </div>
+  `).join("") || '<div style="color:var(--muted);font-size:12px;">输入问题开始首轮分析...</div>';
+  const last = turns[turns.length - 1];
+  if (last?.report?.rendered_markdown) {
+    document.getElementById("reportBox").textContent = last.report.rendered_markdown;
+  }
+}
+
+async function sendQuestion() {
+  if (!activeSessionId) return alert("请先创建会话");
+  const q = document.getElementById("qInput").value.trim();
+  if (!q) return;
+  document.getElementById("qInput").value = "";
+  const res = await api(`/api/sessions/${activeSessionId}/turns`, {
+    method: "POST",
+    body: JSON.stringify({ question: q })
+  });
+  if (res.report?.rendered_markdown) {
+    document.getElementById("reportBox").textContent = res.report.rendered_markdown;
+  }
+  const chartArt = (res.artifacts || []).find(a => a.chart_spec_path);
+  if (chartArt) await renderChartArtifact(chartArt.artifact_id);
+  await loadTurns();
+}
+
+async function renderChartArtifact(aid) {
+  const spec = await api(`/api/artifacts/${aid}/spec`);
+  if (!window.echarts) return;
+  const chart = echarts.init(document.getElementById("chartBox"), "dark");
+  const s0 = spec.series[0]?.data || [];
+  let opt = { backgroundColor: "#090f1d", title: { text: spec.title, textStyle: { fontSize: 12 } }, tooltip: { trigger: "item" } };
+  if (spec.chart_type === "cdf") {
+    opt.xAxis = { type: "value" }; opt.yAxis = { type: "value", min: 0, max: 1 };
+    opt.series = spec.series.map(s => ({ name: s.name, type: "line", showSymbol: false, data: s.data }));
+  } else if (spec.chart_type === "scatter") {
+    opt.xAxis = { type: "value" }; opt.yAxis = { type: "value" };
+    opt.series = spec.series.filter(s => s.channel_role !== "sentinel_top").map(s => ({ name: s.name, type: "scatter", large: s.large, symbolSize: 4, data: s.data }));
+  } else if (spec.chart_type === "pie") {
+    opt.series = [{ type: "pie", radius: ["45%", "70%"], data: s0 }];
+  } else {
+    opt.xAxis = { type: "value" }; opt.yAxis = { type: "category", data: s0.map(x => x.name) };
+    opt.series = [{ type: "bar", data: s0.map(x => x.value) }];
+  }
+  chart.setOption(opt, true);
+}
+
+refreshAll();
+</script>
+</body>
+</html>

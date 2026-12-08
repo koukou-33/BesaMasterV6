@@ -1,0 +1,17 @@
+playbook_id: micro_drilldown_v1
+title: 单点记录溯源、稀疏长数组展开与框选时频块精细核查
+default_grain: record
+trigger_hints: [查record_id, 原始行号, 展开isRsrp数组, 深挖框选区间]
+required_steps:
+  - evidence_type: evidence_drilldown
+    recommended_tool: drilldown_and_sql
+    description: 沿 record_id 或框选整型 (slot_range, rb_range) 毫秒级回查宽表行、source_file:file_row_id 及按 rxAntNum 截断去空后的有效长数组（如 64T64R 前 64 通道 isRsrp）
+conditional_steps:
+  - when: "slot_rb_box_selected == true"
+    evidence_type: heatmap_chart
+    recommended_tool: render_chart
+    recommended_chart_type: heatmap
+    description: 针对框选区间生成局部高分辨率 时间×RB 或 symIdx×RB 4 资源热力图，并显式透传选区是否含 partial 覆盖格
+boundary_conditions:
+  - "目标 record_id 属于流控丢弃行（自动回退至 v_audit_rows 展示审计状态与截断位置）"
+fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

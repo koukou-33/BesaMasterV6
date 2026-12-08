@@ -1,0 +1,70 @@
+"""全局配置加载（支持环境变量覆盖与 Windows 短路径默认配置）。"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from pydantic import BaseModel, Field
+
+
+def _default_repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+class AppSettings(BaseModel):
+    llm_base_url: str = Field(default_factory=lambda: os.getenv("SRS_LLM_BASE_URL", ""))
+    llm_api_key: str = Field(default_factory=lambda: os.getenv("SRS_LLM_API_KEY", ""))
+    llm_model: str = Field(default_factory=lambda: os.getenv("SRS_LLM_MODEL", "offline-deterministic"))
+    llm_timeout_s: float = Field(default_factory=lambda: float(os.getenv("SRS_LLM_TIMEOUT_S", "60")))
+
+    workspace_dir: Path = Field(
+        default_factory=lambda: Path(os.getenv("SRS_WORKSPACE_DIR", str(_default_repo_root() / "workspace_storage")))
+    )
+    knowledge_dir: Path = Field(
+        default_factory=lambda: Path(os.getenv("SRS_KNOWLEDGE_DIR", str(_default_repo_root() / "knowledge_assets")))
+    )
+
+    etl_workers: int = Field(default_factory=lambda: int(os.getenv("SRS_ETL_WORKERS", "2")))
+    duckdb_threads: int = Field(default_factory=lambda: int(os.getenv("SRS_DUCKDB_THREADS", "2")))
+    duckdb_memory_limit: str = Field(default_factory=lambda: os.getenv("SRS_DUCKDB_MEMORY_LIMIT", "4GB"))
+    sql_timeout_s: float = Field(default_factory=lambda: float(os.getenv("SRS_SQL_TIMEOUT_S", "15")))
+
+    max_agent_steps: int = Field(default_factory=lambda: int(os.getenv("SRS_MAX_AGENT_STEPS", "12")))
+    max_agent_seconds: int = Field(default_factory=lambda: int(os.getenv("SRS_MAX_AGENT_SECONDS", "180")))
+    log_llm_payload: bool = Field(
+        default_factory=lambda: os.getenv("SRS_LOG_LLM_PAYLOAD", "false").lower() == "true"
+    )
+    log_retention_days: int = Field(default_factory=lambda: int(os.getenv("SRS_LOG_RETENTION_DAYS", "14")))
+
+    host: str = Field(default_factory=lambda: os.getenv("SRS_HOST", "127.0.0.1"))
+    port: int = Field(default_factory=lambda: int(os.getenv("SRS_PORT", "8080")))
+
+    @property
+    def parquet_dir(self) -> Path:
+        return self.workspace_dir / "parquet"
+
+    @property
+    def artifacts_dir(self) -> Path:
+        return self.workspace_dir / "artifacts"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.workspace_dir / "logs"
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.workspace_dir / "tmp"
+
+    @property
+    def sqlite_path(self) -> Path:
+        return self.workspace_dir / "srs_agent.sqlite"
+
+    def ensure_dirs(self) -> None:
+        for d in (self.workspace_dir, self.parquet_dir, self.artifacts_dir, self.logs_dir, self.tmp_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+
+def load_settings(**overrides: object) -> AppSettings:
+    settings = AppSettings(**overrides)  # type: ignore[arg-type]
+    settings.ensure_dirs()
+    return settings

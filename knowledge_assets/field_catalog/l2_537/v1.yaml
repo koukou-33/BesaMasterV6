@@ -1,0 +1,102 @@
+schema_version: field_catalog.v3_1
+source_type: l2_537
+format_version: v1
+encoding: utf-8-sig
+fields:
+  logicCellId:
+    status: VERIFIED
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: cell
+    never_drop: true
+    zh_name: 逻辑小区号
+    unit: id
+    sentinels: []
+  l2PhyCellInst:
+    status: VERIFIED
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: cell
+    never_drop: true
+    zh_name: 物理小区实例号
+    unit: id
+    sentinels: []
+  frmNum:
+    status: VERIFIED
+    dtype: int32
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: 无线帧号 SFN
+    unit: frame
+    sentinels: []
+  slotNo:
+    status: VERIFIED
+    dtype: int32
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: 帧内时隙号 (0..19 @ 30kHz)
+    unit: slot
+    sentinels: []
+  crnti:
+    status: VERIFIED
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: ue
+    never_drop: true
+    zh_name: 用户 C-RNTI
+    unit: id
+    sentinels: []
+  schedRank:
+    status: VERIFIED
+    dtype: int8
+    physical_role: LAYER_COUNT
+    data_level: ue
+    zh_name: L2 实际调度流数 Rank（1..4/1..8，区别于 L1 SRS 终端能力流数 ueLayerNum）
+    unit: count
+    aliases: [实际调度流数, 调度Rank, RI]
+    sentinels: []
+    notes: "严格区分于 L1 SRS 的 ueLayerNum（终端能力流数）。跨层排查‘终端 4R 能力但只调度 2 流’时联合比对。"
+  dlMcs:
+    status: VERIFIED
+    dtype: int8
+    physical_role: SINR
+    data_level: ue
+    zh_name: 下行调度 MCS
+    unit: index
+    sentinels: []
+  ulMcs:
+    status: VERIFIED
+    dtype: int8
+    physical_role: SINR
+    data_level: ue
+    zh_name: 上行调度 MCS
+    unit: index
+    sentinels: []
+  rbNum:
+    status: VERIFIED
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: ue
+    zh_name: L2 实际调度 RB 数
+    unit: rb
+    sentinels: []
+  harqNackFlag:
+    status: VERIFIED
+    dtype: int8
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: HARQ NACK 错包标志
+    unit: flag
+    sentinels: []
+  taCmd:
+    status: VERIFIED
+    dtype: int32
+    physical_role: PROPAGATION_DELAY
+    data_level: ue
+    zh_name: L2 MAC CE TA Command 调整值
+    unit: step
+    sentinels: []
+    notes: "用于与 L1 SRS taValue 阶跃做跨层印证，区分闭环 TA 下发调整 vs 转角切径。"
+array_families: {}

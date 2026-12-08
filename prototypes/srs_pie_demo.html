@@ -1,0 +1,1280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>5G NR SRS 互斥占比饼图与 OFF 多原因展开样例（合成示意数据）</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-2: #0b1220;
+    --panel-3: #131c31;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --danger: #f87171;
+    --purple: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+  header {
+    padding: 9px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .title-wrap h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .title-wrap .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .badge {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: #13253d;
+    color: var(--accent);
+    margin-left: 6px;
+    vertical-align: middle;
+  }
+  .badge.warn { background: rgba(251, 191, 36, 0.14); color: var(--warn); }
+  .badge.danger { background: rgba(248, 113, 113, 0.14); color: var(--danger); }
+  .badge.ok { background: rgba(52, 211, 153, 0.14); color: var(--ok); }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  select, button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  select:hover, button:hover { border-color: var(--accent); }
+  button.active { background: #0369a1; border-color: #38bdf8; color: #fff; }
+  button.btn-sm { padding: 3px 8px; font-size: 11px; }
+  button.btn-expand {
+    background: rgba(248, 113, 113, 0.14);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #fca5a5;
+    padding: 2px 7px;
+    font-size: 11px;
+    margin-left: 6px;
+  }
+  button.btn-expand:hover, button.btn-expand.open {
+    background: rgba(248, 113, 113, 0.28);
+    border-color: var(--danger);
+    color: #fff;
+  }
+  button.btn-agent {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
+  button.btn-agent:hover { background: rgba(56, 189, 248, 0.25); color: #fff; }
+
+  .summary-strip {
+    padding: 6px 16px;
+    background: var(--panel-3);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .pill {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11.5px;
+  }
+  .pill.warn { border-color: var(--warn); color: var(--warn); background: rgba(251, 191, 36, 0.1); }
+  .pill strong { color: var(--accent); }
+
+  main {
+    flex: 1;
+    padding: 12px 16px;
+    display: grid;
+    grid-template-columns: 1.65fr 1fr;
+    gap: 14px;
+    min-height: 0;
+  }
+  .chart-panel {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    position: relative;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .guardrail-banner {
+    display: none;
+    padding: 8px 14px;
+    background: rgba(251, 191, 36, 0.12);
+    border-bottom: 1px solid var(--warn);
+    color: var(--warn);
+    font-size: 12px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .canvas-wrap {
+    flex: 1;
+    position: relative;
+    min-height: 240px;
+    transition: flex 0.2s ease;
+  }
+  .chart-panel.drill-open .canvas-wrap {
+    flex: 0 0 245px;
+    min-height: 225px;
+  }
+  canvas { width: 100%; height: 100%; display: block; cursor: pointer; }
+
+  /* Linked OFF Master-Detail Expansion Panel */
+  .drill-panel {
+    display: none;
+    border-top: 2px solid rgba(248, 113, 113, 0.65);
+    background: #0f192d;
+    padding: 10px 14px 12px;
+    flex: 1;
+    min-height: 240px;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .drill-panel.open { display: flex; }
+  .drill-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .drill-title-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #f8fafc;
+  }
+  .drill-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .seg-group {
+    display: inline-flex;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .seg-group button {
+    border: none;
+    border-radius: 0;
+    padding: 4px 9px;
+    font-size: 11px;
+    background: transparent;
+    color: var(--muted);
+  }
+  .seg-group button.active {
+    background: #0369a1;
+    color: #fff;
+  }
+  .drill-guard-tip {
+    font-size: 11.5px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    background: rgba(251, 191, 36, 0.1);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    color: #fde68a;
+    line-height: 1.45;
+  }
+  .drill-guard-tip.ok {
+    background: rgba(52, 211, 153, 0.08);
+    border-color: rgba(52, 211, 153, 0.35);
+    color: #a7f3d0;
+  }
+  .drill-guard-tip.info {
+    background: rgba(56, 189, 248, 0.09);
+    border-color: rgba(56, 189, 248, 0.35);
+    color: #bae6fd;
+  }
+
+  .drill-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    min-height: 0;
+  }
+  .drill-card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .drill-card.focused {
+    border-color: var(--danger);
+    box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.25);
+  }
+  .drill-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: #f1f5f9;
+    border-bottom: 1px solid #1e293b;
+    padding-bottom: 6px;
+  }
+  .drill-card-sub {
+    font-family: Consolas, Menlo, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .bar-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .bar-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 5px 6px;
+    border-radius: 5px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+  .bar-row:hover {
+    background: rgba(56, 189, 248, 0.08);
+    border-color: rgba(56, 189, 248, 0.3);
+  }
+  .bar-row.selected {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: var(--accent);
+  }
+  .bar-label-line {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .bar-name {
+    color: #e2e8f0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bar-vals {
+    font-family: Consolas, Menlo, monospace;
+    font-size: 11px;
+    white-space: nowrap;
+    color: #cbd5e1;
+  }
+  .bar-vals .primary { color: #f8fafc; font-weight: 700; }
+  .bar-vals .secondary { color: var(--muted); }
+  .bar-track {
+    height: 8px;
+    background: #17233b;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 4px;
+    transition: width 0.25s ease;
+  }
+
+  .sub-donut-wrap {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .sub-donut-svg {
+    width: 96px;
+    height: 96px;
+    flex-shrink: 0;
+  }
+  .drill-insight {
+    font-size: 11.5px;
+    color: #cbd5e1;
+    background: rgba(15, 23, 42, 0.7);
+    border-left: 3px solid var(--accent);
+    padding: 6px 10px;
+    border-radius: 4px;
+    line-height: 1.5;
+  }
+
+  .side-panel {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+    min-height: 0;
+  }
+  .side-title { font-size: 13px; font-weight: 600; color: #f8fafc; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 7px 8px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11.5px; background: var(--panel-3); }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 6px; vertical-align: middle; }
+  .mono { font-family: Consolas, Menlo, monospace; }
+
+  .contract-box {
+    background: #0f192d;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 9px 10px;
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+  .contract-box pre {
+    margin: 6px 0 0;
+    padding: 7px 8px;
+    background: #09101d;
+    border: 1px solid #1e293b;
+    border-radius: 5px;
+    font-family: Consolas, Menlo, monospace;
+    font-size: 10.5px;
+    color: #93c5fd;
+    overflow-x: auto;
+    line-height: 1.45;
+  }
+
+  #tooltip {
+    position: fixed;
+    pointer-events: none;
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    display: none;
+    z-index: 50;
+    min-width: 230px;
+  }
+  .tt-row { display: flex; justify-content: space-between; gap: 14px; }
+  .tt-k { color: var(--muted); }
+  .tt-v { font-family: Consolas, Menlo, monospace; font-weight: 600; }
+
+  footer {
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    padding: 8px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  code {
+    font-family: Consolas, Menlo, monospace;
+    font-size: 12px;
+    color: #7dd3fc;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @media (max-width: 1020px) {
+    main { grid-template-columns: 1fr; overflow-y: auto; }
+    .drill-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-wrap">
+    <h1>5G NR SRS 互斥占比饼图与 OFF 联动拆解样例（v6.1 · 三档粒度轮发去重与分母同步）<span class="badge">合成示意数据</span></h1>
+    <div class="sub">单击 OFF 扇区或「展开原因」按钮即可联动拆解子因｜支持条目级 / 轮发去重级(消 1T4R 权重偏差) / 连接段级三档同步</div>
+  </div>
+  <div class="controls">
+    <span>占比场景：</span>
+    <select id="scenarioSel">
+      <option value="spf_ab" selected>三值生效占比对比（facet_by=arm · 点击 OFF 展开子因）</option>
+      <option value="layers">终端 SRS 能力流数分布（ueLayerNum: 1/2/4/8 能力流，非 L2 调度 Rank）</option>
+      <option value="quality">TA 质量与哨兵占比（含 32767 测不到）</option>
+      <option value="overlap_guard">【护栏演示】SPF 未生效多条件原因（可重叠 &gt;100% → bar_chart）</option>
+    </select>
+    <button id="toggleGrain" class="active">当前口径：条目级 (record)</button>
+  </div>
+</header>
+
+<div class="summary-strip" id="summaryStrip"></div>
+
+<main>
+  <div class="chart-panel drill-open" id="chartPanel">
+    <div class="guardrail-banner" id="guardBanner">
+      ⚠ 防误用护栏触发：检测到多条件原因可重叠（独立占比之和 = 142.8% &gt; 100%），禁止绘制饼图！已自动降级为水平条形图（分母：实际未生效群体 N_off = 52,300）。
+    </div>
+    <div class="canvas-wrap">
+      <canvas id="pieCanvas"></canvas>
+    </div>
+
+    <!-- Linked OFF Breakdown Panel -->
+    <div class="drill-panel open" id="drillPanel">
+      <div class="drill-header">
+        <div class="drill-title-group">
+          <span class="dot" style="background:#f87171;margin-right:2px;"></span>
+          <span id="drillTitle">OFF (flag=0) 多原因联动拆解</span>
+          <span class="badge danger" id="drillBadge">A/B 同步对照</span>
+        </div>
+        <div class="drill-controls">
+          <div class="seg-group" id="reasonModeGroup">
+            <button data-mode="overlap" class="active">非互斥多条件 (Σ&gt;100%)</button>
+            <button data-mode="exclusive">互斥原因码 (Σ=100%)</button>
+            <button data-mode="lazy">按字段懒下钻 (DuckDB)</button>
+          </div>
+          <select id="lazyFieldSel" style="display:none;padding:4px 8px;font-size:11px;">
+            <option value="bwpId">GROUP BY bwpId</option>
+            <option value="logicCellId">GROUP BY logicCellId</option>
+          </select>
+          <button id="togglePctBasis" class="btn-sm active" title="切换条形图长度基准，同时保留双口径数值">条长基准：占 OFF 内部 %</button>
+          <button id="btnAskAgent" class="btn-sm btn-agent">交给 Agent 深度排查 OFF</button>
+          <button id="btnCloseDrill" class="btn-sm">收起 ✕</button>
+        </div>
+      </div>
+
+      <div class="drill-guard-tip" id="drillGuardTip"></div>
+      <div class="drill-grid" id="drillGrid"></div>
+      <div class="drill-insight" id="drillInsight"></div>
+    </div>
+  </div>
+
+  <div class="side-panel">
+    <div class="side-title" id="tableTitle">分母守恒与构成明细</div>
+    <table>
+      <thead><tr id="tableHead"></tr></thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+
+    <div class="contract-box" id="contractBox">
+      <div style="font-weight:600;color:#f8fafc;">协议扩展示意（render_chart · pie · children）</div>
+      <div style="color:var(--muted);margin-top:2px;">无需新建工具，仅在扇区对象上挂可选 <code>children</code>（预计算）或留空触发按需懒加载：</div>
+      <pre id="contractPre"></pre>
+    </div>
+
+    <div style="font-size:11.5px;color:var(--muted);line-height:1.55;margin-top:auto;" id="sideNote"></div>
+  </div>
+</main>
+
+<div id="tooltip"></div>
+
+<footer>
+  <div style="display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;">
+    <span style="font-size:11px;color:var(--muted);" id="sliceMeta">[单击主环 OFF 扇区或子因条形] 生成 DuckDB 下钻或 Agent 排查指令</span>
+    <code id="sliceCmd">点击图上任意扇区或展开面板中的具体原因，生成溯源命令...</code>
+  </div>
+  <button id="btnCopy">一键复制</button>
+</footer>
+
+<script>
+const OFF_BREAKDOWN = {
+  // Mode 1: Non-mutually-exclusive overlapping conditions (sum > 100%)
+  overlap: {
+    mutually_exclusive: false,
+    tipClass: "",
+    tipText: "⚠ 非互斥并发原因：同一条 OFF 记录可同时触发多个门限失败（A 组独立命中率之和 118.0%，B 组 131.0%），子面板自动锁定为横向命中率柱状图，绝不强凑 100% 画子饼图。",
+    insight: "💡 双口径防误导提示：看「历史 preSinr > 门限（好于门限）」这一行——在 B 组里它占 OFF 内部比例从 65.0% 降到 56.0%（容易误以为 SINR 变好），但占全量样本比例实际从 11.7% 升至 14.1%（+2.4 pp）。点右上角「条长基准」可一键切换对照。",
+    arms: [
+      {
+        arm: "A",
+        title: "arm = A · OFF 群体",
+        nOff: 74304,
+        nTotal: 412800,
+        items: [
+          { key: "历史 preSinr > spfPreSinrThd（好于门限）", filter: "preSinr > spfPreSinrThd", count: 48298, color: "#f87171" },
+          { key: "codeUsrSpfSw = 0 (用户开关关)", filter: "codeUsrSpfSw = 0", count: 23777, color: "#fb923c" },
+          { key: "isAiranActInd = 0 (模型未激活)", filter: "isAiranActInd = 0", count: 11146, color: "#fbbf24" },
+          { key: "5 条件全满足仍 OFF (残余待查)", filter: "residual_all_pass = 1", count: 4458, color: "#c084fc" }
+        ]
+      },
+      {
+        arm: "B",
+        title: "arm = B · OFF 群体",
+        nOff: 101340,
+        nTotal: 402170,
+        items: [
+          { key: "历史 preSinr > spfPreSinrThd（好于门限）", filter: "preSinr > spfPreSinrThd", count: 56750, color: "#f87171" },
+          { key: "codeUsrSpfSw = 0 (用户开关关)", filter: "codeUsrSpfSw = 0", count: 36482, color: "#fb923c" },
+          { key: "isAiranActInd = 0 (模型未激活)", filter: "isAiranActInd = 0", count: 24322, color: "#fbbf24" },
+          { key: "5 条件全满足仍 OFF (残余待查)", filter: "residual_all_pass = 1", count: 15201, color: "#c084fc" }
+        ]
+      }
+    ]
+  },
+  // Mode 2: Mutually exclusive reason codes / prioritized waterfall (sum = 100%)
+  exclusive: {
+    mutually_exclusive: true,
+    tipClass: "ok",
+    tipText: "✓ 互斥原因码 / 优先级归因（offReasonCode，Σ = 100.0%）：每条 OFF 记录仅归入唯一主因，可安全渲染子环形图 + 占比条，并保留占全量样本的双口径。",
+    insight: "💡 适用场景：芯片已直接打点 offReasonCode 枚举字段，或领域规范明确了先后优先级（先判开关 → 再判门限 → 再判负荷）。B 组中「残余/未定义原因」从 6.0% 跳升至 15.0%，是最值得交给 Code Agent 查代码分支的异常点。",
+    arms: [
+      {
+        arm: "A",
+        title: "arm = A · OFF 互斥主因",
+        nOff: 74304,
+        nTotal: 412800,
+        items: [
+          { key: "R1: preSinr > 门限（无需降噪）", filter: "offReasonCode = 1", count: 41610, color: "#f87171" },
+          { key: "R2: 用户开关关闭", filter: "offReasonCode = 2", count: 19319, color: "#fb923c" },
+          { key: "R3: 模型未激活", filter: "offReasonCode = 3", count: 8917, color: "#fbbf24" },
+          { key: "R4: 其他/残余分支", filter: "offReasonCode = 99", count: 4458, color: "#c084fc" }
+        ]
+      },
+      {
+        arm: "B",
+        title: "arm = B · OFF 互斥主因",
+        nOff: 101340,
+        nTotal: 402170,
+        items: [
+          { key: "R1: preSinr > 门限（无需降噪）", filter: "offReasonCode = 1", count: 43576, color: "#f87171" },
+          { key: "R2: 用户开关关闭", filter: "offReasonCode = 2", count: 26348, color: "#fb923c" },
+          { key: "R3: 模型未激活", filter: "offReasonCode = 3", count: 16215, color: "#fbbf24" },
+          { key: "R4: 其他/残余分支", filter: "offReasonCode = 99", count: 15201, color: "#c084fc" }
+        ]
+      }
+    ]
+  },
+  // Mode 3: On-demand lazy DuckDB GROUP BY (no LLM roundtrip)
+  lazy: {
+    bwpId: {
+      mutually_exclusive: true,
+      tipClass: "info",
+      tipText: "⚡ 按需懒加载（纯 DuckDB，零 LLM 耗时）：首轮出图未预计算 OFF 原因时，用户可直接在前端选择维度字段执行 WHERE codeUsrSpfFlag=0 GROUP BY bwpId。",
+      insight: "💡 快速定界效果：即时分组显示 B 组新增的 OFF 高度集中在 bwpId = 1（占比从 14.0% 飙升至 44.0%），可直接点下方条目切到时序散点图或触发 Agent 聚焦 bwpId=1 排查。",
+      arms: [
+        {
+          arm: "A",
+          title: "arm = A · OFF 按 bwpId 分布",
+          nOff: 74304,
+          nTotal: 412800,
+          items: [
+            { key: "bwpId = 0 (初始/默认 BWP)", filter: "bwpId = 0", count: 60186, color: "#38bdf8" },
+            { key: "bwpId = 1 (窄带节能 BWP)", filter: "bwpId = 1", count: 10403, color: "#fbbf24" },
+            { key: "bwpId = 2 (高速宽带 BWP)", filter: "bwpId = 2", count: 3715, color: "#34d399" }
+          ]
+        },
+        {
+          arm: "B",
+          title: "arm = B · OFF 按 bwpId 分布",
+          nOff: 101340,
+          nTotal: 402170,
+          items: [
+            { key: "bwpId = 0 (初始/默认 BWP)", filter: "bwpId = 0", count: 52697, color: "#38bdf8" },
+            { key: "bwpId = 1 (窄带节能 BWP)", filter: "bwpId = 1", count: 44590, color: "#fbbf24" },
+            { key: "bwpId = 2 (高速宽带 BWP)", filter: "bwpId = 2", count: 4053, color: "#34d399" }
+          ]
+        }
+      ]
+    },
+    logicCellId: {
+      mutually_exclusive: true,
+      tipClass: "info",
+      tipText: "⚡ 按需懒加载（纯 DuckDB，零 LLM 耗时）：执行 WHERE codeUsrSpfFlag=0 GROUP BY logicCellId，快速判断 OFF 劣化是全局共性还是单小区异常。",
+      insight: "💡 快速定界效果：B 组的 OFF 增量几乎全部落在 logicCellId = 102（从 28.0% 升至 56.0%），101 与 103 基本持平，说明应优先排查 102 小区参数或干扰。",
+      arms: [
+        {
+          arm: "A",
+          title: "arm = A · OFF 按 logicCellId 分布",
+          nOff: 74304,
+          nTotal: 412800,
+          items: [
+            { key: "logicCellId = 101", filter: "logicCellId = 101", count: 29722, color: "#38bdf8" },
+            { key: "logicCellId = 102", filter: "logicCellId = 102", count: 20805, color: "#f87171" },
+            { key: "logicCellId = 103", filter: "logicCellId = 103", count: 23777, color: "#34d399" }
+          ]
+        },
+        {
+          arm: "B",
+          title: "arm = B · OFF 按 logicCellId 分布",
+          nOff: 101340,
+          nTotal: 402170,
+          items: [
+            { key: "logicCellId = 101", filter: "logicCellId = 101", count: 22295, color: "#38bdf8" },
+            { key: "logicCellId = 102", filter: "logicCellId = 102", count: 56750, color: "#f87171" },
+            { key: "logicCellId = 103", filter: "logicCellId = 103", count: 22295, color: "#34d399" }
+          ]
+        }
+      ]
+    }
+  }
+};
+
+const SCENARIOS = {
+  spf_ab: {
+    mode: "pie_facet",
+    title: "三值生效占比（ON / OFF / UNKNOWN · 严格守恒）",
+    summary: "A 轮生效 81.6% vs B 轮生效 74.2%（-7.4 pp），OFF 占比由 18.0% 升至 25.2%；点击 OFF 扇区可联动展开多原因拆解。",
+    note: "提示：单击左图任意一个 OFF 扇区（或点上表「展开原因 ▸」）可展开/收起子面板；点击 ON 或 UNKNOWN 仅做常规下钻溯源。",
+    facets_record: [
+      {
+        arm: "A",
+        name: "arm = A (Baseline)",
+        coverage: "complete",
+        slices: [
+          { key: "ON (flag=1)", count: 336845, color: "#34d399", expandable: false },
+          { key: "OFF (flag=0)", count: 74304, color: "#f87171", expandable: true },
+          { key: "UNKNOWN (缺失/非法)", count: 1651, color: "#94a3b8", expandable: false }
+        ]
+      },
+      {
+        arm: "B",
+        name: "arm = B (Candidate)",
+        coverage: "complete",
+        slices: [
+          { key: "ON (flag=1)", count: 298420, color: "#34d399", expandable: false },
+          { key: "OFF (flag=0)", count: 101340, color: "#f87171", expandable: true },
+          { key: "UNKNOWN (缺失/非法)", count: 2410, color: "#94a3b8", expandable: false }
+        ]
+      }
+    ],
+    facets_round: [
+      {
+        arm: "A",
+        name: "arm = A (轮发去重级 sounding_round)",
+        coverage: "complete",
+        slices: [
+          { key: "ON (整轮生效)", count: 109420, color: "#34d399", expandable: false },
+          { key: "OFF (整轮未生效)", count: 29810, color: "#f87171", expandable: true },
+          { key: "UNKNOWN / 跨资源冲突", count: 620, color: "#94a3b8", expandable: false }
+        ]
+      },
+      {
+        arm: "B",
+        name: "arm = B (轮发去重级 sounding_round)",
+        coverage: "complete",
+        slices: [
+          { key: "ON (整轮生效)", count: 97860, color: "#34d399", expandable: false },
+          { key: "OFF (整轮未生效)", count: 38950, color: "#f87171", expandable: true },
+          { key: "UNKNOWN / 跨资源冲突", count: 890, color: "#94a3b8", expandable: false }
+        ]
+      }
+    ],
+    facets_segment: [
+      {
+        arm: "A",
+        name: "arm = A (连接段级)",
+        coverage: "complete",
+        slices: [
+          { key: "全程生效段", count: 142, color: "#34d399", expandable: false },
+          { key: "含未生效段", count: 48, color: "#f87171", expandable: true },
+          { key: "状态未知段", count: 4, color: "#94a3b8", expandable: false }
+        ]
+      },
+      {
+        arm: "B",
+        name: "arm = B (连接段级)",
+        coverage: "complete",
+        slices: [
+          { key: "全程生效段", count: 118, color: "#34d399", expandable: false },
+          { key: "含未生效段", count: 69, color: "#f87171", expandable: true },
+          { key: "状态未知段", count: 6, color: "#94a3b8", expandable: false }
+        ]
+      }
+    ]
+  },
+  layers: {
+    mode: "pie_single",
+    title: "终端 SRS 能力流数分布（ueLayerNum 互斥占比 · 非 L2 实际调度流数）",
+    summary: "4R 能力占比 44.8%、2R 能力占比 39.1%、1R 能力占比 14.9%、8R 能力占比 1.2%（L1 SRS 中 ueLayerNum 表征终端能力流数）。",
+    note: "L1 SRS 跟踪中的 ueLayerNum 指终端能力流数（固定属于 {1, 2, 4, 8} 且严格互斥，如 1T4R 与 2T4R 终端均为 4），而非 L2 537 实际调度 Rank。",
+    facets: [
+      {
+        arm: "A",
+        name: "小区 101 (run_A)",
+        coverage: "complete",
+        slices: [
+          { key: "4 流能力 (ueLayerNum=4)", count: 184934, color: "#38bdf8" },
+          { key: "2 流能力 (ueLayerNum=2)", count: 161405, color: "#34d399" },
+          { key: "1 流能力 (ueLayerNum=1)", count: 61507, color: "#fbbf24" },
+          { key: "8 流能力 (ueLayerNum=8)", count: 4954, color: "#c084fc" }
+        ]
+      }
+    ]
+  },
+  quality: {
+    mode: "pie_single",
+    title: "TA 测量质量与哨兵占比（v_l1_srs_raw 审计口径）",
+    summary: "正常有限值 98.42% ｜ taValue=32767（测不到哨兵）1.18% ｜ 短行补空 0.28% ｜ 流控剔除 0.12%。",
+    note: "通过 v_l1_srs_raw 统计哨兵占比；在 v_l1_srs_valid 中 32767 已列级屏蔽为 NULL，既不污染均值又不丢同行其他正常指标。",
+    facets: [
+      {
+        arm: "A",
+        name: "taValue 质量构成",
+        coverage: "complete",
+        slices: [
+          { key: "VALID_NORMAL (有效值)", count: 406278, color: "#34d399" },
+          { key: "SENTINEL (32767 测不到)", count: 4871, color: "#e879f9" },
+          { key: "SHORT_ROW_PADDED", count: 1156, color: "#fbbf24" },
+          { key: "INVALID_FLOW_CTRL", count: 495, color: "#f87171" }
+        ]
+      }
+    ]
+  },
+  overlap_guard: {
+    mode: "bar_fallback",
+    title: "SPF 未生效原因拆解（可重叠多条件 → EvidenceType.BAR_CHART，分母 N_off = 52,300）",
+    summary: "独立占比之和 = 142.8%（同一条记录可同时不满足多个条件）→ 自动拦截饼图并产出 bar_chart。",
+    note: "遵守统计契约：未生效原因允许重叠，绝不强凑 100% 画饼图；残余群体（5 条件全满足仍未生效）单独列出供 Code Agent 核查。",
+    denom: 52300,
+    bars: [
+      { key: "历史 preSinr > spfPreSinrThd（好于门限）", count: 31480, color: "#f87171" },
+      { key: "codeUsrSpfSw = 0 (用户开关关)", count: 22150, color: "#fb923c" },
+      { key: "isAiranActInd = 0 (模型未激活)", count: 11420, color: "#fbbf24" },
+      { key: "5 条件全满足但 flag=0 (残余待查)", count: 9620, color: "#c084fc" }
+    ]
+  }
+};
+
+const state = {
+  scenario: "spf_ab",
+  grain: "record", // record | sounding_round | segment
+  hoverHit: null,
+  selectedHit: null,
+  hitRegions: [],
+  drillOpen: true,
+  focusedArm: "B",
+  reasonMode: "overlap", // overlap | exclusive | lazy
+  lazyField: "bwpId",
+  pctBasis: "parent", // parent (of OFF) | total (of Total)
+  selectedSubKey: null
+};
+
+const canvas = document.getElementById("pieCanvas");
+
+function getActiveFacets(sc) {
+  if (sc.mode === "pie_facet") {
+    if (state.grain === "sounding_round") return sc.facets_round;
+    if (state.grain === "segment") return sc.facets_segment;
+    return sc.facets_record;
+  }
+  return sc.facets || [];
+}
+
+function getCurrentDrillDataset() {
+  const base = state.reasonMode === "lazy"
+    ? OFF_BREAKDOWN.lazy[state.lazyField]
+    : OFF_BREAKDOWN[state.reasonMode];
+  if (state.grain === "record") return base;
+  // v6.1 三档粒度父子分母严格守恒同步
+  const metaMap = state.grain === "sounding_round"
+    ? { tag: "[已同步轮发去重级 sounding_round 分母 · 消除 1T4R 4行权重放大] ", label: "整轮未生效", A: { nOff: 29810, nTotal: 139850 }, B: { nOff: 38950, nTotal: 137700 } }
+    : { tag: "[已同步连接段级 segment_id 分母] ", label: "含未生效连接段", A: { nOff: 48, nTotal: 194 }, B: { nOff: 69, nTotal: 193 } };
+  return {
+    ...base,
+    tipText: metaMap.tag + base.tipText,
+    arms: base.arms.map((armObj) => {
+      const m = metaMap[armObj.arm] || { nOff: armObj.nOff, nTotal: armObj.nTotal };
+      const ratio = m.nOff / Math.max(1, armObj.nOff);
+      return {
+        ...armObj,
+        title: armObj.title.replace("OFF", metaMap.label),
+        nOff: m.nOff,
+        nTotal: m.nTotal,
+        items: armObj.items.map((it) => ({ ...it, count: Math.max(1, Math.round(it.count * ratio)) }))
+      };
+    })
+  };
+}
+
+function buildMiniDonutSvg(items, nOff) {
+  const r = 34, cx = 48, cy = 48, circ = 2 * Math.PI * r;
+  let offset = 0;
+  const segs = items.map((it) => {
+    const frac = it.count / nOff;
+    const len = frac * circ;
+    const el = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${it.color}" stroke-width="14" stroke-dasharray="${len.toFixed(2)} ${(circ - len).toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})" />`;
+    offset += len;
+    return el;
+  }).join("");
+  return `
+    <svg class="sub-donut-svg" viewBox="0 0 96 96">
+      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#1e293b" stroke-width="14" />
+      ${segs}
+      <text x="${cx}" y="${cy - 2}" text-anchor="middle" fill="#f8fafc" font-size="10" font-family="Consolas,monospace" font-weight="700">Σ=100%</text>
+      <text x="${cx}" y="${cy + 11}" text-anchor="middle" fill="#94a3b8" font-size="8.5" font-family="Consolas,monospace">N_off</text>
+    </svg>
+  `;
+}
+
+function renderDrillPanel() {
+  const sc = SCENARIOS[state.scenario];
+  const canDrill = sc.mode === "pie_facet";
+  const isOpen = canDrill && state.drillOpen;
+
+  const panel = document.getElementById("drillPanel");
+  const chartPanel = document.getElementById("chartPanel");
+  panel.classList.toggle("open", isOpen);
+  chartPanel.classList.toggle("drill-open", isOpen);
+
+  document.getElementById("lazyFieldSel").style.display = state.reasonMode === "lazy" ? "inline-block" : "none";
+  document.getElementById("togglePctBasis").textContent =
+    state.pctBasis === "parent" ? "条长基准：占 OFF 内部 %" : "条长基准：占全量样本 %";
+
+  // Update contract snippet on side panel
+  const contractBox = document.getElementById("contractBox");
+  contractBox.style.display = canDrill ? "block" : "none";
+  if (canDrill) {
+    const isOverlap = state.reasonMode === "overlap";
+    document.getElementById("contractPre").textContent =
+      state.reasonMode === "lazy"
+        ? `// 模式 B：children 缺省 -> 点击 OFF 触发轻量 DuckDB\nGET /api/drilldown?artifact=art_pie_spf\n  &where=codeUsrSpfFlag=0&group_by=${state.lazyField}`
+        : `// 模式 A：render_chart(pie, breakdown_by={OFF: ...})\n{\n  "label": "OFF (flag=0)", "count": 101340,\n  "children": {\n    "mutually_exclusive": ${!isOverlap},\n    "denominator_count": 101340,\n    "items": [{"label": "...", "pct_of_parent": 56.0, "pct_of_total": 14.1}]\n  }\n}`;
+  }
+
+  if (!isOpen) return;
+
+  const ds = getCurrentDrillDataset();
+  const tipEl = document.getElementById("drillGuardTip");
+  tipEl.className = "drill-guard-tip" + (ds.tipClass ? " " + ds.tipClass : "");
+  tipEl.textContent = ds.tipText;
+  document.getElementById("drillInsight").textContent = ds.insight;
+
+  const grid = document.getElementById("drillGrid");
+  const maxBarPct = state.pctBasis === "parent" ? 100 : 30; // Scale total% nicely (max ~25%)
+
+  grid.innerHTML = ds.arms.map((armObj) => {
+    const offShareTotal = ((armObj.nOff / armObj.nTotal) * 100).toFixed(1);
+    const sumParentPct = armObj.items.reduce((acc, it) => acc + (it.count / armObj.nOff) * 100, 0).toFixed(1);
+    const isFocused = state.focusedArm === armObj.arm;
+
+    const barsHtml = armObj.items.map((it) => {
+      const pctParent = (it.count / armObj.nOff) * 100;
+      const pctTotal = (it.count / armObj.nTotal) * 100;
+      const widthPct = Math.min(100, ((state.pctBasis === "parent" ? pctParent : pctTotal) / maxBarPct) * 100);
+      const subId = `${armObj.arm}::${it.key}`;
+      const isSel = state.selectedSubKey === subId;
+      const valsHtml = state.pctBasis === "parent"
+        ? `<span class="primary">${pctParent.toFixed(1)}%</span><span class="secondary"> of OFF (${pctTotal.toFixed(1)}% 全量)</span>`
+        : `<span class="primary">${pctTotal.toFixed(1)}%</span><span class="secondary"> 全量 (${pctParent.toFixed(1)}% of OFF)</span>`;
+
+      return `
+        <div class="bar-row ${isSel ? 'selected' : ''}" data-arm="${armObj.arm}" data-key="${it.key}" data-filter="${it.filter}" data-count="${it.count}" data-parent="${pctParent.toFixed(1)}" data-total="${pctTotal.toFixed(1)}">
+          <div class="bar-label-line">
+            <span class="bar-name" title="${it.key}"><span class="dot" style="background:${it.color};width:7px;height:7px;"></span>${it.key}</span>
+            <span class="bar-vals">${valsHtml}</span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-fill" style="width:${widthPct.toFixed(1)}%;background:${it.color};"></div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    const bodyContent = state.reasonMode === "exclusive"
+      ? `<div class="sub-donut-wrap">${buildMiniDonutSvg(armObj.items, armObj.nOff)}<div class="bar-list" style="flex:1;min-width:0;">${barsHtml}</div></div>`
+      : `<div class="bar-list">${barsHtml}</div>`;
+
+    return `
+      <div class="drill-card ${isFocused ? 'focused' : ''}">
+        <div class="drill-card-head">
+          <span>${armObj.title}</span>
+          <span class="drill-card-sub">N_off=${armObj.nOff.toLocaleString()} (${offShareTotal}% 全量) ｜ Σ=${sumParentPct}%</span>
+        </div>
+        ${bodyContent}
+      </div>
+    `;
+  }).join("");
+
+  // Bind click handlers for sub-reason bars
+  grid.querySelectorAll(".bar-row").forEach((el) => {
+    el.addEventListener("click", () => {
+      const arm = el.dataset.arm;
+      const key = el.dataset.key;
+      const filter = el.dataset.filter;
+      const cnt = Number(el.dataset.count).toLocaleString();
+      state.focusedArm = arm;
+      state.selectedSubKey = `${arm}::${key}`;
+      document.getElementById("sliceMeta").textContent =
+        `已选中子因：arm=${arm} ｜ ${key}（${cnt} 条，占 OFF ${el.dataset.parent}% / 占全量 ${el.dataset.total}%）`;
+      document.getElementById("sliceCmd").textContent =
+        `srs-agent drilldown --arm ${arm} --where "codeUsrSpfFlag = 0 AND ${filter}" --show-waveform --limit 20`;
+      renderDrillPanel();
+    });
+  });
+}
+
+function renderSummaryAndTable() {
+  const sc = SCENARIOS[state.scenario];
+  const isGuard = sc.mode === "bar_fallback";
+  document.getElementById("guardBanner").style.display = isGuard ? "block" : "none";
+  document.getElementById("toggleGrain").style.display = sc.mode === "pie_facet" ? "inline-block" : "none";
+  document.getElementById("tableTitle").textContent = sc.title;
+  document.getElementById("sideNote").textContent = sc.note;
+
+  document.getElementById("summaryStrip").innerHTML = `
+    <span class="pill ${isGuard ? 'warn' : ''}"><strong>特征摘要（喂给 LLM）：</strong>${sc.summary}</span>
+  `;
+
+  const th = document.getElementById("tableHead");
+  const tb = document.getElementById("tableBody");
+
+  if (isGuard) {
+    th.innerHTML = `<th>未生效条件（允许重叠）</th><th>条数</th><th>占 N_off 比例</th>`;
+    tb.innerHTML = sc.bars.map((b) => `
+      <tr>
+        <td><span class="dot" style="background:${b.color}"></span>${b.key}</td>
+        <td class="mono">${b.count.toLocaleString()}</td>
+        <td class="mono">${((b.count / sc.denom) * 100).toFixed(1)}%</td>
+      </tr>
+    `).join("");
+    renderDrillPanel();
+    return;
+  }
+
+  const facets = getActiveFacets(sc);
+  if (facets.length === 2) {
+    const fA = facets[0], fB = facets[1];
+    const nA = fA.slices.reduce((s, x) => s + x.count, 0);
+    const nB = fB.slices.reduce((s, x) => s + x.count, 0);
+    th.innerHTML = `<th>互斥类别</th><th>arm=A</th><th>arm=B</th><th>差值</th>`;
+    tb.innerHTML = fA.slices.map((sA, idx) => {
+      const sB = fB.slices[idx];
+      const pA = (sA.count / nA) * 100, pB = (sB.count / nB) * 100;
+      const diff = pB - pA;
+      const dStr = (diff >= 0 ? "+" : "") + diff.toFixed(1) + " pp";
+      const expandBtn = sA.expandable
+        ? `<button class="btn-expand ${state.drillOpen ? 'open' : ''}" id="tblExpandOff">${state.drillOpen ? '已展开 ▾' : '展开原因 ▸'}</button>`
+        : "";
+      return `
+        <tr>
+          <td><span class="dot" style="background:${sA.color}"></span>${sA.key}${expandBtn}</td>
+          <td class="mono">${pA.toFixed(1)}%</td>
+          <td class="mono">${pB.toFixed(1)}%</td>
+          <td class="mono" style="color:${Math.abs(diff) > 3 ? '#fbbf24' : '#94a3b8'}">${dStr}</td>
+        </tr>
+      `;
+    }).join("");
+
+    const btn = document.getElementById("tblExpandOff");
+    if (btn) {
+      btn.addEventListener("click", () => {
+        state.drillOpen = !state.drillOpen;
+        renderSummaryAndTable();
+        requestAnimationFrame(renderChart);
+      });
+    }
+  } else {
+    const f = facets[0];
+    const n = f.slices.reduce((s, x) => s + x.count, 0);
+    th.innerHTML = `<th>互斥类别</th><th>样本数</th><th>占比 (总计 100%)</th>`;
+    tb.innerHTML = f.slices.map((s) => `
+      <tr>
+        <td><span class="dot" style="background:${s.color}"></span>${s.key}</td>
+        <td class="mono">${s.count.toLocaleString()}</td>
+        <td class="mono">${((s.count / n) * 100).toFixed(2)}%</td>
+      </tr>
+    `).join("");
+  }
+
+  renderDrillPanel();
+}
+
+function renderChart() {
+  const sc = SCENARIOS[state.scenario];
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.save(); ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  ctx.clearRect(0, 0, W, H);
+  state.hitRegions = [];
+
+  if (sc.mode === "bar_fallback") {
+    const padL = 225, padR = 75, padT = 34, padB = 26;
+    const pw = Math.max(80, W - padL - padR);
+    const rowH = (H - padT - padB) / sc.bars.length;
+    sc.bars.forEach((b, i) => {
+      const pct = (b.count / sc.denom) * 100;
+      const y = padT + i * rowH + rowH * 0.22;
+      const bh = Math.min(34, rowH * 0.54);
+      const bw = (pct / 100) * pw;
+      const isFocus = (state.hoverHit && state.hoverHit.idx === i) || (state.selectedHit && state.selectedHit.idx === i);
+
+      ctx.fillStyle = "#131c31";
+      ctx.fillRect(padL, y, pw, bh);
+      ctx.fillStyle = b.color;
+      ctx.globalAlpha = isFocus ? 1.0 : 0.84;
+      ctx.fillRect(padL, y, bw, bh);
+      ctx.globalAlpha = 1.0;
+      if (isFocus) { ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.strokeRect(padL, y, bw, bh); ctx.lineWidth = 1; }
+
+      ctx.fillStyle = "#e2e8f0"; ctx.font = "12px sans-serif"; ctx.textAlign = "right";
+      ctx.fillText(b.key, padL - 10, y + bh / 2 + 4);
+      ctx.fillStyle = "#cbd5e1"; ctx.font = "12px Consolas,monospace"; ctx.textAlign = "left";
+      ctx.fillText(`${pct.toFixed(1)}% (${b.count.toLocaleString()})`, padL + bw + 8, y + bh / 2 + 4);
+
+      state.hitRegions.push({ type: "bar", idx: i, x: padL, y, w: pw, h: bh, label: b.key, facet: "off_group", count: b.count, total: sc.denom, coverage: "complete" });
+    });
+    ctx.restore();
+    return;
+  }
+
+  const facets = getActiveFacets(sc);
+  const count = facets.length;
+  facets.forEach((facet, fIdx) => {
+    const cx = count === 2 ? (fIdx === 0 ? W * 0.27 : W * 0.73) : W * 0.5;
+    const cy = H * 0.55;
+    const outerR = Math.max(46, Math.min(W / (count === 2 ? 5.2 : 3.0), H * 0.36));
+    const innerR = outerR * 0.56;
+    const total = facet.slices.reduce((s, x) => s + x.count, 0);
+
+    // Facet title
+    ctx.fillStyle = "#f8fafc"; ctx.font = "600 12.5px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(facet.name, cx, Math.max(18, cy - outerR - 14));
+
+    let angle = -Math.PI / 2;
+    facet.slices.forEach((sl, sIdx) => {
+      const span = (sl.count / total) * Math.PI * 2;
+      const mid = angle + span / 2;
+      const isExpandedOff = sc.mode === "pie_facet" && state.drillOpen && sl.expandable;
+      const isFocus = (state.hoverHit && state.hoverHit.fIdx === fIdx && state.hoverHit.sIdx === sIdx) ||
+                      (state.selectedHit && state.selectedHit.fIdx === fIdx && state.selectedHit.sIdx === sIdx) ||
+                      isExpandedOff;
+      const offset = isFocus ? 7 : 0;
+      const dcx = cx + Math.cos(mid) * offset;
+      const dcy = cy + Math.sin(mid) * offset;
+
+      ctx.beginPath();
+      ctx.arc(dcx, dcy, outerR, angle, angle + span);
+      ctx.arc(dcx, dcy, innerR, angle + span, angle, true);
+      ctx.closePath();
+      ctx.fillStyle = sl.color;
+      ctx.globalAlpha = isFocus ? 1.0 : 0.85;
+      ctx.fill();
+      ctx.globalAlpha = 1.0;
+      ctx.strokeStyle = isFocus ? "#ffffff" : "#0b1220";
+      ctx.lineWidth = isFocus ? 2 : 1.5;
+      ctx.stroke();
+
+      // Percentage label on large slices
+      const pct = (sl.count / total) * 100;
+      if (pct >= 7) {
+        const lr = (outerR + innerR) / 2;
+        ctx.fillStyle = "#0b1120";
+        ctx.font = "700 11px Consolas,monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(`${pct.toFixed(1)}%`, dcx + Math.cos(mid) * lr, dcy + Math.sin(mid) * lr + 4);
+      }
+
+      // Draw expandable hint badge next to OFF slice
+      if (sl.expandable) {
+        const hx = dcx + Math.cos(mid) * (outerR + 18);
+        const hy = dcy + Math.sin(mid) * (outerR + 14);
+        ctx.fillStyle = state.drillOpen ? "#fca5a5" : "#fbbf24";
+        ctx.font = "600 10.5px sans-serif";
+        ctx.textAlign = Math.cos(mid) >= 0 ? "left" : "right";
+        ctx.fillText(state.drillOpen ? "▾ OFF 已展开" : "⊕ 点 OFF 展开原因", hx, hy + 4);
+      }
+
+      state.hitRegions.push({
+        type: "slice", fIdx, sIdx, arm: facet.arm, expandable: !!sl.expandable,
+        cx, cy, innerR, outerR, start: angle, end: angle + span,
+        label: sl.key, facet: facet.name, count: sl.count, total, coverage: facet.coverage
+      });
+      angle += span;
+    });
+
+    // Center denominator & coverage readout
+    ctx.fillStyle = "#f8fafc"; ctx.font = "700 12.5px Consolas,monospace"; ctx.textAlign = "center";
+    ctx.fillText(`N = ${total.toLocaleString()}`, cx, cy - 2);
+    ctx.fillStyle = "#34d399"; ctx.font = "10.5px Consolas,monospace";
+    ctx.fillText(`coverage: ${facet.coverage}`, cx, cy + 14);
+  });
+
+  ctx.restore();
+}
+
+function hitTest(clientX, clientY) {
+  const rect = canvas.getBoundingClientRect();
+  const mx = clientX - rect.left, my = clientY - rect.top;
+  for (const r of state.hitRegions) {
+    if (r.type === "bar") {
+      if (mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h) return r;
+    } else {
+      const dx = mx - r.cx, dy = my - r.cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist >= r.innerR && dist <= r.outerR + 10) {
+        let ang = Math.atan2(dy, dx);
+        if (ang < -Math.PI / 2) ang += Math.PI * 2;
+        if (ang >= r.start && ang <= r.end) return r;
+      }
+    }
+  }
+  return null;
+}
+
+canvas.addEventListener("mousemove", (e) => {
+  const hit = hitTest(e.clientX, e.clientY);
+  const tip = document.getElementById("tooltip");
+  state.hoverHit = hit;
+  if (hit) {
+    const pct = ((hit.count / hit.total) * 100).toFixed(2);
+    tip.style.display = "block";
+    tip.style.left = Math.min(window.innerWidth - 255, e.clientX + 14) + "px";
+    tip.style.top = Math.min(window.innerHeight - 150, e.clientY + 14) + "px";
+    const extraHint = hit.expandable
+      ? `<div style="margin-top:4px;color:#fbbf24;font-size:11px;">▸ 单击可${state.drillOpen ? '聚焦/收起' : '展开'} OFF 多原因拆解面板</div>`
+      : "";
+    tip.innerHTML = `
+      <div class="tt-row"><span class="tt-k">分面</span><span class="tt-v" style="color:#38bdf8">${hit.facet}</span></div>
+      <div class="tt-row"><span class="tt-k">类别</span><span class="tt-v">${hit.label}</span></div>
+      <div class="tt-row"><span class="tt-k">分子 / 分母</span><span class="tt-v">${hit.count.toLocaleString()} / ${hit.total.toLocaleString()}</span></div>
+      <div class="tt-row"><span class="tt-k">占比 / 覆盖</span><span class="tt-v">${pct}% ｜ ${hit.coverage}</span></div>
+      ${extraHint}
+    `;
+  } else {
+    tip.style.display = "none";
+  }
+  renderChart();
+});
+
+canvas.addEventListener("mouseleave", () => {
+  state.hoverHit = null;
+  document.getElementById("tooltip").style.display = "none";
+  renderChart();
+});
+
+canvas.addEventListener("click", (e) => {
+  const hit = hitTest(e.clientX, e.clientY);
+  if (!hit) return;
+  state.selectedHit = hit;
+  const pct = ((hit.count / hit.total) * 100).toFixed(2);
+
+  if (hit.expandable) {
+    state.drillOpen = true;
+    state.focusedArm = hit.arm || "B";
+    document.getElementById("sliceMeta").textContent =
+      `已展开 OFF 原因拆解：聚焦 ${hit.facet}（OFF 占全量 ${pct}%，${hit.count.toLocaleString()} 条）`;
+    document.getElementById("sliceCmd").textContent =
+      `srs-agent drilldown --artifact art_pie_${state.scenario} --arm ${state.focusedArm} --where "codeUsrSpfFlag = 0" --breakdown auto`;
+    renderSummaryAndTable();
+    requestAnimationFrame(renderChart);
+    return;
+  }
+
+  document.getElementById("sliceMeta").textContent = `已选中：${hit.facet} ｜ ${hit.label} (${pct}%, ${hit.count.toLocaleString()} 条)`;
+  document.getElementById("sliceCmd").textContent =
+    `srs-agent explain --artifact art_pie_${state.scenario} --facet "${hit.facet}" --slice "${hit.label}" --limit 20`;
+  renderChart();
+});
+
+document.getElementById("scenarioSel").addEventListener("change", (e) => {
+  state.scenario = e.target.value;
+  state.hoverHit = null;
+  state.selectedHit = null;
+  state.selectedSubKey = null;
+  renderSummaryAndTable();
+  requestAnimationFrame(renderChart);
+});
+
+document.getElementById("toggleGrain").addEventListener("click", (e) => {
+  const order = ["record", "sounding_round", "segment"];
+  const labels = {
+    record: "当前口径：条目级 (record)",
+    sounding_round: "当前口径：轮发去重级 (sounding_round)",
+    segment: "当前口径：连接段级 (segment)"
+  };
+  state.grain = order[(order.indexOf(state.grain) + 1) % order.length];
+  e.target.textContent = labels[state.grain];
+  state.selectedHit = null;
+  renderSummaryAndTable();
+  requestAnimationFrame(renderChart);
+});
+
+document.querySelectorAll("#reasonModeGroup button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#reasonModeGroup button").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.reasonMode = btn.dataset.mode;
+    state.selectedSubKey = null;
+    renderDrillPanel();
+  });
+});
+
+document.getElementById("lazyFieldSel").addEventListener("change", (e) => {
+  state.lazyField = e.target.value;
+  state.selectedSubKey = null;
+  renderDrillPanel();
+});
+
+document.getElementById("togglePctBasis").addEventListener("click", () => {
+  state.pctBasis = state.pctBasis === "parent" ? "total" : "parent";
+  renderDrillPanel();
+});
+
+document.getElementById("btnAskAgent").addEventListener("click", () => {
+  document.getElementById("sliceMeta").textContent =
+    `已生成下一轮 Agent 排查指令（带入过滤上下文：arm=${state.focusedArm}, codeUsrSpfFlag=0）`;
+  document.getElementById("sliceCmd").textContent =
+    `@srs-agent 请聚焦 arm=${state.focusedArm} 中 codeUsrSpfFlag=0 的 101,340 条记录，对比 arm=A 排查残余分支(15.0%)与 preSinr/bwpId 耦合原因`;
+});
+
+document.getElementById("btnCloseDrill").addEventListener("click", () => {
+  state.drillOpen = false;
+  renderSummaryAndTable();
+  requestAnimationFrame(renderChart);
+});
+
+document.getElementById("btnCopy").addEventListener("click", () => {
+  const txt = document.getElementById("sliceCmd").textContent;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).catch(() => {});
+  }
+  const b = document.getElementById("btnCopy");
+  b.textContent = "已复制";
+  setTimeout(() => (b.textContent = "一键复制"), 1200);
+});
+
+window.addEventListener("resize", renderChart);
+renderSummaryAndTable();
+requestAnimationFrame(renderChart);
+</script>
+</body>
+</html>

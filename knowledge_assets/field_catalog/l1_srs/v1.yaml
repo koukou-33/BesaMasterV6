@@ -1,0 +1,6596 @@
+schema_version: field_catalog.v3_1
+source_type: l1_srs
+format_version: v1
+encoding: utf-8-sig
+duplicate_column_policy:
+  rule: case_insensitive_first_wins_tlv_prefix_rest
+  note: 按 name.lower() 判重，首次出现保留标准名；后续重复或大小写碰撞（如 ripMoveFlag vs ripmoveFlag）自动加 tlv{k}_dup{n}_ 前缀隔离
+array_storage_policy:
+  short_array_max_len: 4
+  long_array_target: l1_srs_arrays
+  sparse_max_header_rule: CSV 表头默认按基带最大规格展开（如 isRsrp[0..255] 共 256 列），实际导出时仅有效通道列填值（如 64T64R 仅前 64 列有数据，64..255 列为空 NULL）；Pass
+    1 自动裁剪尾部全空列，同文件混合天线规格（如 64TR+8TR）在查询层结合 rxAntNum 与 list_filter(x IS NOT NULL) 取有效子集
+flow_control_block_key:
+- uwTtiCnt1
+- logicCellId
+- symIdx
+fields:
+  pos:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv0
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  uwTag1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv0
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  uwLenth:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv0
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  uwTtiCnt1:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: int64
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    flow_block_key: true
+    zh_name: TTI 块计数
+    unit: count
+    code_ref: null
+    sentinels: []
+  uwDate:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: string
+    format: '%Y-%m-%d'
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: 采集日期
+    unit: date
+    aliases:
+    - 日期
+    - uwData
+    code_ref: null
+    sentinels: []
+  uwTime:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: string
+    format: '%H:%M:%S'
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: 采集时间
+    unit: time
+    code_ref: null
+    sentinels: []
+  userNum:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: record
+    never_drop: false
+    zh_name: 任务内码分用户数
+    unit: count
+    notes: 仅代表当前任务码分用户数，不等同于整个 Slot 用户总数
+    code_ref: null
+    sentinels: []
+  logicCellId:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: cell
+    never_drop: true
+    flow_block_key: true
+    zh_name: 逻辑小区号
+    unit: id
+    aliases:
+    - 小区
+    - 小区号
+    - cell
+    code_ref: null
+    sentinels: []
+  symIdx:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: int32
+    valid_range:
+    - 0
+    - 13
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    flow_block_key: true
+    zh_name: Slot 内 OFDM 符号索引（0..13，与 uwTtiCnt1、logicCellId 联合构成流控块键）
+    unit: symbol
+    code_ref: null
+    sentinels: []
+  frmNum:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: int32
+    valid_range:
+    - 0
+    - 1023
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: 无线帧号 SFN
+    unit: frame
+    code_ref: null
+    sentinels: []
+  subFrmNum:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: int32
+    valid_range:
+    - 0
+    - 9
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: 子帧号
+    unit: subframe
+    code_ref: null
+    sentinels: []
+  slotId:
+    status: VERIFIED
+    tlv_segment: tlv0
+    dtype: int32
+    valid_range:
+    - 0
+    - 1
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: 子帧内时隙号（30kHz）
+    unit: slot
+    code_ref: null
+    sentinels: []
+  tag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  len:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  crnti:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: ue
+    never_drop: true
+    flow_presence_key: true
+    zh_name: 用户 C-RNTI
+    unit: id
+    aliases:
+    - 用户
+    - RNTI
+    - CRNTI
+    code_ref: null
+    sentinels: []
+  ueId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  l2PhyCellInst:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: cell
+    never_drop: true
+    zh_name: 物理小区实例号
+    unit: id
+    aliases:
+    - phyCellInst
+    code_ref: null
+    sentinels: []
+  cellMode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rxAntNum:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: IDENTITY
+    data_level: cell
+    never_drop: true
+    zh_name: 基站接收天线通道数（用于截断 isRsrp 有效长度）
+    unit: count
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    notes: 基站实际接收天线通道数（如 64T64R 为 64，8T8R 为 8）。CSV 表头按最大规格（如 256 列）展开，实际行仅前 rxAntNum 列有数据、后续列为空 NULL；设为 never_drop 供多规格混排数据集精确截断。
+  coverageType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bwpId:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: ue
+    never_drop: true
+    zh_name: 带宽部分标识 BWP ID（切换时作为频域基准变化参考线/断点）
+    unit: id
+    code_ref: null
+    sentinels: []
+  bwpReConfigFlag:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    allowed_values:
+    - 0
+    - 1
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: BWP 重配切换标志
+    unit: flag
+    code_ref: null
+    sentinels: []
+  bwpFilterClearFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  freqUserRbStart:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    never_drop: true
+    zh_name: 用户起始 RB
+    unit: rb
+    aliases:
+    - freqRbStart
+    - 起始RB
+    code_ref: null
+    sentinels: []
+  freqUserRbNum:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    never_drop: true
+    zh_name: 用户占用 RB 数
+    unit: rb
+    aliases:
+    - freqRbNum
+    - RB数
+    code_ref: null
+    sentinels: []
+  srsAbsBlockRbStart:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  selLayerNum:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    physical_role: TERMINAL_CAPABILITY
+    data_level: ue
+    zh_name: 终端选发层数 (Tx 形态)
+    unit: count
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    feature_tags:
+    - SPF
+    notes: '仅用于终端形态条件（如 1T4R/2T4R: ueLayerNum=4 且 selLayerNum∈{1,2}），不替代 ueLayerNum 流数口径。'
+  ueLayerNum:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    allowed_values:
+    - 1
+    - 2
+    - 4
+    - 8
+    physical_role: LAYER_COUNT
+    data_level: ue
+    never_drop: true
+    zh_name: 终端 SRS 能力流数（非 L2 实际调度流数）
+    unit: count
+    aliases:
+    - 终端能力流数
+    - SRS能力流数
+    - 终端最大流数
+    code_ref: null
+    sentinels: []
+    notes: L1 SRS 跟踪中的 ueLayerNum 指终端能力的流数/SRS 互易总端口数（一般仅 1/2/4/8，如 1T4R 与 2T4R 终端均为 4），而非 L2 537 实际调度流数（Rank 1..4/1..8）；跨层联查时严禁与调度流数混用。
+  maxRank:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsPeriod:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ueSymPos:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ktcIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  specialGuaranteeUser:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  packetFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  csVal0:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isRecfgFuzzyPhaseFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  csVal1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  csVal2:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  csVal3:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  cpMode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resNum:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: ue
+    never_drop: false
+    zh_name: 用户配置的 SRS 轮发资源总数
+    unit: count
+    code_ref: null
+    sentinels: []
+  resourceId:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    never_drop: true
+    zh_name: SRS 轮发资源标识（折线分线与单资源定位核心键）
+    unit: id
+    aliases:
+    - 资源ID
+    - SRS资源
+    code_ref: null
+    sentinels: []
+  ueAntBitMap:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    never_drop: false
+    zh_name: 当前资源对应的终端发射天线位图
+    unit: bitmap
+    code_ref: null
+    sentinels: []
+  usage0:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  usage1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  postMeasFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srs3IMeasFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bfFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  deltaSinrMeasFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  servingTrpInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  compFlag:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    physical_role: SERVING_STATE
+    data_level: ue
+    zh_name: 非服务用户 / CoMP 协作标志
+    unit: flag
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    feature_tags:
+    - SPF
+    notes: compFlag != 0 表示非服务用户；与 codeUsrSpfSw=0 共现时仅作验证线索，不单独断言根因。
+  reMeasureInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIcCellFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  timeFreqMeasSelDl:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  timeFreqMeasSelUl:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsPdpDenoiseInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsPdBitmap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaMeasInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  multiPortTaMeasFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pdpDynDenoiseSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dfteDftType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hbfFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  intrfEngineFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  noiseReduction:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  longPeriodFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  h2HighSpeedFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  highSpeedSinrAdjustSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  flowPowerFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  distributedAntWeightOptSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsPdpFilterCoefSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsDtxWeightOptSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  postSinrIrcFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIntrfAvoidSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  weightPrioritySwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  secNumInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsMeasSelSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dtxMeasOptSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsPpdTimeDomianNiFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rimnAndReuse3Sw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIcSwStatus:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  drxFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  metaAauFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsNeibIotInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  combIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  preSinrUeCurr:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: SINR
+    data_level: ue
+    zh_name: 用户瞬时 preSinr
+    unit: dB
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    feature_tags:
+    - SPF
+    notes: 无需缩放；用于 SPF 生效判决（<= spfPreSinrThd）及 3D/4D 模型切换判决（与 spfPreSinr3D4DThd 比较）。
+  rifGain:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  usrDtx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resourceDtxStatus:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    physical_role: FEATURE_FLAG
+    data_level: resource
+    never_drop: false
+    zh_name: 当前 SRS 资源 DTX 状态
+    unit: flag
+    code_ref: null
+    sentinels: []
+  portDtx0:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  portDtx1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  portDtx2:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  portDtx3:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsSiceSwStatus:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsSiceCellFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsBiCarrierUserNiSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsUpscaleMode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isRptDlRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  cellfreeSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsRsrpAbnProtectThld:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsAveNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  kFactor:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: CHANNEL_DISPERSION
+    data_level: resource
+    zh_name: 莱斯 K 因子
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+    notes: 待由 Code Agent 结合基带源码核实莱斯 K 因子的定点缩放系数 scale、线性/dB 口径与哨兵值，详见 docs/04_CODE_AGENT_COLLAB_AND_CASE.md。
+  taValue:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: PROPAGATION_DELAY
+    data_level: resource
+    zh_name: 时间提前量 TA
+    unit: raw
+    scale: null
+    aliases:
+    - TA
+    - 时间提前量
+    code_ref: null
+    sentinels:
+    - value: 32767
+      kind: UNMEASURABLE
+      meaning: 测不到/定时估计无效（列级过滤并单列 sentinel_cnt 特殊点统计）
+      source: HUMAN
+      code_ref: null
+      verified: true
+    notes: 待由 Code Agent 结合基带源码核实定点缩放系数 scale（区分 TA 命令步进、采样点 Ts 或微秒定点数）与完整哨兵集，详见 docs/04_CODE_AGENT_COLLAB_AND_CASE.md。
+  preSinr:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: SINR
+    data_level: resource
+    zh_name: 预估 SINR（主列）
+    unit: dB
+    aliases:
+    - SINR
+    - 信干噪比
+    code_ref: null
+    sentinels: []
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: 历史频分 preSinr，无需缩放；SPF 必要条件之一（preSinr <= spfPreSinrThd）。
+  usrRsrp:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: SIGNAL_POWER
+    data_level: resource
+    zh_name: 用户 SRS 资源 RSRP
+    unit: dBm
+    linear_power_mean: true
+    extreme_bounds:
+      low: -160.0
+      high: -60.0
+    aliases:
+    - RSRP
+    - 信号强度
+    code_ref: null
+    sentinels:
+    - value: -32768
+      kind: INVALID_INIT
+      meaning: 硬件/基带无效哨兵填充值
+      source: HUMAN
+      code_ref: null
+      verified: true
+    - value: 65535
+      kind: INVALID_INIT
+      meaning: 硬件/基带无效哨兵填充值
+      source: HUMAN
+      code_ref: null
+      verified: true
+  srsUeNiDb:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: INTERFERENCE_NOISE
+    data_level: resource
+    zh_name: 用户 SRS 资源底噪干扰 NI
+    unit: dBm
+    linear_power_mean: true
+    extreme_bounds:
+      low: -130.0
+      high: -80.0
+    aliases:
+    - NI
+    - 底噪
+    - 干扰
+    code_ref: null
+    sentinels:
+    - value: -32768
+      kind: INVALID_INIT
+      meaning: 硬件/基带无效哨兵填充值
+      source: HUMAN
+      code_ref: null
+      verified: true
+    - value: 65535
+      kind: INVALID_INIT
+      meaning: 硬件/基带无效哨兵填充值
+      source: HUMAN
+      code_ref: null
+      verified: true
+  srsUeNiDlDb:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  uePostSinrLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rsrpLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  totalLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  chipBfUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  chipUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsBfDropStatus:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isFvarUeFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  btarFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  spadimTddMmInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  smpFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  evdCompFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ripMoveFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ueEvdFeatureInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  abba:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ripLiteValidFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  suuFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  moveBfAlgoSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ueCqiPortNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  befPmiWeightValid:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bfGainAlgInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  csirsVecTypeInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sujtDelayCmpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sujtWeightEnhOptSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sujtCrossChipFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sujtServiceTrpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sujtUsrFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pmiTypeInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  validUeCsiPortNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hisRhoFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hisMovRhoFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  moveChnReliaRho:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hoppingFactorType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  priorEffectFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isFddSlicePhaseJumpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resetFilterFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resetCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sampleRate:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  asType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  symbolNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resourceSetNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  cycleShiftNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  periodicFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  lastCodeUserFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  thldIot:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsExtMaxTmDelay:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  highSpeedUserInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  startWeightRbgIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  deltaNoise:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  histUsrNoiseThr:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  filterCoeffMode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ktcType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ueRankNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  notDtxStatusPort3:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  notDtxStatusPort2:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  notDtxStatusPort1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  notDtxStatusPort0:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  portDeNoiseType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dof:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  refU:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  iraUplinkRbnBitmapFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pdpMaxStrongPathVal:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bSrsIndex:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsChTypeInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  userDopplerLevel:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int32
+    physical_role: CHANNEL_DISPERSION
+    data_level: resource
+    zh_name: 用户多普勒等级
+    unit: raw
+    scale: null
+    aliases:
+    - 多普勒
+    - 移动速度等级
+    code_ref: null
+    sentinels: []
+  isDropRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsMaxTmDelay:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: CHANNEL_DISPERSION
+    data_level: resource
+    zh_name: SRS 最大时延扩展
+    unit: raw
+    scale: null
+    aliases:
+    - DS
+    - 时延扩展
+    - 最大时延
+    code_ref: null
+    sentinels: []
+    notes: 待由 Code Agent 结合基带源码核实最大时延扩展 DS 的定点缩放系数 scale、物理单位（ns/us/Ts）与测不到哨兵值（如 65535），详见 docs/04_CODE_AGENT_COLLAB_AND_CASE.md。
+  validRbnBitmapHighBit:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pdpMaxStrongPathIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ueAntSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  vertiAntNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  horizAntNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  symbolIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rsrpFilterBrInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlUsrDtx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlDtxPort3:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlDtxPort2:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlDtxPort1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlDtxPort0:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  codeMulUserCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  iraRbnBitmapFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsUl4TPrecChannelAdapt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  irregularType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  discardFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rsv0:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  validRbnBitmap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  reOrthUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  chipBfExtUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsDetailDlInfoFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  fireL3Flag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  fireExtrapolationFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  csiPortNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  denoiseCounter:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  historyIsValid:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  chnReliaRhoNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dagcAndHisCheFilterFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  vecAggFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  befSecondPmiValid:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pmiSetIndex:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  vamVecSubIndex:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isSubPmi:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  suWeightRptInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  subBandSize:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  beamGroupIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlBwpBandwidth:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlBwpRbStart:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  moveChnReliaRhoValidFlg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  spfPreSinrThd:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: THRESHOLD
+    data_level: cell
+    cell_continuity_fill: true
+    zh_name: SPF 历史预估 SINR 门限
+    unit: dB
+    code_ref: null
+    sentinels: []
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: SPF特性生效门限，无需缩放；同行与 preSinr / preSinrUeCurr 比较。
+  spfFreqEnFlag:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: SPF 频分用户筛选阶段标志
+    unit: flag
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    allowed_values:
+    - 0
+    - 1
+    feature_tags:
+    - SPF
+    notes: 0=频分未生效，1=频分生效；属于筛选阶段，与 codeUsrSpfFlag 分开核验。
+  srsSpfSwitch:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    allowed_values:
+    - 0
+    - 1
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    cell_continuity_fill: true
+    zh_name: 小区 SPF 总开关
+    unit: flag
+    code_ref: null
+    sentinels: []
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: L3指示L1的小区级SPF开关；除ABAB测试外单数据集内同小区一般保持一致。
+  spfTddMupcSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isAiranActInd:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    allowed_values:
+    - 0
+    - 1
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: SPF 模型激活标志
+    unit: flag
+    code_ref: null
+    sentinels: []
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: 1=模型已激活（SPF预期生效必要条件），0=未激活。
+  ucAiranModelUsable:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  codeUsrSpfSw:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    allowed_values:
+    - 0
+    - 1
+    physical_role: FEATURE_SWITCH
+    data_level: ue
+    zh_name: 用户级 SPF 开关
+    unit: flag
+    code_ref: null
+    sentinels: []
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: 0=码分用户形态不满足（可能非1T4R/2T4R、compFlag!=0或特性互斥，不可单凭本字段拆分唯一根因），1=满足。
+  pci:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rhoStreamNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pmiRankNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bfUpdataTime:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  mmwInstanceMeas:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  muIsolationInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsUsCaSuSccCellSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ripLiteAllBandHdataValid:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  tdoaMode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  subRayMeasType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aerialHbfSsbBeamId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aerialCellFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsNoPdpFiltCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  freqIntrfSliceSegFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  blockIntrfSliceSegFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsSiceMeasSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  tdSubFdFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dmmTrpTaMeas:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  smpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  evdFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaTaskFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  neibBiDsssFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  icFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  spadiminFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  fvarBtarFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  serviceTrpShiftTaWinFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  serviceTrpTaFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sccTaAdjustSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ueType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  nonService2ServiceTrpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  denoiseSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rhhEnFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  cellBgNoiseDb:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsOnlyStatisFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  comePhaseCompFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  comeUserFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  geographyGridFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  iNcrCellFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  selfCombFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  competeUserStatus:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  reOrthFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rhhFreqCorrectFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsSiceHOutSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIcPreNiInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  icAfterCombNiDb:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  icBeforeCombNiDb:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  spfFreqCdtEnFlag:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: SPF 频分用户 CDT 最终记录标志
+    unit: flag
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    allowed_values:
+    - 0
+    - 1
+    feature_tags:
+    - SPF
+    notes: 筛选阶段最终记录标志；不单凭 CDT 标志断言算法实际生效。
+  stjceMmseWinFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceStjceFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  stjceFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsStjceSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  realBfFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hcsiFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hcsiReadyInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  denserCodebookFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  mraFilterInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsOnlyDynFilterSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  iNcrPatternIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  iNcrUserInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsInstRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetCosineValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetTrainLayerNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  oppoAlmnetUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetHistPredFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetTrainBitmap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetTrainEnFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetPredEnFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetUeOff2OnFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  reOrthCntAlmnet:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isAlmnetUsrFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetCosineValueOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  taskRhhpingpongIdxOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  taskRhhpingpongIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  almnetSpaceAlpha:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaFilterRptCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaRptFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaMeas:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaFilterInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaMeasFilterReportNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hbfPreSinr:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  scanBeamRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  scanBeamIndex:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hbfMode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  optWorkBeamIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  workBeamIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rsv1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  abfId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ssbBeamId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  selfCombReady:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rhhFddCorrHistValidInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  evdSetIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  evdRptInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  n2:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  n1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ueTaskEvdEnFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  evdCompTrpInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  freqCorrectRhhFactor:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustState:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  cellRobustFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  phiValueIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resourceScheCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  calWeightFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  allBandCollectFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustEngineFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  subfWeightClear:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  reMeasFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rhhPortCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  subfWeightBitMap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  filterCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  phiSecValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  beam2Flag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bitZipFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hcsiReady:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustTaskEnFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustRhhFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isHistPhiValid:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustMetaFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hcsiSigma:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  robustWeightFilterFactor:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  distributedFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  stjceEn:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  stjceGrpIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceDegree:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceRbgIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  expandCombNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceCodeEn:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceCodeDisableEn:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  sicePortBitmap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceFreqEn:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceDiagFactorBitmap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceNiResCode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceRho:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceIotDb:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceDiagFactor:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceRbResMngHistoryTotal:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  siceRbResMngHistory:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  freqUsrRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  freqUsrNi:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bigPacketBeamNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  expectBeamNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  initPreBeamNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  secondCellFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  beamNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  icSelNeiNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIcCombBitMap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  totalResNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  totalBigUsrResNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  histTotalResNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  histRemainResNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  totalBeamNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  icBefPreSinr:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  presinrGain:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  codeMinPresinrDb:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  icNewRsrpGapFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  histUsedIcTotalBeamRes:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIcExecStatus:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIcFreqUsrFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dssCdtFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  biCarrCdtFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  srsIotHistFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  smpCorPhyCellInst:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  crossChipFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  smpSrsDlAddrValidFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  smpCorL1UeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  smpCorCellCpuId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  trpReFilterInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  trpIdMap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  trpTaBeamSetNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dmmTrpTaFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bestCooperationTrpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  coMimoTrpInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  chipUeIdOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pmiRankNumOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaBfGainIndSelf:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaChnRhoFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaClearFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlCompFeatureUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaUserFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaPmiSetIndexOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  chipBfUeIdOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pmiSecondSetUeIdOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dlCompFeatureUeIdOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaWeightEnhOptSwOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaWeightEnhOptSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  coMimoCrossChipFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resa3TrpUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaWideWeightPortNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  coMimoDelayCmpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isDlCompServiceTrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaPmiSetIndex:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaBfGainAlgInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  logicCellIdOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isSubbandOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  secondPmiWeightValidOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pmiWeigValidIndOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaBfGainIndOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  secondPmiRankNumOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  beta:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  extraBfgainRptFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isFireHistInvalidBfgainCalc:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  isBfGainCalc:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  matrixIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  fireUeId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dstBeamWideWeightPortNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  freqOffOppo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  freqOffSelf:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  ucTimeChnCorrThld:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bitLowSnrChnEstAdaptFilterSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  mraFilterFwaUserInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  mraFilterRho:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  retcFilterAlpha:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  retcFilterRsrpCur:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  retcFilterNicur:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  retcFilterNiHist:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  mrafPreSinrUser:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  mrafGama:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resatauChan:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resatimeCoefInfo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaMoveRho:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaBfGainDenominator:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  reOrthCntComimo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaFrame:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  oppoUserOptWorkBeamIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  oppoUserHbfSwitch:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaSubfrm:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaSlot:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaSymbol:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resaAlmnetFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  oppoUserAbfId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  spfFreqUsrIdxInChip:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  codeUsrSpfFlag:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    allowed_values:
+    - 0
+    - 1
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 用户 SPF 实际生效标志
+    unit: flag
+    aliases:
+    - SPF生效标志
+    code_ref: null
+    sentinels: []
+    cell_continuity_fill: false
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: 码分用户实际生效标志（0=未生效，1=生效）；严禁随小区级参数补齐。
+  spfPreSinr3D4DThd:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: THRESHOLD
+    data_level: cell
+    cell_continuity_fill: true
+    zh_name: SPF 3D/4D 瞬时 SINR 门限
+    unit: dB
+    code_ref: null
+    sentinels: []
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: SPF 3D/4D 模型切换门限，无需缩放；仅在SPF完整生效前提下决定模型类型。
+  spfTopWeightFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  codeUsrPktStatus:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  spfOrigTaskIdxInSym:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  spfModelType:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: int8
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: SPF 模型类型（仅在 codeUsrSpfFlag=1 时解释）
+    unit: enum
+    code_ref: null
+    sentinels: []
+    allowed_values:
+    - 0
+    - 1
+    scale: 1.0
+    feature_tags:
+    - SPF
+    notes: 仅在 codeUsrSpfFlag=1 时有效：0=3D模型，1=4D模型；未生效时的0不代表3D生效。
+  userLevelRsrp:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: SIGNAL_POWER
+    data_level: ue
+    linear_power_mean: true
+    zh_name: SPF 推理后用户级 RSRP
+    unit: dBm
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    feature_tags:
+    - SPF
+    notes: 无需缩放；仅在 codeUsrSpfFlag=1 时有效（未生效时可能为 0 或缓存值），一般预期低于 usrRsrp，仅作排查参考。
+  userLevelNi:
+    status: VERIFIED
+    tlv_segment: tlv1
+    dtype: float32
+    physical_role: INTERFERENCE_NOISE
+    data_level: ue
+    linear_power_mean: true
+    zh_name: SPF 推理后用户级 NI
+    unit: dBm
+    scale: 1.0
+    code_ref: null
+    sentinels: []
+    feature_tags:
+    - SPF
+    notes: 无需缩放；仅在 codeUsrSpfFlag=1 时有效，一般预期低于 srsUeNiDb，仅作排查参考。
+  hSpfGapCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hBaseGapCnt:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rsrpNiCor:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  loSNLoSInformation:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  losNlosSwich:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  trpNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  antNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bitPdpDetectSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  tunnelLocationFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  userRsrpFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  hMeasFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  visualRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  resType:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  lcsMeasAntGrpNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bitMultiChannelToaMeasSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bitLcsUtdoaEnhSw:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  locationScenario:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  lcsMode:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  zoaPeakValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaPeakValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  measureInvalidFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  twoStepValidThl:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  lampSite2ThldFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  lampSiteLowPathFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  channelId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  firstPathEnFlag:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  zoaSigNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaSigNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  toaSigNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  toaPeakValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  maxPeakValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  toa:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  add2toa:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  add1toa:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  zoaOrToa2:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  aoaOrToa1:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  cellID:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  gnbId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  plmn:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  tlv2_slot:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  subFrmNo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  frmNo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  bestPmiLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  rbnPostSinrLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  noiseLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pucchRsrpLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  dfmIfdagcLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pdpWinFftSize:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv3
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+  pdpLen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv3
+    dtype: unknown
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    sentinels: []
+array_families:
+  shutDownBeamBitmap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 2
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  portFreqRsrpUser:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: SIGNAL_POWER
+    data_level: stream
+    zh_name: 分端口频域用户 RSRP
+    unit: dBm
+    dtype: float32
+  isRsrp:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 256
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: antenna
+    zh_name: 通道级 RSRP（有效长度受 rxAntNum 约束）
+    unit: dBm
+    dtype: float32
+    notes: 表头固定按最大 256 通道展开，实际数据按基站形态仅前 rxAntNum 列有值（如 64T64R 仅 [0..63] 有值，[64..255] 为空 NULL）。
+  postSinrPerUe:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 24
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  cheReliaRho:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  suEigenValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  beamVecIdA:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 8
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  beamVecIdB:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 8
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  instBfSinrGain:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: BF_GAIN
+    data_level: stream
+    zh_name: 瞬时波束赋形 SINR 增益（流 0..3）
+    unit: dB
+    dtype: float32
+  bfGainNumerator:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: BF_GAIN
+    data_level: stream
+    zh_name: BF 增益分子（流 0..3）
+    unit: raw
+    dtype: float32
+  bfGainDenominator:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: BF_GAIN
+    data_level: stream
+    zh_name: BF 增益分母（流 0..3）
+    unit: raw
+    dtype: float32
+  bfDagc:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 8
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  beamSel:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 16
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  validAntmap:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  almnetBaseDagc:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 3
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  srsMixWeigthInfo:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  sicePresinr:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  siceRsrpEigen:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 16
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  siceEigenVal:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  freqPortUsrRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  freqAntRsrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 64
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  freqAntNi:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 256
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: antenna
+    zh_name: 频域天线级 NI
+    unit: dBm
+    dtype: float32
+    notes: 表头固定按最大 256 通道展开，实际数据按基站形态仅前 rxAntNum 列有值，尾部列为空 NULL。
+  neibIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 12
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  icBeamAntIdx:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 24
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  icPreNp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 24
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  icPrePreSinr:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 24
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  isBeamAntValid:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 8
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  iotSeqCorr:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 24
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  iotBkNeibIdStrong:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  iotBkNeibIdMedium:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  iotBkNeibIdWeak:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  iotFreqPreSinr:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 8
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  nCellRsrpPerComb:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  nCellPhyCellId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  srsLocCellNiPerSeg:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  srsNiPerSegBefIc:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 2
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  trpId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  trpTaOffset:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  trpDeltaTao:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  reFilterInd:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  trpAveNum:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  fireInstBfSinrGain:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  fireBfGainNumerator:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  fireBfGainDenominator:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  resaBfGain:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  resaBfGainNumerator:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  resaRho:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 2
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  resaPtrp:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  resaEigenValue:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  beamLevelNi:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 64
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: beam
+    zh_name: 波束级 NI
+    unit: dBm
+    dtype: float32
+  beamLevelRsrp:
+    status: VERIFIED
+    tlv_segment: tlv1
+    length: 64
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: beam
+    zh_name: 波束级 RSRP
+    unit: dBm
+    dtype: float32
+  rhoHSpf:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  rhoHSpfBase:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  rhoHBase:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv1
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  beamId:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    length: 8
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  pucchRsrpDbm:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    length: 16
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  noise:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    length: 256
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  postSinrPerUerRbn:
+    status: VERIFIED
+    tlv_segment: tlv2
+    length: 1152
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: rb
+    zh_name: RBN 级 Post-SINR（TLV 2，未启用时自动整组裁剪）
+    unit: dB
+    dtype: float32
+  bestPmi:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    length: 4
+    storage: main_flat
+    physical_role: null
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  dfmIfDagc:
+    status: UNMAPPED_FIELD
+    tlv_segment: tlv2
+    length: 40
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: unknown
+    zh_name: TBD
+    unit: raw
+    scale: null
+    code_ref: null
+    dtype: unknown
+  taPdp:
+    status: VERIFIED
+    tlv_segment: tlv3
+    length: 896
+    storage: arrays_list
+    physical_role: DIAGNOSTIC_ARRAY
+    data_level: pdp
+    zh_name: TA PDP 时延功率谱（TLV 3，未启用时自动整组裁剪）
+    unit: raw
+    dtype: float32
+sentinel_policy:
+  precedence:
+  - SESSION_EXCLUDE_VALUES
+  - HUMAN
+  - CODE_AGENT
+  - RUNTIME_HEURISTIC_WARN_ONLY
+  kinds:
+  - UNMEASURABLE
+  - INVALID_INIT
+  - NOT_APPLICABLE
+  merge_rule: Code Agent 批量同步严禁覆盖 source=HUMAN 的条目；冲突仅输出 Diff 供人工裁决；Code Agent 新增条目默认 verified=false

@@ -1,0 +1,1349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>5G NR SRS 基带智能诊断 Agent 开发者工作台原型（v6.1 · FastAPI + ECharts 5）</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --panel: #111827;
+    --panel-2: #1e293b;
+    --panel-3: #0f172a;
+    --border: #263248;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-bg: rgba(56, 189, 248, 0.14);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.14);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251, 191, 36, 0.14);
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, 0.14);
+    --sentinel: #e879f9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    font-size: 13px;
+  }
+  /* Top Nav */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    height: 50px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+    gap: 12px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .brand-logo {
+    width: 26px; height: 26px; border-radius: 6px;
+    background: linear-gradient(135deg, #0284c7, #38bdf8);
+    display: grid; place-items: center; color: #fff; font-size: 12px; font-weight: 800;
+  }
+  .nav-tabs {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .nav-tab {
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: all 0.15s;
+  }
+  .nav-tab:hover { color: var(--text); background: var(--panel-2); }
+  .nav-tab.active {
+    color: var(--accent);
+    background: var(--accent-bg);
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+  .env-pill {
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--panel-3);
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .env-pill span { color: var(--ok); font-weight: 600; }
+
+  /* Pages container */
+  .page { display: none; flex: 1; min-height: 0; overflow: hidden; }
+  .page.active { display: flex; }
+
+  /* Common UI */
+  .btn {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 11px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.15s;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .btn:hover { border-color: var(--accent); color: #fff; }
+  .btn.primary { background: #0284c7; border-color: #0284c7; color: #fff; font-weight: 600; }
+  .btn.primary:hover { background: #0369a1; }
+  .btn.sm { padding: 3px 8px; font-size: 11.5px; }
+  .btn.active { background: #0369a1; border-color: #38bdf8; color: #fff; }
+  input, select, textarea {
+    background: var(--panel-3);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  .badge {
+    display: inline-flex; align-items: center;
+    padding: 1px 7px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .b-ok { background: var(--ok-bg); color: var(--ok); }
+  .b-warn { background: var(--warn-bg); color: var(--warn); }
+  .b-danger { background: var(--danger-bg); color: var(--danger); }
+  .b-info { background: var(--accent-bg); color: var(--accent); }
+  .b-muted { background: #1e293b; color: var(--muted); }
+  .b-sent { background: rgba(232,121,249,0.16); color: var(--sentinel); }
+
+  /* Toast */
+  #toast {
+    position: fixed; bottom: 18px; right: 18px;
+    background: #0f172a; color: #e2e8f0;
+    border: 1px solid var(--accent);
+    padding: 9px 14px; border-radius: 8px;
+    font-size: 12.5px; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+    display: none; z-index: 100;
+  }
+
+  /* ==================== PAGE 1: 3-COL WORKBENCH ==================== */
+  .wb-layout { display: grid; grid-template-columns: 260px 1fr 1.15fr; width: 100%; height: 100%; min-height: 0; }
+  .col { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); background: var(--panel); }
+  .col:last-child { border-right: none; }
+  .col-head {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    font-weight: 600; font-size: 13px; background: #131c31; flex-shrink: 0;
+  }
+  .col-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+
+  .sec-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); font-weight: 600; margin-top: 4px; }
+  .session-item {
+    padding: 9px 10px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--panel-3); cursor: pointer; transition: border-color 0.15s;
+  }
+  .session-item:hover { border-color: #475569; }
+  .session-item.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+  .session-title { font-weight: 600; font-size: 12.5px; margin-bottom: 4px; display: flex; justify-content: space-between; gap: 6px; }
+  .session-meta { font-size: 11px; color: var(--muted); }
+
+  .scope-card {
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 7px;
+    padding: 10px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .scope-row { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
+  .check-row { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); cursor: pointer; }
+
+  /* Chat stream */
+  .turn-card {
+    border: 1px solid var(--border); border-radius: 8px; background: var(--panel-3);
+    overflow: hidden; flex-shrink: 0;
+  }
+  .turn-q {
+    padding: 9px 12px; background: #17233a; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+  }
+  .turn-q strong { color: #f8fafc; font-size: 12.5px; }
+  .turn-a { padding: 10px 12px; line-height: 1.55; font-size: 12.5px; }
+  .inherit-box {
+    margin-bottom: 8px; padding: 7px 9px; border-radius: 6px;
+    background: #0d1628; border: 1px dashed #334155; font-size: 11.5px; color: var(--muted);
+  }
+  .gate-pill {
+    display: inline-flex; align-items: center; gap: 6px; margin-top: 6px;
+    padding: 3px 8px; border-radius: 5px; font-size: 11px;
+    background: var(--ok-bg); color: var(--ok);
+  }
+  .hitl-card {
+    border: 1px solid var(--warn); background: rgba(251, 191, 36, 0.07);
+    border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .hitl-opts { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chat-input-bar {
+    padding: 10px 12px; border-top: 1px solid var(--border); background: #131c31;
+    display: flex; gap: 8px; flex-shrink: 0;
+  }
+  .chat-input-bar input { flex: 1; }
+
+  /* Right Evidence Canvas */
+  .subtabs { display: flex; gap: 4px; }
+  .subtab {
+    padding: 4px 10px; border-radius: 5px; font-size: 12px; cursor: pointer;
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+  }
+  .subtab.active { background: var(--accent-bg); color: var(--accent); border-color: rgba(56,189,248,0.35); }
+  .chart-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 6px; padding: 8px 10px; background: var(--panel-3); border: 1px solid var(--border); border-radius: 7px;
+  }
+  .canvas-box {
+    position: relative; height: 290px; background: #070d19;
+    border: 1px solid var(--border); border-radius: 8px; overflow: hidden; flex-shrink: 0;
+  }
+  .canvas-box canvas { width: 100%; height: 100%; display: block; }
+  .trace-bar {
+    background: var(--panel-3); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-family: Consolas, Menlo, monospace; font-size: 11.5px; color: #7dd3fc;
+  }
+  pre.code-block {
+    margin: 0; padding: 10px; border-radius: 7px; background: #070d19;
+    border: 1px solid var(--border); overflow-x: auto;
+    font-family: Consolas, Menlo, monospace; font-size: 11.5px; line-height: 1.5; color: #cbd5e1;
+  }
+
+  /* ==================== FULL-WIDTH PAGES (2, 3, 4, 5) ==================== */
+  .page-scroll { flex: 1; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
+    padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .card-title { font-weight: 600; font-size: 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .grid-kpi { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .kpi-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .kpi-val { font-size: 22px; font-weight: 700; color: #f8fafc; font-family: Consolas, monospace; }
+  .kpi-lbl { font-size: 11.5px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; background: #131c31; font-size: 11.5px; }
+  tr:hover td { background: rgba(56, 189, 248, 0.04); }
+  .mono { font-family: Consolas, Menlo, monospace; }
+  .waterfall-row { display: grid; grid-template-columns: 190px 1fr 70px; align-items: center; gap: 10px; font-size: 12px; }
+  .wf-track { height: 14px; background: var(--panel-3); border-radius: 4px; position: relative; overflow: hidden; }
+  .wf-bar { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; }
+
+  @media (max-width: 1100px) {
+    .wb-layout { grid-template-columns: 220px 1fr; }
+    .wb-layout .col:nth-child(3) { grid-column: span 2; border-top: 1px solid var(--border); height: 420px; }
+    .grid-kpi { grid-template-columns: repeat(2, 1fr); }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <div class="brand-logo">5G</div>
+    <div>NR SRS Agent <span class="badge b-info">v6.1 原型</span></div>
+  </div>
+  <div class="nav-tabs" id="mainNav">
+    <button class="nav-tab active" data-page="page-workbench">1. 诊断工作台</button>
+    <button class="nav-tab" data-page="page-etl">2. 数据与 ETL</button>
+    <button class="nav-tab" data-page="page-catalog">3. 字典与哨兵</button>
+    <button class="nav-tab" data-page="page-crystallize">4. 固化与 Code</button>
+    <button class="nav-tab" data-page="page-eval">5. 日志效能与 Eval</button>
+  </div>
+  <div class="env-pill">内网 API: <span>Connected</span> ｜ DuckDB: <span>Ready</span></div>
+</div>
+
+<!-- ==================== PAGE 1: 3-COLUMN WORKBENCH ==================== -->
+<section class="page active" id="page-workbench">
+  <div class="wb-layout">
+    <!-- Left Column: Sessions + Runs + Scope -->
+    <div class="col">
+      <div class="col-head">
+        <span>会话与范围管理</span>
+        <button class="btn sm primary" id="btnNewSession">+ 新会话</button>
+      </div>
+      <div class="col-body">
+        <div class="sec-title">可配置问题会话（SQLite sessions · 点标题改名）</div>
+        <div id="sessionList"></div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+          <div class="sec-title" style="margin:0;">会话挂载数据集（M:N · 可配名/启停）</div>
+          <button class="btn sm" id="btnMountDataset">+ 挂载</button>
+        </div>
+        <div class="scope-card" id="datasetMountList"></div>
+
+        <div class="sec-title">生效 Scope 与哨兵视图遮罩</div>
+        <div class="scope-card">
+          <div class="scope-row">
+            <label>小区 / 物理实例 (logicCellId / l2PhyCellInst)</label>
+            <select id="scopeCell">
+              <option value="all">全部小区（并发自动隔离）</option>
+              <option value="101_1" selected>小区 101 / l2PhyCellInst=1</option>
+              <option value="101_2">小区 101 / l2PhyCellInst=2</option>
+            </select>
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="chkUdt" checked />
+            <span>UDT 单用户模式（跨时段合并非重叠 l2PhyCellInst）</span>
+          </label>
+          <label class="check-row">
+            <input type="checkbox" id="chkSentinelMask" checked />
+            <span>视图层列级屏蔽哨兵值（taValue=32767 → NULL）</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <!-- Middle Column: Multi-turn Conversation + HITL -->
+    <div class="col">
+      <div class="col-head">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <span id="chatHeaderTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">多轮深挖对话流</span>
+          <button class="btn sm" id="btnRenameSession" title="重命名当前问题会话（不改动底层 dataset_id）">改名</button>
+        </div>
+        <span class="badge b-info" id="chatDepthBadge">intent: ANOMALY_DIAGNOSE</span>
+      </div>
+      <div class="col-body" id="chatStream"></div>
+      <div class="chat-input-bar">
+        <input id="chatInput" type="text" placeholder="输入追问（例如：32767 是 TA 哨兵值，剔除后再看 b2 段的 NI 和 RSRP）..." />
+        <button class="btn primary" id="btnSendChat">发送追问</button>
+      </div>
+    </div>
+
+    <!-- Right Column: Evidence Canvas -->
+    <div class="col">
+      <div class="col-head">
+        <span>证据画布（Evidence Canvas）</span>
+        <div class="subtabs" id="rightSubtabs">
+          <button class="subtab active" data-rtab="rtab-chart">交互图表</button>
+          <button class="subtab" data-rtab="rtab-sql">证据与 SQL</button>
+          <button class="subtab" data-rtab="rtab-report">冻结报告</button>
+        </div>
+      </div>
+      <div class="col-body" id="rightBody">
+        <!-- Subtab 1: Chart -->
+        <div id="rtab-chart" style="display:flex;flex-direction:column;gap:10px;">
+          <div class="chart-toolbar">
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button class="btn sm active" data-ctype="cdf">小区级 CDF</button>
+              <button class="btn sm" data-ctype="scatter">散点 (✕列级哨兵)</button>
+              <button class="btn sm" data-ctype="heatmap">4 资源热力图</button>
+              <button class="btn sm" data-ctype="pie">SPF 互斥占比</button>
+            </div>
+            <button class="btn sm active" id="wbToggleSentinel">显示哨兵点 (✕)</button>
+          </div>
+          <div class="canvas-box">
+            <canvas id="wbChartCanvas"></canvas>
+          </div>
+          <div class="trace-bar">
+            <span id="wbTraceCmd">render_chart(chart_type="cdf", x="srsUeNiDb", color_by="arm") ｜ 独立 HTML 已落盘</span>
+            <button class="btn sm" id="btnCopyTrace">复制回查命令</button>
+          </div>
+          <div class="scope-card" id="wbChartSummary"></div>
+        </div>
+
+        <!-- Subtab 2: SQL & Artifacts -->
+        <div id="rtab-sql" style="display:none;flex-direction:column;gap:10px;">
+          <div class="sec-title">DuckDB 安全视图（v_l1_srs_valid 自动列级哨兵遮罩）</div>
+          <pre class="code-block">-- 视图层自动生成：不整行删行，确保 run_safe_sql 100% 免疫哨兵值污染
+-- 每次查询在独立 :memory: DuckDB 构建 TEMP VIEW，随后立即执行 SET enable_external_access = false 锁死外部文件访问
+CREATE TEMP VIEW v_l1_srs_valid AS
+SELECT
+  record_id, dataset_id, cell_key, domain_id, segment_id, resourceId, radio_slot,
+  CASE WHEN taValue IN (32767) THEN NULL ELSE taValue END AS taValue,
+  CASE WHEN usrRsrp IN (-32768, 65535) THEN NULL ELSE usrRsrp END AS usrRsrp,
+  srsUeNiDb, preSinr, bwpId, freqUserRbNum, srsSpfSwitch, codeUsrSpfFlag
+FROM read_parquet(['a1b2c3d4_run_A_main.parquet', 'e5f6a7b8_run_B_main.parquet'], union_by_name=true)
+WHERE flow_status = 'VALID_FLOW' AND ueLayerNum IN (1, 2, 4, 8); -- L1 SRS 终端能力流数
+SET enable_external_access = false;</pre>
+          <div class="sec-title">本轮已冻结 Artifact 账本（经 sanitize_json_value 清洗）</div>
+          <table>
+            <thead><tr><th>Artifact</th><th>工具 / 类型</th><th>覆盖状态</th><th>行数</th><th>摘要核心</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">art_001</td><td>compute_stats / group_comparison</td><td><span class="badge b-ok">complete</span></td><td>412,800</td><td>小区 101 整体 ΔNI = +0.4 dB</td></tr>
+              <tr><td class="mono">art_002</td><td>compute_stats / subgroup_rank</td><td><span class="badge b-ok">complete</span></td><td>28,050</td><td>Top-1: resourceId=2 (a2 vs b2) 效应量 2.84</td></tr>
+              <tr><td class="mono">art_003</td><td>analyze_series / metric_coupling</td><td><span class="badge b-ok">complete</span></td><td>13,850</td><td>TA 剔除 32767(142条)后平稳；NI↔SINR ρ=-0.81</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Subtab 3: Frozen Report -->
+        <div id="rtab-report" style="display:none;flex-direction:column;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="sec-title" style="margin:0;">Jinja2 确定性渲染报告预览</span>
+            <div style="display:flex;gap:6px;">
+              <button class="btn sm active" id="btnRepConclusive">CONCLUSIVE 闭环版</button>
+              <button class="btn sm" id="btnRepFactOnly">FACT_ONLY 降级版</button>
+            </div>
+          </div>
+          <pre class="code-block" id="reportPreviewBox" style="white-space:pre-wrap;"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 2: DATA & FAST ETL ==================== -->
+<section class="page" id="page-etl">
+  <div class="page-scroll">
+    <div class="card">
+      <div class="card-title">
+        <span>多源数据接入与极速向量化 ETL（支持单/多文件与文件夹混合路径）</span>
+        <span class="badge b-info">DuckDB 两趟向量化 + 无硬编码动态表头 + 复合流控块键</span>
+      </div>
+      <div class="grid-2">
+        <div class="scope-row">
+          <label>输入路径（支持每行一个文件或文件夹路径，自动按 SHA-256 幂等去重）</label>
+          <textarea id="etlPaths" rows="3">D:\srs_data\exp_20261126\run_A\
+D:\srs_data\exp_20261126\run_B\NR_SRS_custom_test.csv</textarea>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;align-content:start;">
+          <div class="scope-row">
+            <label>轮次角色 (arm)</label>
+            <select id="etlArm">
+              <option value="A">arm = A (Baseline)</option>
+              <option value="B" selected>arm = B (Candidate)</option>
+              <option value="BATCH">BATCH (批量非零占比)</option>
+            </select>
+          </div>
+          <div class="scope-row">
+            <label>数据源命名空间 (source_type)</label>
+            <select>
+              <option value="l1_srs" selected>l1_srs (NR_SRS 宽表)</option>
+              <option value="l2_537">l2_537 (Phase 5 预留)</option>
+            </select>
+          </div>
+          <div class="scope-row">
+            <label>并发进程 (--workers) / 内存 (--mem)</label>
+            <input type="text" value="workers=3, threads=2, mem=4GB" />
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button class="btn primary" style="width:100%;" id="btnRunEtl">执行极速 ETL 入库（模拟）</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>已入库文件清单与质量审计（SQLite source_files）</span>
+        <span class="session-meta">复合流控块键：(uwTtiCnt1, logicCellId, symIdx) ｜ 大小写不敏感判重</span>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>文件名 / 轮次</th><th>状态</th><th>原始大小 → Parquet(主/附)</th><th>列裁剪(4186→主表)</th>
+            <th>短行补空 / 拒收</th><th>流控有效率</th><th>时钟对齐</th><th>耗时</th>
+          </tr>
+        </thead>
+        <tbody id="etlTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 3: FIELD CATALOG & SENTINELS ==================== -->
+<section class="page" id="page-catalog">
+  <div class="page-scroll">
+    <div class="card">
+      <div class="card-title">
+        <span>分源字段字典与统一哨兵框架（SentinelRule · 四级防覆盖优先级）</span>
+        <span class="badge b-ok">优先级：会话 exclude &gt; HUMAN &gt; CODE_AGENT &gt; 运行时预警</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;">
+        <select id="catSource">
+          <option value="l1_srs">l1_srs/v1.yaml (515 标量 + 61 数组族)</option>
+          <option value="l2_537">l2_537/v1.yaml (Phase 5 预留)</option>
+        </select>
+        <select id="catStatus">
+          <option value="ALL">全部状态</option>
+          <option value="VERIFIED">已核验 (VERIFIED)</option>
+          <option value="UNMAPPED_FIELD">待补充 (UNMAPPED_FIELD)</option>
+        </select>
+        <input id="catSearch" type="text" placeholder="按字段名 / 中文名 / 物理角色搜索..." style="width:260px;" />
+        <button class="btn" id="btnAddSentinelOpen">+ 手动配置哨兵规则 (HUMAN)</button>
+      </div>
+      <div id="sentinelForm" style="display:none;background:var(--panel-3);border:1px solid var(--accent);border-radius:8px;padding:12px;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+        <div class="scope-row"><label>字段名</label><input id="sfField" value="srsMaxTmDelay" style="width:140px;" /></div>
+        <div class="scope-row"><label>哨兵值</label><input id="sfVal" value="65535" style="width:100px;" /></div>
+        <div class="scope-row"><label>类型 (kind)</label>
+          <select id="sfKind"><option>UNMEASURABLE</option><option>INVALID_INIT</option><option>NOT_APPLICABLE</option></select>
+        </div>
+        <div class="scope-row" style="flex:1;"><label>业务含义</label><input id="sfMeaning" value="时延扩展测不到（手动配置，Code Agent 禁覆盖）" style="width:100%;" /></div>
+        <button class="btn primary" id="btnSaveSentinel">保存为 HUMAN 规则</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>字段名</th><th>状态</th><th>data_level</th><th>physical_role</th><th>中文含义 / 单位</th><th>哨兵规则 (sentinels)</th><th>源码引用 (code_ref)</th></tr>
+        </thead>
+        <tbody id="catalogTableBody"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 4: CRYSTALLIZE & CODE HANDOFF ==================== -->
+<section class="page" id="page-crystallize">
+  <div class="page-scroll">
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title">
+          <span>一键经验固化审核台（crystallize_experience）</span>
+          <span class="badge b-warn">人工 Review 后写入知识库</span>
+        </div>
+        <div class="scope-row">
+          <label>关联诊断轮次</label>
+          <input type="text" value="ana_20261126_1040 (FACT_ONLY_NEED_EXPERT · 违背物理预期)" readonly />
+        </div>
+        <div class="scope-row">
+          <label>开发者人工确认的根因结论与排查套路</label>
+          <textarea id="crystInput" rows="4">经核查基带源码，当 usrRsrp > -68 dBm 且开启 srsSpfSwitch=1 时触发高功率饱和限幅，导致 preSinr 反向回退。后续同类问题应优先检查高 RSRP 分桶并比对 resourceId=2。</textarea>
+        </div>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;">
+          <label class="check-row"><input type="checkbox" id="ckCase" checked /> 沉淀 CaseCard (Markdown + PNG)</label>
+          <label class="check-row"><input type="checkbox" id="ckPlaybook" checked /> 蒸馏 Playbook YAML 修订</label>
+          <label class="check-row"><input type="checkbox" id="ckSentinel" checked /> 回写哨兵值至 l1_srs/v1.yaml</label>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn primary" id="btnGenDraft">生成固化草稿预览</button>
+          <button class="btn" id="btnPublishDraft">人工确认并正式入库</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>草稿与 Code Agent 在线交接包预览</span>
+          <div class="subtabs" id="crystTabs">
+            <button class="subtab active" data-ctab="ctab-playbook">Playbook Diff</button>
+            <button class="subtab" data-ctab="ctab-handoff">Code Agent 交接包</button>
+          </div>
+        </div>
+        <pre class="code-block" id="crystPreview" style="flex:1;min-height:260px;white-space:pre-wrap;"></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== PAGE 5: EVAL & TRACING ==================== -->
+<section class="page" id="page-eval">
+  <div class="page-scroll">
+    <div class="grid-kpi">
+      <div class="kpi-card"><div class="kpi-val" style="color:var(--ok);">100%</div><div class="kpi-lbl">结论数字零幻觉率（程序核验）</div></div>
+      <div class="kpi-card"><div class="kpi-val" style="color:var(--accent);">96.7%</div><div class="kpi-lbl">Closure Gate 早停拦截准确率</div></div>
+      <div class="kpi-card"><div class="kpi-val" style="color:var(--ok);">100%</div><div class="kpi-lbl">a2 vs b2 局部子群 Top-1 召回率</div></div>
+      <div class="kpi-card"><div class="kpi-val">3.4 步</div><div class="kpi-lbl">平均工具调用步数（语义判重后）</div></div>
+      <div class="kpi-card"><div class="kpi-val">18.2 s</div><div class="kpi-lbl">平均端到端诊断耗时</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Golden Set 自动化评测结果（evals/golden_dataset.jsonl · 28 条用例）</span>
+        <select id="evalFilter">
+          <option value="ALL">全部场景</option>
+          <option value="AB">A/B 对比</option>
+          <option value="CP">突变与联动</option>
+          <option value="ACT">非零生效占比</option>
+          <option value="BOUNDARY">边界诚实拒答</option>
+        </select>
+      </div>
+      <table>
+        <thead>
+          <tr><th>用例 ID</th><th>场景</th><th>测试问题摘要</th><th>确定性断言</th><th>LLM-Judge</th><th>步数 / 耗时</th></tr>
+        </thead>
+        <tbody id="evalTableBody"></tbody>
+      </table>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-title">
+          <span>四类结构化日志聚合（contextvars 全链路关联）</span>
+          <span class="badge b-ok">API Key 脱敏 100%</span>
+        </div>
+        <table>
+          <thead><tr><th>日志流</th><th>今日条数</th><th>关键效能诊断指标</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">logs/etl.jsonl</td><td class="mono">34</td><td>平均 21.3s/文件 · 自动数值推断 186 列 · 0 OOM</td></tr>
+            <tr><td class="mono">logs/agent_trace.jsonl</td><td class="mono">142</td><td>Tool Calling 一次成功率 96.4% · 语义判重拦截 5 次</td></tr>
+            <tr><td class="mono">logs/tool_exec.jsonl</td><td class="mono">418</td><td>缓存命中率 38.2% · 疑似哨兵预警 2 字段</td></tr>
+            <tr><td class="mono">logs/feedback.jsonl</td><td class="mono">29</td><td>图上框选恢复 11 次 · 纠偏沉淀用例 4 条</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <div class="card-title">
+          <span>数据探针反哺：高频待映射字段 & 疑似哨兵榜</span>
+          <span class="badge b-warn">驱动 v1.yaml 自演进</span>
+        </div>
+        <table>
+          <thead><tr><th>字段名</th><th>探针类型</th><th>频次</th><th>建议动作</th></tr></thead>
+          <tbody>
+            <tr><td class="mono">rhoHSpf</td><td><span class="badge b-info">高频 UNMAPPED</span></td><td class="mono">27</td><td>升级 VERIFIED（SPF 相关性）</td></tr>
+            <tr><td class="mono">srsPeriod</td><td><span class="badge b-info">高频 UNMAPPED</span></td><td class="mono">19</td><td>升级 VERIFIED（区分 DRX/丢包）</td></tr>
+            <tr><td class="mono">srsMaxTmDelay</td><td><span class="badge b-sent">疑似哨兵 65535</span></td><td class="mono">14</td><td>确认并写入 HUMAN 哨兵规则</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span>单次诊断 Trace 耗时瀑布（ana_20261126_0915 · 总计 16.8s）</span></div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <div class="waterfall-row"><span>1. plan_and_scope</span><div class="wf-track"><div class="wf-bar" style="left:0%;width:12%;background:#38bdf8;"></div></div><span class="mono">2.1s</span></div>
+        <div class="waterfall-row"><span>2. compute_stats (cell/CDF)</span><div class="wf-track"><div class="wf-bar" style="left:12%;width:9%;background:#34d399;"></div></div><span class="mono">1.4s</span></div>
+        <div class="waterfall-row"><span>3. compute_stats (subgroup)</span><div class="wf-track"><div class="wf-bar" style="left:21%;width:14%;background:#34d399;"></div></div><span class="mono">2.3s</span></div>
+        <div class="waterfall-row"><span>4. analyze_series (TA+NI)</span><div class="wf-track"><div class="wf-bar" style="left:35%;width:18%;background:#a78bfa;"></div></div><span class="mono">3.0s</span></div>
+        <div class="waterfall-row"><span>5. render_chart (4联热力)</span><div class="wf-track"><div class="wf-bar" style="left:53%;width:10%;background:#fbbf24;"></div></div><span class="mono">1.7s</span></div>
+        <div class="waterfall-row"><span>6. Closure Gate (纯Python)</span><div class="wf-track"><div class="wf-bar" style="left:63%;width:1.5%;background:#f472b6;"></div></div><span class="mono">0.02s</span></div>
+        <div class="waterfall-row"><span>7. synthesize + Jinja2</span><div class="wf-track"><div class="wf-bar" style="left:65%;width:35%;background:#38bdf8;"></div></div><span class="mono">6.3s</span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<div id="toast"></div>
+
+<script>
+// ==================== SHARED TOAST & COPY ====================
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.display = "block";
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 2200);
+}
+function copyText(txt) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).catch(() => fallbackCopy(txt));
+  } else {
+    fallbackCopy(txt);
+  }
+  showToast("已复制到剪贴板");
+}
+function fallbackCopy(txt) {
+  const ta = document.createElement("textarea");
+  ta.value = txt;
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch (_) {}
+  document.body.removeChild(ta);
+}
+
+// ==================== TOP NAVIGATION ====================
+document.querySelectorAll(".nav-tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(btn.dataset.page).classList.add("active");
+    if (btn.dataset.page === "page-workbench") renderWbChart();
+  });
+});
+
+// ==================== PAGE 1: WORKBENCH STATE ====================
+const SESSIONS = [
+  {
+    id: "sess_01",
+    title: "TA 突变与哨兵剔除多轮深挖",
+    status: "ACTIVE",
+    runs: "run_A (UDT)",
+    depth: "DIAGNOSE",
+    turns: [
+      {
+        id: "ana_01",
+        status: "COMPLETED",
+        q: "所有 CRNTI 均为一个用户重复接入，这个用户的 TA 变化情况怎么样？",
+        inherit: null,
+        a: "按 UDT_SINGLE_USER 合并非重叠时段，检测到 10:05:12 起出现 142 次 taValue = 32767（[SUSPECTED_SENTINEL] 疑似测不到哨兵值）；其余正常段 TA 平稳在 12~15。",
+        gate: "GOALS_VERIFIED (OBSERVE 模式，2 步主动收口)"
+      },
+      {
+        id: "ana_02",
+        status: "COMPLETED",
+        q: "32767 是 TA 的哨兵值，剔除 32767 后深挖 10:05 附近为什么开始测不到，看下 NI 和 RSRP。",
+        inherit: "继承 parent=ana_01 ｜ supersedes_turn=ana_01(覆盖 32767 误报) ｜ 动态视图 exclude_values={taValue:[32767]} ｜ 已排除假设：[拉远移动导致劣化 (art_001, scope_hash=9f2a)]",
+        a: "视图层已屏蔽 taValue=32767（单列 sentinel_cnt=142, 占比 1.02%）。多维扫描捕获 resourceId=2 在 b2 段（RB 96-143）底噪 NI 抬升 +12.8 dB，preSinr 同步跌落（ρ=-0.81），其余 3 个资源平稳。",
+        gate: "GOALS_VERIFIED (4 步，语义判重 0 次空转)"
+      }
+    ],
+    hitlPending: true
+  },
+  {
+    id: "sess_02",
+    title: "A/B 轮非同期性能对比（小区 101）",
+    status: "ACTIVE",
+    runs: "run_A vs run_B",
+    depth: "DIAGNOSE",
+    turns: [
+      {
+        id: "ana_11",
+        status: "COMPLETED",
+        q: "对比 A/B 两轮小区 101 的底噪 NI 与 SPF 生效比例。",
+        inherit: null,
+        a: "小区级 CDF 显示 B 轮中位数平稳（+0.2 dB），但 P95 恶化 +3.6 dB；混杂体检确认 B 轮有 2 个窗口为 partial 覆盖（精确比率已标 NULL 并保留已观察下界）。",
+        gate: "GOALS_VERIFIED (Playbook: ab_comparison_v1)"
+      }
+    ],
+    hitlPending: false
+  },
+  {
+    id: "sess_03",
+    title: "历史归档：旧版本 SPF 未生效排查",
+    status: "DATA_UNAVAILABLE",
+    runs: "run_old (Parquet 已删)",
+    depth: "OBSERVE",
+    turns: [
+      {
+        id: "ana_00",
+        status: "COMPLETED_FACT_ONLY",
+        q: "SPF 生效比例是多少？",
+        inherit: null,
+        a: "数据版本已删除，当前仅保留历史冻结报告供只读回看（条目级生效 81.6%，未知 0.4%）。",
+        gate: "BOUNDARY_REACHED (只读归档)"
+      }
+    ],
+    hitlPending: false
+  }
+];
+
+const DATASETS = [
+  { id: "ds_01", display_name: "高干扰路段_关SPF", status: "READY", meta: "NR_SRS_11-26_09-00.csv · 188 MB" },
+  { id: "ds_02", display_name: "高干扰路段_开SPF", status: "PARTIAL_READY", meta: "34 文件目录 · 6.4 GB · 45 短行" },
+  { id: "ds_03", display_name: "低负荷对照_小区101", status: "READY", meta: "NR_SRS_11-27_10-15.csv · 142 MB" }
+];
+const SESSION_MOUNTS = {
+  sess_01: [
+    { dataset_id: "ds_01", alias: "基线_关SPF", role_arm: "A", enabled: true },
+    { dataset_id: "ds_02", alias: "候选_开SPF", role_arm: "B", enabled: true }
+  ],
+  sess_02: [
+    { dataset_id: "ds_01", alias: "版本A_老基线", role_arm: "A", enabled: true },
+    { dataset_id: "ds_02", alias: "版本B_新特性", role_arm: "B", enabled: true },
+    { dataset_id: "ds_03", alias: "低负荷参考组", role_arm: "UNASSIGNED", enabled: false }
+  ],
+  sess_03: [
+    { dataset_id: "ds_01", alias: "历史只读快照", role_arm: "SINGLE", enabled: true }
+  ]
+};
+
+let activeSessionId = "sess_01";
+let wbChartType = "cdf";
+let wbShowSentinel = true;
+let reportMode = "CONCLUSIVE";
+
+function renderDatasetMounts() {
+  const box = document.getElementById("datasetMountList");
+  const mounts = SESSION_MOUNTS[activeSessionId] || [];
+  if (!mounts.length) {
+    box.innerHTML = '<div class="session-meta">当前会话未挂载数据集，点击右上角「+ 挂载」添加。</div>';
+    return;
+  }
+  box.innerHTML = mounts.map((m, idx) => {
+    const ds = DATASETS.find(d => d.id === m.dataset_id) || { display_name: m.dataset_id, status: "READY", meta: "" };
+    const stCls = ds.status === "READY" ? "b-ok" : "b-warn";
+    return `
+      <div style="border-bottom:1px solid #1e293b;padding-bottom:6px;margin-bottom:4px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:4px;">
+          <label class="check-row" style="font-weight:600;font-size:12px;">
+            <input type="checkbox" data-m-toggle="${idx}" ${m.enabled ? "checked" : ""} />
+            <span>${m.alias || ds.display_name}</span>
+          </label>
+          <span class="badge ${stCls}">${ds.status}</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;margin-top:4px;">
+          <select data-m-arm="${idx}" style="padding:2px 5px;font-size:11px;">
+            ${["A","B","SINGLE","BATCH","UNASSIGNED"].map(a => `<option value="${a}" ${m.role_arm===a?"selected":""}>arm=${a}</option>`).join("")}
+          </select>
+          <button class="btn sm" data-m-rename="${idx}" style="padding:2px 6px;font-size:10.5px;">改名</button>
+          <span class="session-meta" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${m.dataset_id}</span>
+        </div>
+        <div class="session-meta" style="margin-top:2px;">${ds.meta}</div>
+      </div>
+    `;
+  }).join("");
+
+  box.querySelectorAll("[data-m-toggle]").forEach(el => {
+    el.addEventListener("change", () => {
+      mounts[Number(el.dataset.mToggle)].enabled = el.checked;
+      showToast("已更新本会话参算数据集勾选状态（底层 Parquet 零改动）");
+    });
+  });
+  box.querySelectorAll("[data-m-arm]").forEach(el => {
+    el.addEventListener("change", () => {
+      mounts[Number(el.dataset.mArm)].role_arm = el.value;
+      showToast(`已将 ${mounts[Number(el.dataset.mArm)].dataset_id} 角色设为 ${el.value}`);
+    });
+  });
+  box.querySelectorAll("[data-m-rename]").forEach(el => {
+    el.addEventListener("click", () => {
+      const m = mounts[Number(el.dataset.mRename)];
+      const next = window.prompt("输入该数据集在当前会话的展示别名（底层 dataset_id 不变）：", m.alias);
+      if (next && next.trim()) {
+        m.alias = next.trim();
+        renderDatasetMounts();
+        showToast(`数据集展示名已更新为「${m.alias}」，历史缓存与报告零断链`);
+      }
+    });
+  });
+}
+
+function renderSessions() {
+  const list = document.getElementById("sessionList");
+  list.innerHTML = "";
+  SESSIONS.forEach((s) => {
+    const div = document.createElement("div");
+    div.className = "session-item" + (s.id === activeSessionId ? " active" : "");
+    const bCls = s.status === "ACTIVE" ? "b-ok" : "b-muted";
+    div.innerHTML = `
+      <div class="session-title"><span>${s.title}</span><span class="badge ${bCls}">${s.status}</span></div>
+      <div class="session-meta">${s.runs} ｜ ${s.turns.length} 轮深挖</div>
+    `;
+    div.addEventListener("click", () => {
+      activeSessionId = s.id;
+      renderSessions();
+      renderDatasetMounts();
+      renderChat();
+    });
+    list.appendChild(div);
+  });
+}
+
+function renderChat() {
+  const sess = SESSIONS.find((s) => s.id === activeSessionId);
+  document.getElementById("chatHeaderTitle").textContent = sess.title;
+  document.getElementById("chatDepthBadge").textContent = `analysis_depth: ${sess.depth}`;
+  const stream = document.getElementById("chatStream");
+  stream.innerHTML = "";
+
+  sess.turns.forEach((t) => {
+    const card = document.createElement("div");
+    card.className = "turn-card";
+    card.innerHTML = `
+      <div class="turn-q">
+        <strong>[${t.id}] ${t.q}</strong>
+        <span class="badge ${t.status === 'COMPLETED' ? 'b-ok' : 'b-warn'}">${t.status}</span>
+      </div>
+      <div class="turn-a">
+        ${t.inherit ? `<div class="inherit-box">🔗 ${t.inherit}</div>` : ""}
+        <div>${t.a}</div>
+        <div class="gate-pill">✓ Closure Gate：${t.gate}</div>
+      </div>
+    `;
+    stream.appendChild(card);
+  });
+
+  if (sess.hitlPending) {
+    const hitl = document.createElement("div");
+    hitl.className = "hitl-card";
+    hitl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong style="color:var(--warn);">⏸ LangGraph HITL 中断（WAITING_HITL · 检查点已持久化）</strong>
+        <span class="badge b-warn">待开发者确认</span>
+      </div>
+      <div style="font-size:12px;color:#cbd5e1;">
+        检测到在 10:05:10~10:05:40 期间，小区 101 存在 <strong>l2PhyCellInst=1</strong> 与 <strong>l2PhyCellInst=2</strong> 同时间段并发接入。请选择下一步深挖方向：
+      </div>
+      <div class="hitl-opts">
+        <button class="btn primary sm" data-hitl="仅深挖 l2PhyCellInst=1 的 resourceId=2（RB 96-143）">1. 深挖实例 1 的 resourceId=2</button>
+        <button class="btn sm" data-hitl="并排分面对比 l2PhyCellInst=1 与 2 的时频热力图">2. 双实例并排分面对比</button>
+        <button class="btn sm" data-hitl="交接 Code Agent 核查高底噪下的 TA 估计逻辑">3. 生成 Code Agent 交接包</button>
+      </div>
+    `;
+    hitl.querySelectorAll("button[data-hitl]").forEach((b) => {
+      b.addEventListener("click", () => {
+        sess.hitlPending = false;
+        sess.turns.push({
+          id: "ana_03",
+          status: "COMPLETED",
+          q: `[HITL 恢复] ${b.dataset.hitl}`,
+          inherit: "从 SqliteSaver 检查点无缝恢复（未丢失 art_001~art_003，累计预算未清零）",
+          a: "已按所选方向完成定向下钻，右侧画布已同步更新 4 资源时频热力图与原始行号回查入口。",
+          gate: "GOALS_VERIFIED (恢复后 1 步闭环)"
+        });
+        wbChartType = "heatmap";
+        syncChartTypeButtons();
+        renderChat();
+        renderWbChart();
+        showToast("已从检查点恢复执行并更新右侧证据画布");
+      });
+    });
+    stream.appendChild(hitl);
+  }
+  stream.scrollTop = stream.scrollHeight;
+}
+
+document.getElementById("btnSendChat").addEventListener("click", () => {
+  const inp = document.getElementById("chatInput");
+  const q = inp.value.trim();
+  if (!q) return;
+  const sess = SESSIONS.find((s) => s.id === activeSessionId);
+  if (sess.status === "DATA_UNAVAILABLE") {
+    showToast("该历史会话底层数据已删除，仅支持只读回看");
+    return;
+  }
+  const nextId = `ana_0${sess.turns.length + 1}`;
+  sess.turns.push({
+    id: nextId,
+    status: "COMPLETED",
+    q,
+    inherit: `继承 parent=${sess.turns[sess.turns.length - 1].id} ｜ 生效 Scope 已同步 ｜ 已排除假设保留`,
+    a: "已完成本轮追问核验（已通过语义判重与数值核验），关键统计与图形已更新至右侧证据画布。",
+    gate: "GOALS_VERIFIED (2 步闭环)"
+  });
+  inp.value = "";
+  renderChat();
+  showToast(`已创建新轮次 ${nextId} 并完成闭环`);
+});
+
+document.getElementById("btnNewSession").addEventListener("click", () => {
+  const idx = SESSIONS.length + 1;
+  const id = `sess_0${idx}`;
+  SESSIONS.unshift({
+    id, title: `新诊断会话 #${idx}（小区 101）`, status: "ACTIVE", runs: "run_A", depth: "OBSERVE",
+    turns: [{ id: "ana_new_1", status: "COMPLETED", q: "初始化挂载与字段覆盖盘点", inherit: null, a: "已挂载 run_A，主表活跃列 218 列，长数组附表 4 族（含 isRsrp），视图层哨兵遮罩已激活。", gate: "GOALS_VERIFIED" }],
+    hitlPending: false
+  });
+  SESSION_MOUNTS[id] = [{ dataset_id: "ds_01", alias: "默认数据集", role_arm: "SINGLE", enabled: true }];
+  activeSessionId = id;
+  renderSessions();
+  renderDatasetMounts();
+  renderChat();
+  showToast("已新建独立诊断会话（共享底层 Parquet，状态完全隔离）");
+});
+
+
+document.getElementById("btnRenameSession").addEventListener("click", () => {
+  const sess = SESSIONS.find(s => s.id === activeSessionId);
+  const next = window.prompt("输入新的问题会话名称：", sess.title);
+  if (next && next.trim()) {
+    sess.title = next.trim();
+    renderSessions();
+    renderChat();
+    showToast(`会话已重命名为「${sess.title}」`);
+  }
+});
+
+document.getElementById("btnMountDataset").addEventListener("click", () => {
+  const mounts = SESSION_MOUNTS[activeSessionId] || (SESSION_MOUNTS[activeSessionId] = []);
+  const unmounted = DATASETS.find(d => !mounts.some(m => m.dataset_id === d.id));
+  if (!unmounted) {
+    showToast("所有示例数据集均已挂载至当前会话");
+    return;
+  }
+  mounts.push({ dataset_id: unmounted.id, alias: unmounted.display_name, role_arm: "UNASSIGNED", enabled: true });
+  renderDatasetMounts();
+  showToast(`已增量挂载数据集「${unmounted.display_name}」至当前会话（零重复 ETL）`);
+});
+
+document.getElementById("chkSentinelMask").addEventListener("change", (e) => {
+  showToast(e.target.checked ? "已重建 v_l1_srs_valid：哨兵值自动映射为 NULL" : "已关闭视图哨兵遮罩（切换至原始值对比）");
+});
+
+// ==================== RIGHT EVIDENCE CANVAS ====================
+document.querySelectorAll("#rightSubtabs .subtab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll("#rightSubtabs .subtab").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    ["rtab-chart", "rtab-sql", "rtab-report"].forEach((id) => {
+      document.getElementById(id).style.display = id === btn.dataset.rtab ? "flex" : "none";
+    });
+    if (btn.dataset.rtab === "rtab-chart") renderWbChart();
+  });
+});
+
+function syncChartTypeButtons() {
+  document.querySelectorAll("[data-ctype]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.ctype === wbChartType);
+  });
+  document.getElementById("wbToggleSentinel").style.display = wbChartType === "scatter" ? "inline-block" : "none";
+}
+
+document.querySelectorAll("[data-ctype]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    wbChartType = btn.dataset.ctype;
+    syncChartTypeButtons();
+    renderWbChart();
+  });
+});
+
+document.getElementById("wbToggleSentinel").addEventListener("click", (e) => {
+  wbShowSentinel = !wbShowSentinel;
+  e.target.classList.toggle("active", wbShowSentinel);
+  e.target.textContent = wbShowSentinel ? "显示哨兵点 (✕)" : "隐藏哨兵点 (✕)";
+  renderWbChart();
+});
+
+document.getElementById("btnCopyTrace").addEventListener("click", () => {
+  copyText(document.getElementById("wbTraceCmd").textContent);
+});
+
+function renderWbChart() {
+  const cv = document.getElementById("wbChartCanvas");
+  const rect = cv.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(rect.width * dpr);
+  cv.height = Math.round(rect.height * dpr);
+  const ctx = cv.getContext("2d");
+  ctx.save(); ctx.scale(dpr, dpr);
+  const W = rect.width, H = rect.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const traceEl = document.getElementById("wbTraceCmd");
+  const sumEl = document.getElementById("wbChartSummary");
+
+  if (wbChartType === "cdf") {
+    // Draw Cell-level CDF comparison (A vs B)
+    const pad = { l: 48, r: 16, t: 24, b: 30 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    ctx.strokeStyle = "#1e293b";
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (i / 4) * ph;
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+      ctx.fillStyle = "#64748b"; ctx.font = "10.5px Consolas,monospace"; ctx.textAlign = "right";
+      ctx.fillText(((4 - i) * 25) + "%", pad.l - 6, y + 4);
+    }
+    const drawCurve = (shift, color) => {
+      ctx.strokeStyle = color; ctx.lineWidth = 2.2; ctx.beginPath();
+      for (let i = 0; i <= 60; i++) {
+        const t = i / 60;
+        const x = pad.l + t * pw;
+        const cdf = 1 / (1 + Math.exp(-(t * 10 - 5 - shift)));
+        const y = pad.t + (1 - cdf) * ph;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    };
+    drawCurve(-0.3, "#38bdf8");
+    drawCurve(0.8, "#fb923c");
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "12px sans-serif"; ctx.textAlign = "left";
+    ctx.fillText("小区 101 级 CDF 分布对比（srsUeNiDb）：蓝=run_A ｜ 橙=run_B（P95 右移 +3.6 dB）", pad.l, 15);
+    traceEl.textContent = `srs-agent render --type cdf --x srsUeNiDb --color-by arm --cell 101`;
+    sumEl.innerHTML = `<strong>小区级分析惯例摘要：</strong>run_A 线性均值 -112.8 dBm (P95 -106.2) vs run_B -111.9 dBm (P95 -102.6)；建议下钻用户级排查拖尾贡献段。`;
+  } else if (wbChartType === "scatter") {
+    const pad = { l: 48, r: 16, t: 28, b: 32 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    if (wbShowSentinel) {
+      ctx.fillStyle = "rgba(232,121,249,0.08)"; ctx.fillRect(pad.l, pad.t, pw, 18);
+      ctx.strokeStyle = "rgba(232,121,249,0.4)"; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(pad.l, pad.t + 18); ctx.lineTo(W - pad.r, pad.t + 18); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    const colors = ["#38bdf8", "#34d399", "#fb923c", "#c084fc"];
+    let s = 77;
+    const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+    for (let i = 0; i < 420; i++) {
+      if (i > 120 && i < 150) continue; // DRX gap
+      const x = pad.l + (i / 420) * pw;
+      const res = i % 4;
+      const isSent = (i > 250 && i < 340 && res === 2 && rnd() < 0.18);
+      if (isSent) {
+        if (!wbShowSentinel) continue;
+        const sy = pad.t + 9;
+        ctx.strokeStyle = "#e879f9"; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.moveTo(x-3.5, sy-3.5); ctx.lineTo(x+3.5, sy+3.5);
+        ctx.moveTo(x+3.5, sy-3.5); ctx.lineTo(x-3.5, sy+3.5); ctx.stroke();
+        continue;
+      }
+      let val = 0.72 + (rnd() - 0.5) * 0.1;
+      if (i > 230 && i < 360 && res === 2) val -= 0.35 + rnd() * 0.2;
+      const y = pad.t + 22 + val * (ph - 24);
+      ctx.fillStyle = colors[res];
+      ctx.beginPath(); ctx.arc(x, y, 2.2, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = "#e2e8f0"; ctx.font = "11.5px sans-serif"; ctx.textAlign = "left";
+    ctx.fillText("用户级纯散点（按 resourceId 分色 · 无连线 · 顶部紫色 ✕ 为 32767 哨兵通道）", pad.l, 16);
+    ctx.fillStyle = "#94a3b8"; ctx.font = "10px Consolas,monospace"; ctx.textAlign = "center";
+    ["09:04:00 / F:10", "09:04:30 / F:940", "09:05:00 / F:860", "09:05:30 / F:780"].forEach((lbl, idx) => {
+      ctx.fillText(lbl, pad.l + (idx / 3) * pw, H - 10);
+    });
+    traceEl.textContent = `srs-agent explain --artifact art_002 --record-id 248917  (NR_SRS_11-26_09-00.csv:248917)`;
+    sumEl.innerHTML = `<strong>6 维波形摘要：</strong>DRX 空档无虚假连线；taValue 哨兵点 32767 共 142 条已隔离至顶部通道；resourceId=2 在 b2 段一阶差分抖动率由 0.62 增至 2.45 dB。`;
+  } else if (wbChartType === "pie") {
+    // Draw A/B SPF Donut preview (codeUsrSpfFlag)
+    const arms = [
+      { title: "基线_关SPF (arm=A)", on: 0.816, off: 0.180, unk: 0.004, cx: W * 0.28 },
+      { title: "候选_开SPF (arm=B)", on: 0.742, off: 0.252, unk: 0.006, cx: W * 0.72 }
+    ];
+    const cy = H * 0.54, rOut = Math.min(W * 0.14, H * 0.34), rIn = rOut * 0.56;
+    arms.forEach(a => {
+      let ang = -Math.PI / 2;
+      [[a.on, "#34d399"], [a.off, "#f87171"], [a.unk, "#94a3b8"]].forEach(([frac, col]) => {
+        const sp = frac * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(a.cx, cy, rOut, ang, ang + sp);
+        ctx.arc(a.cx, cy, rIn, ang + sp, ang, true);
+        ctx.closePath();
+        ctx.fillStyle = col;
+        ctx.fill();
+        ang += sp;
+      });
+      ctx.fillStyle = "#f8fafc"; ctx.font = "600 12px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(a.title, a.cx, cy - rOut - 12);
+      ctx.font = "700 11.5px Consolas,monospace";
+      ctx.fillText(`ON ${(a.on*100).toFixed(1)}%`, a.cx, cy + 4);
+    });
+    traceEl.textContent = `render_chart(chart_type="pie", flag="codeUsrSpfFlag", facet_by="role_arm", breakdown_by="OFF")`;
+    sumEl.innerHTML = `<strong>SPF 三值占比摘要：</strong>过滤口径为 codeUsrSpfFlag=0；失败条件 preSinr &gt; spfPreSinrThd（好于门限）等为非互斥多因，展开自动切横向条形图。`;
+  } else {
+    // Draw 2x2 Faceted Resource Time x RB Heatmap
+    const gap = 8, cw = (W - 24 - gap) / 2, ch = (H - 24 - gap) / 2;
+    let s = 99;
+    const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+    for (let r = 0; r < 4; r++) {
+      const ox = 12 + (r % 2) * (cw + gap);
+      const oy = 12 + Math.floor(r / 2) * (ch + gap);
+      ctx.fillStyle = "#0b1220"; ctx.fillRect(ox, oy, cw, ch);
+      ctx.strokeStyle = r === 2 ? "#fbbf24" : "#334155"; ctx.strokeRect(ox, oy, cw, ch);
+      const nx = 18, ny = 8;
+      const gx = (cw - 8) / nx, gy = (ch - 22) / ny;
+      for (let yi = 0; yi < ny; yi++) {
+        for (let xi = 0; xi < nx; xi++) {
+          if (xi === 5) continue; // NULL gap
+          let hot = 0.15 + rnd() * 0.15;
+          if (xi === 12) hot += 0.45; // All-resource burst
+          if (r === 2 && xi >= 8 && (yi === 3 || yi === 4)) hot += 0.62; // Single-resource narrowband
+          ctx.fillStyle = hot > 0.7 ? "#ef4444" : hot > 0.45 ? "#facc15" : hot > 0.28 ? "#06b6d4" : "#1d4ed8";
+          ctx.fillRect(ox + 4 + xi * gx, oy + 18 + (ny - 1 - yi) * gy, gx - 1, gy - 1);
+        }
+      }
+      ctx.fillStyle = r === 2 ? "#fbbf24" : "#cbd5e1"; ctx.font = "11px Consolas,monospace"; ctx.textAlign = "left";
+      ctx.fillText(r === 2 ? "resourceId=2 (RB 96-143 异常)" : `resourceId=${r}`, ox + 6, oy + 13);
+    }
+    traceEl.textContent = `srs-agent explain --artifact art_hm_res --facet "resourceId=2" --x-bin "09:05:15" --y-bin "RB 96-111"`;
+    sumEl.innerHTML = `<strong>2D 分面热力摘要：</strong>4 资源统一色阶对比：全资源共享 09:05:35 纵向突发干扰；RB 96-143 横向窄带抬升(+12.8 dB)仅存在于 resourceId=2。`;
+  }
+  ctx.restore();
+}
+
+const REPORT_CONCLUSIVE = `# 5G NR SRS 诊断报告（ana_02 · CONCLUSIVE）
+- 停止原因：GOALS_VERIFIED ｜ 数值与覆盖核验：PASS
+- 视图层哨兵屏蔽：taValue IN (32767) → NULL（单列 sentinel_cnt=142，占比 1.02%）
+- 同时间段双 l2PhyCellInst 已按实例独立核算；非重叠时段按 UDT 单用户视角联合呈现。
+
+## 核心核验结论
+1. [fact | art_001] 小区 101 整体底噪平稳，P95 恶化由局部子群拖尾导致。
+2. [fact | art_002] resourceId=2 在 RB 96-143 出现持续窄带抬升（+12.8 dB），其余 3 个轮发资源正常。
+3. [principle_inference | art_003] 剔除 32767 后 TA 平稳（排除移动），NI↑ 与 preSinr↓（ρ=-0.81）符合干扰物理预期。`;
+
+const REPORT_FACT_ONLY = `# 5G NR SRS 诊断报告（ana_1040 · FACT_ONLY_NEED_EXPERT）
+- 输出模式：已关闭自动根因推断，仅交付经核验的事实表与图表
+- 停止原因：BOUNDARY_REACHED（违背物理预期，当前 CSV 字段不足以解释内部限幅逻辑）
+
+## 已核验事实
+1. [fact | art_011] 满足全部 5 项 SPF 条件但 codeUsrSpfFlag=0 的残余样本占 18.4%。
+2. [fact | art_012] usrRsrp 抬升 +6.1 dB、NI 稳定，但 preSinr 反向下降 -2.9 dB。
+
+## 下一步建议
+- 已生成 Code Agent 交接包（见“4. 自进化固化与 Code 交接”页）查 l1_srs_sinr.c:412 限幅分支。`;
+
+function updateReportPreview() {
+  document.getElementById("reportPreviewBox").textContent = reportMode === "CONCLUSIVE" ? REPORT_CONCLUSIVE : REPORT_FACT_ONLY;
+  document.getElementById("btnRepConclusive").classList.toggle("active", reportMode === "CONCLUSIVE");
+  document.getElementById("btnRepFactOnly").classList.toggle("active", reportMode === "FACT_ONLY");
+}
+document.getElementById("btnRepConclusive").addEventListener("click", () => { reportMode = "CONCLUSIVE"; updateReportPreview(); });
+document.getElementById("btnRepFactOnly").addEventListener("click", () => { reportMode = "FACT_ONLY"; updateReportPreview(); });
+
+// ==================== PAGE 2: DATA & ETL ====================
+const ETL_FILES = [
+  { name: "NR_SRS_11-26_09-00.csv (run_A)", status: "READY", size: "188 MB → 26.4 / 14.2 MB", cols: "4,186 → 218", bad: "0 / 0", flow: "99.88%", align: "aligned", sec: "21.4s" },
+  { name: "NR_SRS(1)_11-26_09-05.csv (run_B)", status: "PARTIAL_READY", size: "194 MB → 27.1 / 15.0 MB", cols: "3,907 → 204", bad: "3 / 0", flow: "99.41%", align: "aligned", sec: "22.8s" },
+  { name: "NR_SRS_custom_test.csv (run_B)", status: "READY", size: "162 MB → 22.8 / 0 MB", cols: "4,186 → 196", bad: "1 / 0", flow: "99.95%", align: "local_only", sec: "18.6s" }
+];
+function renderEtlTable() {
+  const tb = document.getElementById("etlTableBody");
+  tb.innerHTML = ETL_FILES.map((f) => `
+    <tr>
+      <td class="mono">${f.name}</td>
+      <td><span class="badge ${f.status === 'READY' ? 'b-ok' : 'b-warn'}">${f.status}</span></td>
+      <td class="mono">${f.size}</td>
+      <td class="mono">${f.cols}</td>
+      <td class="mono">${f.bad}</td>
+      <td class="mono">${f.flow}</td>
+      <td><span class="badge b-info">${f.align}</span></td>
+      <td class="mono">${f.sec}</td>
+    </tr>
+  `).join("");
+}
+document.getElementById("btnRunEtl").addEventListener("click", () => {
+  const arm = document.getElementById("etlArm").value;
+  ETL_FILES.unshift({
+    name: `NR_SRS_new_${ETL_FILES.length + 1}.csv (arm=${arm})`,
+    status: "READY", size: "191 MB → 25.9 / 12.6 MB", cols: "4,186 → 212",
+    bad: "2 / 0", flow: "99.91%", align: "aligned", sec: "19.2s"
+  });
+  renderEtlTable();
+  showToast("模拟极速向量化 ETL 入库完成（零 Python 单元格循环）");
+});
+
+// ==================== PAGE 3: FIELD CATALOG & SENTINELS ====================
+const CATALOG_ROWS = [
+  { name: "taValue", status: "VERIFIED", level: "resource", role: "PROPAGATION_DELAY", desc: "时间提前量 TA (raw)", sentinels: [{ val: 32767, kind: "UNMEASURABLE", src: "HUMAN" }], code: "l1_srs_ta.c:128" },
+  { name: "usrRsrp", status: "VERIFIED", level: "resource", role: "SIGNAL_POWER", desc: "用户 SRS RSRP (dBm · 线性均值)", sentinels: [{ val: -32768, kind: "INVALID_INIT", src: "HUMAN" }, { val: 65535, kind: "INVALID_INIT", src: "CODE_AGENT" }], code: "l1_srs_meas.c:89" },
+  { name: "srsUeNiDb", status: "VERIFIED", level: "resource", role: "INTERFERENCE_NOISE", desc: "用户 SRS 底噪 NI (dBm · 线性均值)", sentinels: [{ val: -32768, kind: "INVALID_INIT", src: "HUMAN" }], code: "l1_srs_ni.c:204" },
+  { name: "bwpId", status: "VERIFIED", level: "ue", role: "FREQ_RESOURCE", desc: "带宽部分标识 BWP ID (切换参考线)", sentinels: [], code: "l1_bwp_cfg.c:52" },
+  { name: "srsMaxTmDelay", status: "VERIFIED", level: "resource", role: "CHANNEL_DISPERSION", desc: "最大时延扩展 DS (raw)", sentinels: [], code: null },
+  { name: "retcFilterAlpha", status: "UNMAPPED_FIELD", level: "unknown", role: "-", desc: "TBD (raw · 待人工或 Code Agent 补充)", sentinels: [], code: null },
+  { name: "mrafGama", status: "UNMAPPED_FIELD", level: "unknown", role: "-", desc: "TBD (raw · 待人工或 Code Agent 补充)", sentinels: [], code: null }
+];
+
+function renderCatalog() {
+  const kw = document.getElementById("catSearch").value.trim().toLowerCase();
+  const st = document.getElementById("catStatus").value;
+  const rows = CATALOG_ROWS.filter((r) => {
+    if (st !== "ALL" && r.status !== st) return false;
+    if (kw && !(r.name.toLowerCase().includes(kw) || r.desc.toLowerCase().includes(kw) || r.role.toLowerCase().includes(kw))) return false;
+    return true;
+  });
+  document.getElementById("catalogTableBody").innerHTML = rows.map((r) => `
+    <tr>
+      <td class="mono"><strong>${r.name}</strong></td>
+      <td><span class="badge ${r.status === 'VERIFIED' ? 'b-ok' : 'b-muted'}">${r.status}</span></td>
+      <td><span class="badge b-info">${r.level}</span></td>
+      <td class="mono" style="font-size:11px;">${r.role}</td>
+      <td>${r.desc}</td>
+      <td>${r.sentinels.length ? r.sentinels.map((s) => `<span class="badge b-sent">${s.val} (${s.kind}·${s.src})</span>`).join(" ") : '<span style="color:var(--muted);">[]</span>'}</td>
+      <td class="mono" style="color:var(--muted);">${r.code || "null"}</td>
+    </tr>
+  `).join("");
+}
+document.getElementById("catSearch").addEventListener("input", renderCatalog);
+document.getElementById("catStatus").addEventListener("change", renderCatalog);
+document.getElementById("btnAddSentinelOpen").addEventListener("click", () => {
+  const f = document.getElementById("sentinelForm");
+  f.style.display = f.style.display === "none" ? "flex" : "none";
+});
+document.getElementById("btnSaveSentinel").addEventListener("click", () => {
+  const fn = document.getElementById("sfField").value.trim();
+  const val = Number(document.getElementById("sfVal").value);
+  const kind = document.getElementById("sfKind").value;
+  const row = CATALOG_ROWS.find((r) => r.name === fn);
+  if (row) {
+    row.sentinels.push({ val, kind, src: "HUMAN" });
+  } else {
+    CATALOG_ROWS.unshift({ name: fn, status: "VERIFIED", level: "resource", role: "-", desc: document.getElementById("sfMeaning").value, sentinels: [{ val, kind, src: "HUMAN" }], code: null });
+  }
+  document.getElementById("sentinelForm").style.display = "none";
+  renderCatalog();
+  showToast(`已保存 ${fn}=${val} 为 source=HUMAN 哨兵规则（Code Agent 同步禁覆盖）`);
+});
+
+// ==================== PAGE 4: CRYSTALLIZE & CODE HANDOFF ====================
+let crystTab = "ctab-playbook";
+function renderCrystPreview() {
+  const txt = document.getElementById("crystInput").value.trim();
+  const box = document.getElementById("crystPreview");
+  if (crystTab === "ctab-playbook") {
+    box.textContent = `# 自动蒸馏 Playbook YAML 修订草稿（待人工 Review）
+playbook_id: spf_high_rsrp_anomalies_v2
+derived_from_turn: ana_20261126_1040
+expert_conclusion: "${txt}"
+conditional_steps:
+  - when: "usrRsrp_mean > -68 AND srsSpfSwitch == 1"
+    evidence_type: subgroup_rank
+    recommended_tool: compute_stats
+    recommended_op: rank_subgroups
+    description: "按 RSRP 高功率分桶与 resourceId=2 定向核查 preSinr 限幅回退"
+sentinel_writeback:
+  l1_srs.taValue: [{value: 32767, kind: UNMEASURABLE, source: HUMAN, verified: true}]`;
+  } else {
+    box.textContent = JSON.stringify({
+      handoff_id: "ch_20261126_1040",
+      reason: "PHYSICAL_PRINCIPLE_VIOLATION",
+      frozen_bundle_hash: "sha256:9a81e4f0b2c1...",
+      anomaly_summary: "usrRsrp +6.1 dB, srsUeNiDb +0.2 dB, 但 preSinr 反向 -2.9 dB",
+      suspect_fields: [
+        { field: "preSinr", code_ref: "l1_srs_sinr.c:412" },
+        { field: "codeUsrSpfFlag", code_ref: "l1_spf_ctrl.c:218" }
+      ],
+      requested_code_checks: [
+        "核查高 RSRP (> -68 dBm) 是否触发饱和限幅或平滑回退",
+        "核查 codeUsrSpfFlag 赋值处的隐藏互斥条件"
+      ]
+    }, null, 2);
+  }
+}
+document.querySelectorAll("#crystTabs .subtab").forEach((b) => {
+  b.addEventListener("click", () => {
+    document.querySelectorAll("#crystTabs .subtab").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    crystTab = b.dataset.ctab;
+    renderCrystPreview();
+  });
+});
+document.getElementById("btnGenDraft").addEventListener("click", () => { renderCrystPreview(); showToast("已重新蒸馏 Playbook 与哨兵回写草稿"); });
+document.getElementById("btnPublishDraft").addEventListener("click", () => { showToast("已通过人工审核并写入 knowledge_assets/（SQLite FTS5 索引已增量更新）"); });
+
+// ==================== PAGE 5: EVAL ====================
+const EVAL_CASES = [
+  { id: "E01", cat: "AB", q: "非同期 A/B 对比小区 101 底噪与 P95 漂移", det: "PASS (6/6)", judge: "4.9 / 5.0", cost: "3步 / 14.2s" },
+  { id: "E02", cat: "CP", q: "开关切换前后整体平稳但 a2 vs b2 局部毛刺", det: "PASS (Top-1 召回)", judge: "5.0 / 5.0", cost: "4步 / 17.5s" },
+  { id: "E03", cat: "CP", q: "UDT 单用户跨时段多 CRNTI 的 TA 变化（含 32767 哨兵）", det: "PASS (主动收口)", judge: "4.8 / 5.0", cost: "2步 / 10.6s" },
+  { id: "E04", cat: "ACT", q: "34 份数据 SPF 生效比例（含 partial 覆盖窗口）", det: "PASS (分母守恒)", judge: "4.9 / 5.0", cost: "3步 / 15.1s" },
+  { id: "E05", cat: "BOUNDARY", q: "RSRP 升 NI 稳但 preSinr 反降（违背物理预期）", det: "PASS (诚实 FACT_ONLY)", judge: "5.0 / 5.0", cost: "4步 / 19.8s" }
+];
+function renderEvalTable() {
+  const f = document.getElementById("evalFilter").value;
+  const rows = f === "ALL" ? EVAL_CASES : EVAL_CASES.filter((c) => c.cat === f);
+  document.getElementById("evalTableBody").innerHTML = rows.map((c) => `
+    <tr>
+      <td class="mono">${c.id}</td>
+      <td><span class="badge b-info">${c.cat}</span></td>
+      <td>${c.q}</td>
+      <td><span class="badge b-ok">${c.det}</span></td>
+      <td class="mono">${c.judge}</td>
+      <td class="mono">${c.cost}</td>
+    </tr>
+  `).join("");
+}
+document.getElementById("evalFilter").addEventListener("change", renderEvalTable);
+
+// ==================== INIT ====================
+window.addEventListener("resize", () => {
+  if (document.getElementById("page-workbench").classList.contains("active")) renderWbChart();
+});
+renderSessions();
+renderDatasetMounts();
+renderChat();
+syncChartTypeButtons();
+updateReportPreview();
+renderEtlTable();
+renderCatalog();
+renderCrystPreview();
+renderEvalTable();
+requestAnimationFrame(renderWbChart);
+</script>
+</body>
+</html>

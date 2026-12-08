@@ -1,0 +1,269 @@
+"""知识资产与 Playbook 静态契约门禁（CI 必跑，v6.1）
+
+v6.1 强化校验内容：
+1. _concepts.yaml physical_roles 白名单完整性；
+2. field_catalog/{source_type}/v*.yaml：
+   - source_type 小写规范；
+   - fields 与 array_families 的 data_level 100% 命中全局 DataLevel 枚举；
+   - VERIFIED 字段与 VERIFIED 数组族的 physical_role 100% 命中 _concepts.yaml，且数组族必须声明 dtype；
+   - 备注统一使用 `notes`（禁用混用 `note`）；
+3. playbooks/*.yaml 与 intent_matrix.yaml：
+   - 所有 evidence_type / primary_intent / default_grain / default_chart_type 100% 属于全局枚举；
+   - intent_matrix.yaml 中声明的所有非空 playbook_id 必须在 playbooks/*.yaml 中真实存在（消灭悬空剧本引用）；
+   - compute_stats / analyze_series / render_chart 的 recommended_op / recommended_chart_type 与 evidence_type 严格 1:1 对应；
+4. features/*.md YAML frontmatter：
+   - [Bug 修复] 修复原 `not v.startswith("c")` 误跳过所有 `c` 开头字段（如 `codeUsrSpfFlag` / `compFlag` / `crnti`）的严重漏检缺陷，
+     改为精确匹配条件引用 `^c\d+$` 与显式声明的衍生切片标识（`expected_enabled` / `ab_eligible_cohort`）；
+   - 所有引用标量字段与数组下标均真实存在于对应 field_catalog 且不越界。
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from ..schemas import (
+    ANALYZE_SERIES_OP_TO_EVIDENCE,
+    CHART_TYPE_TO_EVIDENCE,
+    COMPUTE_STATS_OP_TO_EVIDENCE,
+    AnalyzeSeriesOp,
+    ChartType,
+    ComputeStatsOp,
+    DataLevel,
+    DrillLevel,
+    EvidenceType,
+    PrimaryIntent,
+)
+
+ARRAY_INDEX_RE = re.compile(r"^([A-Za-z0-9_]+)\[(\d+)\]$")
+CONDITION_ID_RE = re.compile(r"^c\d+$")
+VIRTUAL_COHORT_REFS = frozenset({"expected_enabled", "ab_eligible_cohort"})
+VALID_ARRAY_DTYPES = frozenset({"int8", "int16", "int32", "int64", "float32", "float64", "string", "unknown"})
+
+
+def _extract_frontmatter(md_path: Path) -> dict[str, Any]:
+    text = md_path.read_text(encoding="utf-8")
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n", text, flags=re.DOTALL)
+    if not m:
+        raise ValueError(f"{md_path}: 缺少 YAML frontmatter")
+    return yaml.safe_load(m.group(1)) or {}
+
+
+def _collect_expr_fields(node: Any, out: set[str], defined_cond_ids: set[str]) -> None:
+    if isinstance(node, dict):
+        for k in ("field", "value_field", "metric", "baseline"):
+            v = node.get(k)
+            if isinstance(v, str):
+                if v in defined_cond_ids or CONDITION_ID_RE.fullmatch(v) or v in VIRTUAL_COHORT_REFS:
+                    continue
+                out.add(v)
+        for v in node.values():
+            _collect_expr_fields(v, out, defined_cond_ids)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_expr_fields(item, out, defined_cond_ids)
+
+
+def validate_knowledge_assets(assets_root: Path) -> list[str]:
+    errors: list[str] = []
+    concepts_path = assets_root / "field_catalog" / "_concepts.yaml"
+    if not concepts_path.exists():
+        return [f"缺失核心本体文件: {concepts_path}"]
+
+    concepts = yaml.safe_load(concepts_path.read_text(encoding="utf-8")) or {}
+    valid_roles = set((concepts.get("physical_roles") or {}).keys())
+    valid_data_levels = {d.value for d in DataLevel}
+    valid_drill_levels = {d.value for d in DrillLevel}
+
+    # 1. 校验所有 field_catalog（含标量 fields 与数组族 array_families）
+    catalog_fields_by_source: dict[str, set[str]] = {}
+    catalog_arrays_by_source: dict[str, dict[str, int]] = {}
+    for cat_path in sorted((assets_root / "field_catalog").glob("*/*.yaml")):
+        data = yaml.safe_load(cat_path.read_text(encoding="utf-8")) or {}
+        st = str(data.get("source_type", ""))
+        if st != st.lower() or not st:
+            errors.append(f"{cat_path}: source_type 必须为非空小写，当前={st!r}")
+
+        fields = data.get("fields") or {}
+        arrays = data.get("array_families") or {}
+        catalog_fields_by_source[st] = set(fields.keys())
+        catalog_arrays_by_source[st] = {k: int(v.get("length", 0)) for k, v in arrays.items()}
+
+        for fname, meta in fields.items():
+            meta = meta or {}
+            if "note" in meta:
+                errors.append(f"{cat_path}::{fname}: 请统一使用复数键名 `notes:`，勿用 `note:`")
+            dl = meta.get("data_level")
+            if dl not in valid_data_levels:
+                errors.append(f"{cat_path}::{fname}: data_level={dl!r} 不在全局 DataLevel 枚举中")
+            if meta.get("status") == "VERIFIED":
+                role = meta.get("physical_role")
+                if role not in valid_roles:
+                    errors.append(f"{cat_path}::{fname}: VERIFIED 字段 physical_role={role!r} 不在 _concepts.yaml 白名单中")
+
+        for fam_name, meta in arrays.items():
+            meta = meta or {}
+            if "note" in meta:
+                errors.append(f"{cat_path}::array_families.{fam_name}: 请统一使用复数键名 `notes:`，勿用 `note:`")
+            dl = meta.get("data_level")
+            if dl not in valid_data_levels:
+                errors.append(f"{cat_path}::array_families.{fam_name}: data_level={dl!r} 不在全局 DataLevel 枚举中")
+            arr_dt = meta.get("dtype")
+            if arr_dt not in VALID_ARRAY_DTYPES:
+                errors.append(
+                    f"{cat_path}::array_families.{fam_name}: 必须显式声明合法 dtype（如 float32/int32/unknown），当前={arr_dt!r}"
+                )
+            if meta.get("status") == "VERIFIED":
+                role = meta.get("physical_role")
+                if role not in valid_roles:
+                    errors.append(
+                        f"{cat_path}::array_families.{fam_name}: VERIFIED 数组族 physical_role={role!r} 不在 _concepts.yaml 白名单中"
+                    )
+                if arr_dt == "unknown":
+                    errors.append(f"{cat_path}::array_families.{fam_name}: VERIFIED 数组族 dtype 不能为 unknown")
+
+    # 2. 校验 playbooks 与 intent_matrix（双向核对 playbook_id 存在性与全工具 op 映射）
+    valid_evidence = {e.value for e in EvidenceType}
+    valid_intents = {i.value for i in PrimaryIntent}
+    valid_chart_types = {c.value for c in ChartType}
+
+    discovered_playbook_ids: set[str] = set()
+    referenced_playbook_ids: list[tuple[Path, str, str]] = []
+
+    for pb_path in sorted((assets_root / "playbooks").glob("*.yaml")):
+        data = yaml.safe_load(pb_path.read_text(encoding="utf-8")) or {}
+        if pb_path.name == "intent_matrix.yaml":
+            for item in data.get("intents") or []:
+                pi = item.get("primary_intent")
+                if pi not in valid_intents:
+                    errors.append(f"{pb_path}: 非法 primary_intent={pi!r}")
+                for ev in item.get("required_evidence_types") or []:
+                    if ev not in valid_evidence:
+                        errors.append(f"{pb_path}::{pi}: 非法 evidence_type={ev!r}")
+                ct = item.get("default_chart_type")
+                if ct is not None and ct not in valid_chart_types:
+                    errors.append(f"{pb_path}::{pi}: 非法 default_chart_type={ct!r}（必须在 {sorted(valid_chart_types)} 中）")
+                pb_id = item.get("playbook_id")
+                if pb_id is not None:
+                    referenced_playbook_ids.append((pb_path, str(pi), str(pb_id)))
+            continue
+
+        pb_id = data.get("playbook_id")
+        if not pb_id:
+            errors.append(f"{pb_path}: 缺失 playbook_id")
+        else:
+            discovered_playbook_ids.add(str(pb_id))
+
+        dg = data.get("default_grain")
+        if dg not in valid_drill_levels:
+            errors.append(f"{pb_path}({pb_id}): default_grain={dg!r} 不在全局 DrillLevel 枚举 {sorted(valid_drill_levels)} 中")
+
+        for section in ("required_steps", "conditional_steps"):
+            for step in data.get(section) or []:
+                ev = step.get("evidence_type")
+                tool = step.get("recommended_tool")
+                op = step.get("recommended_op")
+                ct = step.get("recommended_chart_type")
+                if ev not in valid_evidence:
+                    errors.append(f"{pb_path}::{section}: 非法 evidence_type={ev!r}")
+                    continue
+
+                if tool == "compute_stats":
+                    if not op:
+                        errors.append(f"{pb_path}::{section}({ev}): compute_stats 必须声明 recommended_op")
+                    else:
+                        try:
+                            expected_ev = COMPUTE_STATS_OP_TO_EVIDENCE[ComputeStatsOp(op)].value
+                            if expected_ev != ev:
+                                errors.append(
+                                    f"{pb_path}::{section}: compute_stats(op={op!r}) 产出 {expected_ev!r} != {ev!r}"
+                                )
+                        except ValueError:
+                            errors.append(f"{pb_path}::{section}: 非法 compute_stats op={op!r}")
+
+                elif tool == "analyze_series":
+                    if not op:
+                        errors.append(f"{pb_path}::{section}({ev}): analyze_series 必须声明 recommended_op")
+                    else:
+                        try:
+                            expected_ev = ANALYZE_SERIES_OP_TO_EVIDENCE[AnalyzeSeriesOp(op)].value
+                            if expected_ev != ev:
+                                errors.append(
+                                    f"{pb_path}::{section}: analyze_series(op={op!r}) 产出 {expected_ev!r} != {ev!r}"
+                                )
+                        except ValueError:
+                            errors.append(f"{pb_path}::{section}: 非法 analyze_series op={op!r}")
+
+                elif tool == "render_chart":
+                    if not ct:
+                        errors.append(f"{pb_path}::{section}({ev}): render_chart 必须声明 recommended_chart_type")
+                    else:
+                        try:
+                            expected_ev = CHART_TYPE_TO_EVIDENCE[ChartType(ct)].value
+                            if expected_ev != ev:
+                                errors.append(
+                                    f"{pb_path}::{section}: render_chart(chart_type={ct!r}) 产出 {expected_ev!r} != {ev!r}"
+                                )
+                        except ValueError:
+                            errors.append(f"{pb_path}::{section}: 非法 render_chart chart_type={ct!r}")
+
+    for im_path, pi, pb_id in referenced_playbook_ids:
+        if pb_id not in discovered_playbook_ids:
+            errors.append(f"{im_path}::{pi}: 引用的 playbook_id={pb_id!r} 未找到对应的 playbooks/*.yaml 定义")
+
+    # 3. 校验 features/*.md
+    for feat_path in sorted((assets_root / "features").glob("*.md")):
+        fm = _extract_frontmatter(feat_path)
+        st = str(fm.get("source_type", ""))
+        if st != st.lower():
+            errors.append(f"{feat_path}: source_type 必须为小写，当前={st!r}")
+        known_scalars = catalog_fields_by_source.get(st, set())
+        known_arrays = catalog_arrays_by_source.get(st, {})
+        defined_cond_ids = {
+            str(c.get("condition_id"))
+            for c in (fm.get("conditions") or [])
+            if isinstance(c, dict) and c.get("condition_id")
+        }
+
+        refs: set[str] = set()
+        for k in ("flag_field",):
+            if fm.get(k):
+                refs.add(fm[k])
+        for k in ("screening_fields", "cell_continuity_fill_fields"):
+            refs.update(fm.get(k) or [])
+        for section_key in (
+            "conditions",
+            "ab_eligible_cohort",
+            "sub_state_rules",
+            "verification_rules",
+            "off_breakdown_hint",
+            "expected_effects",
+            "dtx_exclusion_default",
+        ):
+            _collect_expr_fields(fm.get(section_key), refs, defined_cond_ids)
+
+        for ref in sorted(refs):
+            m = ARRAY_INDEX_RE.match(ref)
+            if m:
+                fam, idx = m.group(1), int(m.group(2))
+                if fam not in known_arrays or idx >= known_arrays[fam]:
+                    errors.append(f"{feat_path}: 引用数组字段 {ref!r} 未在 {st} 字段字典中定义或下标越界")
+            elif ref not in known_scalars:
+                errors.append(f"{feat_path}: 引用字段 {ref!r} 未在 {st} 字段字典中定义")
+
+    return errors
+
+
+if __name__ == "__main__":
+    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("knowledge_assets")
+    errs = validate_knowledge_assets(target)
+    if errs:
+        print("知识资产契约校验失败:")
+        for e in errs:
+            print("  -", e)
+        sys.exit(1)
+    print("知识资产契约校验 100% 通过。")

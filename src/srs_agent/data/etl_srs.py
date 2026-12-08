@@ -1,0 +1,686 @@
+"""生产级 L1 SRS 极速无损 ETL 引擎（单趟 Pass 1 + Pass 2A/2B 内存解耦 + SQLite 元数据提交）。"""
+
+from __future__ import annotations
+
+import collections
+import concurrent.futures
+import os
+import shutil
+import time
+import uuid
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from ..config import AppSettings
+from ..logging_ctx import StructuredLogger, bind_log_context
+from ..schemas import DatasetAsset
+from .header_norm import (
+    ARRAY_COL_RE,
+    CORE_WHITELIST,
+    detect_encoding_and_header,
+    fast_prescan_row_structure,
+    normalize_headers_dynamic,
+    split_active_cols_by_array_policy,
+    sql_ident,
+    transcode_to_utf8_if_needed,
+)
+from .input_resolver import (
+    compute_file_fingerprint,
+    compute_file_id,
+    is_unc_path,
+    resolve_input_files,
+)
+from .metadata_db import MetadataDB
+from .time_align import compute_coordinates_and_continuity_fill
+
+
+@dataclass
+class EtlFileResult:
+    dataset_id: str
+    display_name: str
+    scs_khz: int
+    file_id: str
+    file_path: str
+    fingerprint: str
+    encoding: str
+    file_size_mb: float
+    total_columns: int
+    tlv_count: int
+    total_rows: int
+    empty_lines_skipped: int
+    short_rows: int
+    extra_rows: int
+    rejected_rows: int
+    valid_flow_rows: int
+    dropped_flow_rows: int
+    cell_count: int
+    domain_count: int
+    segment_count: int
+    continuity_filled_cells: dict[str, int]
+    active_main_cols: int
+    auto_inferred_numeric_cols: int
+    dropped_all_null_cols: int
+    long_array_families: list[str]
+    t_total_s: float
+    main_parquet: str
+    arrays_parquet: str
+    error_code: str | None = None
+    error: str | None = None
+
+
+def load_catalog_dtypes(catalog_path: Path | None) -> dict[str, str]:
+    """从 field_catalog YAML 读取字段与短数组的显式 dtype（杜绝 DECIMAL）。"""
+    dtype_map: dict[str, str] = {}
+    if catalog_path is None or not catalog_path.exists():
+        return dtype_map
+
+    import yaml
+
+    def _map_type(raw_dt: str | None) -> str | None:
+        if not raw_dt:
+            return None
+        dt_low = str(raw_dt).lower()
+        if dt_low in ("int8", "int16", "int32", "int64", "bigint", "integer"):
+            return "BIGINT"
+        if dt_low in ("float32", "float64", "double", "float"):
+            return "DOUBLE"
+        if dt_low in ("string", "varchar"):
+            return "VARCHAR"
+        return None
+
+    data = yaml.safe_load(catalog_path.read_text(encoding="utf-8")) or {}
+    for fname, meta in (data.get("fields") or {}).items():
+        mapped = _map_type((meta or {}).get("dtype"))
+        if mapped:
+            dtype_map[fname] = mapped
+    for fam, meta in (data.get("array_families") or {}).items():
+        if (meta or {}).get("storage") == "main_flat":
+            length = int((meta or {}).get("length", 0))
+            mapped = _map_type((meta or {}).get("dtype"))
+            if mapped:
+                for i in range(length):
+                    dtype_map[f"{fam}[{i}]"] = mapped
+    return dtype_map
+
+
+def ingest_single_srs_file(
+    csv_path: Path,
+    out_dir: Path,
+    temp_dir: Path,
+    *,
+    dataset_id: str,
+    display_name: str,
+    file_seq: int = 1,
+    scs_khz: int = 30,
+    catalog_dtypes: dict[str, str] | None = None,
+    duckdb_threads: int = 2,
+    duckdb_memory_limit: str = "4GB",
+) -> EtlFileResult:
+    t0 = time.perf_counter()
+    orig_path_str = str(csv_path)
+    unc_flag = is_unc_path(orig_path_str)
+    file_id = compute_file_id(orig_path_str)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    main_parquet = out_dir / f"{file_id}_{csv_path.stem}_main.parquet"
+    arrays_parquet = out_dir / f"{file_id}_{csv_path.stem}_arrays.parquet"
+    staged_local: Path | None = None
+    transcoded_tmp: Path | None = None
+    file_size_mb = 0.0
+    detected_encoding = "unknown"
+    fingerprint = ""
+    catalog_dtypes = catalog_dtypes or {}
+
+    try:
+        if unc_flag:
+            stage_dir = temp_dir / "unc_stage"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            staged_local = stage_dir / f"{os.getpid()}_{file_id}_{csv_path.name}"
+            shutil.copyfile(csv_path, staged_local)
+            csv_path = staged_local
+
+        file_size_mb = csv_path.stat().st_size / (1024 * 1024)
+        fingerprint = compute_file_fingerprint(csv_path, is_unc=unc_flag)
+
+        detected_encoding, raw_headers = detect_encoding_and_header(csv_path)
+        csv_path, transcoded_tmp = transcode_to_utf8_if_needed(
+            csv_path, detected_encoding, temp_dir / "utf8_stage"
+        )
+        norm_headers, tlv_count = normalize_headers_dynamic(raw_headers)
+        total_cols = len(norm_headers)
+
+        _, empty_lines_skipped, short_row_ids, extra_row_ids = fast_prescan_row_structure(
+            csv_path, total_cols
+        )
+
+        columns_spec = (
+            "{"
+            + ", ".join(f"'{c.replace(chr(39), chr(39) * 2)}': 'VARCHAR'" for c in norm_headers)
+            + "}"
+        )
+        csv_sql_path = str(csv_path).replace("\\", "/").replace("'", "''")
+        read_csv_expr = (
+            f"read_csv('{csv_sql_path}', "
+            f"header=true, delim=',', quote='', "
+            f"columns={columns_spec}, auto_detect=false, "
+            f"nullstr='', null_padding=true, strict_mode=false, "
+            f"parallel=true)"
+        )
+
+        with duckdb.connect(":memory:") as con:
+            con.execute(f"SET threads={duckdb_threads};")
+            con.execute(f"SET memory_limit='{duckdb_memory_limit}';")
+            con.execute("SET preserve_insertion_order=true;")
+            short_tmp = str(temp_dir).replace("\\", "/").replace("'", "''")
+            con.execute(f"SET temp_directory='{short_tmp}';")
+
+            # Pass 1 单趟融合：非空计数 + 未映射候选列数值推断
+            full_families: dict[str, int] = collections.Counter()
+            for col in norm_headers:
+                m = ARRAY_COL_RE.match(col)
+                if m:
+                    full_families[m.group(1)] += 1
+
+            unmapped_candidates = [
+                c
+                for c in norm_headers
+                if c not in catalog_dtypes
+                and (not ARRAY_COL_RE.match(c) or full_families[ARRAY_COL_RE.match(c).group(1)] <= 4)  # type: ignore[union-attr]
+            ]
+
+            select_parts = [f"COUNT({sql_ident(c)})" for c in norm_headers]
+            for c in unmapped_candidates:
+                q = sql_ident(c)
+                select_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
+                select_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
+
+            pass1_row = con.execute(f"SELECT {', '.join(select_parts)} FROM {read_csv_expr}").fetchone()
+            assert pass1_row is not None
+
+            counts_part = pass1_row[:total_cols]
+            infer_part = pass1_row[total_cols:]
+
+            active_cols: list[str] = []
+            dropped_null_cols: list[str] = []
+            non_null_map: dict[str, int] = {}
+            for col_name, non_null_cnt in zip(norm_headers, counts_part):
+                cnt = int(non_null_cnt or 0)
+                non_null_map[col_name] = cnt
+                if col_name in CORE_WHITELIST or cnt > 0:
+                    active_cols.append(col_name)
+                else:
+                    dropped_null_cols.append(col_name)
+
+            main_cols, long_array_families = split_active_cols_by_array_policy(active_cols, norm_headers)
+
+            inferred_dtypes: dict[str, str] = {}
+            for idx_u, c in enumerate(unmapped_candidates):
+                nn_cnt = non_null_map.get(c, 0)
+                if nn_cnt <= 0 or c not in main_cols:
+                    continue
+                dbl_cnt = int(infer_part[idx_u * 2] or 0)
+                int_cnt = int(infer_part[idx_u * 2 + 1] or 0)
+                if int_cnt == nn_cnt:
+                    inferred_dtypes[c] = "BIGINT"
+                elif dbl_cnt == nn_cnt:
+                    inferred_dtypes[c] = "DOUBLE"
+
+            con.execute("CREATE TEMP TABLE tmp_row_struct(file_row_id BIGINT, csv_structure_status VARCHAR);")
+            struct_rows: list[tuple[int, str]] = [
+                *((rid, "SHORT_ROW_PADDED") for rid in short_row_ids),
+                *((rid, "EXTRA_COLS_TRUNCATED") for rid in extra_row_ids),
+            ]
+            if struct_rows:
+                con.executemany("INSERT INTO tmp_row_struct VALUES (?, ?);", struct_rows)
+
+            # Pass 2A 主表：类型转换 + 原位损坏断块 + 保守 first_bad_idx - 1 流控
+            proj_exprs: list[str] = []
+            for c in main_cols:
+                q = sql_ident(c)
+                target_type = catalog_dtypes.get(c) or inferred_dtypes.get(c)
+                if target_type == "DOUBLE":
+                    proj_exprs.append(f"TRY_CAST(NULLIF(TRIM(src.{q}), '') AS DOUBLE) AS {q}")
+                elif target_type == "BIGINT":
+                    proj_exprs.append(f"TRY_CAST(NULLIF(TRIM(src.{q}), '') AS BIGINT) AS {q}")
+                else:
+                    proj_exprs.append(f"NULLIF(TRIM(src.{q}), '') AS {q}")
+
+            corrupt_checks: list[str] = []
+            for key_col in ("uwTtiCnt1", "logicCellId", "symIdx", "frmNum", "subFrmNum", "slotId", "crnti"):
+                if key_col in main_cols:
+                    kq = sql_ident(key_col)
+                    corrupt_checks.append(
+                        f"(src.{kq} IS NOT NULL AND TRIM(src.{kq}) != '' "
+                        f"AND UPPER(TRIM(src.{kq})) != 'NULL' "
+                        f"AND TRY_CAST(TRIM(src.{kq}) AS BIGINT) IS NULL)"
+                    )
+            corrupt_expr = f"({' OR '.join(corrupt_checks)})" if corrupt_checks else "FALSE"
+
+            has_flow_cols = all(c in main_cols for c in ("uwTtiCnt1", "logicCellId", "symIdx", "crnti"))
+            crnti_expr = (
+                '(TRY_CAST(NULLIF(TRIM(src."crnti"), \'\') AS BIGINT) IS NOT NULL) AS __crnti_present'
+                if has_flow_cols
+                else "TRUE AS __crnti_present"
+            )
+
+            stage_select = ", ".join(
+                [
+                    "ROW_NUMBER() OVER () AS file_row_id",
+                    f"{corrupt_expr} AS __is_corrupted",
+                    crnti_expr,
+                    *proj_exprs,
+                ]
+            )
+
+            if has_flow_cols:
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE stage_flow AS
+                    WITH raw_proj AS (
+                        SELECT {stage_select} FROM {read_csv_expr} AS src
+                    ),
+                    block_marks AS (
+                        SELECT
+                            m.*,
+                            CASE
+                                WHEN m.__is_corrupted THEN 'CORRUPTED_ROW'
+                                ELSE COALESCE(s.csv_structure_status, 'COMPLETE')
+                            END AS csv_structure_status,
+                            CASE
+                                WHEN m.uwTtiCnt1 IS NULL OR m.logicCellId IS NULL OR m.symIdx IS NULL
+                                  OR COALESCE(LAG(m.__is_corrupted) OVER (ORDER BY m.file_row_id), FALSE)
+                                  OR LAG(m.uwTtiCnt1) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.uwTtiCnt1
+                                  OR LAG(m.logicCellId) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.logicCellId
+                                  OR LAG(m.symIdx) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.symIdx
+                                THEN 1 ELSE 0
+                            END AS __is_new_block
+                        FROM raw_proj m
+                        LEFT JOIN tmp_row_struct s ON m.file_row_id = s.file_row_id
+                    ),
+                    block_ids AS (
+                        SELECT *, SUM(__is_new_block) OVER (ORDER BY file_row_id) AS __block_seq
+                        FROM block_marks
+                    ),
+                    block_indexed AS (
+                        SELECT *, ROW_NUMBER() OVER (PARTITION BY __block_seq ORDER BY file_row_id) - 1 AS __idx_in_block
+                        FROM block_ids
+                    ),
+                    block_stats AS (
+                        SELECT
+                            *,
+                            MIN(CASE WHEN NOT __crnti_present OR __is_corrupted THEN __idx_in_block END)
+                                OVER (PARTITION BY __block_seq) AS __first_bad_idx
+                        FROM block_indexed
+                    )
+                    SELECT
+                        file_row_id,
+                        csv_structure_status,
+                        CASE
+                            WHEN __is_corrupted OR uwTtiCnt1 IS NULL OR logicCellId IS NULL OR symIdx IS NULL
+                                THEN 'INVALID_BLOCK_KEY'
+                            WHEN __first_bad_idx IS NULL THEN 'VALID_FLOW'
+                            WHEN __crnti_present AND __idx_in_block < __first_bad_idx - 1 THEN 'VALID_FLOW'
+                            ELSE 'INVALID_FLOW_CTRL'
+                        END AS flow_status,
+                        {", ".join(sql_ident(c) for c in main_cols)}
+                    FROM block_stats;
+                    """
+                )
+            else:
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE stage_flow AS
+                    WITH raw_proj AS (
+                        SELECT {stage_select} FROM {read_csv_expr} AS src
+                    )
+                    SELECT
+                        m.file_row_id,
+                        CASE
+                            WHEN m.__is_corrupted THEN 'CORRUPTED_ROW'
+                            ELSE COALESCE(s.csv_structure_status, 'COMPLETE')
+                        END AS csv_structure_status,
+                        CASE WHEN m.__is_corrupted THEN 'INVALID_BLOCK_KEY' ELSE 'VALID_FLOW' END AS flow_status,
+                        {", ".join("m." + sql_ident(c) for c in main_cols)}
+                    FROM raw_proj m
+                    LEFT JOIN tmp_row_struct s ON m.file_row_id = s.file_row_id;
+                    """
+                )
+
+            def _opt_col(cname: str) -> str:
+                return sql_ident(cname) if cname in main_cols else "NULL"
+
+            meta_rows = con.execute(
+                f"""
+                SELECT
+                    file_row_id, flow_status,
+                    {_opt_col("logicCellId")}, {_opt_col("l2PhyCellInst")},
+                    {_opt_col("frmNum")}, {_opt_col("subFrmNum")}, {_opt_col("slotId")},
+                    {_opt_col("uwDate")}, {_opt_col("uwTime")}, {_opt_col("crnti")},
+                    {_opt_col("compFlag")}, {_opt_col("srsSpfSwitch")},
+                    {_opt_col("spfPreSinrThd")}, {_opt_col("spfPreSinr3D4DThd")}
+                FROM stage_flow
+                ORDER BY file_row_id
+                """
+            ).fetchall()
+
+            coords_rows, cell_cnt, dom_cnt, seg_cnt, filled_counts = compute_coordinates_and_continuity_fill(
+                meta_rows,
+                dataset_id=dataset_id,
+                file_id=file_id,
+                file_seq=file_seq,
+                scs_khz=scs_khz,
+            )
+
+            con.execute(
+                """
+                CREATE TEMP TABLE tmp_coords(
+                    file_row_id BIGINT, record_id BIGINT, domain_id VARCHAR,
+                    radio_slot BIGINT, cell_key VARCHAR, segment_id VARCHAR,
+                    __sw_filled_val BIGINT, srsSpfSwitch_is_filled BOOLEAN,
+                    __thd_filled_val DOUBLE, spfPreSinrThd_is_filled BOOLEAN,
+                    __thd34_filled_val DOUBLE, spfPreSinr3D4DThd_is_filled BOOLEAN
+                );
+                """
+            )
+            if coords_rows:
+                con.executemany(
+                    "INSERT INTO tmp_coords VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    coords_rows,
+                )
+
+            slots_per_subframe = max(1, scs_khz // 15)
+            slot_expr = (
+                f"CASE WHEN f.subFrmNum IS NOT NULL AND f.slotId IS NOT NULL "
+                f"THEN f.subFrmNum * {slots_per_subframe} + f.slotId ELSE NULL END"
+                if ("subFrmNum" in main_cols and "slotId" in main_cols)
+                else "NULL"
+            )
+
+            fill_override_map = {
+                "srsSpfSwitch": ("c.__sw_filled_val", "c.srsSpfSwitch_is_filled"),
+                "spfPreSinrThd": ("c.__thd_filled_val", "c.spfPreSinrThd_is_filled"),
+                "spfPreSinr3D4DThd": ("c.__thd34_filled_val", "c.spfPreSinr3D4DThd_is_filled"),
+            }
+            final_col_selects: list[str] = []
+            for col in main_cols:
+                q = sql_ident(col)
+                if col in fill_override_map:
+                    val_expr, flag_expr = fill_override_map[col]
+                    final_col_selects.append(f"{val_expr} AS {q}")
+                    final_col_selects.append(f"{flag_expr} AS {sql_ident(col + '_is_filled')}")
+                else:
+                    final_col_selects.append(f"f.{q}")
+
+            main_parquet_sql = str(main_parquet).replace("\\", "/").replace("'", "''")
+            ds_lit = dataset_id.replace("'", "''")
+            fid_lit = file_id.replace("'", "''")
+
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        c.record_id,
+                        '{ds_lit}' AS dataset_id,
+                        '{fid_lit}' AS file_id,
+                        f.file_row_id,
+                        c.domain_id,
+                        c.radio_slot,
+                        c.cell_key,
+                        c.segment_id,
+                        {int(scs_khz)} AS scs_khz,
+                        f.csv_structure_status,
+                        f.flow_status,
+                        {slot_expr} AS slot_in_frame,
+                        {", ".join(final_col_selects)}
+                    FROM stage_flow f
+                    JOIN tmp_coords c ON f.file_row_id = c.file_row_id
+                    ORDER BY COALESCE(c.radio_slot, 9223372036854775807), f.file_row_id
+                ) TO '{main_parquet_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);
+                """
+            )
+
+            audit_counts = con.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    SUM(CASE WHEN flow_status = 'VALID_FLOW' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN csv_structure_status = 'CORRUPTED_ROW' THEN 1 ELSE 0 END)
+                FROM stage_flow
+                """
+            ).fetchone()
+            assert audit_counts is not None
+            parquet_total = int(audit_counts[0])
+            valid_flow_rows = int(audit_counts[1] or 0)
+            rejected_rows = int(audit_counts[2] or 0)
+            dropped_flow_rows = parquet_total - valid_flow_rows
+
+            con.execute("DROP TABLE stage_flow;")
+            con.execute("DROP TABLE tmp_coords;")
+
+            arrays_parquet_str = ""
+            if long_array_families:
+                arr_exprs = []
+                for family, member_cols in long_array_families.items():
+                    cast_items = ", ".join(
+                        f"TRY_CAST(NULLIF(TRIM(src.{sql_ident(mc)}), '') AS FLOAT)" for mc in member_cols
+                    )
+                    arr_exprs.append(f"list_value({cast_items}) AS {sql_ident(family)}")
+                arrays_parquet_sql = str(arrays_parquet).replace("\\", "/").replace("'", "''")
+                con.execute(
+                    f"""
+                    COPY (
+                        SELECT
+                            (CAST({int(file_seq)} AS BIGINT) * 10000000 + ROW_NUMBER() OVER ()) AS record_id,
+                            '{ds_lit}' AS dataset_id,
+                            '{fid_lit}' AS file_id,
+                            ROW_NUMBER() OVER () AS file_row_id,
+                            {", ".join(arr_exprs)}
+                        FROM {read_csv_expr} AS src
+                    ) TO '{arrays_parquet_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);
+                    """
+                )
+                arrays_parquet_str = str(arrays_parquet)
+
+        return EtlFileResult(
+            dataset_id=dataset_id,
+            display_name=display_name,
+            scs_khz=scs_khz,
+            file_id=file_id,
+            file_path=orig_path_str,
+            fingerprint=fingerprint,
+            encoding=detected_encoding,
+            file_size_mb=round(file_size_mb, 3),
+            total_columns=total_cols,
+            tlv_count=tlv_count,
+            total_rows=parquet_total,
+            empty_lines_skipped=empty_lines_skipped,
+            short_rows=len(short_row_ids),
+            extra_rows=len(extra_row_ids),
+            rejected_rows=rejected_rows,
+            valid_flow_rows=valid_flow_rows,
+            dropped_flow_rows=dropped_flow_rows,
+            cell_count=cell_cnt,
+            domain_count=dom_cnt,
+            segment_count=seg_cnt,
+            continuity_filled_cells=filled_counts,
+            active_main_cols=len(main_cols),
+            auto_inferred_numeric_cols=len(inferred_dtypes),
+            dropped_all_null_cols=len(dropped_null_cols),
+            long_array_families=sorted(long_array_families.keys()),
+            t_total_s=round(time.perf_counter() - t0, 3),
+            main_parquet=str(main_parquet),
+            arrays_parquet=arrays_parquet_str,
+        )
+    except Exception as exc:
+        err_low = str(exc).lower()
+        is_oom = "out of memory" in err_low or "memory limit" in err_low
+        return EtlFileResult(
+            dataset_id=dataset_id,
+            display_name=display_name,
+            scs_khz=scs_khz,
+            file_id=file_id,
+            file_path=orig_path_str,
+            fingerprint=fingerprint,
+            encoding=detected_encoding,
+            file_size_mb=round(file_size_mb, 3),
+            total_columns=0,
+            tlv_count=0,
+            total_rows=0,
+            empty_lines_skipped=0,
+            short_rows=0,
+            extra_rows=0,
+            rejected_rows=0,
+            valid_flow_rows=0,
+            dropped_flow_rows=0,
+            cell_count=0,
+            domain_count=0,
+            segment_count=0,
+            continuity_filled_cells={},
+            active_main_cols=0,
+            auto_inferred_numeric_cols=0,
+            dropped_all_null_cols=0,
+            long_array_families=[],
+            t_total_s=round(time.perf_counter() - t0, 3),
+            main_parquet="",
+            arrays_parquet="",
+            error_code="OOM_LIMIT" if is_oom else "ETL_ERROR",
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    finally:
+        for tmp_f in (staged_local, transcoded_tmp):
+            if tmp_f is not None and tmp_f.exists():
+                try:
+                    tmp_f.unlink()
+                except OSError:
+                    pass
+
+
+def _worker_ingest(args: tuple[Any, ...]) -> EtlFileResult:
+    csv_str, out_str, tmp_str, ds_id, disp_name, f_seq, scs_khz, cat_dtypes, threads, mem = args
+    return ingest_single_srs_file(
+        Path(csv_str),
+        Path(out_str),
+        Path(tmp_str) / f"w_{os.getpid()}",
+        dataset_id=ds_id,
+        display_name=disp_name,
+        file_seq=f_seq,
+        scs_khz=scs_khz,
+        catalog_dtypes=cat_dtypes,
+        duckdb_threads=threads,
+        duckdb_memory_limit=mem,
+    )
+
+
+def ingest_dataset(
+    inputs: list[str],
+    *,
+    settings: AppSettings,
+    db: MetadataDB,
+    dataset_id: str | None = None,
+    display_name: str | None = None,
+    description: str = "",
+    tags: list[str] | None = None,
+    scs_khz: int = 30,
+    workers: int | None = None,
+    recursive: bool = True,
+) -> tuple[DatasetAsset, list[EtlFileResult]]:
+    """端到端数据集入库：解析路径 -> 并发 ETL -> 写入 SQLite 元数据与 logs/etl.jsonl。"""
+    settings.ensure_dirs()
+    files = resolve_input_files(inputs, source_type="l1_srs", recursive=recursive)
+    if not files:
+        raise FileNotFoundError(f"未在输入路径中找到匹配的 L1 SRS CSV 文件: {inputs}")
+
+    ds_id = dataset_id or f"ds_{uuid.uuid4().hex[:8]}"
+    disp = display_name or files[0].stem
+    trace_id = uuid.uuid4().hex[:12]
+    bind_log_context(trace_id=trace_id, dataset_ids=[ds_id], node_name="etl_srs")
+
+    ds = DatasetAsset(
+        dataset_id=ds_id,
+        display_name=disp,
+        description=description,
+        tags=tags or [],
+        input_paths=[str(p) for p in inputs],
+        source_types=["l1_srs"],
+        scs_khz=scs_khz,  # type: ignore[arg-type]
+        status="INGESTING",
+    )
+    db.upsert_dataset(ds)
+
+    catalog_path = settings.knowledge_dir / "field_catalog" / "l1_srs" / "v1.yaml"
+    cat_dtypes = load_catalog_dtypes(catalog_path)
+    out_dir = settings.parquet_dir / ds_id / "l1_srs"
+    w_cnt = workers if workers is not None else settings.etl_workers
+
+    results: list[EtlFileResult] = []
+    if w_cnt <= 1 or len(files) == 1:
+        for idx, f in enumerate(files, start=1):
+            results.append(
+                ingest_single_srs_file(
+                    f,
+                    out_dir,
+                    settings.tmp_dir,
+                    dataset_id=ds_id,
+                    display_name=disp,
+                    file_seq=idx,
+                    scs_khz=scs_khz,
+                    catalog_dtypes=cat_dtypes,
+                    duckdb_threads=settings.duckdb_threads,
+                    duckdb_memory_limit=settings.duckdb_memory_limit,
+                )
+            )
+    else:
+        tasks = [
+            (
+                str(f),
+                str(out_dir),
+                str(settings.tmp_dir),
+                ds_id,
+                disp,
+                idx,
+                scs_khz,
+                cat_dtypes,
+                settings.duckdb_threads,
+                settings.duckdb_memory_limit,
+            )
+            for idx, f in enumerate(files, start=1)
+        ]
+        with concurrent.futures.ProcessPoolExecutor(max_workers=w_cnt) as pool:
+            results.extend(pool.map(_worker_ingest, tasks))
+
+    logger = StructuredLogger(settings.logs_dir)
+    ok_cnt = 0
+    for r in results:
+        file_status = "FAILED" if r.error else "READY"
+        if not r.error:
+            ok_cnt += 1
+        db.record_source_file(
+            dataset_id=ds_id,
+            file_id=r.file_id,
+            source_type="l1_srs",
+            original_uri=r.file_path,
+            fingerprint=r.fingerprint,
+            encoding=r.encoding,
+            file_size_mb=r.file_size_mb,
+            total_rows=r.total_rows,
+            valid_flow_rows=r.valid_flow_rows,
+            short_rows=r.short_rows,
+            rejected_rows=r.rejected_rows,
+            cell_count=r.cell_count,
+            domain_count=r.domain_count,
+            segment_count=r.segment_count,
+            main_parquet=r.main_parquet,
+            arrays_parquet=r.arrays_parquet,
+            status=file_status,
+            error_message=r.error or "",
+        )
+        payload = asdict(r)
+        db.record_etl_audit(trace_id, ds_id, r.file_id, payload)
+        logger.emit("etl", "etl_file_finished", payload, level="ERROR" if r.error else "INFO")
+
+    final_status = "READY" if ok_cnt == len(results) else ("PARTIAL_READY" if ok_cnt > 0 else "FAILED")
+    ds = db.update_dataset(ds_id, status=final_status) or ds
+    return ds, results
