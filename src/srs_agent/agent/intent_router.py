@@ -42,8 +42,14 @@ def parse_intent_two_stage(
     m_excl = _EXCLUDE_SENTINEL_RE.search(q)
     if m_excl:
         val = int(m_excl.group(1) or m_excl.group(2))
-        target_col = "taValue" if re.search(r"\bTA\b|taValue", q, re.IGNORECASE) else (
-            "srsUeNiDb" if re.search(r"\bNI\b|底噪", q, re.IGNORECASE) else "usrRsrp"
+        target_col = (
+            "taValue"
+            if re.search(r"(?<![A-Za-z0-9_])(?:TA|taValue)(?![A-Za-z0-9_])|时间提前量", q, re.IGNORECASE)
+            else (
+                "srsUeNiDb"
+                if re.search(r"(?<![A-Za-z0-9_])(?:NI|srsUeNiDb)(?![A-Za-z0-9_])|底噪|干扰", q, re.IGNORECASE)
+                else "usrRsrp"
+            )
         )
         control_actions.append({"action": "exclude_value", "field": target_col, "value": val})
 

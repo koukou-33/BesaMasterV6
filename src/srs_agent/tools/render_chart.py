@@ -77,10 +77,10 @@ def run_render_chart(
 
         if req_ct == ChartType.CDF:
             spec = build_cdf_chart_spec(
-                con, artifact_id="pending", metric=eff_metric, dataset_labels=labels, drill_level=drill_level
+                con, artifact_id="pending", metric=eff_metric, dataset_labels=labels, available_cols=avail, drill_level=drill_level
             )
             pts_cnt = sum(len(s.data) for s in spec.series)
-            hl = f"已生成 {eff_metric} CDF 分布图（{len(spec.series)} 条曲线）"
+            hl = f"已生成 {eff_metric} 分小区 CDF 分布图（{len(spec.facet_cells)} 小区 / {len(spec.series)} 条曲线）"
 
         elif req_ct == ChartType.SCATTER:
             spec = build_scatter_chart_spec(

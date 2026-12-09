@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -187,3 +188,53 @@ def test_stage5_l2_537_multisource_asof_join(tmp_path: Path) -> None:
         assert len(joined) == 3
         # L2 实际调度流数(1) 与 L1 SRS 终端能力流数(2) 带源前缀零冲突联查！
         assert all(r[0] == 1 and r[1] == 2 for r in joined)
+
+
+def test_alias_extraction_multicell_and_human_time_axis(tmp_path: Path) -> None:
+    """回归验证实测 3 项核心问题：
+    1) 指标别名识别（如 'TA变化' / 'NI变化' / 'DS变化' 精准映射到 taValue / srsUeNiDb / srsMaxTmDelay，不再误回退 usrRsrp）；
+    2) 证据图（scatter / cdf）按小区 cell_key 独立分面绘制（各自 grid_index）；
+    3) 散点图横轴附带人类可读墙钟时间锚点（HH:MM:SS.mmm）并与 SFN 帧级边界对齐。
+    """
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    cat = rt.catalog
+
+    # 1. 中英混排别名提取回归
+    assert cat.extract_metrics_from_text("看看TA变化") == ["taValue"]
+    assert cat.extract_metrics_from_text("NI变化趋势怎么样") == ["srsUeNiDb"]
+    assert cat.extract_metrics_from_text("分析DS变化") == ["srsMaxTmDelay"]
+    assert cat.extract_metrics_from_text("不同小区的用户SINR和TA变化") == ["preSinr", "taValue"]
+    assert cat.extract_metrics_from_text("查一下时间提前量和底噪的关系") == ["taValue", "srsUeNiDb"]
+    assert cat.extract_metrics_from_text("检查数据status状态") == []  # 不误伤英文单词中的 ta
+
+    # 2. 端到端提问 "看看TA变化" -> 实际分析 taValue 并产出分小区 + 人类可读时间轴的散点图
+    ds, _ = ingest_dataset([str(CSV_STD)], settings=settings, db=rt.db, dataset_id="ds_ta_obs", display_name="标准双小区集")
+    sess = rt.db.create_session("TA观测测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    orch = SRSOrchestrator(rt)
+    res = orch.run_turn(session_id=sess.session_id, question="看看TA变化")
+    assert res["status"] == "COMPLETED"
+    assert "taValue" in res["report"]["rendered_markdown"]
+    assert "usrRsrp" not in res["report"]["direct_answer"]
+
+    scatter_art = next(a for a in res["artifacts"] if a["evidence_type"] == "scatter_chart")
+    spec = json.loads(Path(scatter_art["chart_spec_path"]).read_text(encoding="utf-8"))
+    assert spec["facet_cells"] == ["1_101", "2_302"]
+    assert spec["time_anchor_slot"] is not None
+    assert spec["time_anchor_epoch_ms"] is not None
+    assert "10:11:21" in spec["subtitle"]
+    assert "HH:MM:SS" in spec["x_axis_name"]
+    grid_ids = {s["grid_index"] for s in spec["series"]}
+    assert grid_ids == {0, 1}
+
+    html_txt = Path(scatter_art["chart_html_path"]).read_text(encoding="utf-8")
+    assert "formatSlotTime" in html_txt and "axisPointer" in html_txt
+
+    # 3. CDF 也按小区独立分面
+    cdf_art = run_render_chart(rt, chart_type=ChartType.CDF, dataset_ids=[ds.dataset_id], metric="taValue")
+    cdf_spec = json.loads(Path(cdf_art.chart_spec_path).read_text(encoding="utf-8"))  # type: ignore[arg-type]
+    assert cdf_spec["facet_cells"] == ["1_101", "2_302"]
+    assert {s["grid_index"] for s in cdf_spec["series"]} == {0, 1}
+

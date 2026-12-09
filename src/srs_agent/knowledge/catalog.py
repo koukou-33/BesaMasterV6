@@ -76,3 +76,95 @@ class KnowledgeCatalog:
                 if str(al).strip().lower() == t:
                     return fname
         return None
+
+    def extract_metrics_from_text(
+        self,
+        text: str,
+        *,
+        source_type: str = "l1_srs",
+        available_cols: set[str] | None = None,
+    ) -> list[str]:
+        """基于权威字段字典（字段名 + aliases + 指标类 zh_name）从自然语言问句中精准识别目标指标。
+
+        注意：Python 正则中 \\w 包含中文字符，直接使用 \\bTA\\b 会导致 'TA变化' 无法匹配。
+        此处对纯 ASCII 标识/缩写统一使用 (?<![A-Za-z0-9_])...(?![A-Za-z0-9_]) 边界，
+        对中文/混合别名使用子串匹配，并屏蔽 TIME_COORD/IDENTITY 角色别名（如 '小区'/'用户'）误入指标列表。
+        """
+        if not text:
+            return []
+        fields = self.fields_by_source.get(source_type.lower()) or {}
+        metric_roles = {
+            "SIGNAL_POWER",
+            "INTERFERENCE_NOISE",
+            "SINR",
+            "PROPAGATION_DELAY",
+            "CHANNEL_DISPERSION",
+            "THRESHOLD",
+            "FEATURE_FLAG",
+            "FEATURE_SWITCH",
+            "LAYER_COUNT",
+            "TERMINAL_CAPABILITY",
+        }
+
+        # 收集 (token, field_name, priority) 候选列表：字段原名优先于别名，长词优先于短词
+        candidates: list[tuple[str, str, int]] = []
+        for fname, meta in fields.items():
+            if available_cols is not None and fname not in available_cols:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            role = str(meta.get("physical_role") or "").upper()
+            status = str(meta.get("status") or "").upper()
+
+            # 1) 精确英文列名：允许匹配所有 VERIFIED 或在 metric_roles 内的字段（排除过短通用词如 pos/tag/len）
+            if len(fname) >= 4 and (status == "VERIFIED" or role in metric_roles):
+                candidates.append((fname, fname, 0))
+
+            # 2) 仅对指标/特性类角色启用别名与中文名匹配，避免 "小区"(logicCellId)/"用户"(crnti) 被误判为指标
+            if role not in metric_roles:
+                continue
+            for al in meta.get("aliases") or []:
+                al_s = str(al).strip()
+                if al_s:
+                    candidates.append((al_s, fname, 1))
+            zh = str(meta.get("zh_name") or "").strip()
+            if zh and zh.upper() != "TBD":
+                zh_core = re.split(r"[（(]", zh)[0].strip()
+                if len(zh_core) >= 2:
+                    candidates.append((zh_core, fname, 2))
+
+        # 补充常见口语别名兜底（与字段字典一致）
+        extra_aliases = [
+            ("K因子", "kFactor"),
+            ("莱斯K因子", "kFactor"),
+            ("多普勒等级", "userDopplerLevel"),
+            ("提前量", "taValue"),
+        ]
+        for al_s, fname in extra_aliases:
+            if fname in fields and (available_cols is None or fname in available_cols):
+                candidates.append((al_s, fname, 1))
+
+        # 按 (优先级升序, 词长降序) 排序，避免短词抢占长词区间
+        candidates.sort(key=lambda x: (x[2], -len(x[0])))
+
+        hits: dict[str, tuple[int, int, int]] = {}
+        occupied_spans: list[tuple[int, int]] = []
+
+        for tok, fname, prio in candidates:
+            is_ascii = all(ord(ch) < 128 for ch in tok)
+            if is_ascii:
+                pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            else:
+                pat = re.compile(re.escape(tok), re.IGNORECASE)
+            for m in pat.finditer(text):
+                s, e = m.span()
+                if any(not (e <= os or s >= oe) for os, oe in occupied_spans):
+                    continue
+                occupied_spans.append((s, e))
+                prev = hits.get(fname)
+                cand_rank = (s, prio, -len(tok))
+                if prev is None or cand_rank < prev:
+                    hits[fname] = cand_rank
+                break
+
+        return [fname for fname, _ in sorted(hits.items(), key=lambda kv: kv[1])]

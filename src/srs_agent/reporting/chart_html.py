@@ -17,8 +17,8 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   body {{ margin:0; background:#0b1120; color:#e2e8f0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; display:flex; flex-direction:column; height:100vh; }}
   header {{ padding:10px 16px; background:#111827; border-bottom:1px solid #1f2937; display:flex; justify-content:space-between; align-items:center; }}
   h1 {{ margin:0; font-size:15px; }}
-  .meta {{ font-size:12px; color:#94a3b8; }}
-  #chart {{ flex:1; min-height:380px; width:100%; }}
+  .meta {{ font-size:12px; color:#94a3b8; margin-top:2px; }}
+  #chart {{ flex:1; min-height:420px; width:100%; }}
   footer {{ padding:8px 16px; background:#111827; border-top:1px solid #1f2937; font-family:Consolas,monospace; font-size:12px; color:#7dd3fc; }}
 </style>
 </head>
@@ -30,33 +30,68 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 </header>
 <div id="chart"></div>
-<footer id="trace">点击图表数据点查看溯源坐标（支持离线 ECharts 5 缩放与框选）</footer>
+<footer id="trace">点击图表数据点查看溯源坐标（支持离线 ECharts 5 缩放与多小区垂直联动）</footer>
 <script>
 const SPEC = {spec_json};
-(function render() {{
-  const el = document.getElementById("chart");
-  if (!window.echarts) {{
-    el.innerHTML = '<pre style="padding:16px;color:#94a3b8;overflow:auto;">离线环境未加载 ECharts CDN，以下为原始 ChartSpec JSON 摘要：\\n' + JSON.stringify({{artifact_id: SPEC.artifact_id, chart_type: SPEC.chart_type, series_count: SPEC.series.length}}, null, 2) + '</pre>';
-    return;
+
+function pad2(n) {{ return String(n).padStart(2, "0"); }}
+function pad3(n) {{ return String(n).padStart(3, "0"); }}
+
+function formatSlotTime(slotVal, spec, verbose) {{
+  const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
+  const spf = 10 * sps;
+  const slotMs = 1.0 / sps;
+  const sfn = Math.floor(slotVal / spf);
+  if (spec.time_anchor_epoch_ms != null && spec.time_anchor_slot != null) {{
+    const ms = Math.round(spec.time_anchor_epoch_ms + (slotVal - spec.time_anchor_slot) * slotMs);
+    const d = new Date(ms);
+    const hms = `${{pad2(d.getUTCHours())}}:${{pad2(d.getUTCMinutes())}}:${{pad2(d.getUTCSeconds())}}.${{pad3(d.getUTCMilliseconds())}}`;
+    return verbose ? `${{hms}} (SFN ${{sfn}}, slot ${{Math.floor(slotVal)}})` : hms;
   }}
-  const chart = echarts.init(el, "dark");
-  let option = {{ backgroundColor: "#0b1120", tooltip: {{ trigger: "item" }}, legend: {{ top: 6 }} }};
-  if (SPEC.chart_type === "cdf") {{
-    option.xAxis = {{ type: "value", name: SPEC.x_axis_name }};
-    option.yAxis = {{ type: "value", name: "CDF", min: 0, max: 1 }};
-    option.series = SPEC.series.map(s => ({{ name: s.name, type: "line", showSymbol: false, data: s.data }}));
-  }} else if (SPEC.chart_type === "scatter") {{
-    const cells = (SPEC.facet_cells && SPEC.facet_cells.length) ? SPEC.facet_cells : ["default_cell"];
-    const nCells = cells.length;
-    const spf = 10 * Math.max(1, Math.floor((SPEC.scs_khz || 30) / 15));
-    const xBounds = SPEC.shared_x_frame_bounds || null;
-    const topPad = 42, botPad = 54, gapPct = 6;
-    const availPct = 100 - 20;
-    const eachH = Math.floor((availPct - gapPct * (nCells - 1)) / nCells);
+  const anchor = spec.time_anchor_slot != null ? spec.time_anchor_slot : (spec.shared_x_frame_bounds ? spec.shared_x_frame_bounds[0] : 0);
+  const relSec = ((slotVal - anchor) * slotMs) / 1000.0;
+  const label = `+${{relSec.toFixed(3)}}s`;
+  return verbose ? `${{label}} (SFN ${{sfn}}, slot ${{Math.floor(slotVal)}})` : label;
+}}
+
+function buildEChartsOption(spec) {{
+  const cells = (spec.facet_cells && spec.facet_cells.length) ? spec.facet_cells : ["default_cell"];
+  const nCells = cells.length;
+  let option = {{
+    backgroundColor: "#0b1120",
+    title: {{
+      text: spec.title || "",
+      subtext: spec.subtitle || "",
+      left: 14, top: 6,
+      textStyle: {{ fontSize: 13, color: "#e2e8f0" }},
+      subtextStyle: {{ fontSize: 11, color: "#94a3b8" }}
+    }},
+    tooltip: {{ trigger: "item" }},
+    legend: {{ top: 48, type: "scroll", textStyle: {{ fontSize: 11 }} }}
+  }};
+
+  const topStartPct = 15, bottomReservePct = 11, gapPct = nCells > 1 ? 7 : 0;
+  const availPct = 100 - topStartPct - bottomReservePct;
+  const eachH = Math.max(18, Math.floor((availPct - gapPct * (nCells - 1)) / nCells));
+
+  if (spec.chart_type === "scatter") {{
+    const xBounds = spec.shared_x_frame_bounds || null;
     option.axisPointer = {{ link: [{{ xAxisIndex: "all" }}] }};
+    option.tooltip = {{
+      trigger: "item",
+      formatter: (p) => {{
+        const val = Array.isArray(p.value) ? p.value : [p.value];
+        const tStr = formatSlotTime(val[0], spec, true);
+        if (p.seriesName.includes("哨兵")) {{
+          const rawSent = val.length >= 3 ? val[2] : val[1];
+          return `${{p.seriesName}}<br/>时间: ${{tStr}}<br/>列级哨兵原始值: <b>${{rawSent}}</b>`;
+        }}
+        return `${{p.seriesName}}<br/>时间: ${{tStr}}<br/>数值: <b>${{val[1]}}</b>`;
+      }}
+    }};
     option.grid = cells.map((_, i) => ({{
-      left: 68, right: 24,
-      top: `${{10 + i * (eachH + gapPct)}}%`,
+      left: 78, right: 28,
+      top: `${{topStartPct + i * (eachH + gapPct)}}%`,
       height: `${{eachH}}%`
     }}));
     option.xAxis = cells.map((_, i) => ({{
@@ -64,48 +99,157 @@ const SPEC = {spec_json};
       gridIndex: i,
       min: xBounds ? xBounds[0] : undefined,
       max: xBounds ? xBounds[1] : undefined,
-      name: i === nCells - 1 ? SPEC.x_axis_name : "",
-      axisLabel: {{ formatter: v => `F:${{Math.floor(v / spf)}}` }}
+      name: i === nCells - 1 ? spec.x_axis_name : "",
+      nameLocation: "middle",
+      nameGap: 26,
+      axisLabel: {{ formatter: v => formatSlotTime(v, spec, false), fontSize: 10 }}
     }}));
     option.yAxis = cells.map((ck, i) => ({{
       type: "value",
       gridIndex: i,
-      name: SPEC.y_axes[i]?.name || ck
+      scale: true,
+      name: spec.y_axes[i]?.name || `小区 ${{ck}}`,
+      nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }}
     }}));
     const allXIdx = cells.map((_, i) => i);
-    option.dataZoom = [{{ type: "inside", xAxisIndex: allXIdx }}, {{ type: "slider", xAxisIndex: allXIdx }}];
-    option.series = SPEC.series.map((s) => ({{
+    option.dataZoom = [
+      {{ type: "inside", xAxisIndex: allXIdx }},
+      {{ type: "slider", xAxisIndex: allXIdx, bottom: 8, height: 18, labelFormatter: v => formatSlotTime(v, spec, false) }}
+    ];
+
+    // 计算每小区正常值 Y 轴上限，将哨兵点独立置顶显示而不压扁主图量程
+    const cellYMax = {{}};
+    const cellYMin = {{}};
+    spec.series.forEach(s => {{
+      if (s.channel_role === "sentinel_top") return;
+      const gi = s.grid_index || 0;
+      (s.data || []).forEach(pt => {{
+        const y = pt[1];
+        if (typeof y === "number" && Number.isFinite(y)) {{
+          cellYMax[gi] = cellYMax[gi] == null ? y : Math.max(cellYMax[gi], y);
+          cellYMin[gi] = cellYMin[gi] == null ? y : Math.min(cellYMin[gi], y);
+        }}
+      }});
+    }});
+
+    const mlAttached = {{}};
+    option.series = spec.series.map((s) => {{
+      const gi = s.grid_index || 0;
+      const isSent = s.channel_role === "sentinel_top";
+      let data = s.data || [];
+      if (isSent) {{
+        const hi = cellYMax[gi] != null ? cellYMax[gi] : 1;
+        const lo = cellYMin[gi] != null ? cellYMin[gi] : 0;
+        const yTop = hi + Math.max(1, (hi - lo) * 0.15);
+        data = data.map(p => [p[0], Number(yTop.toFixed(3)), p[2]]);
+      }}
+      const sObj = {{
+        name: s.name,
+        type: "scatter",
+        xAxisIndex: gi,
+        yAxisIndex: gi,
+        large: s.large,
+        symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
+        symbolSize: s.channel_role === "normal" ? 6 : 10,
+        itemStyle: isSent ? {{ color: "#f43f5e" }} : (s.channel_role === "extreme" ? {{ color: "#f59e0b" }} : undefined),
+        data: data
+      }};
+      if (!isSent && !mlAttached[gi] && spec.mark_lines && spec.mark_lines.length) {{
+        const gridMls = spec.mark_lines.filter(ml => (ml.grid_index || 0) === gi);
+        if (gridMls.length) {{
+          mlAttached[gi] = true;
+          sObj.markLine = {{
+            symbol: "none",
+            silent: true,
+            lineStyle: {{ type: "dashed", color: "#fbbf24", width: 1 }},
+            label: {{ formatter: p => p.data.name, fontSize: 9, color: "#fbbf24" }},
+            data: gridMls.map(ml => ({{ xAxis: ml.x_slot, name: ml.label }}))
+          }};
+        }}
+      }}
+      return sObj;
+    }});
+  }} else if (spec.chart_type === "cdf") {{
+    option.grid = cells.map((_, i) => ({{
+      left: 72, right: 24,
+      top: `${{topStartPct + i * (eachH + gapPct)}}%`,
+      height: `${{eachH}}%`
+    }}));
+    option.xAxis = cells.map((_, i) => ({{
+      type: "value",
+      gridIndex: i,
+      name: i === nCells - 1 ? spec.x_axis_name : ""
+    }}));
+    option.yAxis = cells.map((ck, i) => ({{
+      type: "value",
+      gridIndex: i,
+      min: 0, max: 1,
+      name: spec.y_axes[i]?.name || `CDF (${{ck}})`
+    }}));
+    option.series = spec.series.map(s => ({{
       name: s.name,
-      type: "scatter",
+      type: "line",
       xAxisIndex: s.grid_index || 0,
       yAxisIndex: s.grid_index || 0,
-      large: s.large,
-      symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-      symbolSize: s.channel_role === "normal" ? 5 : 9,
-      data: s.channel_role === "sentinel_top" ? s.data.map(p => [p[0], 0]) : s.data
+      showSymbol: false,
+      data: s.data
     }}));
-  }} else if (SPEC.chart_type === "heatmap") {{
-    const pts = (SPEC.series[0]?.data || []);
-    const xs = [...new Set(pts.map(p => p[0]))].sort((a,b) => a - b);
-    const ys = [...new Set(pts.map(p => p[1]))].sort((a,b) => a - b);
-    option.xAxis = {{ type: "category", data: xs, name: SPEC.x_axis_name }};
-    option.yAxis = {{ type: "category", data: ys, name: "RB" }};
+  }} else if (spec.chart_type === "heatmap") {{
+    const allPts = spec.series.flatMap(s => s.data || []);
+    const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
+    const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
+    const isSym = spec.drill_level === "sym_rb";
+    const xLabels = xs.map(x => isSym ? `sym ${{x}}` : formatSlotTime(x * 1000, spec, false));
+    option.grid = cells.map((_, i) => ({{
+      left: 72, right: 64,
+      top: `${{topStartPct + i * (eachH + gapPct)}}%`,
+      height: `${{eachH}}%`
+    }}));
+    option.xAxis = cells.map((_, i) => ({{
+      type: "category",
+      gridIndex: i,
+      data: xLabels,
+      name: i === nCells - 1 ? spec.x_axis_name : ""
+    }}));
+    option.yAxis = cells.map((ck, i) => ({{
+      type: "category",
+      gridIndex: i,
+      data: ys,
+      name: spec.y_axes[i]?.name || `RB (${{ck}})`
+    }}));
     option.visualMap = {{
-      min: SPEC.visual_map_bounds ? SPEC.visual_map_bounds[0] : -125,
-      max: SPEC.visual_map_bounds ? SPEC.visual_map_bounds[1] : -90,
+      min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
+      max: spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90,
       calculable: true, orient: "vertical", right: 10, top: "center"
     }};
-    option.series = [{{ type: "heatmap", data: pts.map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2]]) }}];
-  }} else if (SPEC.chart_type === "pie") {{
-    const cats = SPEC.series[0]?.data || [];
-    option.series = [{{ type: "pie", radius: ["48%", "74%"], data: cats.map(c => ({{ name: c.name || c.key, value: c.value ?? c.count }})) }}];
+    option.series = spec.series.map(s => ({{
+      name: s.name,
+      type: "heatmap",
+      xAxisIndex: s.grid_index || 0,
+      yAxisIndex: s.grid_index || 0,
+      data: (s.data || []).map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2]])
+    }}));
+  }} else if (spec.chart_type === "pie") {{
+    const cats = spec.series[0]?.data || [];
+    option.series = [{{ type: "pie", radius: ["46%", "72%"], center: ["50%", "56%"], data: cats.map(c => ({{ name: c.name || c.key, value: c.value ?? c.count }})) }}];
   }} else {{
-    const cats = SPEC.series[0]?.data || [];
+    const cats = spec.series[0]?.data || [];
+    option.grid = {{ left: 100, right: 24, top: 72, bottom: 32 }};
     option.xAxis = {{ type: "value" }};
     option.yAxis = {{ type: "category", data: cats.map(c => c.name || c.key) }};
     option.series = [{{ type: "bar", data: cats.map(c => c.value ?? c.count) }}];
   }}
-  chart.setOption(option);
+  return option;
+}}
+
+(function render() {{
+  const el = document.getElementById("chart");
+  if (!window.echarts) {{
+    el.innerHTML = '<pre style="padding:16px;color:#94a3b8;overflow:auto;">离线环境未加载 ECharts CDN，以下为原始 ChartSpec JSON 摘要：\\n' + JSON.stringify({{artifact_id: SPEC.artifact_id, chart_type: SPEC.chart_type, facet_cells: SPEC.facet_cells, series_count: SPEC.series.length}}, null, 2) + '</pre>';
+    return;
+  }}
+  const chart = echarts.init(el, "dark");
+  chart.setOption(buildEChartsOption(SPEC), true);
   window.addEventListener("resize", () => chart.resize());
 }})();
 </script>

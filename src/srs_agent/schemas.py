@@ -367,6 +367,7 @@ class ChartMarkLine(BaseModel):
     x_slot: float
     kind: Literal["bwp_switch", "rb_num_change", "feature_toggle", "changepoint"]
     label: str
+    grid_index: int = 0
 
 
 class ChartSeriesSpec(BaseModel):
@@ -405,6 +406,8 @@ class ChartSpec(BaseModel):
     y_axes: list[dict[str, Any]] = Field(default_factory=list)
     facet_cells: list[str] = Field(default_factory=list)
     shared_x_frame_bounds: tuple[int, int] | None = None
+    time_anchor_slot: int | None = None
+    time_anchor_epoch_ms: int | None = None
     visual_map_bounds: tuple[float, float] | None = None
     mark_lines: list[ChartMarkLine] = Field(default_factory=list)
     series: list[ChartSeriesSpec] = Field(default_factory=list)

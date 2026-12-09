@@ -387,17 +387,7 @@ class SRSOrchestrator:
         return [m.dataset_id for m in ctx.mounts if m.enabled]
 
     def _extract_metrics_from_question(self, q: str) -> list[str]:
-        found: list[str] = []
-        mapping = [
-            (r"usrRsrp|RSRP|信号强度", "usrRsrp"),
-            (r"srsUeNiDb|\bNI\b|底噪|干扰", "srsUeNiDb"),
-            (r"preSinr|SINR|信干噪比", "preSinr"),
-            (r"taValue|\bTA\b|时间提前量", "taValue"),
-            (r"srsMaxTmDelay|\bDS\b|时延扩展", "srsMaxTmDelay"),
-        ]
-        for pat, col in mapping:
-            if re.search(pat, q, re.IGNORECASE) and col not in found:
-                found.append(col)
+        found = self.rt.catalog.extract_metrics_from_text(q, source_type="l1_srs")
         return found or ["usrRsrp", "srsUeNiDb", "preSinr"]
 
     def _dispatch_evidence_step(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import math
 from typing import Any
 
@@ -11,51 +12,93 @@ from ..data.header_norm import sql_ident
 from ..schemas import ChartMarkLine, ChartSeriesSpec, ChartSpec, ChartType, DrillLevel
 
 
+def _parse_wall_utc_ms(date_str: Any, time_str: Any) -> int | None:
+    """将 CSV 的 uwDate/uwTime 解析为墙钟 UTC 毫秒（前端统一用 getUTC* 渲染，杜绝跨时区偏移）。"""
+    if not date_str or not time_str:
+        return None
+    ds = str(date_str).strip()
+    ts = str(time_str).strip()
+    if not ds or not ts:
+        return None
+    for fmt in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            parsed = dt.datetime.strptime(f"{ds} {ts}", fmt).replace(tzinfo=dt.timezone.utc)
+            return int(round(parsed.timestamp() * 1000))
+        except ValueError:
+            continue
+    return None
+
+
+def _format_utc_hms_ms(epoch_ms: int) -> str:
+    d = dt.datetime.fromtimestamp(epoch_ms / 1000.0, tz=dt.timezone.utc)
+    return d.strftime("%H:%M:%S.") + f"{d.microsecond // 1000:03d}"
+
+
 def build_cdf_chart_spec(
     con: duckdb.DuckDBPyConnection,
     *,
     artifact_id: str,
     metric: str,
     dataset_labels: dict[str, str],
+    available_cols: set[str] | None = None,
     drill_level: DrillLevel = DrillLevel.CELL,
 ) -> ChartSpec:
     mq = sql_ident(metric)
+    has_cell = available_cols is None or ("cell_key" in available_cols)
+    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if has_cell else "'default_cell'"
+
+    raw_cells = [
+        str(r[0])
+        for r in con.execute(
+            f"SELECT DISTINCT {cell_expr} AS ck FROM v_l1_srs_valid WHERE {mq} IS NOT NULL ORDER BY ck"
+        ).fetchall()
+    ]
+    cells_ordered = raw_cells or ["default_cell"]
+    cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
+
     series: list[ChartSeriesSpec] = []
-    for idx, (did, label) in enumerate(dataset_labels.items()):
-        dlit = did.replace("'", "''")
-        vals = [
-            float(r[0])
-            for r in con.execute(
-                f"SELECT {mq} FROM v_l1_srs_valid WHERE dataset_id = '{dlit}' AND {mq} IS NOT NULL ORDER BY {mq}"
-            ).fetchall()
-        ]
-        n = len(vals)
-        if n == 0:
-            continue
-        # 压缩采样至最多 200 个分位点，既轻量又精确还原曲线
-        step = max(1, n // 200)
-        pts = [[round(vals[i], 4), round((i + 1) / n, 4)] for i in range(0, n, step)]
-        if pts[-1][0] != round(vals[-1], 4):
-            pts.append([round(vals[-1], 4), 1.0])
-        series.append(
-            ChartSeriesSpec(
-                series_id=f"cdf_{idx}_{did}",
-                name=label,
-                channel_role="cdf_curve",
-                symbol="none",
-                large=False,
-                data=pts,
+    y_axes: list[dict[str, Any]] = []
+    for ck in cells_ordered:
+        g_idx = cell_to_grid[ck]
+        y_axes.append({"name": f"CDF ({ck})", "min": 0.0, "max": 1.0, "grid_index": g_idx, "cell_key": ck})
+        ck_lit = ck.replace("'", "''")
+        for idx, (did, label) in enumerate(dataset_labels.items()):
+            dlit = did.replace("'", "''")
+            where_cell = f"AND {cell_expr} = '{ck_lit}'" if has_cell else ""
+            vals = [
+                float(r[0])
+                for r in con.execute(
+                    f"SELECT {mq} FROM v_l1_srs_valid WHERE dataset_id = '{dlit}' {where_cell} AND {mq} IS NOT NULL ORDER BY {mq}"
+                ).fetchall()
+            ]
+            n = len(vals)
+            if n == 0:
+                continue
+            step = max(1, n // 200)
+            pts = [[round(vals[i], 4), round((i + 1) / n, 4)] for i in range(0, n, step)]
+            if pts[-1][0] != round(vals[-1], 4):
+                pts.append([round(vals[-1], 4), 1.0])
+            series.append(
+                ChartSeriesSpec(
+                    series_id=f"cdf_{ck}_{idx}_{did}",
+                    name=f"{ck} · {label}" if len(cells_ordered) > 1 else label,
+                    grid_index=g_idx,
+                    channel_role="cdf_curve",
+                    symbol="none",
+                    large=False,
+                    data=pts,
+                )
             )
-        )
 
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.CDF,
-        title=f"{metric} 累积分布对比 (CDF)",
+        title=f"{metric} 分小区累积分布对比 (CDF)" if len(cells_ordered) > 1 else f"{metric} 累积分布对比 (CDF)",
         drill_level=drill_level,
         dataset_labels=dataset_labels,
+        facet_cells=cells_ordered,
         x_axis_name=metric,
-        y_axes=[{"name": "CDF", "min": 0.0, "max": 1.0}],
+        y_axes=y_axes,
         series=series,
     )
 
@@ -76,7 +119,7 @@ def build_scatter_chart_spec(
     """严格遵循 ECharts 5 large:true 工程护栏：
     1. 多小区场景下按 cell_key 拆分为独立子图（独立 grid_index），避免不同小区基线叠加遮挡；
     2. 所有小区子图锁定统一帧级对齐横轴 shared_x_frame_bounds（按每帧 slot 数取整，如 30kHz 为 20 slot/帧），
-       实现跨小区同 SFN 帧垂直同步比对；
+       同时附带墙钟时间锚点 (time_anchor_slot, time_anchor_epoch_ms)，前端横轴渲染为人类可读时间 (HH:MM:SS.mmm)；
     3. 每小区内拆分为 normal / extreme / sentinel_top 独立序列。
     """
     mq = sql_ident(metric)
@@ -85,10 +128,12 @@ def build_scatter_chart_spec(
     rb_expr = "freqUserRbNum" if "freqUserRbNum" in available_cols else "NULL"
     res_expr = "COALESCE(resourceId, 0)" if "resourceId" in available_cols else "0"
     cell_expr = "COALESCE(cell_key, 'unknown_cell')" if "cell_key" in available_cols else "'default_cell'"
+    date_expr = "uwDate" if "uwDate" in available_cols else "NULL"
+    time_expr = "uwTime" if "uwTime" in available_cols else "NULL"
 
     rows = con.execute(
         f"""
-        SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}, {cell_expr}
+        SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}, {cell_expr}, {date_expr}, {time_expr}
         FROM v_l1_srs_raw
         WHERE flow_status = 'VALID_FLOW' AND radio_slot IS NOT NULL AND {mq} IS NOT NULL
         ORDER BY radio_slot, file_row_id
@@ -100,7 +145,6 @@ def build_scatter_chart_spec(
     cells_ordered = sorted({str(r[9]) for r in rows}) or ["default_cell"]
     cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
 
-    # 按 (cell_key, resourceId) 组织正常点，按 cell_key 组织极端值与哨兵点
     normal_buckets: dict[tuple[str, int], list[list[float]]] = {}
     normal_ptrs: dict[tuple[str, int], list[list[int]]] = {}
     extreme_by_cell: dict[str, list[list[float]]] = {}
@@ -114,12 +158,19 @@ def build_scatter_chart_spec(
     prev_rb_by_cell: dict[str, Any] = {}
     min_slot: int | None = None
     max_slot: int | None = None
+    first_wall_ref: tuple[int, int, str] | None = None  # (radio_slot, epoch_ms, date_str)
 
-    for rec_id, fid, row_id, r_slot, sym_idx, val, res_id, bwp, rb_num, cell_k in rows:
+    for rec_id, fid, row_id, r_slot, sym_idx, val, res_id, bwp, rb_num, cell_k, uw_date, uw_time in rows:
         ck = str(cell_k)
+        g_idx = cell_to_grid[ck]
         rs = int(r_slot)
         min_slot = rs if min_slot is None else min(min_slot, rs)
         max_slot = rs if max_slot is None else max(max_slot, rs)
+
+        if first_wall_ref is None:
+            w_ms = _parse_wall_utc_ms(uw_date, uw_time)
+            if w_ms is not None:
+                first_wall_ref = (rs, w_ms, str(uw_date).strip())
 
         f_idx = file_idx_map.setdefault(str(fid), len(file_idx_map))
         x_val = round(float(rs) + float(sym_idx) / 14.0, 4)
@@ -127,9 +178,23 @@ def build_scatter_chart_spec(
         fv = float(val)
 
         if ck in prev_bwp_by_cell and bwp != prev_bwp_by_cell[ck]:
-            mark_lines.append(ChartMarkLine(x_slot=x_val, kind="bwp_switch", label=f"{ck} bwpId:{prev_bwp_by_cell[ck]}→{bwp}"))
+            mark_lines.append(
+                ChartMarkLine(
+                    x_slot=x_val,
+                    kind="bwp_switch",
+                    label=f"{ck} bwpId:{prev_bwp_by_cell[ck]}→{bwp}",
+                    grid_index=g_idx,
+                )
+            )
         if ck in prev_rb_by_cell and rb_num != prev_rb_by_cell[ck]:
-            mark_lines.append(ChartMarkLine(x_slot=x_val, kind="rb_num_change", label=f"{ck} RB:{prev_rb_by_cell[ck]}→{rb_num}"))
+            mark_lines.append(
+                ChartMarkLine(
+                    x_slot=x_val,
+                    kind="rb_num_change",
+                    label=f"{ck} RB:{prev_rb_by_cell[ck]}→{rb_num}",
+                    grid_index=g_idx,
+                )
+            )
         prev_bwp_by_cell[ck] = bwp
         prev_rb_by_cell[ck] = rb_num
 
@@ -144,25 +209,46 @@ def build_scatter_chart_spec(
             normal_buckets.setdefault(key, []).append([x_val, round(fv, 4)])
             normal_ptrs.setdefault(key, []).append(ptr)
 
-    # 计算帧级对齐的共享 X 轴边界（30 kHz 下每帧 20 slot，向下/向上取整至整 SFN 帧边界）
-    slots_per_frame = 10 * max(1, scs_khz // 15)
+    # 计算帧级对齐的共享 X 轴边界 + 墙钟时间锚点（30 kHz 下 1 slot = 0.5 ms，每帧 20 slot = 10 ms）
+    slots_per_subframe = max(1, scs_khz // 15)
+    slots_per_frame = 10 * slots_per_subframe
+    slot_ms = 1.0 / slots_per_subframe
     shared_frame_bounds: tuple[int, int] | None = None
+    time_anchor_slot: int | None = None
+    time_anchor_epoch_ms: int | None = None
+    subtitle = ""
+
     if min_slot is not None and max_slot is not None:
         aligned_min = (min_slot // slots_per_frame) * slots_per_frame
         aligned_max = ((max_slot // slots_per_frame) + 1) * slots_per_frame
         shared_frame_bounds = (aligned_min, aligned_max)
+        time_anchor_slot = aligned_min
+        if first_wall_ref is not None:
+            ref_slot, ref_ms, ref_date = first_wall_ref
+            time_anchor_epoch_ms = int(round(ref_ms - (ref_slot - aligned_min) * slot_ms))
+            end_ms = int(round(time_anchor_epoch_ms + (aligned_max - aligned_min) * slot_ms))
+            subtitle = (
+                f"{ref_date} {_format_utc_hms_ms(time_anchor_epoch_ms)} ~ {_format_utc_hms_ms(end_ms)}"
+                f" · SFN {aligned_min // slots_per_frame}~{aligned_max // slots_per_frame} · {scs_khz}kHz"
+            )
+        else:
+            dur_s = (aligned_max - aligned_min) * slot_ms / 1000.0
+            subtitle = (
+                f"相对时长 0.000s ~ +{dur_s:.3f}s"
+                f" · SFN {aligned_min // slots_per_frame}~{aligned_max // slots_per_frame} · {scs_khz}kHz"
+            )
 
     series: list[ChartSeriesSpec] = []
     y_axes: list[dict[str, Any]] = []
     for ck in cells_ordered:
         g_idx = cell_to_grid[ck]
-        y_axes.append({"name": f"{metric} ({ck})", "grid_index": g_idx, "cell_key": ck})
+        y_axes.append({"name": f"{metric} (小区 {ck})", "grid_index": g_idx, "cell_key": ck})
 
         for (_, rk) in sorted(k for k in normal_buckets.keys() if k[0] == ck):
             series.append(
                 ChartSeriesSpec(
                     series_id=f"normal_{ck}_res_{rk}",
-                    name=f"{ck} · resourceId={rk}",
+                    name=f"小区 {ck} · resourceId={rk}",
                     grid_index=g_idx,
                     channel_role="normal",
                     symbol="circle",
@@ -175,7 +261,7 @@ def build_scatter_chart_spec(
             series.append(
                 ChartSeriesSpec(
                     series_id=f"extreme_{ck}",
-                    name=f"{ck} · 物理极端值 (◇)",
+                    name=f"小区 {ck} · 物理极端值 (◇)",
                     grid_index=g_idx,
                     channel_role="extreme",
                     symbol="diamond",
@@ -188,7 +274,7 @@ def build_scatter_chart_spec(
             series.append(
                 ChartSeriesSpec(
                     series_id=f"sentinel_{ck}",
-                    name=f"{ck} · 列级哨兵通道 (✕)",
+                    name=f"小区 {ck} · 列级哨兵通道 (✕)",
                     grid_index=g_idx,
                     channel_role="sentinel_top",
                     symbol="path_cross",
@@ -201,14 +287,17 @@ def build_scatter_chart_spec(
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.SCATTER,
-        title=f"{metric} 分小区独立散点图（帧级 SFN 共享横轴对齐）",
+        title=f"{metric} 分小区独立散点图（时间轴帧级对齐）",
+        subtitle=subtitle,
         drill_level=drill_level,
         scs_khz=scs_khz,
         dataset_labels=dataset_labels,
         file_map={v: k for k, v in file_idx_map.items()},
         facet_cells=cells_ordered,
         shared_x_frame_bounds=shared_frame_bounds,
-        x_axis_name="SFN 无线帧 / radio_slot（多小区帧级对齐）",
+        time_anchor_slot=time_anchor_slot,
+        time_anchor_epoch_ms=time_anchor_epoch_ms,
+        x_axis_name="时间 (HH:MM:SS.mmm · 多小区帧级对齐)" if time_anchor_epoch_ms is not None else "相对时间 (+s · 多小区帧级对齐)",
         y_axes=y_axes,
         mark_lines=mark_lines[:30],
         series=series,
@@ -224,8 +313,9 @@ def build_heatmap_chart_spec(
     available_cols: set[str],
     drill_level: DrillLevel = DrillLevel.FREQ_RB,
     agg_func: str = "p50",
+    scs_khz: int = 30,
 ) -> ChartSpec:
-    """构建 2D 时频热力图或 symIdx×RB TDD 大气波导符号级指纹热力图（无数据严格留空不补 0）。"""
+    """构建 2D 时频热力图或 symIdx×RB TDD 大气波导符号级指纹热力图（按小区独立子图，无数据严格留空不补 0）。"""
     mq = sql_ident(metric)
     agg_sql = {
         "p50": f"QUANTILE_CONT({mq}, 0.50)",
@@ -237,40 +327,74 @@ def build_heatmap_chart_spec(
 
     x_col = "symIdx" if (drill_level == DrillLevel.SYM_RB and "symIdx" in available_cols) else "CAST(FLOOR(radio_slot / 1000) AS BIGINT)"
     y_col = "CAST(FLOOR(freqUserRbStart / 16) * 16 AS BIGINT)" if "freqUserRbStart" in available_cols else "0"
+    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if "cell_key" in available_cols else "'default_cell'"
 
     rows = con.execute(
         f"""
-        SELECT {x_col} AS xb, {y_col} AS yb, {agg_sql} AS z_val, COUNT({mq}) AS cnt
+        SELECT {cell_expr} AS ck, {x_col} AS xb, {y_col} AS yb, {agg_sql} AS z_val, COUNT({mq}) AS cnt
         FROM v_l1_srs_valid
         WHERE {mq} IS NOT NULL AND radio_slot IS NOT NULL
-        GROUP BY xb, yb
-        ORDER BY xb, yb
+        GROUP BY ck, xb, yb
+        ORDER BY ck, xb, yb
         """
     ).fetchall()
 
-    pts = [[int(r[0]), int(r[1]), round(float(r[2]), 3), int(r[3])] for r in rows if r[0] is not None and r[2] is not None]
-    zs = [p[2] for p in pts]
-    vbounds = (min(zs), max(zs)) if zs else None
+    cells_ordered = sorted({str(r[0]) for r in rows}) or ["default_cell"]
+    cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
+    pts_by_cell: dict[str, list[list[Any]]] = {ck: [] for ck in cells_ordered}
+    all_zs: list[float] = []
+    for ck, xb, yb, zv, cnt in rows:
+        if xb is not None and zv is not None:
+            fv = round(float(zv), 3)
+            pts_by_cell[str(ck)].append([int(xb), int(yb), fv, int(cnt)])
+            all_zs.append(fv)
+
+    vbounds = (min(all_zs), max(all_zs)) if all_zs else None
+
+    # 为时频热力图提取墙钟时间锚点
+    time_anchor_slot: int | None = None
+    time_anchor_epoch_ms: int | None = None
+    if drill_level != DrillLevel.SYM_RB and "uwDate" in available_cols and "uwTime" in available_cols:
+        ref = con.execute(
+            f"SELECT radio_slot, uwDate, uwTime FROM v_l1_srs_valid WHERE radio_slot IS NOT NULL AND uwDate IS NOT NULL AND uwTime IS NOT NULL ORDER BY radio_slot LIMIT 1"
+        ).fetchone()
+        if ref is not None:
+            w_ms = _parse_wall_utc_ms(ref[1], ref[2])
+            if w_ms is not None:
+                time_anchor_slot = int(ref[0])
+                time_anchor_epoch_ms = w_ms
+
+    series: list[ChartSeriesSpec] = []
+    y_axes: list[dict[str, Any]] = []
+    for ck in cells_ordered:
+        g_idx = cell_to_grid[ck]
+        y_axes.append({"name": f"RB ({ck})", "grid_index": g_idx, "cell_key": ck})
+        series.append(
+            ChartSeriesSpec(
+                series_id=f"heatmap_{ck}",
+                name=f"小区 {ck} · {metric} ({agg_func})",
+                grid_index=g_idx,
+                channel_role="heatmap_grid",
+                symbol="rect",
+                large=False,
+                data=pts_by_cell[ck],
+            )
+        )
 
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.HEATMAP,
-        title=f"{metric} 2D 热力图 ({'symIdx × RB' if drill_level == DrillLevel.SYM_RB else 'slot_bin × RB'} · {agg_func})",
+        title=f"{metric} 分小区 2D 热力图 ({'symIdx × RB' if drill_level == DrillLevel.SYM_RB else '时间窗 × RB'} · {agg_func})",
         drill_level=drill_level,
+        scs_khz=scs_khz,
         dataset_labels=dataset_labels,
-        x_axis_name="symIdx (0..13)" if drill_level == DrillLevel.SYM_RB else "radio_slot_bin (1k slots)",
-        y_axes=[{"name": "RB Start Bin (16-RB)"}],
+        facet_cells=cells_ordered,
+        time_anchor_slot=time_anchor_slot,
+        time_anchor_epoch_ms=time_anchor_epoch_ms,
+        x_axis_name="symIdx (0..13)" if drill_level == DrillLevel.SYM_RB else "时间窗 (HH:MM:SS / 0.5s 桶)",
+        y_axes=y_axes,
         visual_map_bounds=vbounds,
-        series=[
-            ChartSeriesSpec(
-                series_id="heatmap_main",
-                name=f"{metric} ({agg_func})",
-                channel_role="heatmap_grid",
-                symbol="rect",
-                large=False,
-                data=pts,
-            )
-        ],
+        series=series,
     )
 
 
