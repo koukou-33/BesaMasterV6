@@ -286,11 +286,14 @@ def test_workbench_browse_upload_brush_and_readme(tmp_path: Path) -> None:
     assert "taValue" in client.get(f"/api/artifacts/{c1['artifact_id']}/spec").json()["title"]
     assert "srsUeNiDb" in client.get(f"/api/artifacts/{c2['artifact_id']}/spec").json()["title"]
 
-    # 4. 首页 SPA 含导入按钮、文件浏览、放大右侧布局、ECharts 框选及会话切换图表联动重置逻辑
+    # 4. 首页 SPA 与外部设计系统样式表含导入按钮、文件浏览、紧凑侧栏与放大对话/图表报告布局、框选与会话联动
+    r_css = client.get("/static/styles.css")
+    assert r_css.status_code == 200 and "workspace-grid" in r_css.text and "196px" in r_css.text
     r_idx = client.get("/")
     assert r_idx.status_code == 200
     html = r_idx.text
     for marker in (
+        "/static/styles.css",
         "+ 导入数据",
         "/api/fs/browse",
         "/api/datasets/upload",
@@ -300,6 +303,8 @@ def test_workbench_browse_upload_brush_and_readme(tmp_path: Path) -> None:
         "resetChartPanel",
         "displayTurn",
         "turnLoadSeq",
+        "splitHandle",
+        "renderMarkdownSafe",
     ):
         assert marker in html
 

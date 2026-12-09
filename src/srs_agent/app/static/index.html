@@ -1,207 +1,207 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>5G NR SRS 基带智能诊断 Agent 工作台（v6.1）</title>
-<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
-<style>
-  :root {
-    --bg:#0b1120; --panel:#111827; --card:#1e293b; --border:#334155;
-    --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --danger:#f43f5e;
-  }
-  * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
-  header { padding:8px 16px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-shrink:0; }
-  header h1 { margin:0; font-size:15px; display:flex; align-items:center; gap:8px; }
-  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#0c4a6e; color:var(--accent); font-weight:500; }
-  /* 放大右侧证据图示与报告占比（左 230px / 中 ~26% / 右 ~58%） */
-  main { flex:1; display:grid; grid-template-columns:230px minmax(280px, 0.68fr) minmax(640px, 1.55fr); gap:10px; padding:10px; min-height:0; }
-  main.wide-right { grid-template-columns:0px minmax(260px, 0.45fr) 1fr; }
-  main.wide-right > .col:first-child { display:none; }
-  .col { background:var(--panel); border:1px solid var(--border); border-radius:8px; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
-  .col-hd { padding:8px 12px; border-bottom:1px solid var(--border); font-size:13px; font-weight:600; display:flex; justify-content:space-between; align-items:center; gap:6px; flex-shrink:0; }
-  .col-bd { flex:1; padding:10px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; min-height:0; }
-  button, input, select { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 9px; font-size:12px; }
-  button { cursor:pointer; transition:border-color 0.15s, background 0.15s; }
-  button:hover { border-color:var(--accent); }
-  button.primary { background:#0284c7; border-color:var(--accent); color:#fff; }
-  button.primary:hover { background:#0369a1; }
-  button.ok { background:#065f46; border-color:var(--ok); color:#ecfdf5; }
-  button.sm { padding:3px 7px; font-size:11px; }
-  button.active-btn { background:#0c4a6e; border-color:var(--accent); color:#e0f2fe; }
-  .item { padding:8px; background:var(--card); border:1px solid var(--border); border-radius:6px; font-size:12px; cursor:pointer; }
-  .item.active { border-color:var(--accent); background:#172554; }
-  .section-bar { display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--muted); margin-top:4px; }
-  .chat-in { padding:8px 10px; border-top:1px solid var(--border); display:flex; gap:8px; flex-shrink:0; }
-  .chat-in input { flex:1; }
-  /* 右侧证据与报告区 */
-  .evidence-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; font-size:11px; color:var(--muted); }
-  #chartBox { height:460px; width:100%; flex-shrink:0; background:#090f1d; border:1px solid var(--border); border-radius:6px; }
-  #brushBar { display:none; padding:7px 10px; background:#0c4a6e; border:1px solid var(--accent); border-radius:6px; font-size:12px; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; flex-shrink:0; }
-  #drillBox { display:none; padding:8px 10px; background:#090f1d; border:1px solid var(--border); border-radius:6px; font-size:11px; font-family:Consolas,monospace; color:#7dd3fc; max-height:140px; overflow:auto; flex-shrink:0; }
-  #reportBox { flex:1; min-height:220px; margin:0; padding:12px; background:#090f1d; border:1px solid var(--border); border-radius:6px; font-size:12px; line-height:1.55; white-space:pre-wrap; overflow:auto; color:#cbd5e1; }
-  /* 模态框：文件浏览与上传导入 */
-  .modal-mask { display:none; position:fixed; inset:0; background:rgba(2,6,23,0.78); z-index:999; align-items:center; justify-content:center; padding:16px; }
-  .modal-mask.open { display:flex; }
-  .modal { width:720px; max-width:96vw; max-height:88vh; background:var(--panel); border:1px solid var(--border); border-radius:10px; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 20px 60px rgba(0,0,0,0.6); }
-  .modal-hd { padding:12px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; font-weight:600; font-size:14px; }
-  .modal-bd { padding:14px 16px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; flex:1; }
-  .modal-ft { padding:10px 16px; border-top:1px solid var(--border); display:flex; justify-content:flex-end; gap:8px; }
-  .tabs { display:flex; gap:6px; }
-  .fs-list { border:1px solid var(--border); border-radius:6px; background:#090f1d; max-height:260px; overflow-y:auto; }
-  .fs-row { padding:6px 10px; border-bottom:1px solid #1e293b; display:flex; align-items:center; justify-content:space-between; font-size:12px; gap:8px; }
-  .fs-row:hover { background:#1e293b; }
-  .fs-row.dir { cursor:pointer; color:#7dd3fc; }
-  .pill-wrap { display:flex; flex-wrap:wrap; gap:6px; }
-  .pill { font-size:11px; padding:2px 8px; border-radius:999px; background:#1e293b; border:1px solid var(--accent); color:#e0f2fe; display:inline-flex; align-items:center; gap:5px; }
-  .upload-zone { border:1.5px dashed var(--border); border-radius:8px; padding:24px; text-align:center; background:#090f1d; cursor:pointer; }
-  .upload-zone:hover { border-color:var(--accent); }
-  .form-row { display:grid; grid-template-columns:1fr 120px; gap:8px; }
-</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="5G NR SRS 基带智能诊断 Agent 工作台（v6.1）：支持分小区帧级时间轴散点图、横向框选深挖、多轮上下文追问与零幻觉核验报告。" />
+  <title>5G NR SRS 基带智能诊断工作台 · v6.1</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
 </head>
 <body>
-<header>
-  <h1>5G NR SRS 基带智能诊断工作台 <span class="badge">v6.1 · FastAPI + ECharts 5</span></h1>
-  <div style="display:flex;gap:8px;align-items:center;font-size:12px;">
-    <span id="kpiSummary" style="color:var(--muted);">加载效能看板...</span>
-    <button class="sm" onclick="toggleWideRight()" id="wideBtn">宽屏证据视图</button>
-    <button class="sm" onclick="refreshAll()">刷新</button>
-  </div>
-</header>
-
-<main id="mainGrid">
-  <!-- 左栏：会话与数据集管理 -->
-  <div class="col">
-    <div class="col-hd">
-      <span>会话与数据集</span>
-      <button class="primary sm" onclick="newSession()">+ 新会话</button>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-mark">NR</div>
+      <h1>5G NR SRS 基带智能诊断工作台</h1>
+      <span class="version-tag">v6.1</span>
     </div>
-    <div class="col-bd">
-      <div class="section-bar"><span>诊断会话</span></div>
-      <div id="sessionList" style="display:flex;flex-direction:column;gap:6px;"></div>
+    <div class="header-right">
+      <div class="kpi-strip" id="kpiSummary">加载效能指标...</div>
+      <button class="sm" id="wideBtn" onclick="toggleWideRight()" title="折叠或展开左侧会话与数据集栏">收起侧栏</button>
+      <button class="sm" id="themeBtn" onclick="toggleTheme()" title="切换深色 / 浅色界面">浅色模式</button>
+      <button class="sm" onclick="refreshAll()" title="刷新会话与数据集状态">刷新</button>
+    </div>
+  </header>
 
-      <div class="section-bar" style="margin-top:10px;">
-        <span>已入库数据集（勾选挂载）</span>
-        <button class="ok sm" onclick="openImportModal()">+ 导入数据</button>
+  <main class="workspace-grid" id="mainGrid">
+    <!-- 左栏：紧凑会话与数据集管理（196px） -->
+    <aside class="pane rail-col" aria-label="会话与数据集管理">
+      <div class="pane-hd">
+        <span class="pane-title">会话与数据</span>
+        <button class="primary xs" onclick="newSession()">+ 新会话</button>
       </div>
-      <div id="datasetList" style="display:flex;flex-direction:column;gap:6px;"></div>
-    </div>
-  </div>
+      <div class="pane-bd">
+        <section class="rail-section grow">
+          <div class="rail-hd">
+            <span>诊断会话</span>
+            <span id="sessCount" style="font-family:var(--font-mono);">0</span>
+          </div>
+          <div class="rail-scroll" id="sessionList"></div>
+        </section>
 
-  <!-- 中栏：对话流 -->
-  <div class="col">
-    <div class="col-hd"><span id="curSessionTitle">请选择或新建诊断会话</span></div>
-    <div class="col-bd" id="turnStream"></div>
-    <div class="chat-in">
-      <input id="qInput" placeholder="输入诊断问题，如：看看TA变化 / 盘点数据质量 / 对比两份数据底噪差异..." onkeydown="if(event.key==='Enter') sendQuestion();" />
-      <button class="primary" onclick="sendQuestion()">发送</button>
-    </div>
-  </div>
+        <section class="rail-section grow" style="border-top:1px solid var(--border-subtle);padding-top:8px;">
+          <div class="rail-hd">
+            <span>数据集</span>
+            <button class="ok xs" onclick="openImportModal()">+ 导入数据</button>
+          </div>
+          <div class="rail-scroll" id="datasetList"></div>
+        </section>
+      </div>
+    </aside>
 
-  <!-- 右栏：放大后的证据画布（支持框选深挖 + 点击溯源）与冻结报告 -->
-  <div class="col">
-    <div class="col-hd">
-      <span>证据画布（ECharts 5 · 支持横轴框选）与冻结报告</span>
-      <div style="display:flex;gap:6px;">
-        <button class="sm active-btn" id="brushToggleBtn" onclick="toggleBrushMode()" title="开启后可在图上直接按住鼠标左键横向框选时间区间">框选模式：开</button>
-        <button class="sm" onclick="setRightLayout('both')" id="layBoth">图文并排</button>
-        <button class="sm" onclick="setRightLayout('chart')" id="layChart">大图模式</button>
-        <button class="sm" onclick="setRightLayout('report')" id="layReport">纯报告</button>
+    <!-- 中栏：对话诊断流（充足阅读与多轮追问空间） -->
+    <section class="pane chat-col" aria-label="智能诊断对话">
+      <div class="pane-hd">
+        <span class="pane-title" id="curSessionTitle">请选择或新建诊断会话</span>
+        <span class="version-tag" id="mountedBadge">0 份已挂载</span>
       </div>
-    </div>
-    <div class="col-bd">
-      <div class="evidence-toolbar">
-        <span id="chartHint">提示：在散点图上按住左键横向拖动可框选异常时间段；点击任意数据点可毫秒级回查原始 CSV 行号。</span>
-        <div id="chartTabs" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
+      <div class="pane-bd" id="turnStream"></div>
+      <div class="chat-composer">
+        <textarea
+          id="qInput"
+          rows="1"
+          placeholder="输入诊断问题，例如：看看TA变化 / 是否存在相同帧某小区taValue突变 / 01:32:59之后有几次突变..."
+          oninput="autoGrowInput(this)"
+          onkeydown="if(event.key==='Enter' && !event.shiftKey){ event.preventDefault(); sendQuestion(); }"
+        ></textarea>
+        <button class="primary" id="sendBtn" onclick="sendQuestion()">发送</button>
       </div>
-      <div id="chartBox"></div>
-      <div id="brushBar">
-        <span id="brushInfo">已框选区间</span>
-        <div style="display:flex;gap:6px;">
-          <button class="primary sm" onclick="triggerBrushDeepDive()">发起区间定向深挖</button>
-          <button class="sm" onclick="triggerBrushRawPeek()">直连回查原始行</button>
-          <button class="sm" onclick="clearBrushSelection()">清除框选</button>
+    </section>
+
+    <!-- 右栏：证据画布 + 可拖拽分栏 + 富文本核验报告 -->
+    <section class="pane evidence-col" aria-label="证据画布与核验报告">
+      <div class="pane-hd">
+        <span class="pane-title">证据画布与冻结报告</span>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button class="sm active-btn" id="brushToggleBtn" onclick="toggleBrushMode()" title="开启后可在散点图上按住左键横向框选时间区间">框选：开</button>
+          <a id="exportHtmlLink" href="#" target="_blank" style="display:none;text-decoration:none;">
+            <button class="sm" type="button" title="导出单文件离线交互图表">离线图</button>
+          </a>
+          <div class="seg-group" role="tablist">
+            <button class="active-btn" id="layBoth" onclick="setRightLayout('both')">图文分栏</button>
+            <button id="layChart" onclick="setRightLayout('chart')">大图</button>
+            <button id="layReport" onclick="setRightLayout('report')">报告</button>
+          </div>
         </div>
       </div>
-      <div id="drillBox"></div>
-      <div id="reportHeader" class="section-bar"><span>Jinja2 确定性渲染报告（已通过 verifier.py 零幻觉核验）</span></div>
-      <pre id="reportBox">发起诊断后在此展示已通过 verifier.py 核验的报告...</pre>
+
+      <div class="pane-bd" id="evidenceBody">
+        <div class="chart-stage" id="chartStage">
+          <div class="evidence-subbar">
+            <span class="hint-text" id="chartHint">横向拖动可框选异常时间段发起深挖；点击任意数据点可毫秒回查原始 CSV 行号。</span>
+            <div id="chartTabs" style="display:flex;gap:4px;flex-wrap:wrap;"></div>
+          </div>
+          <div id="chartBox"></div>
+          <div id="brushBar">
+            <span id="brushInfo">已框选区间</span>
+            <div style="display:flex;gap:6px;">
+              <button class="primary xs" onclick="triggerBrushDeepDive()">区间定向深挖</button>
+              <button class="xs" onclick="triggerBrushRawPeek()">回查原始行</button>
+              <button class="xs" onclick="clearBrushSelection()">清除</button>
+            </div>
+          </div>
+          <div id="drillBox"></div>
+        </div>
+
+        <div class="split-handle" id="splitHandle" title="上下拖动调整图表与报告高度比例"></div>
+
+        <div class="report-stage" id="reportStage">
+          <div class="report-bar" id="reportHeader">
+            <span>核验报告（Jinja2 确定性渲染 · verifier.py 零幻觉校验）</span>
+            <button class="xs ghost" id="rawToggleBtn" onclick="toggleReportRaw()">查看源码</button>
+          </div>
+          <div id="reportRich">
+            <p style="color:var(--text-muted);margin:0;">发起诊断后在此展示已通过 <code>verifier.py</code> 核验的结构化诊断报告...</p>
+          </div>
+          <pre id="reportBox"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 导入数据模态框（服务器目录可视化浏览 + 本地浏览器选文件上传） -->
+  <div class="modal-mask" id="importModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="导入 5G NR SRS 数据集">
+      <div class="modal-hd">
+        <span>导入 5G NR SRS 数据集</span>
+        <button class="xs ghost" onclick="closeImportModal()">✕</button>
+      </div>
+      <div class="modal-bd">
+        <div class="seg-group" style="align-self:flex-start;">
+          <button class="active-btn" id="tabBrowseBtn" onclick="switchImportTab('browse')">服务器目录浏览</button>
+          <button id="tabUploadBtn" onclick="switchImportTab('upload')">本地文件上传</button>
+        </div>
+
+        <div class="form-row">
+          <input id="impDisplayName" placeholder="数据集显示名称（留空则自动取文件名）" />
+          <select id="impScsKhz" title="子载波间隔 SCS">
+            <option value="30" selected>SCS 30 kHz</option>
+            <option value="15">SCS 15 kHz</option>
+            <option value="60">SCS 60 kHz</option>
+            <option value="120">SCS 120 kHz</option>
+          </select>
+        </div>
+
+        <div id="paneBrowse" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;gap:6px;">
+            <button class="sm" onclick="browseUp()" id="btnParentDir">↑ 上级</button>
+            <input id="fsPathInput" style="flex:1;font-family:var(--font-mono);font-size:11.5px;" placeholder="目录路径..." onkeydown="if(event.key==='Enter') browseDir(this.value);" />
+            <button class="sm" onclick="browseDir(document.getElementById('fsPathInput').value)">打开</button>
+          </div>
+          <div class="fs-list" id="fsList"></div>
+          <div style="font-size:11px;color:var(--text-muted);">已勾选文件（<span id="selCount">0</span>）：</div>
+          <div class="pill-wrap" id="selectedPills"></div>
+        </div>
+
+        <div id="paneUpload" style="display:none;flex-direction:column;gap:8px;">
+          <div class="upload-zone" onclick="document.getElementById('localFileInput').click()">
+            <div style="font-size:13px;color:var(--accent);font-weight:600;">点击选择本地 .csv / .zip / .gz 文件（支持多选）</div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">直传工作区并自动执行 Pass1 / Pass2 无损 ETL 入库</div>
+            <input id="localFileInput" type="file" multiple accept=".csv,.zip,.gz,.tsv,.txt" style="display:none;" onchange="onLocalFilesChanged(this.files)" />
+          </div>
+          <div class="pill-wrap" id="uploadPills"></div>
+        </div>
+
+        <label style="font-size:12px;display:flex;align-items:center;gap:6px;color:var(--text-secondary);cursor:pointer;">
+          <input type="checkbox" id="impAutoMount" checked style="accent-color:var(--accent);" /> 导入完成后自动挂载到当前会话
+        </label>
+        <div id="importStatus" style="font-size:12px;color:var(--accent);"></div>
+      </div>
+      <div class="modal-ft">
+        <button onclick="closeImportModal()">取消</button>
+        <button class="primary" id="impSubmitBtn" onclick="submitImport()">开始导入</button>
+      </div>
     </div>
   </div>
-</main>
-
-<!-- 导入数据模态框（支持服务器目录可视化浏览 + 本地浏览器选文件上传） -->
-<div class="modal-mask" id="importModal">
-  <div class="modal">
-    <div class="modal-hd">
-      <span>导入 5G NR SRS 数据集（文件浏览 / 本地上传）</span>
-      <button class="sm" onclick="closeImportModal()">✕</button>
-    </div>
-    <div class="modal-bd">
-      <div class="tabs">
-        <button class="sm active-btn" id="tabBrowseBtn" onclick="switchImportTab('browse')">服务器目录浏览</button>
-        <button class="sm" id="tabUploadBtn" onclick="switchImportTab('upload')">本地文件上传</button>
-      </div>
-
-      <div class="form-row">
-        <input id="impDisplayName" placeholder="数据集显示名称（留空则自动取文件名）" />
-        <select id="impScsKhz" title="子载波间隔 SCS">
-          <option value="30" selected>SCS 30 kHz</option>
-          <option value="15">SCS 15 kHz</option>
-          <option value="60">SCS 60 kHz</option>
-          <option value="120">SCS 120 kHz</option>
-        </select>
-      </div>
-
-      <!-- Tab 1: 服务器目录文件浏览器 -->
-      <div id="paneBrowse" style="display:flex;flex-direction:column;gap:8px;">
-        <div style="display:flex;gap:6px;">
-          <button class="sm" onclick="browseUp()" id="btnParentDir">↑ 上级目录</button>
-          <input id="fsPathInput" style="flex:1;" placeholder="当前目录路径..." onkeydown="if(event.key==='Enter') browseDir(this.value);" />
-          <button class="sm" onclick="browseDir(document.getElementById('fsPathInput').value)">跳转</button>
-        </div>
-        <div class="fs-list" id="fsList"></div>
-        <div style="font-size:11px;color:var(--muted);">已勾选待导入文件（<span id="selCount">0</span>）：</div>
-        <div class="pill-wrap" id="selectedPills"></div>
-      </div>
-
-      <!-- Tab 2: 浏览器本地文件选择上传 -->
-      <div id="paneUpload" style="display:none;flex-direction:column;gap:8px;">
-        <div class="upload-zone" onclick="document.getElementById('localFileInput').click()">
-          <div style="font-size:13px;color:var(--accent);font-weight:600;">点击选择本地 .csv / .zip / .gz 文件（支持多选）</div>
-          <div style="font-size:11px;color:var(--muted);margin-top:4px;">文件将直传工作区并自动执行 Pass1/Pass2 无损 ETL 入库</div>
-          <input id="localFileInput" type="file" multiple accept=".csv,.zip,.gz,.tsv,.txt" style="display:none;" onchange="onLocalFilesChanged(this.files)" />
-        </div>
-        <div class="pill-wrap" id="uploadPills"></div>
-      </div>
-
-      <label style="font-size:12px;display:flex;align-items:center;gap:6px;color:var(--muted);">
-        <input type="checkbox" id="impAutoMount" checked /> 导入完成后自动挂载到当前会话
-      </label>
-      <div id="importStatus" style="font-size:12px;color:var(--accent);"></div>
-    </div>
-    <div class="modal-ft">
-      <button onclick="closeImportModal()">取消</button>
-      <button class="primary" id="impSubmitBtn" onclick="submitImport()">开始导入</button>
-    </div>
-  </div>
-</div>
 
 <script>
 let sessions = [], datasets = [], activeSessionId = null;
-let currentChart = null, currentSpec = null;
+let currentChart = null, currentSpec = null, currentChartAid = null;
 let brushModeOn = true;
-let selectedSlotRange = null; // [slotStart, slotEnd]
+let selectedSlotRange = null;
 let importTab = "browse";
 let fsCurrentPath = "", fsParentPath = null;
 let selectedServerPaths = new Set();
 let selectedUploadFiles = [];
+let turnLoadSeq = 0;
+let activeTurnIdx = -1;
+let showRawMd = false;
+let currentLayoutMode = "both";
 
 async function api(path, opts) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
-  if (!r.ok) throw new Error(await r.text());
+  if (!r.ok) {
+    const txt = await r.text();
+    try { const j = JSON.parse(txt); throw new Error(j.detail || txt); } catch (e) { if (e instanceof SyntaxError) throw new Error(txt); throw e; }
+  }
   return r.json();
+}
+
+function escapeHtml(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 function formatBytes(b) {
@@ -231,45 +231,132 @@ function formatSlotTime(slotVal, spec, verbose) {
   return verbose ? `${lbl} (SFN ${sfn}, slot ${Math.floor(slotVal)})` : lbl;
 }
 
+/* 轻量安全的 Markdown 渲染器（支持标题、表格、列表、行内代码与加粗） */
+function renderMarkdownSafe(md) {
+  if (!md) return '<p style="color:var(--text-muted);margin:0;">暂无报告正文</p>';
+  const inline = (txt) => escapeHtml(txt)
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  let html = "", inUl = false, inTable = false, tableHeaderDone = false;
+
+  const closeLists = () => {
+    if (inUl) { html += "</ul>"; inUl = false; }
+    if (inTable) { html += "</tbody></table>"; inTable = false; tableHeaderDone = false; }
+  };
+
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (!line.trim()) { closeLists(); continue; }
+    if (line.startsWith("# ")) { closeLists(); html += `<h1>${inline(line.slice(2))}</h1>`; continue; }
+    if (line.startsWith("## ")) { closeLists(); html += `<h2>${inline(line.slice(3))}</h2>`; continue; }
+    if (line.startsWith("### ")) { closeLists(); html += `<h3>${inline(line.slice(4))}</h3>`; continue; }
+    if (line.trim().startsWith("|") && line.trim().endsWith("|")) {
+      if (inUl) { html += "</ul>"; inUl = false; }
+      const cells = line.trim().slice(1, -1).split("|").map(c => c.trim());
+      if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue;
+      if (!inTable) {
+        inTable = true; tableHeaderDone = true;
+        html += "<table><thead><tr>" + cells.map(c => `<th>${inline(c)}</th>`).join("") + "</tr></thead><tbody>";
+      } else {
+        html += "<tr>" + cells.map(c => `<td>${inline(c)}</td>`).join("") + "</tr>";
+      }
+      continue;
+    }
+    if (line.trim().startsWith("- ")) {
+      if (inTable) { html += "</tbody></table>"; inTable = false; }
+      if (!inUl) { html += "<ul>"; inUl = true; }
+      html += `<li>${inline(line.trim().slice(2))}</li>`;
+      continue;
+    }
+    closeLists();
+    html += `<p>${inline(line)}</p>`;
+  }
+  closeLists();
+  return html;
+}
+
+function setReportContent(mdText) {
+  const raw = mdText || "发起诊断后在此展示已通过 verifier.py 核验的报告...";
+  document.getElementById("reportBox").textContent = raw;
+  document.getElementById("reportRich").innerHTML = renderMarkdownSafe(raw);
+}
+
+function toggleReportRaw() {
+  showRawMd = !showRawMd;
+  document.getElementById("reportBox").style.display = showRawMd ? "block" : "none";
+  document.getElementById("reportRich").style.display = showRawMd ? "none" : "block";
+  document.getElementById("rawToggleBtn").textContent = showRawMd ? "富文本视图" : "查看源码";
+}
+
+function autoGrowInput(el) {
+  el.style.height = "auto";
+  el.style.height = Math.min(110, Math.max(38, el.scrollHeight)) + "px";
+}
+
+function isLightTheme() {
+  return document.documentElement.getAttribute("data-theme") === "light";
+}
+
+function toggleTheme() {
+  const next = isLightTheme() ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", next);
+  document.getElementById("themeBtn").textContent = next === "light" ? "深色模式" : "浅色模式";
+  if (currentChartAid) renderChartArtifact(currentChartAid, turnLoadSeq);
+}
+
+/* ---------------- Data Loading & Sidebar ---------------- */
 async function refreshAll() {
   [sessions, datasets] = await Promise.all([api("/api/sessions"), api("/api/datasets")]);
   const logs = await api("/api/logs/summary");
   document.getElementById("kpiSummary").textContent =
-    `ETL 文件: ${logs.metrics.etl_file_runs} ｜ 诊断轮次: ${logs.metrics.total_turns} ｜ 平均步数: ${logs.metrics.avg_steps}`;
+    `ETL ${logs.metrics.etl_file_runs} 文件 · ${logs.metrics.total_turns} 轮次 · 均步 ${logs.metrics.avg_steps}`;
   if (!activeSessionId && sessions.length) activeSessionId = sessions[0].session_id;
   renderSidebar();
   if (activeSessionId) await loadTurns();
+  else {
+    resetChartPanel("请先新建或选择一个诊断会话");
+    setReportContent("请先在左侧新建诊断会话并导入/挂载 CSV 数据集。");
+  }
 }
 
 function renderSidebar() {
+  document.getElementById("sessCount").textContent = String(sessions.length);
   const sEl = document.getElementById("sessionList");
   sEl.innerHTML = sessions.map(s => `
-    <div class="item ${s.session_id === activeSessionId ? 'active' : ''}" onclick="selectSession('${s.session_id}')">
-      <strong>${s.session_name}</strong>
-      <div style="color:var(--muted);font-size:11px;">${s.session_id} · 挂载 ${s.mounted_datasets.length} 份</div>
+    <div class="rail-item ${s.session_id === activeSessionId ? 'active' : ''}" onclick="selectSession('${s.session_id}')" title="${escapeHtml(s.session_name)}">
+      <div class="rail-item-title">${escapeHtml(s.session_name)}</div>
+      <div class="rail-item-meta">${s.mounted_datasets.filter(m => m.enabled).length} 份挂载 · ${s.session_id.slice(-6)}</div>
     </div>
-  `).join("") || '<div style="color:var(--muted);font-size:12px;">暂无会话</div>';
+  `).join("") || '<div style="color:var(--text-muted);font-size:11px;padding:6px;">暂无会话，点击 + 新会话</div>';
 
   const cur = sessions.find(s => s.session_id === activeSessionId);
   const mountedMap = {};
-  if (cur) cur.mounted_datasets.forEach(m => { mountedMap[m.dataset_id] = m; });
-  document.getElementById("curSessionTitle").textContent = cur ? `${cur.session_name} (${cur.session_id})` : "请新建会话";
+  let enabledCnt = 0;
+  if (cur) cur.mounted_datasets.forEach(m => { mountedMap[m.dataset_id] = m; if (m.enabled) enabledCnt++; });
+  document.getElementById("curSessionTitle").textContent = cur ? cur.session_name : "请新建诊断会话";
+  document.getElementById("mountedBadge").textContent = `${enabledCnt} 份已挂载`;
 
   const dEl = document.getElementById("datasetList");
   dEl.innerHTML = datasets.map(d => {
     const m = mountedMap[d.dataset_id];
-    const checked = m && m.enabled ? "checked" : "";
+    const isMounted = Boolean(m && m.enabled);
     const arm = m ? m.role_arm : "SINGLE";
     return `
-      <div class="item">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
-          <input type="checkbox" ${checked} onchange="toggleMount('${d.dataset_id}', this.checked, '${arm}')" />
-          <strong style="word-break:break-all;">${d.display_name}</strong>
-        </label>
-        <div style="color:var(--muted);font-size:11px;margin-top:3px;">${d.dataset_id} · ${d.status} · arm=${arm}</div>
+      <div class="ds-row ${isMounted ? 'mounted' : ''}" title="${escapeHtml(d.display_name)} (${d.dataset_id})">
+        <div class="ds-top">
+          <input type="checkbox" id="ds_cb_${d.dataset_id}" ${isMounted ? "checked" : ""} onchange="toggleMount('${d.dataset_id}', this.checked, '${arm}')" />
+          <label class="ds-name" for="ds_cb_${d.dataset_id}">${escapeHtml(d.display_name)}</label>
+        </div>
+        <div class="ds-sub">
+          <span style="font-family:var(--font-mono);font-size:10px;color:var(--text-muted);">${d.scs_khz || 30}kHz</span>
+          <select class="arm-select" onchange="toggleMount('${d.dataset_id}', true, this.value)" title="设置数据集角色 (A/B 对比时选 A 与 B)">
+            ${["SINGLE", "A", "B", "BATCH"].map(v => `<option value="${v}" ${arm === v ? "selected" : ""}>${v}</option>`).join("")}
+          </select>
+        </div>
       </div>
     `;
-  }).join("") || '<div style="color:var(--muted);font-size:12px;">点击右上角「+ 导入数据」选择 CSV 入库</div>';
+  }).join("") || '<div style="color:var(--text-muted);font-size:11px;padding:6px;">点击 + 导入数据 选择 CSV</div>';
 }
 
 async function selectSession(sid) {
@@ -295,44 +382,44 @@ async function toggleMount(did, enabled, arm) {
   await refreshAll();
 }
 
-let turnLoadSeq = 0;
-let activeTurnIdx = -1;
-
+/* ---------------- Turns & Session Chart Synchronization ---------------- */
 function resetChartPanel(emptyMsg) {
   selectedSlotRange = null;
   currentSpec = null;
+  currentChartAid = null;
   document.getElementById("brushBar").style.display = "none";
   document.getElementById("drillBox").style.display = "none";
   document.getElementById("chartTabs").innerHTML = "";
+  document.getElementById("exportHtmlLink").style.display = "none";
   const el = document.getElementById("chartBox");
   const existing = window.echarts ? echarts.getInstanceByDom(el) : null;
   if (existing) existing.dispose();
   currentChart = null;
-  el.style.height = "260px";
-  el.innerHTML = `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;padding:16px;text-align:center;">${emptyMsg || "当前会话/轮次暂无图表产物"}</div>`;
+  el.innerHTML = `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:12px;padding:16px;text-align:center;">${escapeHtml(emptyMsg || "当前会话/轮次暂无图表产物")}</div>`;
 }
 
 async function displayTurn(turn, idx, seq) {
   activeTurnIdx = idx;
-  document.querySelectorAll("#turnStream .item").forEach((el, i) => {
+  document.querySelectorAll("#turnStream .turn-card").forEach((el, i) => {
     el.classList.toggle("active", i === idx);
   });
   if (!turn) {
-    document.getElementById("reportBox").textContent = "发起诊断后在此展示已通过 verifier.py 核验的报告...";
+    setReportContent("发起诊断后在此展示已通过 `verifier.py` 核验的结构化诊断报告...");
     resetChartPanel("当前会话尚未发起诊断，暂无证据图表");
     return;
   }
-  document.getElementById("reportBox").textContent =
-    turn.report?.rendered_markdown || turn.report?.direct_answer || turn.checkpoint?.hitl_prompt || "本轮暂无报告正文";
+  setReportContent(
+    turn.report?.rendered_markdown || turn.report?.direct_answer || turn.checkpoint?.hitl_prompt || "本轮暂无报告正文"
+  );
 
   const chartArts = (turn.artifacts || []).filter(a => a && a.chart_spec_path);
   const tabsEl = document.getElementById("chartTabs");
   if (!chartArts.length) {
-    resetChartPanel("本轮分析未生成图表产物（如纯盘点/控制指令/超域拒答）");
+    resetChartPanel("本轮分析未生成图表产物（如纯盘点 / 控制指令 / 边界拒答）");
     return;
   }
   tabsEl.innerHTML = chartArts.map((a, ci) =>
-    `<button class="sm ${ci === 0 ? 'active-btn' : ''}" onclick="switchTurnChart('${a.artifact_id}', this)">${a.evidence_type || 'chart'} #${ci + 1}</button>`
+    `<button class="xs ${ci === 0 ? 'active-btn' : ''}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(a.evidence_type || 'chart')}${chartArts.length > 1 ? ' #' + (ci + 1) : ''}</button>`
   ).join("");
   await renderChartArtifact(chartArts[0].artifact_id, seq);
 }
@@ -350,12 +437,44 @@ async function loadTurns() {
   if (mySeq !== turnLoadSeq || sid !== activeSessionId) return;
 
   const box = document.getElementById("turnStream");
-  box.innerHTML = turns.map((t, idx) => `
-    <div class="item ${idx === turns.length - 1 ? 'active' : ''}" onclick="showTurnReport(${idx})">
-      <div><strong>Q:</strong> ${t.question} <span class="badge">${t.status}</span></div>
-      <div style="margin-top:6px;color:#cbd5e1;line-height:1.45;">${t.report?.direct_answer || t.checkpoint?.hitl_prompt || ""}</div>
-    </div>
-  `).join("") || '<div style="color:var(--muted);font-size:12px;">输入问题开始首轮分析，例如：看看TA变化</div>';
+  if (!turns.length) {
+    box.innerHTML = `
+      <div class="empty-chat">
+        <div class="empty-chat-title">开始 5G NR SRS 智能诊断</div>
+        <div class="empty-chat-sub">挂载数据集后直接输入自然语言问题，支持多轮追问上下文继承、分小区帧级时间轴比对与图上横向框选深挖。</div>
+        <div class="quick-chips">
+          <button class="quick-chip" onclick="sendQuestion('盘点数据字段与流控质量')">盘点数据字段与流控质量</button>
+          <button class="quick-chip" onclick="sendQuestion('看看taValue变化')">看看 taValue 变化</button>
+          <button class="quick-chip" onclick="sendQuestion('是否存在相同帧一个小区的taValue突变了，另外一个小区没有')">跨小区同帧 TA 突变检测</button>
+          <button class="quick-chip" onclick="sendQuestion('看看底噪NI变化')">看看底噪 NI 变化</button>
+        </div>
+      </div>
+    `;
+  } else {
+    box.innerHTML = turns.map((t, idx) => {
+      const pi = t.parsed_intent || {};
+      const stCls = t.status === "COMPLETED" ? "" : (t.status === "WAITING_HITL" ? "warn" : "err");
+      const metricsTxt = (pi.target_metrics || []).join(", ");
+      const inhChip = pi.inherited_from_context ? '<span class="ctx-chip">延续上下文</span>' : "";
+      const timeChip = pi.detected_time_range ? `<span class="ctx-chip">时间过滤</span>` : "";
+      return `
+        <article class="turn-card ${idx === turns.length - 1 ? 'active' : ''}" onclick="showTurnReport(${idx})">
+          <div class="turn-q">
+            <span class="turn-q-text">${escapeHtml(t.question)}</span>
+            <span class="status-pill ${stCls}">${escapeHtml(t.status)}</span>
+          </div>
+          <div class="turn-a">${escapeHtml(t.report?.direct_answer || t.checkpoint?.hitl_prompt || "")}</div>
+          <div class="turn-meta">
+            <span>${escapeHtml(pi.primary_intent || "")}</span>
+            ${metricsTxt ? `<span>· ${escapeHtml(metricsTxt)}</span>` : ""}
+            ${inhChip}${timeChip}
+          </div>
+        </article>
+      `;
+    }).join("");
+    box.scrollTop = box.scrollHeight;
+  }
+
   window._lastTurns = turns;
   const lastIdx = turns.length - 1;
   await displayTurn(lastIdx >= 0 ? turns[lastIdx] : null, lastIdx, mySeq);
@@ -370,15 +489,16 @@ async function showTurnReport(idx) {
 async function sendQuestion(customQ, customScope) {
   if (!activeSessionId) return alert("请先创建会话");
   const inputEl = document.getElementById("qInput");
+  const sendBtn = document.getElementById("sendBtn");
   const q = (customQ != null ? customQ : inputEl.value).trim();
   if (!q) return;
-  if (customQ == null) inputEl.value = "";
+  if (customQ == null) { inputEl.value = ""; autoGrowInput(inputEl); }
   const payload = { question: q };
   if (customScope) payload.scope = customScope;
 
-  const repBox = document.getElementById("reportBox");
-  const prevRep = repBox.textContent;
-  repBox.textContent = `正在分析「${q}」，请稍候...`;
+  sendBtn.disabled = true;
+  sendBtn.textContent = "分析中...";
+  setReportContent(`正在分析「${q}」，请稍候...`);
   try {
     await api(`/api/sessions/${activeSessionId}/turns`, {
       method: "POST",
@@ -386,57 +506,72 @@ async function sendQuestion(customQ, customScope) {
     });
     await loadTurns();
   } catch (err) {
-    repBox.textContent = `请求失败：${err.message}\n\n${prevRep}`;
+    setReportContent(`**请求失败**：${err.message}`);
     const box = document.getElementById("turnStream");
-    const errDiv = document.createElement("div");
-    errDiv.className = "item";
-    errDiv.style.borderColor = "var(--danger)";
-    errDiv.innerHTML = `<div><strong>Q:</strong> ${q} <span class="badge" style="background:#7f1d1d;color:#fecaca;">ERROR</span></div><div style="margin-top:6px;color:#fca5a5;">${err.message}</div>`;
+    const errDiv = document.createElement("article");
+    errDiv.className = "turn-card error-card";
+    errDiv.innerHTML = `<div class="turn-q"><span class="turn-q-text">${escapeHtml(q)}</span><span class="status-pill err">ERROR</span></div><div class="turn-a" style="color:var(--danger);">${escapeHtml(err.message)}</div>`;
     box.appendChild(errDiv);
+    box.scrollTop = box.scrollHeight;
+  } finally {
+    sendBtn.disabled = false;
+    sendBtn.textContent = "发送";
   }
 }
 
-/* ---------------- 布局切换（放大右侧证据与报告） ---------------- */
+/* ---------------- Layout & Resizable Split Handle ---------------- */
 function toggleWideRight() {
   const mg = document.getElementById("mainGrid");
   mg.classList.toggle("wide-right");
   const isWide = mg.classList.contains("wide-right");
-  document.getElementById("wideBtn").textContent = isWide ? "恢复三栏视图" : "宽屏证据视图";
-  if (currentChart) setTimeout(() => currentChart.resize(), 60);
+  document.getElementById("wideBtn").textContent = isWide ? "展开侧栏" : "收起侧栏";
+  if (currentChart) setTimeout(() => currentChart.resize(), 120);
 }
 
 function setRightLayout(mode) {
-  const chartEl = document.getElementById("chartBox");
-  const reportEl = document.getElementById("reportBox");
-  const repHd = document.getElementById("reportHeader");
+  currentLayoutMode = mode;
+  const cs = document.getElementById("chartStage");
+  const rs = document.getElementById("reportStage");
+  const sp = document.getElementById("splitHandle");
   ["layBoth", "layChart", "layReport"].forEach(id => document.getElementById(id).classList.remove("active-btn"));
   if (mode === "chart") {
     document.getElementById("layChart").classList.add("active-btn");
-    chartEl.style.display = "block";
-    chartEl.style.height = "640px";
-    reportEl.style.display = "none";
-    repHd.style.display = "none";
+    cs.style.display = "flex"; cs.style.flex = "1 1 100%";
+    sp.style.display = "none"; rs.style.display = "none";
   } else if (mode === "report") {
     document.getElementById("layReport").classList.add("active-btn");
-    chartEl.style.display = "none";
-    reportEl.style.display = "block";
-    repHd.style.display = "flex";
+    cs.style.display = "none"; sp.style.display = "none";
+    rs.style.display = "flex"; rs.style.flex = "1 1 100%";
   } else {
     document.getElementById("layBoth").classList.add("active-btn");
-    chartEl.style.display = "block";
-    const nCells = (currentSpec?.facet_cells?.length) || 1;
-    chartEl.style.height = `${Math.max(400, nCells * 220 + 110)}px`;
-    reportEl.style.display = "block";
-    repHd.style.display = "flex";
+    cs.style.display = "flex"; cs.style.flex = "0 0 54%";
+    sp.style.display = "flex";
+    rs.style.display = "flex"; rs.style.flex = "1 1 auto";
   }
-  if (currentChart) setTimeout(() => currentChart.resize(), 60);
+  if (currentChart) setTimeout(() => currentChart.resize(), 80);
 }
 
-/* ---------------- ECharts 5 渲染 + 真实框选深挖 + 点击溯源 ---------------- */
+(function initSplitResize() {
+  const handle = document.getElementById("splitHandle");
+  const body = document.getElementById("evidenceBody");
+  const chartStage = document.getElementById("chartStage");
+  let dragging = false;
+  handle.addEventListener("mousedown", (e) => { dragging = true; e.preventDefault(); });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging || currentLayoutMode !== "both") return;
+    const rect = body.getBoundingClientRect();
+    const pct = Math.min(78, Math.max(24, ((e.clientY - rect.top) / rect.height) * 100));
+    chartStage.style.flex = `0 0 ${pct.toFixed(1)}%`;
+    if (currentChart) currentChart.resize();
+  });
+  window.addEventListener("mouseup", () => { if (dragging) { dragging = false; if (currentChart) currentChart.resize(); } });
+})();
+
+/* ---------------- ECharts 5 Rendering + Brush + Click Drilldown ---------------- */
 function toggleBrushMode() {
   brushModeOn = !brushModeOn;
   const btn = document.getElementById("brushToggleBtn");
-  btn.textContent = brushModeOn ? "框选模式：开" : "框选模式：关";
+  btn.textContent = brushModeOn ? "框选：开" : "框选：关";
   btn.classList.toggle("active-btn", brushModeOn);
   if (currentChart && currentSpec?.chart_type === "scatter") {
     currentChart.dispatchAction({
@@ -450,9 +585,7 @@ function toggleBrushMode() {
 function clearBrushSelection() {
   selectedSlotRange = null;
   document.getElementById("brushBar").style.display = "none";
-  if (currentChart) {
-    currentChart.dispatchAction({ type: "brush", areas: [] });
-  }
+  if (currentChart) currentChart.dispatchAction({ type: "brush", areas: [] });
 }
 
 async function triggerBrushDeepDive() {
@@ -471,7 +604,7 @@ async function triggerBrushRawPeek() {
   const data = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&slot_start=${s0}&slot_end=${s1}&limit=20`);
   const dBox = document.getElementById("drillBox");
   dBox.style.display = "block";
-  dBox.textContent = `直连 DuckDB 框选回查 [slot ${s0}..${s1}] 命中 ${data.row_count} 行（展示前 ${data.sample_rows.length} 行）：\n`
+  dBox.textContent = `直连 DuckDB 框选回查 [slot ${s0}..${s1}] 命中 ${data.row_count} 行（前 ${data.sample_rows.length} 行）：\n`
     + JSON.stringify(data.sample_rows.slice(0, 6), null, 2);
 }
 
@@ -479,38 +612,46 @@ async function renderChartArtifact(aid, seq) {
   const spec = await api(`/api/artifacts/${aid}/spec`);
   if (seq != null && seq !== turnLoadSeq) return;
   currentSpec = spec;
+  currentChartAid = aid;
   selectedSlotRange = null;
   document.getElementById("brushBar").style.display = "none";
   document.getElementById("drillBox").style.display = "none";
+  const expLink = document.getElementById("exportHtmlLink");
+  expLink.href = `/api/artifacts/${aid}/export-html`;
+  expLink.style.display = "inline-block";
   if (!window.echarts) return;
 
   const el = document.getElementById("chartBox");
   const cells = (spec.facet_cells && spec.facet_cells.length) ? spec.facet_cells : ["default_cell"];
   const nCells = cells.length;
-  el.style.height = `${Math.max(400, nCells * 220 + 110)}px`;
+  const light = isLightTheme();
+  const bgChart = light ? "#f1f5f9" : "#0b101b";
+  const titleColor = light ? "#0f172a" : "#e2e8f0";
+  const subColor = light ? "#475569" : "#94a3b8";
+  const axisAccent = light ? "#0284c7" : "#38bdf8";
 
   const existing = echarts.getInstanceByDom(el);
   if (existing) existing.dispose();
   el.innerHTML = "";
-  const chart = echarts.init(el, "dark");
+  const chart = echarts.init(el, light ? undefined : "dark");
   currentChart = chart;
 
   let opt = {
-    backgroundColor: "#090f1d",
+    backgroundColor: bgChart,
     title: {
       text: spec.title || "",
       subtext: spec.subtitle || "",
-      left: 10, top: 4,
-      textStyle: { fontSize: 13, color: "#e2e8f0" },
-      subtextStyle: { fontSize: 11, color: "#94a3b8" }
+      left: 12, top: 6,
+      textStyle: { fontSize: 13, fontWeight: 600, color: titleColor },
+      subtextStyle: { fontSize: 11, color: subColor }
     },
     tooltip: { trigger: "item" },
-    legend: { top: 46, type: "scroll", textStyle: { fontSize: 11 } }
+    legend: { top: 46, left: 12, right: 90, type: "scroll", textStyle: { fontSize: 11, color: subColor } }
   };
 
-  const topStartPct = nCells > 1 ? 16 : 20;
-  const bottomReservePct = 12;
-  const gapPct = nCells > 1 ? 8 : 0;
+  const topStartPct = nCells > 1 ? 18 : 22;
+  const bottomReservePct = 13;
+  const gapPct = nCells > 1 ? 9 : 0;
   const availPct = 100 - topStartPct - bottomReservePct;
   const eachH = Math.max(18, Math.floor((availPct - gapPct * (nCells - 1)) / nCells));
 
@@ -531,7 +672,7 @@ async function renderChartArtifact(aid, seq) {
       brushMode: "single",
       throttleType: "debounce",
       throttleDelay: 200,
-      brushStyle: { borderWidth: 1, color: "rgba(56,189,248,0.18)", borderColor: "#38bdf8" }
+      brushStyle: { borderWidth: 1, color: "rgba(56,189,248,0.18)", borderColor: axisAccent }
     };
     opt.tooltip = {
       trigger: "item",
@@ -540,13 +681,13 @@ async function renderChartArtifact(aid, seq) {
         const tStr = formatSlotTime(val[0], spec, true);
         if (p.seriesName.includes("哨兵")) {
           const rawSent = val.length >= 3 ? val[2] : val[1];
-          return `${p.seriesName}<br/>时间: ${tStr}<br/>列级哨兵原始值: <b>${rawSent}</b><br/><span style="color:#94a3b8">点击该点可回查原始 CSV 行</span>`;
+          return `${p.seriesName}<br/>时间: ${tStr}<br/>列级哨兵原始值: <b>${rawSent}</b><br/><span style="opacity:0.7">点击该点回查原始 CSV 行</span>`;
         }
-        return `${p.seriesName}<br/>时间: ${tStr}<br/>数值: <b>${val[1]}</b><br/><span style="color:#94a3b8">点击该点可回查原始 CSV 行</span>`;
+        return `${p.seriesName}<br/>时间: ${tStr}<br/>数值: <b>${val[1]}</b><br/><span style="opacity:0.7">点击该点回查原始 CSV 行</span>`;
       }
     };
     opt.grid = cells.map((_, i) => ({
-      left: 72, right: 24,
+      left: 70, right: 24,
       top: `${topStartPct + i * (eachH + gapPct)}%`,
       height: `${eachH}%`
     }));
@@ -558,7 +699,7 @@ async function renderChartArtifact(aid, seq) {
       name: i === nCells - 1 ? spec.x_axis_name : "",
       nameLocation: "middle",
       nameGap: 24,
-      nameTextStyle: { fontSize: 10 },
+      nameTextStyle: { fontSize: 10, color: subColor },
       axisLabel: { formatter: v => formatSlotTime(v, spec, false), fontSize: 10 }
     }));
     opt.yAxis = cells.map((ck, i) => ({
@@ -566,11 +707,11 @@ async function renderChartArtifact(aid, seq) {
       gridIndex: i,
       scale: true,
       name: spec.y_axes[i]?.name || `小区 ${ck}`,
-      nameTextStyle: { fontSize: 11, color: "#38bdf8" }
+      nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600 }
     }));
     opt.dataZoom = [
       { type: "inside", xAxisIndex: allXIdx },
-      { type: "slider", xAxisIndex: allXIdx, bottom: 6, height: 16, labelFormatter: v => formatSlotTime(v, spec, false) }
+      { type: "slider", xAxisIndex: allXIdx, bottom: 6, height: 15, labelFormatter: v => formatSlotTime(v, spec, false) }
     ];
 
     const cellYMax = {}, cellYMin = {};
@@ -615,8 +756,8 @@ async function renderChartArtifact(aid, seq) {
           sObj.markLine = {
             symbol: "none",
             silent: true,
-            lineStyle: { type: "dashed", color: "#fbbf24", width: 1 },
-            label: { formatter: p => p.data.name, fontSize: 9, color: "#fbbf24" },
+            lineStyle: { type: "dashed", color: "#f59e0b", width: 1.2 },
+            label: { formatter: p => p.data.name, fontSize: 9.5, color: "#f59e0b" },
             data: gridMls.map(ml => ({ xAxis: ml.x_slot, name: ml.label }))
           };
         }
@@ -630,23 +771,13 @@ async function renderChartArtifact(aid, seq) {
       height: `${eachH}%`
     }));
     opt.xAxis = cells.map((_, i) => ({
-      type: "value",
-      gridIndex: i,
-      name: i === nCells - 1 ? spec.x_axis_name : ""
+      type: "value", gridIndex: i, name: i === nCells - 1 ? spec.x_axis_name : ""
     }));
     opt.yAxis = cells.map((ck, i) => ({
-      type: "value",
-      gridIndex: i,
-      min: 0, max: 1,
-      name: spec.y_axes[i]?.name || `CDF (${ck})`
+      type: "value", gridIndex: i, min: 0, max: 1, name: spec.y_axes[i]?.name || `CDF (${ck})`
     }));
     opt.series = spec.series.map(s => ({
-      name: s.name,
-      type: "line",
-      xAxisIndex: s.grid_index || 0,
-      yAxisIndex: s.grid_index || 0,
-      showSymbol: false,
-      data: s.data
+      name: s.name, type: "line", xAxisIndex: s.grid_index || 0, yAxisIndex: s.grid_index || 0, showSymbol: false, data: s.data
     }));
   } else if (spec.chart_type === "heatmap") {
     const allPts = spec.series.flatMap(s => s.data || []);
@@ -660,16 +791,10 @@ async function renderChartArtifact(aid, seq) {
       height: `${eachH}%`
     }));
     opt.xAxis = cells.map((_, i) => ({
-      type: "category",
-      gridIndex: i,
-      data: xLabels,
-      name: i === nCells - 1 ? spec.x_axis_name : ""
+      type: "category", gridIndex: i, data: xLabels, name: i === nCells - 1 ? spec.x_axis_name : ""
     }));
     opt.yAxis = cells.map((ck, i) => ({
-      type: "category",
-      gridIndex: i,
-      data: ys,
-      name: spec.y_axes[i]?.name || `RB (${ck})`
+      type: "category", gridIndex: i, data: ys, name: spec.y_axes[i]?.name || `RB (${ck})`
     }));
     opt.visualMap = {
       min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
@@ -677,15 +802,12 @@ async function renderChartArtifact(aid, seq) {
       calculable: true, orient: "vertical", right: 8, top: "center"
     };
     opt.series = spec.series.map(s => ({
-      name: s.name,
-      type: "heatmap",
-      xAxisIndex: s.grid_index || 0,
-      yAxisIndex: s.grid_index || 0,
+      name: s.name, type: "heatmap", xAxisIndex: s.grid_index || 0, yAxisIndex: s.grid_index || 0,
       data: (s.data || []).map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2]])
     }));
   } else if (spec.chart_type === "pie") {
     const s0 = spec.series[0]?.data || [];
-    opt.series = [{ type: "pie", radius: ["45%", "70%"], center: ["50%", "58%"], data: s0 }];
+    opt.series = [{ type: "pie", radius: ["44%", "70%"], center: ["50%", "58%"], data: s0 }];
   } else {
     const s0 = spec.series[0]?.data || [];
     opt.grid = { left: 96, right: 24, top: 68, bottom: 28 };
@@ -696,7 +818,6 @@ async function renderChartArtifact(aid, seq) {
 
   chart.setOption(opt, true);
 
-  // 散点图默认开启横向框选（lineX）并监听 brushEnd 与单点 click 溯源
   if (spec.chart_type === "scatter") {
     if (brushModeOn) {
       chart.dispatchAction({
@@ -718,7 +839,7 @@ async function renderChartArtifact(aid, seq) {
       selectedSlotRange = [s0, s1];
       const t0 = formatSlotTime(s0, spec, false);
       const t1 = formatSlotTime(s1, spec, false);
-      document.getElementById("brushInfo").textContent = `已框选区间：${t0} ~ ${t1} (radio_slot ${s0} ~ ${s1})`;
+      document.getElementById("brushInfo").textContent = `框选区间：${t0} ~ ${t1} (slot ${s0} ~ ${s1})`;
       document.getElementById("brushBar").style.display = "flex";
     });
 
@@ -730,10 +851,10 @@ async function renderChartArtifact(aid, seq) {
       const [recordId, fileIdx, fileRowId, rSlot, symIdx] = ptr;
       const dBox = document.getElementById("drillBox");
       dBox.style.display = "block";
-      dBox.textContent = `正在直连 DuckDB 回查 record_id=${recordId} (file_row_id=${fileRowId}, slot=${rSlot}, symIdx=${symIdx})...`;
+      dBox.textContent = `直连 DuckDB 回查 record_id=${recordId} (row=${fileRowId}, slot=${rSlot}, symIdx=${symIdx})...`;
       try {
         const res = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&record_id=${recordId}&limit=5`);
-        dBox.textContent = `单点毫秒溯源：file_id=${spec.file_map?.[fileIdx] || fileIdx} ｜ 原始 CSV 行号=${fileRowId} ｜ 时间=${formatSlotTime(rSlot, spec, true)} ｜ symIdx=${symIdx}\n`
+        dBox.textContent = `单点溯源：file=${spec.file_map?.[fileIdx] || fileIdx} ｜ 原始行=${fileRowId} ｜ 时间=${formatSlotTime(rSlot, spec, true)} ｜ symIdx=${symIdx}\n`
           + JSON.stringify(res.sample_rows[0] || {}, null, 2);
       } catch (e) {
         dBox.textContent = `回查失败: ${e.message}`;
@@ -742,7 +863,7 @@ async function renderChartArtifact(aid, seq) {
   }
 }
 
-/* ---------------- 导入数据模态框（服务器目录浏览 + 本地上传） ---------------- */
+/* ---------------- File Browser & Upload Modal ---------------- */
 function openImportModal() {
   document.getElementById("importModal").classList.add("open");
   document.getElementById("importStatus").textContent = "";
@@ -763,7 +884,7 @@ function switchImportTab(tab) {
 
 async function browseDir(path) {
   const listEl = document.getElementById("fsList");
-  listEl.innerHTML = '<div class="fs-row" style="color:var(--muted);">加载目录中...</div>';
+  listEl.innerHTML = '<div class="fs-row" style="color:var(--text-muted);">加载目录中...</div>';
   try {
     const data = await api(`/api/fs/browse?path=${encodeURIComponent(path || "")}`);
     fsCurrentPath = data.current_path;
@@ -771,38 +892,34 @@ async function browseDir(path) {
     document.getElementById("fsPathInput").value = fsCurrentPath;
     document.getElementById("btnParentDir").disabled = !fsParentPath;
     if (!data.entries.length) {
-      listEl.innerHTML = '<div class="fs-row" style="color:var(--muted);">当前目录下无子目录或 CSV/ZIP/GZ 数据文件</div>';
+      listEl.innerHTML = '<div class="fs-row" style="color:var(--text-muted);">当前目录下无子目录或 CSV / ZIP / GZ 文件</div>';
       return;
     }
     listEl.innerHTML = data.entries.map(e => {
+      const esc = e.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
       if (e.is_dir) {
-        const esc = e.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-        return `<div class="fs-row dir" onclick="browseDir('${esc}')"><span>📁 ${e.name}/</span><span style="color:var(--muted);font-size:11px;">目录</span></div>`;
+        return `<div class="fs-row dir" onclick="browseDir('${esc}')"><span>📁 ${escapeHtml(e.name)}/</span><span style="color:var(--text-muted);font-size:11px;">目录</span></div>`;
       }
       const checked = selectedServerPaths.has(e.path) ? "checked" : "";
-      const esc = e.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
       return `
         <div class="fs-row">
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;">
-            <input type="checkbox" ${checked} onchange="toggleServerFile('${esc}', this.checked)" />
-            <span>📄 ${e.name}</span>
+            <input type="checkbox" ${checked} style="accent-color:var(--accent);" onchange="toggleServerFile('${esc}', this.checked)" />
+            <span>📄 ${escapeHtml(e.name)}</span>
           </label>
-          <span style="color:var(--muted);font-size:11px;">${formatBytes(e.size_bytes)}</span>
+          <span style="color:var(--text-muted);font-family:var(--font-mono);font-size:11px;">${formatBytes(e.size_bytes)}</span>
         </div>
       `;
     }).join("");
   } catch (err) {
-    listEl.innerHTML = `<div class="fs-row" style="color:var(--danger);">浏览失败：${err.message}</div>`;
+    listEl.innerHTML = `<div class="fs-row" style="color:var(--danger);">浏览失败：${escapeHtml(err.message)}</div>`;
   }
 }
 
-function browseUp() {
-  if (fsParentPath) browseDir(fsParentPath);
-}
+function browseUp() { if (fsParentPath) browseDir(fsParentPath); }
 
 function toggleServerFile(p, checked) {
-  if (checked) selectedServerPaths.add(p);
-  else selectedServerPaths.delete(p);
+  if (checked) selectedServerPaths.add(p); else selectedServerPaths.delete(p);
   renderSelectedPills();
 }
 
@@ -812,14 +929,14 @@ function renderSelectedPills() {
   document.getElementById("selectedPills").innerHTML = arr.map(p => {
     const base = p.split(/[\\/]/).pop();
     const esc = p.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    return `<span class="pill">${base} <a style="color:var(--warn);cursor:pointer;" onclick="toggleServerFile('${esc}', false);browseDir(fsCurrentPath);">×</a></span>`;
+    return `<span class="pill">${escapeHtml(base)} <a style="color:var(--warn);cursor:pointer;" onclick="toggleServerFile('${esc}', false);browseDir(fsCurrentPath);">×</a></span>`;
   }).join("");
 }
 
 function onLocalFilesChanged(fileList) {
   selectedUploadFiles = Array.from(fileList || []);
   document.getElementById("uploadPills").innerHTML = selectedUploadFiles.map(f =>
-    `<span class="pill">📄 ${f.name} (${formatBytes(f.size)})</span>`
+    `<span class="pill">📄 ${escapeHtml(f.name)} (${formatBytes(f.size)})</span>`
   ).join("");
 }
 
@@ -868,7 +985,7 @@ async function submitImport() {
     stEl.style.color = "var(--ok)";
     stEl.textContent = `入库成功：${ds.display_name}（${res.files_ingested} 份文件，有效流控行 ${res.valid_flow_rows}）`;
     await refreshAll();
-    setTimeout(() => closeImportModal(), 700);
+    setTimeout(() => closeImportModal(), 650);
   } catch (err) {
     stEl.style.color = "var(--danger)";
     stEl.textContent = `导入失败：${err.message}`;
