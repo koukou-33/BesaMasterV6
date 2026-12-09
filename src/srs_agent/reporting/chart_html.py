@@ -76,7 +76,23 @@ function buildEChartsOption(spec) {{
 
   if (spec.chart_type === "scatter") {{
     const xBounds = spec.shared_x_frame_bounds || null;
+    const allXIdx = cells.map((_, i) => i);
     option.axisPointer = {{ link: [{{ xAxisIndex: "all" }}] }};
+    option.toolbox = {{
+      right: 16, top: 8,
+      feature: {{
+        brush: {{ type: ["lineX", "clear"], title: {{ lineX: "横向框选时间区间", clear: "清除框选" }} }},
+        restore: {{ title: "重置缩放" }}
+      }}
+    }};
+    option.brush = {{
+      xAxisIndex: allXIdx,
+      brushType: "lineX",
+      brushMode: "single",
+      throttleType: "debounce",
+      throttleDelay: 200,
+      brushStyle: {{ borderWidth: 1, color: "rgba(56,189,248,0.18)", borderColor: "#38bdf8" }}
+    }};
     option.tooltip = {{
       trigger: "item",
       formatter: (p) => {{
@@ -111,7 +127,6 @@ function buildEChartsOption(spec) {{
       name: spec.y_axes[i]?.name || `小区 ${{ck}}`,
       nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }}
     }}));
-    const allXIdx = cells.map((_, i) => i);
     option.dataZoom = [
       {{ type: "inside", xAxisIndex: allXIdx }},
       {{ type: "slider", xAxisIndex: allXIdx, bottom: 8, height: 18, labelFormatter: v => formatSlotTime(v, spec, false) }}
@@ -244,12 +259,29 @@ function buildEChartsOption(spec) {{
 
 (function render() {{
   const el = document.getElementById("chart");
+  const traceEl = document.getElementById("trace");
   if (!window.echarts) {{
     el.innerHTML = '<pre style="padding:16px;color:#94a3b8;overflow:auto;">离线环境未加载 ECharts CDN，以下为原始 ChartSpec JSON 摘要：\\n' + JSON.stringify({{artifact_id: SPEC.artifact_id, chart_type: SPEC.chart_type, facet_cells: SPEC.facet_cells, series_count: SPEC.series.length}}, null, 2) + '</pre>';
     return;
   }}
   const chart = echarts.init(el, "dark");
   chart.setOption(buildEChartsOption(SPEC), true);
+  if (SPEC.chart_type === "scatter") {{
+    chart.dispatchAction({{ type: "takeGlobalCursor", key: "brush", brushOption: {{ brushType: "lineX", brushMode: "single" }} }});
+    chart.on("brushEnd", (params) => {{
+      const areas = params.areas || [];
+      if (!areas.length || !areas[0].coordRange) return;
+      const [a, b] = areas[0].coordRange;
+      const s0 = Math.floor(Math.min(a, b)), s1 = Math.ceil(Math.max(a, b));
+      traceEl.textContent = `已框选区间：${{formatSlotTime(s0, SPEC, false)}} ~ ${{formatSlotTime(s1, SPEC, false)}} (radio_slot ${{s0}} ~ ${{s1}})`;
+    }});
+    chart.on("click", (params) => {{
+      const s = SPEC.series[params.seriesIndex];
+      const ptr = s?.pointers?.[params.dataIndex];
+      if (!ptr) return;
+      traceEl.textContent = `溯源坐标：file=${{SPEC.file_map?.[ptr[1]] || ptr[1]}} ｜ record_id=${{ptr[0]}} ｜ file_row_id=${{ptr[2]}} ｜ 时间=${{formatSlotTime(ptr[3], SPEC, true)}} ｜ symIdx=${{ptr[4]}}`;
+    }});
+  }}
   window.addEventListener("resize", () => chart.resize());
 }})();
 </script>

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import shutil
+import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -113,6 +115,77 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 description=req.description,
                 tags=req.tags,
                 scs_khz=req.scs_khz,
+            )
+            return {
+                "dataset": ds.model_dump(),
+                "files_ingested": len(results),
+                "valid_flow_rows": sum(r.valid_flow_rows for r in results),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/fs/browse")
+    def browse_filesystem(path: str = Query("")) -> dict[str, Any]:
+        """可视化文件浏览接口：按目录浏览本地/服务器上的 .csv / .zip / .gz 数据文件。"""
+        base = Path(path).expanduser() if path.strip() else Path.cwd()
+        try:
+            target = base.resolve()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无效路径: {exc}") from exc
+        if not target.exists() or not target.is_dir():
+            raise HTTPException(status_code=404, detail=f"目录不存在: {target}")
+
+        allowed_exts = {".csv", ".zip", ".gz", ".tsv", ".txt"}
+        entries: list[dict[str, Any]] = []
+        try:
+            for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+                if item.name.startswith("."):
+                    continue
+                if item.is_dir():
+                    entries.append({"name": item.name, "path": str(item), "is_dir": True, "size_bytes": 0})
+                elif item.is_file() and item.suffix.lower() in allowed_exts:
+                    try:
+                        sz = item.stat().st_size
+                    except OSError:
+                        sz = 0
+                    entries.append({"name": item.name, "path": str(item), "is_dir": False, "size_bytes": sz})
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=f"无目录读取权限: {exc}") from exc
+
+        parent = str(target.parent) if target.parent != target else None
+        return {
+            "current_path": str(target),
+            "parent_path": parent,
+            "entries": entries,
+        }
+
+    @app.post("/api/datasets/upload")
+    async def upload_and_ingest_dataset(
+        files: list[UploadFile] = File(...),
+        display_name: str = Form(""),
+        description: str = Form(""),
+        scs_khz: int = Form(30),
+    ) -> dict[str, Any]:
+        """前端浏览器本地选文件/多文件直传入库。"""
+        if not files:
+            raise HTTPException(status_code=400, detail="请至少选择一个 CSV/ZIP/GZ 文件")
+        batch_dir = cfg.workspace_dir / "uploads" / f"up_{uuid.uuid4().hex[:10]}"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        saved_paths: list[str] = []
+        try:
+            for f in files:
+                safe_name = Path(f.filename or f"upload_{len(saved_paths)}.csv").name
+                dst = batch_dir / safe_name
+                with dst.open("wb") as out:
+                    shutil.copyfileobj(f.file, out)
+                saved_paths.append(str(dst))
+            ds, results = ingest_dataset(
+                saved_paths,
+                settings=cfg,
+                db=rt.db,
+                display_name=display_name.strip() or None,
+                description=description.strip(),
+                scs_khz=scs_khz,
             )
             return {
                 "dataset": ds.model_dump(),

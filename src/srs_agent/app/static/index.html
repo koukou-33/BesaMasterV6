@@ -6,66 +6,196 @@
 <title>5G NR SRS 基带智能诊断 Agent 工作台（v6.1）</title>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
 <style>
-  :root { --bg:#0b1120; --panel:#111827; --card:#1e293b; --border:#334155; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; }
+  :root {
+    --bg:#0b1120; --panel:#111827; --card:#1e293b; --border:#334155;
+    --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --danger:#f43f5e;
+  }
   * { box-sizing:border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; height:100vh; display:flex; flex-direction:column; }
-  header { padding:10px 18px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
-  header h1 { margin:0; font-size:15px; }
-  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#0c4a6e; color:var(--accent); margin-left:8px; }
-  main { flex:1; display:grid; grid-template-columns:260px 1fr 540px; gap:10px; padding:10px; min-height:0; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+  header { padding:8px 16px; background:var(--panel); border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-shrink:0; }
+  header h1 { margin:0; font-size:15px; display:flex; align-items:center; gap:8px; }
+  .badge { font-size:11px; padding:2px 8px; border-radius:999px; background:#0c4a6e; color:var(--accent); font-weight:500; }
+  /* 放大右侧证据图示与报告占比（左 230px / 中 ~26% / 右 ~58%） */
+  main { flex:1; display:grid; grid-template-columns:230px minmax(280px, 0.68fr) minmax(640px, 1.55fr); gap:10px; padding:10px; min-height:0; }
+  main.wide-right { grid-template-columns:0px minmax(260px, 0.45fr) 1fr; }
+  main.wide-right > .col:first-child { display:none; }
   .col { background:var(--panel); border:1px solid var(--border); border-radius:8px; display:flex; flex-direction:column; min-height:0; overflow:hidden; }
-  .col-hd { padding:9px 12px; border-bottom:1px solid var(--border); font-size:13px; font-weight:600; display:flex; justify-content:space-between; align-items:center; }
-  .col-bd { flex:1; padding:10px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
+  .col-hd { padding:8px 12px; border-bottom:1px solid var(--border); font-size:13px; font-weight:600; display:flex; justify-content:space-between; align-items:center; gap:6px; flex-shrink:0; }
+  .col-bd { flex:1; padding:10px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; min-height:0; }
   button, input, select { background:var(--bg); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:5px 9px; font-size:12px; }
-  button { cursor:pointer; }
+  button { cursor:pointer; transition:border-color 0.15s, background 0.15s; }
+  button:hover { border-color:var(--accent); }
   button.primary { background:#0284c7; border-color:var(--accent); color:#fff; }
+  button.primary:hover { background:#0369a1; }
+  button.ok { background:#065f46; border-color:var(--ok); color:#ecfdf5; }
+  button.sm { padding:3px 7px; font-size:11px; }
+  button.active-btn { background:#0c4a6e; border-color:var(--accent); color:#e0f2fe; }
   .item { padding:8px; background:var(--card); border:1px solid var(--border); border-radius:6px; font-size:12px; cursor:pointer; }
-  .item.active { border-color:var(--accent); }
-  .chat-in { padding:10px; border-top:1px solid var(--border); display:flex; gap:8px; }
+  .item.active { border-color:var(--accent); background:#172554; }
+  .section-bar { display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--muted); margin-top:4px; }
+  .chat-in { padding:8px 10px; border-top:1px solid var(--border); display:flex; gap:8px; flex-shrink:0; }
   .chat-in input { flex:1; }
-  #chartBox { height:380px; width:100%; flex-shrink:0; background:#090f1d; border:1px solid var(--border); border-radius:6px; }
-  pre { margin:0; padding:10px; background:#090f1d; border:1px solid var(--border); border-radius:6px; font-size:11.5px; white-space:pre-wrap; overflow:auto; color:#cbd5e1; }
+  /* 右侧证据与报告区 */
+  .evidence-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; font-size:11px; color:var(--muted); }
+  #chartBox { height:460px; width:100%; flex-shrink:0; background:#090f1d; border:1px solid var(--border); border-radius:6px; }
+  #brushBar { display:none; padding:7px 10px; background:#0c4a6e; border:1px solid var(--accent); border-radius:6px; font-size:12px; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; flex-shrink:0; }
+  #drillBox { display:none; padding:8px 10px; background:#090f1d; border:1px solid var(--border); border-radius:6px; font-size:11px; font-family:Consolas,monospace; color:#7dd3fc; max-height:140px; overflow:auto; flex-shrink:0; }
+  #reportBox { flex:1; min-height:220px; margin:0; padding:12px; background:#090f1d; border:1px solid var(--border); border-radius:6px; font-size:12px; line-height:1.55; white-space:pre-wrap; overflow:auto; color:#cbd5e1; }
+  /* 模态框：文件浏览与上传导入 */
+  .modal-mask { display:none; position:fixed; inset:0; background:rgba(2,6,23,0.78); z-index:999; align-items:center; justify-content:center; padding:16px; }
+  .modal-mask.open { display:flex; }
+  .modal { width:720px; max-width:96vw; max-height:88vh; background:var(--panel); border:1px solid var(--border); border-radius:10px; display:flex; flex-direction:column; overflow:hidden; box-shadow:0 20px 60px rgba(0,0,0,0.6); }
+  .modal-hd { padding:12px 16px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; font-weight:600; font-size:14px; }
+  .modal-bd { padding:14px 16px; overflow-y:auto; display:flex; flex-direction:column; gap:10px; flex:1; }
+  .modal-ft { padding:10px 16px; border-top:1px solid var(--border); display:flex; justify-content:flex-end; gap:8px; }
+  .tabs { display:flex; gap:6px; }
+  .fs-list { border:1px solid var(--border); border-radius:6px; background:#090f1d; max-height:260px; overflow-y:auto; }
+  .fs-row { padding:6px 10px; border-bottom:1px solid #1e293b; display:flex; align-items:center; justify-content:space-between; font-size:12px; gap:8px; }
+  .fs-row:hover { background:#1e293b; }
+  .fs-row.dir { cursor:pointer; color:#7dd3fc; }
+  .pill-wrap { display:flex; flex-wrap:wrap; gap:6px; }
+  .pill { font-size:11px; padding:2px 8px; border-radius:999px; background:#1e293b; border:1px solid var(--accent); color:#e0f2fe; display:inline-flex; align-items:center; gap:5px; }
+  .upload-zone { border:1.5px dashed var(--border); border-radius:8px; padding:24px; text-align:center; background:#090f1d; cursor:pointer; }
+  .upload-zone:hover { border-color:var(--accent); }
+  .form-row { display:grid; grid-template-columns:1fr 120px; gap:8px; }
 </style>
 </head>
 <body>
 <header>
-  <div><h1>5G NR SRS 基带智能诊断工作台<span class="badge">v6.1 · FastAPI + ECharts 5</span></h1></div>
+  <h1>5G NR SRS 基带智能诊断工作台 <span class="badge">v6.1 · FastAPI + ECharts 5</span></h1>
   <div style="display:flex;gap:8px;align-items:center;font-size:12px;">
     <span id="kpiSummary" style="color:var(--muted);">加载效能看板...</span>
-    <button onclick="refreshAll()">刷新</button>
+    <button class="sm" onclick="toggleWideRight()" id="wideBtn">宽屏证据视图</button>
+    <button class="sm" onclick="refreshAll()">刷新</button>
   </div>
 </header>
-<main>
+
+<main id="mainGrid">
+  <!-- 左栏：会话与数据集管理 -->
   <div class="col">
-    <div class="col-hd"><span>会话与 M:N 数据集挂载</span><button class="primary" onclick="newSession()">+ 新会话</button></div>
+    <div class="col-hd">
+      <span>会话与数据集</span>
+      <button class="primary sm" onclick="newSession()">+ 新会话</button>
+    </div>
     <div class="col-bd">
-      <div style="font-size:11px;color:var(--muted);">诊断会话</div>
+      <div class="section-bar"><span>诊断会话</span></div>
       <div id="sessionList" style="display:flex;flex-direction:column;gap:6px;"></div>
-      <div style="font-size:11px;color:var(--muted);margin-top:8px;">已入库物理数据集（勾选挂载至当前会话）</div>
+
+      <div class="section-bar" style="margin-top:10px;">
+        <span>已入库数据集（勾选挂载）</span>
+        <button class="ok sm" onclick="openImportModal()">+ 导入数据</button>
+      </div>
       <div id="datasetList" style="display:flex;flex-direction:column;gap:6px;"></div>
     </div>
   </div>
 
+  <!-- 中栏：对话流 -->
   <div class="col">
     <div class="col-hd"><span id="curSessionTitle">请选择或新建诊断会话</span></div>
     <div class="col-bd" id="turnStream"></div>
     <div class="chat-in">
-      <input id="qInput" placeholder="输入诊断问题，如：盘点数据字段与流控质量 / 对比两份数据的底噪 NI 差异..." />
+      <input id="qInput" placeholder="输入诊断问题，如：看看TA变化 / 盘点数据质量 / 对比两份数据底噪差异..." onkeydown="if(event.key==='Enter') sendQuestion();" />
       <button class="primary" onclick="sendQuestion()">发送</button>
     </div>
   </div>
 
+  <!-- 右栏：放大后的证据画布（支持框选深挖 + 点击溯源）与冻结报告 -->
   <div class="col">
-    <div class="col-hd"><span>证据画布（ECharts 5）与冻结报告</span></div>
+    <div class="col-hd">
+      <span>证据画布（ECharts 5 · 支持横轴框选）与冻结报告</span>
+      <div style="display:flex;gap:6px;">
+        <button class="sm active-btn" id="brushToggleBtn" onclick="toggleBrushMode()" title="开启后可在图上直接按住鼠标左键横向框选时间区间">框选模式：开</button>
+        <button class="sm" onclick="setRightLayout('both')" id="layBoth">图文并排</button>
+        <button class="sm" onclick="setRightLayout('chart')" id="layChart">大图模式</button>
+        <button class="sm" onclick="setRightLayout('report')" id="layReport">纯报告</button>
+      </div>
+    </div>
     <div class="col-bd">
+      <div class="evidence-toolbar">
+        <span id="chartHint">提示：在散点图上按住左键横向拖动可框选异常时间段；点击任意数据点可毫秒级回查原始 CSV 行号。</span>
+      </div>
       <div id="chartBox"></div>
-      <div style="font-size:11px;color:var(--muted);">Jinja2 确定性渲染报告</div>
-      <pre id="reportBox" style="flex:1;">发起诊断后在此展示已通过 verifier.py 核验的报告...</pre>
+      <div id="brushBar">
+        <span id="brushInfo">已框选区间</span>
+        <div style="display:flex;gap:6px;">
+          <button class="primary sm" onclick="triggerBrushDeepDive()">发起区间定向深挖</button>
+          <button class="sm" onclick="triggerBrushRawPeek()">直连回查原始行</button>
+          <button class="sm" onclick="clearBrushSelection()">清除框选</button>
+        </div>
+      </div>
+      <div id="drillBox"></div>
+      <div id="reportHeader" class="section-bar"><span>Jinja2 确定性渲染报告（已通过 verifier.py 零幻觉核验）</span></div>
+      <pre id="reportBox">发起诊断后在此展示已通过 verifier.py 核验的报告...</pre>
     </div>
   </div>
 </main>
+
+<!-- 导入数据模态框（支持服务器目录可视化浏览 + 本地浏览器选文件上传） -->
+<div class="modal-mask" id="importModal">
+  <div class="modal">
+    <div class="modal-hd">
+      <span>导入 5G NR SRS 数据集（文件浏览 / 本地上传）</span>
+      <button class="sm" onclick="closeImportModal()">✕</button>
+    </div>
+    <div class="modal-bd">
+      <div class="tabs">
+        <button class="sm active-btn" id="tabBrowseBtn" onclick="switchImportTab('browse')">服务器目录浏览</button>
+        <button class="sm" id="tabUploadBtn" onclick="switchImportTab('upload')">本地文件上传</button>
+      </div>
+
+      <div class="form-row">
+        <input id="impDisplayName" placeholder="数据集显示名称（留空则自动取文件名）" />
+        <select id="impScsKhz" title="子载波间隔 SCS">
+          <option value="30" selected>SCS 30 kHz</option>
+          <option value="15">SCS 15 kHz</option>
+          <option value="60">SCS 60 kHz</option>
+          <option value="120">SCS 120 kHz</option>
+        </select>
+      </div>
+
+      <!-- Tab 1: 服务器目录文件浏览器 -->
+      <div id="paneBrowse" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;gap:6px;">
+          <button class="sm" onclick="browseUp()" id="btnParentDir">↑ 上级目录</button>
+          <input id="fsPathInput" style="flex:1;" placeholder="当前目录路径..." onkeydown="if(event.key==='Enter') browseDir(this.value);" />
+          <button class="sm" onclick="browseDir(document.getElementById('fsPathInput').value)">跳转</button>
+        </div>
+        <div class="fs-list" id="fsList"></div>
+        <div style="font-size:11px;color:var(--muted);">已勾选待导入文件（<span id="selCount">0</span>）：</div>
+        <div class="pill-wrap" id="selectedPills"></div>
+      </div>
+
+      <!-- Tab 2: 浏览器本地文件选择上传 -->
+      <div id="paneUpload" style="display:none;flex-direction:column;gap:8px;">
+        <div class="upload-zone" onclick="document.getElementById('localFileInput').click()">
+          <div style="font-size:13px;color:var(--accent);font-weight:600;">点击选择本地 .csv / .zip / .gz 文件（支持多选）</div>
+          <div style="font-size:11px;color:var(--muted);margin-top:4px;">文件将直传工作区并自动执行 Pass1/Pass2 无损 ETL 入库</div>
+          <input id="localFileInput" type="file" multiple accept=".csv,.zip,.gz,.tsv,.txt" style="display:none;" onchange="onLocalFilesChanged(this.files)" />
+        </div>
+        <div class="pill-wrap" id="uploadPills"></div>
+      </div>
+
+      <label style="font-size:12px;display:flex;align-items:center;gap:6px;color:var(--muted);">
+        <input type="checkbox" id="impAutoMount" checked /> 导入完成后自动挂载到当前会话
+      </label>
+      <div id="importStatus" style="font-size:12px;color:var(--accent);"></div>
+    </div>
+    <div class="modal-ft">
+      <button onclick="closeImportModal()">取消</button>
+      <button class="primary" id="impSubmitBtn" onclick="submitImport()">开始导入</button>
+    </div>
+  </div>
+</div>
+
 <script>
 let sessions = [], datasets = [], activeSessionId = null;
+let currentChart = null, currentSpec = null;
+let brushModeOn = true;
+let selectedSlotRange = null; // [slotStart, slotEnd]
+let importTab = "browse";
+let fsCurrentPath = "", fsParentPath = null;
+let selectedServerPaths = new Set();
+let selectedUploadFiles = [];
 
 async function api(path, opts) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -73,11 +203,38 @@ async function api(path, opts) {
   return r.json();
 }
 
+function formatBytes(b) {
+  if (!b) return "";
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function pad2(n) { return String(n).padStart(2, "0"); }
+function pad3(n) { return String(n).padStart(3, "0"); }
+
+function formatSlotTime(slotVal, spec, verbose) {
+  const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
+  const spf = 10 * sps;
+  const slotMs = 1.0 / sps;
+  const sfn = Math.floor(slotVal / spf);
+  if (spec.time_anchor_epoch_ms != null && spec.time_anchor_slot != null) {
+    const ms = Math.round(spec.time_anchor_epoch_ms + (slotVal - spec.time_anchor_slot) * slotMs);
+    const d = new Date(ms);
+    const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}.${pad3(d.getUTCMilliseconds())}`;
+    return verbose ? `${hms} (SFN ${sfn}, slot ${Math.floor(slotVal)})` : hms;
+  }
+  const anchor = spec.time_anchor_slot != null ? spec.time_anchor_slot : (spec.shared_x_frame_bounds ? spec.shared_x_frame_bounds[0] : 0);
+  const relSec = ((slotVal - anchor) * slotMs) / 1000.0;
+  const lbl = `+${relSec.toFixed(3)}s`;
+  return verbose ? `${lbl} (SFN ${sfn}, slot ${Math.floor(slotVal)})` : lbl;
+}
+
 async function refreshAll() {
   [sessions, datasets] = await Promise.all([api("/api/sessions"), api("/api/datasets")]);
   const logs = await api("/api/logs/summary");
   document.getElementById("kpiSummary").textContent =
-    `ETL 文件数: ${logs.metrics.etl_file_runs} ｜ 诊断轮次: ${logs.metrics.total_turns} ｜ 平均步数: ${logs.metrics.avg_steps}`;
+    `ETL 文件: ${logs.metrics.etl_file_runs} ｜ 诊断轮次: ${logs.metrics.total_turns} ｜ 平均步数: ${logs.metrics.avg_steps}`;
   if (!activeSessionId && sessions.length) activeSessionId = sessions[0].session_id;
   renderSidebar();
   if (activeSessionId) await loadTurns();
@@ -104,14 +261,14 @@ function renderSidebar() {
     const arm = m ? m.role_arm : "SINGLE";
     return `
       <div class="item">
-        <label style="display:flex;align-items:center;gap:6px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
           <input type="checkbox" ${checked} onchange="toggleMount('${d.dataset_id}', this.checked, '${arm}')" />
-          <strong>${d.display_name}</strong>
+          <strong style="word-break:break-all;">${d.display_name}</strong>
         </label>
         <div style="color:var(--muted);font-size:11px;margin-top:3px;">${d.dataset_id} · ${d.status} · arm=${arm}</div>
       </div>
     `;
-  }).join("") || '<div style="color:var(--muted);font-size:12px;">请先通过 CLI 或 POST /api/datasets 入库</div>';
+  }).join("") || '<div style="color:var(--muted);font-size:12px;">点击右上角「+ 导入数据」选择 CSV 入库</div>';
 }
 
 async function selectSession(sid) {
@@ -140,26 +297,37 @@ async function toggleMount(did, enabled, arm) {
 async function loadTurns() {
   const turns = await api(`/api/sessions/${activeSessionId}/turns`);
   const box = document.getElementById("turnStream");
-  box.innerHTML = turns.map(t => `
-    <div class="item">
+  box.innerHTML = turns.map((t, idx) => `
+    <div class="item" onclick="showTurnReport(${idx})">
       <div><strong>Q:</strong> ${t.question} <span class="badge">${t.status}</span></div>
-      <div style="margin-top:6px;color:#cbd5e1;">${t.report?.direct_answer || t.checkpoint?.hitl_prompt || ""}</div>
+      <div style="margin-top:6px;color:#cbd5e1;line-height:1.45;">${t.report?.direct_answer || t.checkpoint?.hitl_prompt || ""}</div>
     </div>
-  `).join("") || '<div style="color:var(--muted);font-size:12px;">输入问题开始首轮分析...</div>';
+  `).join("") || '<div style="color:var(--muted);font-size:12px;">输入问题开始首轮分析，例如：看看TA变化</div>';
+  window._lastTurns = turns;
   const last = turns[turns.length - 1];
   if (last?.report?.rendered_markdown) {
     document.getElementById("reportBox").textContent = last.report.rendered_markdown;
   }
 }
 
-async function sendQuestion() {
+function showTurnReport(idx) {
+  const t = (window._lastTurns || [])[idx];
+  if (t?.report?.rendered_markdown) {
+    document.getElementById("reportBox").textContent = t.report.rendered_markdown;
+  }
+}
+
+async function sendQuestion(customQ, customScope) {
   if (!activeSessionId) return alert("请先创建会话");
-  const q = document.getElementById("qInput").value.trim();
+  const inputEl = document.getElementById("qInput");
+  const q = (customQ != null ? customQ : inputEl.value).trim();
   if (!q) return;
-  document.getElementById("qInput").value = "";
+  if (customQ == null) inputEl.value = "";
+  const payload = { question: q };
+  if (customScope) payload.scope = customScope;
   const res = await api(`/api/sessions/${activeSessionId}/turns`, {
     method: "POST",
-    body: JSON.stringify({ question: q })
+    body: JSON.stringify(payload)
   });
   if (res.report?.rendered_markdown) {
     document.getElementById("reportBox").textContent = res.report.rendered_markdown;
@@ -169,35 +337,102 @@ async function sendQuestion() {
   await loadTurns();
 }
 
+/* ---------------- 布局切换（放大右侧证据与报告） ---------------- */
+function toggleWideRight() {
+  const mg = document.getElementById("mainGrid");
+  mg.classList.toggle("wide-right");
+  const isWide = mg.classList.contains("wide-right");
+  document.getElementById("wideBtn").textContent = isWide ? "恢复三栏视图" : "宽屏证据视图";
+  if (currentChart) setTimeout(() => currentChart.resize(), 60);
+}
+
+function setRightLayout(mode) {
+  const chartEl = document.getElementById("chartBox");
+  const reportEl = document.getElementById("reportBox");
+  const repHd = document.getElementById("reportHeader");
+  ["layBoth", "layChart", "layReport"].forEach(id => document.getElementById(id).classList.remove("active-btn"));
+  if (mode === "chart") {
+    document.getElementById("layChart").classList.add("active-btn");
+    chartEl.style.display = "block";
+    chartEl.style.height = "640px";
+    reportEl.style.display = "none";
+    repHd.style.display = "none";
+  } else if (mode === "report") {
+    document.getElementById("layReport").classList.add("active-btn");
+    chartEl.style.display = "none";
+    reportEl.style.display = "block";
+    repHd.style.display = "flex";
+  } else {
+    document.getElementById("layBoth").classList.add("active-btn");
+    chartEl.style.display = "block";
+    const nCells = (currentSpec?.facet_cells?.length) || 1;
+    chartEl.style.height = `${Math.max(400, nCells * 220 + 110)}px`;
+    reportEl.style.display = "block";
+    repHd.style.display = "flex";
+  }
+  if (currentChart) setTimeout(() => currentChart.resize(), 60);
+}
+
+/* ---------------- ECharts 5 渲染 + 真实框选深挖 + 点击溯源 ---------------- */
+function toggleBrushMode() {
+  brushModeOn = !brushModeOn;
+  const btn = document.getElementById("brushToggleBtn");
+  btn.textContent = brushModeOn ? "框选模式：开" : "框选模式：关";
+  btn.classList.toggle("active-btn", brushModeOn);
+  if (currentChart && currentSpec?.chart_type === "scatter") {
+    currentChart.dispatchAction({
+      type: "takeGlobalCursor",
+      key: "brush",
+      brushOption: { brushType: brushModeOn ? "lineX" : false, brushMode: "single" }
+    });
+  }
+}
+
+function clearBrushSelection() {
+  selectedSlotRange = null;
+  document.getElementById("brushBar").style.display = "none";
+  if (currentChart) {
+    currentChart.dispatchAction({ type: "brush", areas: [] });
+  }
+}
+
+async function triggerBrushDeepDive() {
+  if (!selectedSlotRange || !currentSpec) return;
+  const [s0, s1] = selectedSlotRange;
+  const t0 = formatSlotTime(s0, currentSpec, false);
+  const t1 = formatSlotTime(s1, currentSpec, false);
+  await sendQuestion(`对框选区间 ${t0} ~ ${t1} (slot ${s0}~${s1}) 发起定向深挖`, { slot_range: [s0, s1] });
+}
+
+async function triggerBrushRawPeek() {
+  if (!selectedSlotRange || !currentSpec) return;
+  const [s0, s1] = selectedSlotRange;
+  const did = Object.keys(currentSpec.dataset_labels || {})[0];
+  if (!did) return;
+  const data = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&slot_start=${s0}&slot_end=${s1}&limit=20`);
+  const dBox = document.getElementById("drillBox");
+  dBox.style.display = "block";
+  dBox.textContent = `直连 DuckDB 框选回查 [slot ${s0}..${s1}] 命中 ${data.row_count} 行（展示前 ${data.sample_rows.length} 行）：\n`
+    + JSON.stringify(data.sample_rows.slice(0, 6), null, 2);
+}
+
 async function renderChartArtifact(aid) {
   const spec = await api(`/api/artifacts/${aid}/spec`);
+  currentSpec = spec;
+  selectedSlotRange = null;
+  document.getElementById("brushBar").style.display = "none";
+  document.getElementById("drillBox").style.display = "none";
   if (!window.echarts) return;
+
   const el = document.getElementById("chartBox");
   const cells = (spec.facet_cells && spec.facet_cells.length) ? spec.facet_cells : ["default_cell"];
   const nCells = cells.length;
-  el.style.height = `${Math.max(360, nCells * 210 + 100)}px`;
+  el.style.height = `${Math.max(400, nCells * 220 + 110)}px`;
+
   const existing = echarts.getInstanceByDom(el);
   if (existing) existing.dispose();
   const chart = echarts.init(el, "dark");
-
-  const pad2 = n => String(n).padStart(2, "0");
-  const pad3 = n => String(n).padStart(3, "0");
-  function formatSlotTime(slotVal, verbose) {
-    const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
-    const spf = 10 * sps;
-    const slotMs = 1.0 / sps;
-    const sfn = Math.floor(slotVal / spf);
-    if (spec.time_anchor_epoch_ms != null && spec.time_anchor_slot != null) {
-      const ms = Math.round(spec.time_anchor_epoch_ms + (slotVal - spec.time_anchor_slot) * slotMs);
-      const d = new Date(ms);
-      const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}.${pad3(d.getUTCMilliseconds())}`;
-      return verbose ? `${hms} (SFN ${sfn}, slot ${Math.floor(slotVal)})` : hms;
-    }
-    const anchor = spec.time_anchor_slot != null ? spec.time_anchor_slot : (spec.shared_x_frame_bounds ? spec.shared_x_frame_bounds[0] : 0);
-    const relSec = ((slotVal - anchor) * slotMs) / 1000.0;
-    const lbl = `+${relSec.toFixed(3)}s`;
-    return verbose ? `${lbl} (SFN ${sfn}, slot ${Math.floor(slotVal)})` : lbl;
-  }
+  currentChart = chart;
 
   let opt = {
     backgroundColor: "#090f1d",
@@ -205,36 +440,52 @@ async function renderChartArtifact(aid) {
       text: spec.title || "",
       subtext: spec.subtitle || "",
       left: 10, top: 4,
-      textStyle: { fontSize: 12, color: "#e2e8f0" },
-      subtextStyle: { fontSize: 10, color: "#94a3b8" }
+      textStyle: { fontSize: 13, color: "#e2e8f0" },
+      subtextStyle: { fontSize: 11, color: "#94a3b8" }
     },
     tooltip: { trigger: "item" },
-    legend: { top: 44, type: "scroll", textStyle: { fontSize: 10 } }
+    legend: { top: 46, type: "scroll", textStyle: { fontSize: 11 } }
   };
 
   const topStartPct = nCells > 1 ? 16 : 20;
-  const bottomReservePct = 13;
+  const bottomReservePct = 12;
   const gapPct = nCells > 1 ? 8 : 0;
   const availPct = 100 - topStartPct - bottomReservePct;
   const eachH = Math.max(18, Math.floor((availPct - gapPct * (nCells - 1)) / nCells));
 
   if (spec.chart_type === "scatter") {
     const xBounds = spec.shared_x_frame_bounds || null;
+    const allXIdx = cells.map((_, i) => i);
     opt.axisPointer = { link: [{ xAxisIndex: "all" }] };
+    opt.toolbox = {
+      right: 12, top: 6,
+      feature: {
+        brush: { type: ["lineX", "clear"], title: { lineX: "横向框选时间区间", clear: "清除框选" } },
+        restore: { title: "重置缩放" }
+      }
+    };
+    opt.brush = {
+      xAxisIndex: allXIdx,
+      brushType: "lineX",
+      brushMode: "single",
+      throttleType: "debounce",
+      throttleDelay: 200,
+      brushStyle: { borderWidth: 1, color: "rgba(56,189,248,0.18)", borderColor: "#38bdf8" }
+    };
     opt.tooltip = {
       trigger: "item",
       formatter: (p) => {
         const val = Array.isArray(p.value) ? p.value : [p.value];
-        const tStr = formatSlotTime(val[0], true);
+        const tStr = formatSlotTime(val[0], spec, true);
         if (p.seriesName.includes("哨兵")) {
           const rawSent = val.length >= 3 ? val[2] : val[1];
-          return `${p.seriesName}<br/>时间: ${tStr}<br/>列级哨兵原始值: <b>${rawSent}</b>`;
+          return `${p.seriesName}<br/>时间: ${tStr}<br/>列级哨兵原始值: <b>${rawSent}</b><br/><span style="color:#94a3b8">点击该点可回查原始 CSV 行</span>`;
         }
-        return `${p.seriesName}<br/>时间: ${tStr}<br/>数值: <b>${val[1]}</b>`;
+        return `${p.seriesName}<br/>时间: ${tStr}<br/>数值: <b>${val[1]}</b><br/><span style="color:#94a3b8">点击该点可回查原始 CSV 行</span>`;
       }
     };
     opt.grid = cells.map((_, i) => ({
-      left: 68, right: 20,
+      left: 72, right: 24,
       top: `${topStartPct + i * (eachH + gapPct)}%`,
       height: `${eachH}%`
     }));
@@ -247,19 +498,18 @@ async function renderChartArtifact(aid) {
       nameLocation: "middle",
       nameGap: 24,
       nameTextStyle: { fontSize: 10 },
-      axisLabel: { formatter: v => formatSlotTime(v, false), fontSize: 10 }
+      axisLabel: { formatter: v => formatSlotTime(v, spec, false), fontSize: 10 }
     }));
     opt.yAxis = cells.map((ck, i) => ({
       type: "value",
       gridIndex: i,
       scale: true,
       name: spec.y_axes[i]?.name || `小区 ${ck}`,
-      nameTextStyle: { fontSize: 10, color: "#38bdf8" }
+      nameTextStyle: { fontSize: 11, color: "#38bdf8" }
     }));
-    const allXIdx = cells.map((_, i) => i);
     opt.dataZoom = [
       { type: "inside", xAxisIndex: allXIdx },
-      { type: "slider", xAxisIndex: allXIdx, bottom: 6, height: 16, labelFormatter: v => formatSlotTime(v, false) }
+      { type: "slider", xAxisIndex: allXIdx, bottom: 6, height: 16, labelFormatter: v => formatSlotTime(v, spec, false) }
     ];
 
     const cellYMax = {}, cellYMin = {};
@@ -293,7 +543,7 @@ async function renderChartArtifact(aid) {
         yAxisIndex: gi,
         large: s.large,
         symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-        symbolSize: s.channel_role === "normal" ? 5 : 9,
+        symbolSize: s.channel_role === "normal" ? 6 : 10,
         itemStyle: isSent ? { color: "#f43f5e" } : (s.channel_role === "extreme" ? { color: "#f59e0b" } : undefined),
         data: data
       };
@@ -314,7 +564,7 @@ async function renderChartArtifact(aid) {
     });
   } else if (spec.chart_type === "cdf") {
     opt.grid = cells.map((_, i) => ({
-      left: 64, right: 20,
+      left: 68, right: 24,
       top: `${topStartPct + i * (eachH + gapPct)}%`,
       height: `${eachH}%`
     }));
@@ -342,9 +592,9 @@ async function renderChartArtifact(aid) {
     const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
     const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
     const isSym = spec.drill_level === "sym_rb";
-    const xLabels = xs.map(x => isSym ? `sym ${x}` : formatSlotTime(x * 1000, false));
+    const xLabels = xs.map(x => isSym ? `sym ${x}` : formatSlotTime(x * 1000, spec, false));
     opt.grid = cells.map((_, i) => ({
-      left: 64, right: 56,
+      left: 68, right: 58,
       top: `${topStartPct + i * (eachH + gapPct)}%`,
       height: `${eachH}%`
     }));
@@ -363,7 +613,7 @@ async function renderChartArtifact(aid) {
     opt.visualMap = {
       min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
       max: spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90,
-      calculable: true, orient: "vertical", right: 6, top: "center"
+      calculable: true, orient: "vertical", right: 8, top: "center"
     };
     opt.series = spec.series.map(s => ({
       name: s.name,
@@ -377,14 +627,196 @@ async function renderChartArtifact(aid) {
     opt.series = [{ type: "pie", radius: ["45%", "70%"], center: ["50%", "58%"], data: s0 }];
   } else {
     const s0 = spec.series[0]?.data || [];
-    opt.grid = { left: 90, right: 20, top: 68, bottom: 28 };
+    opt.grid = { left: 96, right: 24, top: 68, bottom: 28 };
     opt.xAxis = { type: "value" };
     opt.yAxis = { type: "category", data: s0.map(x => x.name || x.key) };
     opt.series = [{ type: "bar", data: s0.map(x => x.value ?? x.count) }];
   }
+
   chart.setOption(opt, true);
+
+  // 散点图默认开启横向框选（lineX）并监听 brushEnd 与单点 click 溯源
+  if (spec.chart_type === "scatter") {
+    if (brushModeOn) {
+      chart.dispatchAction({
+        type: "takeGlobalCursor",
+        key: "brush",
+        brushOption: { brushType: "lineX", brushMode: "single" }
+      });
+    }
+    chart.on("brushEnd", (params) => {
+      const areas = params.areas || [];
+      if (!areas.length || !areas[0].coordRange) {
+        selectedSlotRange = null;
+        document.getElementById("brushBar").style.display = "none";
+        return;
+      }
+      const [a, b] = areas[0].coordRange;
+      const s0 = Math.floor(Math.min(a, b));
+      const s1 = Math.ceil(Math.max(a, b));
+      selectedSlotRange = [s0, s1];
+      const t0 = formatSlotTime(s0, spec, false);
+      const t1 = formatSlotTime(s1, spec, false);
+      document.getElementById("brushInfo").textContent = `已框选区间：${t0} ~ ${t1} (radio_slot ${s0} ~ ${s1})`;
+      document.getElementById("brushBar").style.display = "flex";
+    });
+
+    chart.on("click", async (params) => {
+      const s = spec.series[params.seriesIndex];
+      const ptr = s?.pointers?.[params.dataIndex];
+      const did = Object.keys(spec.dataset_labels || {})[0];
+      if (!ptr || !did) return;
+      const [recordId, fileIdx, fileRowId, rSlot, symIdx] = ptr;
+      const dBox = document.getElementById("drillBox");
+      dBox.style.display = "block";
+      dBox.textContent = `正在直连 DuckDB 回查 record_id=${recordId} (file_row_id=${fileRowId}, slot=${rSlot}, symIdx=${symIdx})...`;
+      try {
+        const res = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&record_id=${recordId}&limit=5`);
+        dBox.textContent = `单点毫秒溯源：file_id=${spec.file_map?.[fileIdx] || fileIdx} ｜ 原始 CSV 行号=${fileRowId} ｜ 时间=${formatSlotTime(rSlot, spec, true)} ｜ symIdx=${symIdx}\n`
+          + JSON.stringify(res.sample_rows[0] || {}, null, 2);
+      } catch (e) {
+        dBox.textContent = `回查失败: ${e.message}`;
+      }
+    });
+  }
 }
 
+/* ---------------- 导入数据模态框（服务器目录浏览 + 本地上传） ---------------- */
+function openImportModal() {
+  document.getElementById("importModal").classList.add("open");
+  document.getElementById("importStatus").textContent = "";
+  if (!fsCurrentPath) browseDir("");
+}
+
+function closeImportModal() {
+  document.getElementById("importModal").classList.remove("open");
+}
+
+function switchImportTab(tab) {
+  importTab = tab;
+  document.getElementById("tabBrowseBtn").classList.toggle("active-btn", tab === "browse");
+  document.getElementById("tabUploadBtn").classList.toggle("active-btn", tab === "upload");
+  document.getElementById("paneBrowse").style.display = tab === "browse" ? "flex" : "none";
+  document.getElementById("paneUpload").style.display = tab === "upload" ? "flex" : "none";
+}
+
+async function browseDir(path) {
+  const listEl = document.getElementById("fsList");
+  listEl.innerHTML = '<div class="fs-row" style="color:var(--muted);">加载目录中...</div>';
+  try {
+    const data = await api(`/api/fs/browse?path=${encodeURIComponent(path || "")}`);
+    fsCurrentPath = data.current_path;
+    fsParentPath = data.parent_path;
+    document.getElementById("fsPathInput").value = fsCurrentPath;
+    document.getElementById("btnParentDir").disabled = !fsParentPath;
+    if (!data.entries.length) {
+      listEl.innerHTML = '<div class="fs-row" style="color:var(--muted);">当前目录下无子目录或 CSV/ZIP/GZ 数据文件</div>';
+      return;
+    }
+    listEl.innerHTML = data.entries.map(e => {
+      if (e.is_dir) {
+        const esc = e.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+        return `<div class="fs-row dir" onclick="browseDir('${esc}')"><span>📁 ${e.name}/</span><span style="color:var(--muted);font-size:11px;">目录</span></div>`;
+      }
+      const checked = selectedServerPaths.has(e.path) ? "checked" : "";
+      const esc = e.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      return `
+        <div class="fs-row">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;">
+            <input type="checkbox" ${checked} onchange="toggleServerFile('${esc}', this.checked)" />
+            <span>📄 ${e.name}</span>
+          </label>
+          <span style="color:var(--muted);font-size:11px;">${formatBytes(e.size_bytes)}</span>
+        </div>
+      `;
+    }).join("");
+  } catch (err) {
+    listEl.innerHTML = `<div class="fs-row" style="color:var(--danger);">浏览失败：${err.message}</div>`;
+  }
+}
+
+function browseUp() {
+  if (fsParentPath) browseDir(fsParentPath);
+}
+
+function toggleServerFile(p, checked) {
+  if (checked) selectedServerPaths.add(p);
+  else selectedServerPaths.delete(p);
+  renderSelectedPills();
+}
+
+function renderSelectedPills() {
+  const arr = Array.from(selectedServerPaths);
+  document.getElementById("selCount").textContent = String(arr.length);
+  document.getElementById("selectedPills").innerHTML = arr.map(p => {
+    const base = p.split(/[\\/]/).pop();
+    const esc = p.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    return `<span class="pill">${base} <a style="color:var(--warn);cursor:pointer;" onclick="toggleServerFile('${esc}', false);browseDir(fsCurrentPath);">×</a></span>`;
+  }).join("");
+}
+
+function onLocalFilesChanged(fileList) {
+  selectedUploadFiles = Array.from(fileList || []);
+  document.getElementById("uploadPills").innerHTML = selectedUploadFiles.map(f =>
+    `<span class="pill">📄 ${f.name} (${formatBytes(f.size)})</span>`
+  ).join("");
+}
+
+async function submitImport() {
+  const stEl = document.getElementById("importStatus");
+  const btn = document.getElementById("impSubmitBtn");
+  const displayName = document.getElementById("impDisplayName").value.trim();
+  const scsKhz = parseInt(document.getElementById("impScsKhz").value, 10) || 30;
+  const autoMount = document.getElementById("impAutoMount").checked;
+
+  btn.disabled = true;
+  stEl.style.color = "var(--accent)";
+  stEl.textContent = "正在执行 Pass1/Pass2 无损 ETL 入库，请稍候...";
+  try {
+    let res;
+    if (importTab === "browse") {
+      const paths = Array.from(selectedServerPaths);
+      if (!paths.length) throw new Error("请至少勾选一个 CSV/ZIP/GZ 文件");
+      res = await api("/api/datasets", {
+        method: "POST",
+        body: JSON.stringify({ input_paths: paths, display_name: displayName || null, scs_khz: scsKhz })
+      });
+    } else {
+      if (!selectedUploadFiles.length) throw new Error("请先选择要上传的本地文件");
+      const fd = new FormData();
+      selectedUploadFiles.forEach(f => fd.append("files", f));
+      fd.append("display_name", displayName);
+      fd.append("scs_khz", String(scsKhz));
+      const r = await fetch("/api/datasets/upload", { method: "POST", body: fd });
+      if (!r.ok) throw new Error(await r.text());
+      res = await r.json();
+    }
+
+    const ds = res.dataset;
+    if (autoMount && activeSessionId && ds?.dataset_id) {
+      await api(`/api/sessions/${activeSessionId}/datasets`, {
+        method: "PUT",
+        body: JSON.stringify({ dataset_id: ds.dataset_id, role_arm: "SINGLE", enabled: true })
+      });
+    }
+    selectedServerPaths.clear();
+    selectedUploadFiles = [];
+    renderSelectedPills();
+    document.getElementById("uploadPills").innerHTML = "";
+    document.getElementById("impDisplayName").value = "";
+    stEl.style.color = "var(--ok)";
+    stEl.textContent = `入库成功：${ds.display_name}（${res.files_ingested} 份文件，有效流控行 ${res.valid_flow_rows}）`;
+    await refreshAll();
+    setTimeout(() => closeImportModal(), 700);
+  } catch (err) {
+    stEl.style.color = "var(--danger)";
+    stEl.textContent = `导入失败：${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+window.addEventListener("resize", () => { if (currentChart) currentChart.resize(); });
 refreshAll();
 </script>
 </body>

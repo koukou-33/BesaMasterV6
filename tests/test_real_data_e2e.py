@@ -238,3 +238,41 @@ def test_alias_extraction_multicell_and_human_time_axis(tmp_path: Path) -> None:
     assert cdf_spec["facet_cells"] == ["1_101", "2_302"]
     assert {s["grid_index"] for s in cdf_spec["series"]} == {0, 1}
 
+
+def test_workbench_browse_upload_brush_and_readme(tmp_path: Path) -> None:
+    """验证文件浏览接口、本地文件上传入库、SPA 框选深挖与 l1_srs/README.md 文档。"""
+    readme_p = REPO_ROOT / "knowledge_assets" / "field_catalog" / "l1_srs" / "README.md"
+    assert readme_p.exists() and "CODE_AGENT" in readme_p.read_text(encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    app = create_app(settings)
+    client = TestClient(app)
+
+    # 1. 服务器目录可视化浏览
+    r_fs = client.get("/api/fs/browse", params={"path": str(CSV_STD.parent)})
+    assert r_fs.status_code == 200
+    body_fs = r_fs.json()
+    names = [e["name"] for e in body_fs["entries"]]
+    assert CSV_STD.name in names
+
+    # 2. 浏览器本地文件上传入库
+    with CSV_STD.open("rb") as f:
+        r_up = client.post(
+            "/api/datasets/upload",
+            files=[("files", (CSV_STD.name, f, "text/csv"))],
+            data={"display_name": "前端上传测试集", "scs_khz": "30"},
+        )
+    assert r_up.status_code == 200, r_up.text
+    up_body = r_up.json()
+    assert up_body["files_ingested"] == 1
+    assert up_body["valid_flow_rows"] == 97
+    assert up_body["dataset"]["display_name"] == "前端上传测试集"
+
+    # 3. 首页 SPA 含导入按钮、文件浏览、放大右侧布局及 ECharts 框选回调
+    r_idx = client.get("/")
+    assert r_idx.status_code == 200
+    html = r_idx.text
+    for marker in ("+ 导入数据", "/api/fs/browse", "/api/datasets/upload", "brushEnd", "triggerBrushDeepDive", "wide-right"):
+        assert marker in html
+
+
