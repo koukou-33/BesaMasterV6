@@ -21,6 +21,7 @@ from ..schemas import (
     EvidenceType,
     FinalReport,
     GoalItem,
+    InheritedSessionContext,
     IntentParseResult,
     PrimaryIntent,
     ScopeFilter,
@@ -102,7 +103,10 @@ class SRSOrchestrator:
                 merged[k] = v
             scope = ScopeFilter.model_validate(merged)
 
-        # Node 1: plan_and_scope（两阶段意图路由 + 控制动作执行 + 前置 HITL 门禁）
+        # 构建多轮会话上下文（以首轮问题作为核心主线、叠加用户前提假设与历史活跃指标/意图）
+        inherited_ctx = self._build_inherited_context(session_id, sess.subject_assertion)
+
+        # Node 1: plan_and_scope（两阶段意图路由 + 多轮上下文继承 + 控制动作执行 + 前置 HITL 门禁）
         intent = parse_intent_two_stage(
             question,
             datasets=datasets,
@@ -110,7 +114,14 @@ class SRSOrchestrator:
             playbooks=self.playbooks,
             scope=scope,
             llm_client=self.llm,
+            inherited_context=inherited_ctx,
+            catalog=self.rt.catalog,
         )
+
+        # 若本轮包含用户声明的业务前提假设（如 "所有crnti均为一个用户在拉网过程中重新接入的结果"），持久化到会话级 subject_assertion
+        eff_assertion = intent.detected_subject_assertion or sess.subject_assertion
+        if intent.detected_subject_assertion and intent.detected_subject_assertion != sess.subject_assertion:
+            self.rt.db.update_session(session_id, subject_assertion=intent.detected_subject_assertion)
 
         # 若存在前置控制动作（如剔除哨兵值 / 修改 role_arm），先确定性落盘
         if intent.control_actions:
@@ -198,17 +209,78 @@ class SRSOrchestrator:
             trace_id=trace_id,
             session_id=session_id,
             analysis_id=analysis_id,
-            parent_analysis_id=parent_analysis_id,
+            parent_analysis_id=parent_analysis_id or (inherited_ctx.parent_analysis_id if inherited_ctx else None),
             question=question,
             datasets=datasets,
             mounts=mounts,
             mount_config_hash=mount_hash,
             intent=intent,
+            inherited_context=inherited_ctx,
             scope=scope,
             primary_grain=intent.start_grain,
             execution_mode="PLAYBOOK" if intent.matched_playbook_id else "EXPLORATORY",
+            subject_assertion=eff_assertion,
         )
         return self._execute_loop_and_synthesize(ctx, t0=t0)
+
+    def _build_inherited_context(
+        self, session_id: str, session_assertion: str | None
+    ) -> InheritedSessionContext | None:
+        """从当前会话的历史轮次提取核心主线问题（root_question）、活跃指标、上一轮意图与结论轨迹。"""
+        prior_turns = self.rt.db.list_turns(session_id)
+        if not prior_turns and not session_assertion:
+            return None
+
+        root_q = ""
+        active_metrics: list[str] = []
+        active_intent: PrimaryIntent | None = None
+        parent_id: str | None = None
+        conclusions: list[str] = []
+        stacked: list[dict[str, Any]] = []
+        eff_assertion = session_assertion
+
+        for t in prior_turns:
+            q_txt = str(t.get("question") or "").strip()
+            pi = t.get("parsed_intent") or {}
+            pi_str = str(pi.get("primary_intent") or "")
+            if not root_q and q_txt and pi_str != PrimaryIntent.SESSION_CONTROL.value:
+                root_q = q_txt
+            if pi.get("detected_subject_assertion"):
+                eff_assertion = str(pi["detected_subject_assertion"])
+
+            t_metrics = list(pi.get("target_metrics") or [])
+            if not t_metrics and q_txt:
+                t_metrics = self.rt.catalog.extract_metrics_from_text(q_txt, source_type="l1_srs")
+            if t_metrics:
+                active_metrics = t_metrics
+
+            if pi_str in {p.value for p in PrimaryIntent} and pi_str != PrimaryIntent.SESSION_CONTROL.value:
+                active_intent = PrimaryIntent(pi_str)
+            parent_id = str(t.get("analysis_id") or parent_id or "") or None
+
+            rep = t.get("report") or {}
+            ans = str(rep.get("direct_answer") or "").strip()
+            if ans:
+                conclusions.append(ans[:240])
+            stacked.append(
+                {
+                    "analysis_id": t.get("analysis_id"),
+                    "question": q_txt,
+                    "intent": pi_str,
+                    "metrics": t_metrics,
+                    "direct_answer": ans[:200],
+                }
+            )
+
+        return InheritedSessionContext(
+            parent_analysis_id=parent_id,
+            root_question=root_q,
+            subject_assertion=eff_assertion,
+            active_metrics=active_metrics,
+            active_intent=active_intent,
+            stacked_history=stacked[-6:],
+            inherited_conclusions=conclusions[-4:],
+        )
 
     def resume_turn(
         self,
@@ -297,12 +369,13 @@ class SRSOrchestrator:
 
         goals = self.playbooks.build_goal_ledger(ctx.intent.matched_playbook_id, extra_evidence_types=extra_ev)
         target_ds_ids = self._resolve_target_dataset_ids(ctx)
-        metrics = self._extract_metrics_from_question(ctx.question)
+        metrics = self._resolve_target_metrics(ctx)
 
         artifacts: list[ToolArtifact] = []
         messages: list[dict[str, Any]] = []
         dedup = SemanticDedupGuard()
         gate_rejections = 0
+        detected_changepoints: list[dict[str, Any]] = []
 
         # 处理超域 OOS 直接诚实拒答
         if ctx.intent.primary_intent == PrimaryIntent.EXPLORATORY_OR_OOS and not goals:
@@ -329,7 +402,13 @@ class SRSOrchestrator:
             for ev in g.required_evidence_types:
                 step_no += 1
                 bind_log_context(node_name="analyze_loop", step_no=step_no)
-                art = self._dispatch_evidence_step(ctx, ev, target_ds_ids, metrics)
+                art = self._dispatch_evidence_step(
+                    ctx, ev, target_ds_ids, metrics, changepoint_markers=detected_changepoints
+                )
+                if ev == EvidenceType.CHANGEPOINT_SCAN:
+                    detected_changepoints = list(
+                        (art.summary_dict.get("changepoint_scan") or {}).get("changepoints") or []
+                    )
                 is_dup, dup_reason = dedup.check_and_record(art.semantic_fingerprint)
                 if is_dup:
                     self.rt.logger.emit("agent_trace", "semantic_dedup_blocked", {"reason": dup_reason})
@@ -386,6 +465,19 @@ class SRSOrchestrator:
             return list(b.values())
         return [m.dataset_id for m in ctx.mounts if m.enabled]
 
+    def _resolve_target_metrics(self, ctx: AnalysisContext) -> list[str]:
+        if ctx.intent.target_metrics:
+            return list(ctx.intent.target_metrics)
+        found = self.rt.catalog.extract_metrics_from_text(ctx.question, source_type="l1_srs")
+        if found:
+            ctx.intent.target_metrics = list(found)
+            return found
+        if ctx.inherited_context and ctx.inherited_context.active_metrics:
+            ctx.intent.target_metrics = list(ctx.inherited_context.active_metrics)
+            ctx.intent.inherited_from_context = True
+            return list(ctx.inherited_context.active_metrics)
+        return ["usrRsrp", "srsUeNiDb", "preSinr"]
+
     def _extract_metrics_from_question(self, q: str) -> list[str]:
         found = self.rt.catalog.extract_metrics_from_text(q, source_type="l1_srs")
         return found or ["usrRsrp", "srsUeNiDb", "preSinr"]
@@ -396,6 +488,7 @@ class SRSOrchestrator:
         ev: EvidenceType,
         ds_ids: list[str],
         metrics: list[str],
+        changepoint_markers: list[dict[str, Any]] | None = None,
     ) -> ToolArtifact:
         if ev == EvidenceType.SCHEMA_OVERVIEW:
             return run_inspect_schema(self.rt, dataset_ids=ds_ids, mounts=ctx.mounts, scope=ctx.scope)
@@ -456,6 +549,7 @@ class SRSOrchestrator:
             return run_render_chart(
                 self.rt, chart_type=ct, dataset_ids=ds_ids, metric=metrics[0],
                 drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
+                changepoint_markers=changepoint_markers if ct == ChartType.SCATTER else None,
             )
         if ev == EvidenceType.EVIDENCE_DRILLDOWN:
             m_rec = re.search(r"record_id\s*=?\s*(\d+)", ctx.question, re.IGNORECASE)
@@ -480,10 +574,16 @@ class SRSOrchestrator:
     ) -> FinalReport:
         art_map = {a.artifact_id: a for a in artifacts}
         claims: list[VerifiedClaim] = []
+        claim_index: dict[tuple[str, str], str] = {}
         boundaries: list[str] = []
         c_idx = 0
 
-        for a in artifacts:
+        # 优先收集 changepoint_scan 产物中的变点断言，再收集其他产物
+        ordered_arts = sorted(
+            artifacts,
+            key=lambda a: (0 if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN else 1),
+        )
+        for a in ordered_arts:
             boundaries.extend(a.limitations)
             for mp, cm in a.claimable_metrics.items():
                 if cm.coverage_status in ("partial", "unknown") and cm.is_exact_ratio:
@@ -492,9 +592,10 @@ class SRSOrchestrator:
                 if cm.value is None:
                     continue
                 c_idx += 1
+                cid = f"c{c_idx}"
                 claims.append(
                     VerifiedClaim(
-                        claim_id=f"c{c_idx}",
+                        claim_id=cid,
                         claim_text=cm.label or mp,
                         artifact_id=a.artifact_id,
                         metric_path=mp,
@@ -503,17 +604,52 @@ class SRSOrchestrator:
                         evidence_kind="fact",
                     )
                 )
-                if len(claims) >= 8:
+                claim_index[(a.artifact_id, mp)] = cid
+                if len(claims) >= 12:
                     break
-            if len(claims) >= 8:
+            if len(claims) >= 12:
                 break
 
-        # 组装 {{claim:id}} 确定性模板并运行 verifier.py 双重防幻觉核验
-        if claims:
+        prefix_notes: list[str] = []
+        if ctx.intent.inherited_from_context and ctx.intent.target_metrics:
+            prefix_notes.append(f"延续会话上下文（目标指标：{', '.join(ctx.intent.target_metrics)}）")
+        if ctx.subject_assertion:
+            prefix_notes.append(f"已沿用前提「{ctx.subject_assertion}」")
+        prefix = f"（{'；'.join(prefix_notes)}）" if prefix_notes else ""
+
+        # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区”的结构化回答
+        cp_art = next((a for a in artifacts if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN), None)
+        cp_data = (cp_art.summary_dict.get("changepoint_scan") or {}) if cp_art else {}
+        cps = cp_data.get("changepoints") or []
+
+        if cp_art is not None and cps:
+            metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
+            ev_clauses: list[str] = []
+            for i, ev in enumerate(cps[:3]):
+                cid_b = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_before"))
+                cid_a = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_after"))
+                cid_d = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].step_delta"))
+                if cid_b and cid_a and cid_d:
+                    ev_clauses.append(
+                        f"小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}, slot={ev['radio_slot']}) "
+                        f"发生{ev['pattern']}（{{{{claim:{cid_b}}}}} → {{{{claim:{cid_a}}}}}，跳变 {{{{claim:{cid_d}}}}}）"
+                    )
+            asym_note = ""
+            if cp_data.get("has_same_frame_asymmetric_changepoint"):
+                stable_cells = [c["cell_key"] for c in (cp_data.get("cell_summaries") or []) if c.get("stable")]
+                if stable_cells:
+                    asym_note = f"；同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变"
+            tpl = (
+                f"{prefix}{metric_name} 共检出 {len(cps)} 处显著突变："
+                + "；".join(ev_clauses)
+                + asym_note
+                + "。"
+            )
+        elif claims:
             parts = [f"{c.claim_text}为 {{{{claim:{c.claim_id}}}}}" for c in claims[:4]]
-            tpl = f"基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"
+            tpl = f"{prefix}基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"
         else:
-            tpl = f"已完成 {ctx.intent.primary_intent.value} 盘点，详见下方证据产物与局限性说明。"
+            tpl = f"{prefix}已完成 {ctx.intent.primary_intent.value} 盘点，详见下方证据产物与局限性说明。"
 
         claim_errs = verify_claims_against_artifacts(claims, art_map)
         rendered_ans, ans_errs = render_and_verify_direct_answer(tpl, claims)

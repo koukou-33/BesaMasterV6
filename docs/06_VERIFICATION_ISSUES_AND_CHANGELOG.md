@@ -1,0 +1,127 @@
+# 5G NR SRS Agent（BesaMasterV6）实测验证问题与修改归档
+
+本文档持续记录在真实基带 CSV 实测验证过程中发现的所有领域逻辑、可视化、交互体验与架构问题，以及对应的根因定位、修复方案、提交记录与回归测试用例。
+
+---
+
+## 变更总览索引
+
+| 编号 | 发现日期 | 类别 | 问题摘要 | 修复提交 | 状态 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **V-01** | 2026-12-08 | 图表可视化 | 多小区散点图混画在同一坐标系，无法跨小区帧级同步对比 | `8cb0028` / `edc04fa` | 已修复并回归通过 |
+| **V-02** | 2026-12-08 | 图表可视化 | 工作台 SPA 图表未按小区区分绘制（散点/CDF/热力图） | `edc04fa` | 已修复并回归通过 |
+| **V-03** | 2026-12-08 | 图表时间轴 | 图表横轴显示原始 `radio_slot` 数值而非人类可读墙钟时间 | `edc04fa` | 已修复并回归通过 |
+| **V-04** | 2026-12-08 | 意图与指标识别 | 指标别名无法识别（问“TA变化”误答 `usrRsrp`） | `edc04fa` | 已修复并回归通过 |
+| **V-05** | 2026-12-08 | 知识资产与协作 | `l1_srs/v1.yaml` 缺少配套 README 指导 Code Agent 补全字段 | `e02c65b` | 已修复并回归通过 |
+| **V-06** | 2026-12-08 | 工作台交互 | 缺少前端数据导入入口，需支持可视化目录浏览与本地文件上传 | `e02c65b` | 已修复并回归通过 |
+| **V-07** | 2026-12-08 | 工作台布局 | 右侧图示与报告区占比过小，阅读与看图空间受限 | `e02c65b` | 已修复并回归通过 |
+| **V-08** | 2026-12-08 | 图表交互 | 报告提示“可在图上框选”，但实际 ECharts 未开启横向框选与点击溯源 | `e02c65b` | 已修复并回归通过 |
+| **V-09** | 2026-12-08 | 会话状态同步 | 切换会话时报告刷新但图表仍残留旧会话图片 | `649822d` | 已修复并回归通过 |
+| **V-10** | 2026-12-08 | 指标提取防护 | 问句中提及 `crnti` 背景说明时把 `crnti` 误当成观测指标 | 当前提交 | 已修复并回归通过 |
+| **V-11** | 2026-12-08 | 变点算法与结论 | 突变点仅报前后均值差 `delta`，未说明何时（时间/SFN）、哪小区、如何变化及同帧小区对照 | 当前提交 | 已修复并回归通过 |
+| **V-12** | 2026-12-08 | 多轮对话架构 | 多轮追问缺失会话上下文，追问“时间点是什么时候，变化是怎么样的”回退默认 `usrRsrp` | 当前提交 | 已修复并回归通过 |
+
+---
+
+## 详细问题与修复记录
+
+### V-01 & V-02：证据图未按小区区分绘制（含帧级对齐）
+- **复现现象**：多小区数据（如 `1_101` 与 `2_302`）被绘制在同一个坐标系中，不同小区基线重叠遮挡；工作台前端 `index.html` 未消费 `facet_cells` 与 `grid_index`。
+- **根因定位**：
+  1. `reporting/chart_spec.py` 的 CDF 与热力图未按 `cell_key` 拆分子图；
+  2. `app/static/index.html` 的 `renderChartArtifact()` 仅初始化单坐标系 `xAxis/yAxis`。
+- **修复方案**：
+  1. `reporting/chart_spec.py` 的 `build_scatter_chart_spec`、`build_cdf_chart_spec`、`build_heatmap_chart_spec` 均按 `cell_key` 拆分独立 `grid_index` 子图；散点图锁定帧级共享横轴 `shared_x_frame_bounds`（30kHz 下按 20 slot/帧对齐）。
+  2. `app/static/index.html` 与 `reporting/chart_html.py` 统一采用多小区堆叠 `grid` 布局、跨小区 `axisPointer.link` 同步十字准线与同步 `dataZoom`，哨兵通道（如 `taValue=32767`）独立置顶渲染不压扁主图量程。
+- **回归用例**：`tests/test_real_data_e2e.py::test_alias_extraction_multicell_and_human_time_axis`。
+
+---
+
+### V-03：图表横轴不是人类可读的时间维度
+- **复现现象**：散点图横轴显示 `radio_slot` 原始整数（如 `752..2627`）或裸帧号，不直观。
+- **根因定位**：`ChartSpec` 未携带 CSV 墙钟时间锚点（`uwDate` / `uwTime`）。
+- **修复方案**：
+  1. `schemas.py` 在 `ChartSpec` 新增 `time_anchor_slot` 与 `time_anchor_epoch_ms`（UTC 毫秒锚定，避免浏览器跨时区偏移）；
+  2. `reporting/chart_spec.py` 从 `uwDate/uwTime` 换算帧边界墙钟锚点并输出副标题（如 `2026/10/11 10:11:21.000 ~ 10:11:21.960 · SFN 37~133 · 30kHz`）；无墙钟列时自动降级为相对时间 `+0.000s`；
+  3. 前端与离线 HTML 统一将 X 轴刻度、缩放滑块格式化为 `HH:MM:SS.mmm`，Tooltip 同时给出墙钟时间与 `(SFN, slot)` 精确坐标。
+- **回归用例**：`tests/test_real_data_e2e.py::test_alias_extraction_multicell_and_human_time_axis`。
+
+---
+
+### V-04：指标别名无法识别（问“TA变化”答 `usrRsrp`）
+- **复现现象**：用户输入“看看TA变化”，系统返回 `usrRsrp` 的报告和图表。
+- **根因定位**：Python 正则中 `\w` 包含中文字符，原代码 `\bTA\b` 在 `"TA变化"` 中因 `A` 与 `变` 之间无单词边界导致匹配失败，进而回退默认指标 `["usrRsrp", "srsUeNiDb", "preSinr"]`。
+- **修复方案**：在 `knowledge/catalog.py` 新增权威字典驱动的 `KnowledgeCatalog.extract_metrics_from_text()`，纯 ASCII 别名使用 `(?<![A-Za-z0-9_])...(?![A-Za-z0-9_])` 边界，中文别名直接子串匹配；同步修复 `agent/intent_router.py` 哨兵控制指令正则。
+- **回归用例**：`tests/test_real_data_e2e.py::test_alias_extraction_multicell_and_human_time_axis`。
+
+---
+
+### V-05：`l1_srs/v1.yaml` 缺少 Code Agent 字段补充指导文档
+- **修复方案**：新增 `knowledge_assets/field_catalog/l1_srs/README.md`，明确字段状态机（`UNMAPPED_FIELD → CODE_VERIFIED → VERIFIED`）、`data_level` / `physical_role` 白名单、`source: HUMAN` 不可覆盖红线、稀疏数组规范、`/api/crystallize` 提交流程及 `srs-agent validate` 校验要求。
+
+---
+
+### V-06 & V-07 & V-08：工作台文件浏览/上传导入、放大右侧占比与真实框选深挖
+- **修复方案**：
+  1. **数据导入**：`app/api_server.py` 新增 `GET /api/fs/browse`（服务器目录可视化浏览）与 `POST /api/datasets/upload`（本地多文件直传入库）；`pyproject.toml` 补齐 `python-multipart`；前端左侧栏新增 `+ 导入数据` 按钮与双页签导入弹窗（支持自动挂载至当前会话）。
+  2. **界面配比**：三栏宽度调整为 `230px / 0.68fr / 1.55fr`（放大右侧证据与报告占比至 ~60%），顶部新增 `宽屏证据视图` 折叠左栏，右栏提供 `图文并排 / 大图模式 / 纯报告` 快捷切换。
+  3. **真实框选与溯源**：工作台与离线 HTML 均接入 ECharts 5 `toolbox.brush` 与 `brush: { xAxisIndex: allXIdx, brushType: 'lineX' }`，默认开启横向框选；框选后弹出操作条支持 `发起区间定向深挖` 与 `直连回查原始行`，点击任意散点毫秒回查原始 CSV 行号。
+- **回归用例**：`tests/test_real_data_e2e.py::test_workbench_browse_upload_brush_and_readme`。
+
+---
+
+### V-09：切换会话时报告刷新但图片未更新
+- **复现现象**：在会话 A 查看图表后切到会话 B，右侧报告更新但图表仍显示会话 A 的旧图。
+- **根因定位**：
+  1. SQLite `analysis_turns` 表未持久化每轮产出的 `artifacts` 列表；
+  2. 前端 `loadTurns()` 与 `showTurnReport()` 未销毁/重绘 `#chartBox`。
+- **修复方案**：
+  1. `data/metadata_db.py` 为 `analysis_turns` 新增 `artifacts_json` 列并提供 `PRAGMA table_info` 自动平滑迁移；`agent/graph.py` 在 `_persist_completed_turn` 同步落盘 `ArtifactRef` 列表；
+  2. `app/static/index.html` 新增 `resetChartPanel()`、`displayTurn()`、`#chartTabs` 与防并发竞态计数器 `turnLoadSeq`，确保切换会话、点击历史轮次、切至空会话/无图轮次时图表与报告严格同步刷新或清空。
+- **回归用例**：`tests/test_real_data_e2e.py::test_workbench_browse_upload_brush_and_readme`。
+
+---
+
+### V-10：问句提及 `crnti` 背景前提时把 `crnti` 误当成观测指标
+- **复现提问**：`"这份数据中的所有crnti均为一个用户在拉网过程中重新接入的结果，这个用户在这个过程中的taValue变化怎么样"`。
+- **根因定位**：`knowledge/catalog.py` 中对 `status == VERIFIED` 且长度 ≥ 4 的英文列名无条件加入指标候选，导致 `physical_role = IDENTITY` 的 `crnti` 被提前命中并排在 `taValue` 之前，最终以 `crnti` 绘图分析。
+- **修复方案**：
+  1. `knowledge/catalog.py` 在 `extract_metrics_from_text()` 中严格屏蔽 `IDENTITY / TIME_COORD / SERVING_STATE` 及 `bwpId / resourceId / resNum / ueAntBitMap` 等分组坐标列，仅允许真实观测指标与特性标志进入指标列表；
+  2. `agent/intent_router.py` 与 `agent/graph.py` 新增业务前提提取（`_extract_subject_assertion`），将用户声明的 `"所有crnti均为一个用户在拉网过程中重新接入的结果"` 自动持久化至会话级 `subject_assertion` 并在报告中显式沿用。
+- **回归用例**：`tests/test_real_data_e2e.py::test_crnti_premise_changepoint_time_and_multiturn_followup`。
+
+---
+
+### V-11：突变点识别仅给前后均值差，缺少精确时间点、变化过程与跨小区同帧对照
+- **复现现象**：突变扫描只输出一条 `显著变点前后均值跳变 delta`，用户无法直接获知突变发生在什么时候（墙钟时间 / SFN）、哪个小区变了、从多少变成多少、以及同帧期其他小区是否平稳。
+- **根因定位**：
+  1. `data/waveform.py` 的 `scan_changepoints()` 未查询 `uwDate/uwTime/frmNum`，且仅用长滑动窗取每个 domain 单一峰值，抹平了精确阶跃边界、遗漏二次回落跳变且无跨小区同帧对照；
+  2. `tools/analyze_series.py` 仅注册 `delta` 单个 `ClaimableMetric`；
+  3. `agent/graph.py` 未将变点竖线叠加回散点图，也未为变点构造时间+形态直答模板。
+- **修复方案**：
+  1. 重构 `data/waveform.py::scan_changepoints()`：
+     - 与 `chart_spec.py` 同源计算墙钟时间锚点，输出精确 `wall_time (HH:MM:SS.mmm)`、`sfn`、`radio_slot`；
+     - 采用“逐点阶跃精确边界检测（支持多变点 NMS）+ 滑窗兜底”双阶段算法，精准锁定首个跳变采样点并输出 `value_before → value_after`、`step_delta` 与形态（`阶跃抬升 / 阶跃回落 / 正向尖峰 / 负向掉坑`），按时间升序排列；
+     - 增加跨小区同帧（±2 帧）对照（`peer_cells_same_frame`、`cell_summaries`、`has_same_frame_asymmetric_changepoint`）。
+  2. `tools/analyze_series.py` 为前 3 处变点注册 `value_before / value_after / step_delta` 完整 `ClaimableMetric`；
+  3. `reporting/chart_spec.py` 与 `tools/render_chart.py` 支持将检出变点直接绘制为对应小区子图的 `changepoint` 竖向标注线；
+  4. `agent/graph.py` 针对 `CHANGEPOINT_SCAN` 自动合成“何时 + 哪小区 + 怎么变 + 同帧对照小区”且通过 `verifier.py` 100% 核验的结论。
+- **回归用例**：`tests/test_real_data_e2e.py::test_crnti_premise_changepoint_time_and_multiturn_followup`。
+
+---
+
+### V-12：架构缺陷 — 多轮追问丢失上下文并回退默认 `usrRsrp`
+- **复现场景**：
+  - Turn 1：`"是否存在相同帧一个小区的taValue突变了，另外一个小区没有"`
+  - Turn 2：`"时间点是什么时候，变化是怎么样的"`
+  - 旧版本 Turn 2 因无显式指标名，回退到默认 `usrRsrp` 并退化为 `METRIC_OBSERVE`。
+- **根因定位**：
+  1. `SRSOrchestrator.run_turn()` 未读取本会话的历史轮次，也未构造并传递 `InheritedSessionContext`；
+  2. `parse_intent_two_stage()` 无历史上下文入口，无法区分“同主题追问”与“开启新指标”。
+- **修复方案（会话级锚定 + 叠加记忆架构）**：
+  1. `schemas.py` 扩展 `InheritedSessionContext`（新增 `root_question` 会话核心主线问题、`subject_assertion` 用户既定前提、`active_metrics` 当前活跃指标、`active_intent` 上一轮意图、`stacked_history` 历史对话轨迹）与 `IntentParseResult`（新增 `target_metrics`、`inherited_from_context`、`detected_subject_assertion`）；
+  2. `agent/graph.py` 新增 `_build_inherited_context()`，每轮从 SQLite 加载本会话历史轮次并叠加首轮主线问题、前提假设与最新指标/意图；
+  3. `agent/intent_router.py` 实现两级追问继承：
+     - 离线/规则层：追问未提及新指标时自动继承 `active_metrics`（如 `taValue`），追问异常细节/时间点/变化过程时保持 `ANOMALY_DIAGNOSE` 不断链；一旦用户显式提及新指标（如“再看看 NI 变化”）立即干净切换话题；
+     - 在线 LLM 层：通过 `_build_stacked_context_prompt()` 将 `root_question + subject_assertion + stacked_history` 自动注入 `system_prompt`，使后续对话稳步叠加在原始问题主线上。
+- **回归用例**：`tests/test_real_data_e2e.py::test_crnti_premise_changepoint_time_and_multiturn_followup`。

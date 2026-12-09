@@ -36,6 +36,7 @@ def run_render_chart(
     mutually_exclusive: bool = True,
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
+    changepoint_markers: list[dict[str, Any]] | None = None,
 ) -> ToolArtifact:
     t0 = time.perf_counter()
     req_ct = ChartType(chart_type)
@@ -49,6 +50,7 @@ def run_render_chart(
             "agg_func": agg_func,
             "cat": category_field,
             "excl": mutually_exclusive,
+            "cp_cnt": len(changepoint_markers or []),
             "scope": scope.model_dump() if scope else {},
         }
     )
@@ -92,11 +94,12 @@ def run_render_chart(
                 sentinels=sentinels_map.get(eff_metric),
                 extreme_bounds=ext_bounds,
                 drill_level=drill_level,
+                changepoint_markers=changepoint_markers,
             )
             pts_cnt = sum(len(s.data) for s in spec.series)
             hl = (
-                f"已生成 {eff_metric} 三序列纯散点图（共 {pts_cnt} 点，"
-                f"含 {len(spec.mark_lines)} 条 BWP/带宽参考线）"
+                f"已生成 {eff_metric} 分小区散点图（共 {pts_cnt} 点，"
+                f"含 {len(spec.mark_lines)} 条配置/突变参考线）"
             )
 
         elif req_ct == ChartType.HEATMAP:

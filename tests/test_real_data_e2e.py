@@ -304,3 +304,70 @@ def test_workbench_browse_upload_brush_and_readme(tmp_path: Path) -> None:
         assert marker in html
 
 
+def test_crnti_premise_changepoint_time_and_multiturn_followup(tmp_path: Path) -> None:
+    """回归实测发现的 3 项核心问题：
+    1) '这份数据中的所有crnti均为一个用户在拉网过程中重新接入的结果，这个用户在这个过程中的taValue变化怎么样'
+       -> 不得把 crnti 当作分析指标，仅提取 taValue 并持久化 subject_assertion；
+    2) 突变点识别输出精确发生时间（墙钟 HH:MM:SS.mmm + SFN + slot）、前后跳变值与跨小区同帧对照；
+    3) 多轮追问（Turn 1 问 taValue 同帧突变 -> Turn 2 追问 '时间点是什么时候，变化是怎么样的'）
+       -> 延续会话核心主线与 taValue 指标，不回退到默认 usrRsrp。
+    """
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(CSV_STD)], settings=settings, db=rt.db, dataset_id="ds_mt", display_name="双小区拉网测试集")
+    orch = SRSOrchestrator(rt)
+
+    # Case 1: 含 crnti 背景说明的 taValue 问句
+    s_premise = rt.db.create_session("单用户拉网重接入测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=s_premise.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    q_premise = "这份数据中的所有crnti均为一个用户在拉网过程中重新接入的结果，这个用户在这个过程中的taValue变化怎么样"
+    r_p = orch.run_turn(session_id=s_premise.session_id, question=q_premise)
+    assert r_p["status"] == "COMPLETED"
+    assert r_p["intent"]["target_metrics"] == ["taValue"]
+    assert "crnti" not in r_p["intent"]["target_metrics"]
+    sc_p = next(a for a in r_p["artifacts"] if a["evidence_type"] == "scatter_chart")
+    spec_p = json.loads(Path(sc_p["chart_spec_path"]).read_text(encoding="utf-8"))
+    assert "taValue" in spec_p["title"] and "crnti" not in spec_p["title"]
+    saved_sess = rt.db.get_session(s_premise.session_id)
+    assert saved_sess is not None and saved_sess.subject_assertion and "crnti" in saved_sess.subject_assertion
+
+    # Case 2 & 3: Turn 1 跨小区同帧突变提问 -> Turn 2 省略主语的追问
+    s_multi = rt.db.create_session("多轮追问上下文测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=s_multi.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    r1 = orch.run_turn(
+        session_id=s_multi.session_id,
+        question="是否存在相同帧一个小区的taValue突变了，另外一个小区没有",
+    )
+    assert r1["status"] == "COMPLETED"
+    assert r1["intent"]["primary_intent"] == "ANOMALY_DIAGNOSE"
+    assert r1["intent"]["target_metrics"] == ["taValue"]
+    ans1 = r1["report"]["direct_answer"]
+    assert "1_101" in ans1 and "2_302" in ans1
+    assert "SFN 60" in ans1 and "18.0" in ans1 and "74.0" in ans1
+    assert "10:11:21" in ans1
+
+    # 检查散点图上已自动附加 changepoint 竖向标注线
+    sc1 = next(a for a in r1["artifacts"] if a["evidence_type"] == "scatter_chart")
+    spec1 = json.loads(Path(sc1["chart_spec_path"]).read_text(encoding="utf-8"))
+    assert any(ml["kind"] == "changepoint" for ml in spec1["mark_lines"])
+
+    # Turn 2: 不再重复提及 taValue，直接追问时间点和变化形态
+    r2 = orch.run_turn(
+        session_id=s_multi.session_id,
+        question="时间点是什么时候，变化是怎么样的",
+    )
+    assert r2["status"] == "COMPLETED"
+    assert r2["intent"]["inherited_from_context"] is True
+    assert r2["intent"]["primary_intent"] == "ANOMALY_DIAGNOSE"
+    assert r2["intent"]["target_metrics"] == ["taValue"]
+    ans2 = r2["report"]["direct_answer"]
+    assert "usrRsrp" not in ans2
+    assert "taValue" in ans2 and "10:11:21" in ans2 and "SFN 60" in ans2 and "SFN 77" in ans2
+    assert "18.0" in ans2 and "74.0" in ans2 and "20.0" in ans2
+    sc2 = next(a for a in r2["artifacts"] if a["evidence_type"] == "scatter_chart")
+    spec2 = json.loads(Path(sc2["chart_spec_path"]).read_text(encoding="utf-8"))
+    assert "taValue" in spec2["title"] and "usrRsrp" not in spec2["title"]
+
+
+

@@ -115,6 +115,7 @@ def build_scatter_chart_spec(
     drill_level: DrillLevel = DrillLevel.RESOURCE,
     scs_khz: int = 30,
     max_points: int = 100_000,
+    changepoint_markers: list[dict[str, Any]] | None = None,
 ) -> ChartSpec:
     """严格遵循 ECharts 5 large:true 工程护栏：
     1. 多小区场景下按 cell_key 拆分为独立子图（独立 grid_index），避免不同小区基线叠加遮挡；
@@ -281,6 +282,18 @@ def build_scatter_chart_spec(
                     large=False,
                     data=sentinel_by_cell[ck],
                     pointers=sentinel_ptrs[ck],
+                )
+            )
+
+    for cp in changepoint_markers or []:
+        ck = str(cp.get("cell_key", ""))
+        if ck in cell_to_grid and cp.get("radio_slot") is not None:
+            mark_lines.append(
+                ChartMarkLine(
+                    x_slot=float(cp["radio_slot"]),
+                    kind="changepoint",
+                    label=f"突变 {cp.get('wall_time', '')} ({cp.get('value_before')}→{cp.get('value_after')})",
+                    grid_index=cell_to_grid[ck],
                 )
             )
 

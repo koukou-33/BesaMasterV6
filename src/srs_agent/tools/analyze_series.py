@@ -93,15 +93,41 @@ def run_analyze_series(
                 summary_dict["changepoint_scan"] = cp
                 cps = cp["changepoints"]
                 row_count = len(cps)
+                unit = rt.catalog.get_field_unit(m)
                 if cps:
-                    top = cps[0]
-                    claims["$.changepoint_scan.changepoints[0].delta"] = ClaimableMetric(
-                        metric_path="$.changepoint_scan.changepoints[0].delta",
-                        value=top["delta"],
-                        unit=rt.catalog.get_field_unit(m),
-                        label=f"{m} 显著变点前后均值跳变",
-                    )
-                    highlights = f"检出 {len(cps)} 处变点，最强变点位于 {top['cell_key']} slot={top['radio_slot']} (Δ={top['delta']})"
+                    parts_hl: list[str] = []
+                    for i, ev in enumerate(cps[:3]):
+                        claims[f"$.changepoint_scan.changepoints[{i}].value_before"] = ClaimableMetric(
+                            metric_path=f"$.changepoint_scan.changepoints[{i}].value_before",
+                            value=ev["value_before"],
+                            unit=unit,
+                            label=f"小区 {ev['cell_key']} 突变#{i+1}({ev['wall_time']}/SFN {ev['sfn']})前值",
+                        )
+                        claims[f"$.changepoint_scan.changepoints[{i}].value_after"] = ClaimableMetric(
+                            metric_path=f"$.changepoint_scan.changepoints[{i}].value_after",
+                            value=ev["value_after"],
+                            unit=unit,
+                            label=f"小区 {ev['cell_key']} 突变#{i+1}({ev['wall_time']}/SFN {ev['sfn']})后值",
+                        )
+                        claims[f"$.changepoint_scan.changepoints[{i}].step_delta"] = ClaimableMetric(
+                            metric_path=f"$.changepoint_scan.changepoints[{i}].step_delta",
+                            value=ev["step_delta"],
+                            unit=unit,
+                            label=f"小区 {ev['cell_key']} 突变#{i+1}({ev['pattern']})瞬时跳变",
+                        )
+                        peer_txt = ""
+                        stable_peers = [p for p in ev.get("peer_cells_same_frame", []) if not p["mutated_near_same_frame"]]
+                        if stable_peers:
+                            peer_txt = "；同帧期平稳小区: " + ", ".join(
+                                f"{p['cell_key']}({p['min_val']})" if p["min_val"] == p["max_val"]
+                                else f"{p['cell_key']}({p['min_val']}~{p['max_val']})"
+                                for p in stable_peers
+                            )
+                        parts_hl.append(
+                            f"小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}, slot={ev['radio_slot']}) "
+                            f"发生{ev['pattern']}: {ev['value_before']} → {ev['value_after']} (Δ={ev['step_delta']:+g}){peer_txt}"
+                        )
+                    highlights = f"检出 {len(cps)} 处 {m} 显著突变：" + " ｜ ".join(parts_hl)
                 else:
                     highlights = f"{m} 未检出显著阶跃变点（配置切换边界 {len(cp['config_boundaries'])} 处）"
             else:

@@ -84,11 +84,12 @@ class KnowledgeCatalog:
         source_type: str = "l1_srs",
         available_cols: set[str] | None = None,
     ) -> list[str]:
-        """基于权威字段字典（字段名 + aliases + 指标类 zh_name）从自然语言问句中精准识别目标指标。
+        """基于权威字段字典（字段名 + aliases + 指标类 zh_name）从自然语言问句中精准识别目标观测指标。
 
-        注意：Python 正则中 \\w 包含中文字符，直接使用 \\bTA\\b 会导致 'TA变化' 无法匹配。
-        此处对纯 ASCII 标识/缩写统一使用 (?<![A-Za-z0-9_])...(?![A-Za-z0-9_]) 边界，
-        对中文/混合别名使用子串匹配，并屏蔽 TIME_COORD/IDENTITY 角色别名（如 '小区'/'用户'）误入指标列表。
+        防护规则：
+        1. Python 正则中 \\w 包含中文字符，纯 ASCII 标识/缩写统一使用 (?<![A-Za-z0-9_])...(?![A-Za-z0-9_]) 边界；
+        2. 严格屏蔽非观测指标角色（IDENTITY / TIME_COORD / SERVING_STATE 及 bwpId/resourceId/resNum/ueAntBitMap 等分组坐标），
+           杜绝如 "这份数据中的所有crnti均为一个用户...taValue变化怎么样" 把 crnti 误当成分析指标。
         """
         if not text:
             return []
@@ -105,6 +106,8 @@ class KnowledgeCatalog:
             "LAYER_COUNT",
             "TERMINAL_CAPABILITY",
         }
+        non_metric_roles = {"IDENTITY", "TIME_COORD", "SERVING_STATE"}
+        allowed_freq_metric_cols = {"freqUserRbNum", "freqUserRbStart"}
 
         # 收集 (token, field_name, priority) 候选列表：字段原名优先于别名，长词优先于短词
         candidates: list[tuple[str, str, int]] = []
@@ -114,15 +117,20 @@ class KnowledgeCatalog:
             if not isinstance(meta, dict):
                 continue
             role = str(meta.get("physical_role") or "").upper()
-            status = str(meta.get("status") or "").upper()
+            if role in non_metric_roles:
+                continue
+            if role == "FREQ_RESOURCE" and fname not in allowed_freq_metric_cols:
+                continue
 
-            # 1) 精确英文列名：允许匹配所有 VERIFIED 或在 metric_roles 内的字段（排除过短通用词如 pos/tag/len）
-            if len(fname) >= 4 and (status == "VERIFIED" or role in metric_roles):
+            is_metric_col = (role in metric_roles) or (fname in allowed_freq_metric_cols)
+            if not is_metric_col:
+                continue
+
+            # 1) 精确英文列名（如 taValue / usrRsrp / srsUeNiDb / preSinr / freqUserRbNum）
+            if len(fname) >= 4:
                 candidates.append((fname, fname, 0))
 
-            # 2) 仅对指标/特性类角色启用别名与中文名匹配，避免 "小区"(logicCellId)/"用户"(crnti) 被误判为指标
-            if role not in metric_roles:
-                continue
+            # 2) 别名与中文核心名
             for al in meta.get("aliases") or []:
                 al_s = str(al).strip()
                 if al_s:

@@ -270,7 +270,12 @@ class RefutedHypothesis(BaseModel):
 
 
 class InheritedSessionContext(BaseModel):
-    parent_analysis_id: str
+    parent_analysis_id: str | None = None
+    root_question: str = ""
+    subject_assertion: str | None = None
+    active_metrics: list[str] = Field(default_factory=list)
+    active_intent: PrimaryIntent | None = None
+    stacked_history: list[dict[str, Any]] = Field(default_factory=list)
     inherited_conclusions: list[str] = Field(default_factory=list)
     refuted_hypotheses: list[RefutedHypothesis] = Field(default_factory=list)
     available_artifact_index: list[dict[str, str]] = Field(default_factory=list)
@@ -286,6 +291,9 @@ class IntentParseResult(BaseModel):
     dataset_cardinality: Literal["SINGLE", "PAIR_AB", "MULTI_BATCH", "META_ONLY"]
     start_grain: DrillLevel = DrillLevel.CELL
     matched_playbook_id: str | None = None
+    target_metrics: list[str] = Field(default_factory=list)
+    inherited_from_context: bool = False
+    detected_subject_assertion: str | None = None
     control_actions: list[dict[str, Any]] = Field(default_factory=list)
     dataset_bindings: dict[str, str] = Field(default_factory=dict)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)

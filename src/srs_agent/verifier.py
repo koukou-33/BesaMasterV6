@@ -23,15 +23,17 @@ _EXEMPT_CONTEXT_PATTERNS = [
     re.compile(r"\b[234]D\b", re.IGNORECASE),                           # 3D, 4D 模型
     re.compile(r"\b5G\b|\bL[123]\b|\bTLV\s*\d+\b", re.IGNORECASE),      # 5G, L1/L2/L3, TLV1
     re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"),                     # 10:05:12.500 时间戳
-    re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),                               # 2026-11-26 日期
+    re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b"),                         # 2026-11-26 或 2026/10/11 日期
     re.compile(r"\b(?:15|30|60|120)\s*kHz\b", re.IGNORECASE),           # 子载波间隔
     re.compile(r"\bP(?:05|10|25|50|75|90|95|99)\b", re.IGNORECASE),     # 分位数名称
     re.compile(r"\bTop[\-\s]?\d+\b", re.IGNORECASE),                    # Top-1 / Top-3 排名标识
+    re.compile(r"(?<![A-Za-z0-9_])\d+_\d+(?![A-Za-z0-9_])"),            # cell_key 如 1_101 / 2_302
     re.compile(
-        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|record_id|slot|SFN|RB|流|层|条件|步|份|art_|ds_|ana_)"
+        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|record_id|slot|SFN|RB|流|层|条件|步|份|突变|变点|次|处|art_|ds_|ana_)"
         r"\s*[=:：#\[~～\-]*\s*\d+(?:\s*[~～:\-]\s*\d+)?",
         re.IGNORECASE,
     ),
+    re.compile(r"\d+\s*(?:处|次|个小区|个变点|个突变)"),
 ]
 
 _KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0, 255.0}
