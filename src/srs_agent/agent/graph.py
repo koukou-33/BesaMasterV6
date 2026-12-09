@@ -609,9 +609,9 @@ class SRSOrchestrator:
                     )
                 )
                 claim_index[(a.artifact_id, mp)] = cid
-                if len(claims) >= 24:
+                if len(claims) >= 32:
                     break
-            if len(claims) >= 24:
+            if len(claims) >= 32:
                 break
 
         prefix_notes: list[str] = []
@@ -629,13 +629,31 @@ class SRSOrchestrator:
             prefix_notes.append(f"已沿用前提「{ctx.subject_assertion}」")
         prefix = f"（{'；'.join(prefix_notes)}）" if prefix_notes else ""
 
-        # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区”的结构化回答
+        # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区 + 跨小区同帧最大差距”的结构化回答
         cp_art = next((a for a in artifacts if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN), None)
         cp_data = (cp_art.summary_dict.get("changepoint_scan") or {}) if cp_art else {}
         cps = cp_data.get("changepoints") or []
+        divs = cp_data.get("cross_cell_divergences") or []
+
+        def _build_div_note() -> str:
+            if not cp_art or not divs:
+                return ""
+            dv = divs[0]
+            cid_va = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].val_a"))
+            cid_vb = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].val_b"))
+            cid_ad = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].abs_diff"))
+            cid_md = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].median_abs_diff"))
+            if cid_va and cid_vb and cid_ad and cid_md:
+                return (
+                    f"；跨小区同帧最大差距出现在 {dv['wall_time']} (SFN {dv['sfn']})，"
+                    f"小区 {dv['cell_a']} 为 {{{{claim:{cid_va}}}}}、小区 {dv['cell_b']} 为 {{{{claim:{cid_vb}}}}}，"
+                    f"同帧差值 {{{{claim:{cid_ad}}}}}（全时段同帧差值中位数 {{{{claim:{cid_md}}}}}）"
+                )
+            return ""
 
         if cp_art is not None:
             metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
+            div_note = _build_div_note()
             if cps:
                 ev_clauses: list[str] = []
                 for i, ev in enumerate(cps[:8]):
@@ -656,6 +674,7 @@ class SRSOrchestrator:
                     f"{prefix}{metric_name} 共检出 {len(cps)} 处显著突变："
                     + "；".join(ev_clauses)
                     + asym_note
+                    + div_note
                     + "。"
                 )
             elif int(cp_data.get("total_samples") or 0) == 0:
@@ -666,7 +685,7 @@ class SRSOrchestrator:
                 n_obs = int(cp_data.get("total_samples") or 0)
                 otr = cp_data.get("observed_time_range")
                 otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {n_obs} 条样本）" if otr else f"（共 {n_obs} 条样本）"
-                tpl = f"{prefix}{metric_name} 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳。"
+                tpl = f"{prefix}{metric_name} 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳{div_note}。"
         elif claims:
             parts = [f"{c.claim_text}为 {{{{claim:{c.claim_id}}}}}" for c in claims[:4]]
             tpl = f"{prefix}基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"

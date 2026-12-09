@@ -429,6 +429,80 @@ def scan_changepoints(
             }
         )
 
+    # 跨小区同帧差值扫描（回答“101小区与302小区二者差距较大”的时间点与数值对比）
+    cross_cell_divergences: list[dict[str, Any]] = []
+    cell_keys_sorted = sorted(by_cell.keys())
+    if len(cell_keys_sorted) >= 2:
+        # 按 (cell_key, frame_idx) 聚合帧内中位数代表点
+        cell_frames: dict[str, dict[int, dict[str, Any]]] = {}
+        for ck in cell_keys_sorted:
+            fmap: dict[int, list[dict[str, Any]]] = {}
+            for pt in by_cell[ck]:
+                fidx = pt["radio_slot"] // spf
+                fmap.setdefault(fidx, []).append(pt)
+            rep: dict[int, dict[str, Any]] = {}
+            for fidx, fpts in fmap.items():
+                fpts_s = sorted(fpts, key=lambda x: x["val"])
+                mid_pt = fpts_s[len(fpts_s) // 2]
+                rep[fidx] = mid_pt
+            cell_frames[ck] = rep
+
+        for i_c in range(len(cell_keys_sorted)):
+            for j_c in range(i_c + 1, len(cell_keys_sorted)):
+                ca, cb = cell_keys_sorted[i_c], cell_keys_sorted[j_c]
+                fa_map, fb_map = cell_frames[ca], cell_frames[cb]
+                paired: list[dict[str, Any]] = []
+                for fidx, pa in sorted(fa_map.items()):
+                    pb = fb_map.get(fidx) or fb_map.get(fidx - 1) or fb_map.get(fidx + 1)
+                    if pb is None:
+                        continue
+                    diff = pa["val"] - pb["val"]
+                    hms_d, full_d = _row_wall_time(
+                        pa,
+                        sec_first_slot=sec_first_slot,
+                        global_anchor_slot=anchor_slot,
+                        global_anchor_ms=anchor_ms,
+                        scs_khz=scs_khz,
+                    )
+                    paired.append(
+                        {
+                            "frame_idx": fidx,
+                            "radio_slot": pa["radio_slot"],
+                            "sfn": pa["sfn"],
+                            "wall_time": hms_d,
+                            "wall_datetime": full_d,
+                            "cell_a": ca,
+                            "val_a": round(pa["val"], 4),
+                            "cell_b": cb,
+                            "val_b": round(pb["val"], 4),
+                            "signed_diff": round(diff, 4),
+                            "abs_diff": round(abs(diff), 4),
+                        }
+                    )
+                if not paired:
+                    continue
+                abs_list = sorted(p["abs_diff"] for p in paired)
+                med_abs = abs_list[len(abs_list) // 2]
+                p90_abs = abs_list[min(len(abs_list) - 1, int(0.9 * len(abs_list)))]
+                max_abs = abs_list[-1]
+                # 选出同帧差值最大的前 3 个时间上不重叠的峰值点
+                selected_divs: list[dict[str, Any]] = []
+                for cand in sorted(paired, key=lambda x: x["abs_diff"], reverse=True):
+                    if cand["abs_diff"] <= 0:
+                        continue
+                    if all(abs(cand["frame_idx"] - s["frame_idx"]) >= 3 for s in selected_divs):
+                        item = dict(cand)
+                        item["median_abs_diff"] = round(med_abs, 4)
+                        item["p90_abs_diff"] = round(p90_abs, 4)
+                        item["max_abs_diff"] = round(max_abs, 4)
+                        item["paired_frames"] = len(paired)
+                        selected_divs.append(item)
+                    if len(selected_divs) >= 3:
+                        break
+                cross_cell_divergences.extend(selected_divs)
+        cross_cell_divergences.sort(key=lambda x: x["abs_diff"], reverse=True)
+        cross_cell_divergences = cross_cell_divergences[:3]
+
     obs_tr = [min(observed_times), max(observed_times)] if observed_times else None
     return {
         "metric": metric,
@@ -440,6 +514,7 @@ def scan_changepoints(
         "changepoints": events,
         "cell_summaries": cell_summaries,
         "has_same_frame_asymmetric_changepoint": has_asymmetric,
+        "cross_cell_divergences": cross_cell_divergences,
         "config_boundaries": config_boundaries[:20],
     }
 

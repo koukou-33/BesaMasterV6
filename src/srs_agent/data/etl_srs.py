@@ -6,11 +6,12 @@ import collections
 import concurrent.futures
 import os
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import duckdb
 
@@ -118,9 +119,11 @@ def ingest_single_srs_file(
     catalog_dtypes: dict[str, str] | None = None,
     duckdb_threads: int = 2,
     duckdb_memory_limit: str = "4GB",
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> EtlFileResult:
     t0 = time.perf_counter()
     orig_path_str = str(csv_path)
+    orig_name = csv_path.name
     unc_flag = is_unc_path(orig_path_str)
     file_id = compute_file_id(orig_path_str)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -134,8 +137,26 @@ def ingest_single_srs_file(
     fingerprint = ""
     catalog_dtypes = catalog_dtypes or {}
 
+    def _emit(stage: str, file_progress: float, msg: str, **extra: Any) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(
+                {
+                    "file_seq": file_seq,
+                    "file_name": orig_name,
+                    "stage": stage,
+                    "file_progress": round(max(0.0, min(1.0, file_progress)), 3),
+                    "message": msg,
+                    **extra,
+                }
+            )
+        except Exception:
+            pass
+
     try:
         if unc_flag:
+            _emit("STAGING", 0.04, f"正在暂存远程文件 {orig_name} ...")
             stage_dir = temp_dir / "unc_stage"
             stage_dir.mkdir(parents=True, exist_ok=True)
             staged_local = stage_dir / f"{os.getpid()}_{file_id}_{csv_path.name}"
@@ -143,6 +164,7 @@ def ingest_single_srs_file(
             csv_path = staged_local
 
         file_size_mb = csv_path.stat().st_size / (1024 * 1024)
+        _emit("HEADER_DETECT", 0.08, f"探测编码与表头：{orig_name}（{file_size_mb:.2f} MB）", file_size_mb=round(file_size_mb, 3))
         fingerprint = compute_file_fingerprint(csv_path, is_unc=unc_flag)
 
         detected_encoding, raw_headers = detect_encoding_and_header(csv_path)
@@ -152,6 +174,7 @@ def ingest_single_srs_file(
         norm_headers, tlv_count = normalize_headers_dynamic(raw_headers)
         total_cols = len(norm_headers)
 
+        _emit("PRESCAN", 0.18, f"行结构预扫描：{orig_name}（{detected_encoding}, {total_cols} 列）")
         _, empty_lines_skipped, short_row_ids, extra_row_ids = fast_prescan_row_structure(
             csv_path, total_cols
         )
@@ -178,6 +201,7 @@ def ingest_single_srs_file(
             con.execute(f"SET temp_directory='{short_tmp}';")
 
             # Pass 1 单趟融合：非空计数 + 未映射候选列数值推断
+            _emit("PASS1", 0.30, f"Pass 1 列活跃度与数值类型探测：{orig_name}")
             full_families: dict[str, int] = collections.Counter()
             for col in norm_headers:
                 m = ARRAY_COL_RE.match(col)
@@ -227,6 +251,12 @@ def ingest_single_srs_file(
                     inferred_dtypes[c] = "BIGINT"
                 elif dbl_cnt == nn_cnt:
                     inferred_dtypes[c] = "DOUBLE"
+
+            _emit(
+                "PASS2_MAIN",
+                0.52,
+                f"Pass 2A 流控断块、时间坐标对齐与主表转码：{orig_name}（主表 {len(main_cols)} 列 / 长数组 {len(long_array_families)} 族）",
+            )
 
             con.execute("CREATE TEMP TABLE tmp_row_struct(file_row_id BIGINT, csv_structure_status VARCHAR);")
             struct_rows: list[tuple[int, str]] = [
@@ -462,6 +492,13 @@ def ingest_single_srs_file(
 
             arrays_parquet_str = ""
             if long_array_families:
+                _emit(
+                    "PASS2_ARRAYS",
+                    0.82,
+                    f"Pass 2B 长数组 Parquet 压缩：{orig_name}（{len(long_array_families)} 族，有效流控行 {valid_flow_rows}）",
+                    total_rows=parquet_total,
+                    valid_flow_rows=valid_flow_rows,
+                )
                 arr_exprs = []
                 for family, member_cols in long_array_families.items():
                     cast_items = ", ".join(
@@ -484,6 +521,15 @@ def ingest_single_srs_file(
                 )
                 arrays_parquet_str = str(arrays_parquet)
 
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        _emit(
+            "FILE_DONE",
+            1.0,
+            f"完成 {orig_name}：总行数 {parquet_total}，有效流控行 {valid_flow_rows}，小区 {cell_cnt} 个（{elapsed_s:.2f}s）",
+            total_rows=parquet_total,
+            valid_flow_rows=valid_flow_rows,
+            elapsed_s=elapsed_s,
+        )
         return EtlFileResult(
             dataset_id=dataset_id,
             display_name=display_name,
@@ -510,13 +556,21 @@ def ingest_single_srs_file(
             auto_inferred_numeric_cols=len(inferred_dtypes),
             dropped_all_null_cols=len(dropped_null_cols),
             long_array_families=sorted(long_array_families.keys()),
-            t_total_s=round(time.perf_counter() - t0, 3),
+            t_total_s=elapsed_s,
             main_parquet=str(main_parquet),
             arrays_parquet=arrays_parquet_str,
         )
     except Exception as exc:
         err_low = str(exc).lower()
         is_oom = "out of memory" in err_low or "memory limit" in err_low
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        _emit(
+            "FILE_FAILED",
+            1.0,
+            f"失败 {orig_name}：{type(exc).__name__}: {exc}",
+            error=f"{type(exc).__name__}: {exc}",
+            elapsed_s=elapsed_s,
+        )
         return EtlFileResult(
             dataset_id=dataset_id,
             display_name=display_name,
@@ -543,7 +597,7 @@ def ingest_single_srs_file(
             auto_inferred_numeric_cols=0,
             dropped_all_null_cols=0,
             long_array_families=[],
-            t_total_s=round(time.perf_counter() - t0, 3),
+            t_total_s=elapsed_s,
             main_parquet="",
             arrays_parquet="",
             error_code="OOM_LIMIT" if is_oom else "ETL_ERROR",
@@ -558,22 +612,6 @@ def ingest_single_srs_file(
                     pass
 
 
-def _worker_ingest(args: tuple[Any, ...]) -> EtlFileResult:
-    csv_str, out_str, tmp_str, ds_id, disp_name, f_seq, scs_khz, cat_dtypes, threads, mem = args
-    return ingest_single_srs_file(
-        Path(csv_str),
-        Path(out_str),
-        Path(tmp_str) / f"w_{os.getpid()}",
-        dataset_id=ds_id,
-        display_name=disp_name,
-        file_seq=f_seq,
-        scs_khz=scs_khz,
-        catalog_dtypes=cat_dtypes,
-        duckdb_threads=threads,
-        duckdb_memory_limit=mem,
-    )
-
-
 def ingest_dataset(
     inputs: list[str],
     *,
@@ -586,9 +624,22 @@ def ingest_dataset(
     scs_khz: int = 30,
     workers: int | None = None,
     recursive: bool = True,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[DatasetAsset, list[EtlFileResult]]:
-    """端到端数据集入库：解析路径 -> 并发 ETL -> 写入 SQLite 元数据与 logs/etl.jsonl。"""
+    """端到端数据集入库：解析路径 -> 线程安全并发 ETL（避免 fork 死锁）+ 实时进度上报 -> 写入 SQLite 元数据与 logs/etl.jsonl。"""
     settings.ensure_dirs()
+    cb_lock = threading.Lock()
+
+    def _emit_job(payload: dict[str, Any]) -> None:
+        if progress_callback is None:
+            return
+        with cb_lock:
+            try:
+                progress_callback(payload)
+            except Exception:
+                pass
+
+    _emit_job({"stage": "RESOLVING", "percent": 2, "message": f"正在解析输入路径（{len(inputs)} 项）..."})
     files = resolve_input_files(inputs, source_type="l1_srs", recursive=recursive)
     if not files:
         raise FileNotFoundError(f"未在输入路径中找到匹配的 L1 SRS CSV 文件: {inputs}")
@@ -610,19 +661,91 @@ def ingest_dataset(
     )
     db.upsert_dataset(ds)
 
+    total_files = len(files)
+    file_states: dict[int, dict[str, Any]] = {
+        idx: {
+            "file_seq": idx,
+            "file_name": f.name,
+            "status": "PENDING",
+            "stage": "QUEUED",
+            "progress": 0.0,
+            "total_rows": 0,
+            "valid_flow_rows": 0,
+            "elapsed_s": 0.0,
+            "error": "",
+        }
+        for idx, f in enumerate(files, start=1)
+    }
+
+    def _snapshot(stage: str, message: str, current_idx: int = 0, current_name: str = "") -> dict[str, Any]:
+        avg_fp = sum(fs["progress"] for fs in file_states.values()) / max(1, total_files)
+        completed_cnt = sum(1 for fs in file_states.values() if fs["status"] in ("DONE", "FAILED"))
+        total_valid = sum(int(fs.get("valid_flow_rows") or 0) for fs in file_states.values())
+        total_rows = sum(int(fs.get("total_rows") or 0) for fs in file_states.values())
+        pct = min(94, max(5, int(round(5 + avg_fp * 89))))
+        if stage == "COMMITTING":
+            pct = 96
+        elif stage == "COMPLETED":
+            pct = 100
+        return {
+            "dataset_id": ds_id,
+            "display_name": disp,
+            "stage": stage,
+            "percent": pct,
+            "total_files": total_files,
+            "completed_files": completed_cnt,
+            "current_file_index": current_idx,
+            "current_file_name": current_name,
+            "rows_scanned": total_rows,
+            "valid_flow_rows": total_valid,
+            "message": message,
+            "files": [dict(file_states[i]) for i in range(1, total_files + 1)],
+        }
+
+    _emit_job(_snapshot("PREPARING", f"已解析 {total_files} 份 CSV 文件，准备执行 Pass1/Pass2 无损 ETL"))
+
+    def _on_file_progress(ev: dict[str, Any]) -> None:
+        idx = int(ev.get("file_seq") or 1)
+        st = str(ev.get("stage") or "PASS1")
+        with cb_lock:
+            fs = file_states.get(idx)
+            if fs is not None:
+                fs["stage"] = st
+                fs["progress"] = float(ev.get("file_progress") or 0.0)
+                if "total_rows" in ev:
+                    fs["total_rows"] = int(ev["total_rows"])
+                if "valid_flow_rows" in ev:
+                    fs["valid_flow_rows"] = int(ev["valid_flow_rows"])
+                if "elapsed_s" in ev:
+                    fs["elapsed_s"] = float(ev["elapsed_s"])
+                if st == "FILE_DONE":
+                    fs["status"] = "DONE"
+                elif st == "FILE_FAILED":
+                    fs["status"] = "FAILED"
+                    fs["error"] = str(ev.get("error") or "")
+                else:
+                    fs["status"] = "RUNNING"
+            snap = _snapshot(st, str(ev.get("message") or ""), current_idx=idx, current_name=str(ev.get("file_name") or ""))
+        if progress_callback is not None:
+            try:
+                progress_callback(snap)
+            except Exception:
+                pass
+
     catalog_path = settings.knowledge_dir / "field_catalog" / "l1_srs" / "v1.yaml"
     cat_dtypes = load_catalog_dtypes(catalog_path)
     out_dir = settings.parquet_dir / ds_id / "l1_srs"
-    w_cnt = workers if workers is not None else settings.etl_workers
+    w_cnt = max(1, min(workers if workers is not None else settings.etl_workers, total_files, 4))
 
-    results: list[EtlFileResult] = []
-    if w_cnt <= 1 or len(files) == 1:
+    results_by_idx: dict[int, EtlFileResult] = {}
+    if w_cnt <= 1 or total_files == 1:
         for idx, f in enumerate(files, start=1):
-            results.append(
-                ingest_single_srs_file(
+            t_dir = settings.tmp_dir / f"t_{ds_id}_{idx}"
+            try:
+                results_by_idx[idx] = ingest_single_srs_file(
                     f,
                     out_dir,
-                    settings.tmp_dir,
+                    t_dir,
                     dataset_id=ds_id,
                     display_name=disp,
                     file_seq=idx,
@@ -630,27 +753,43 @@ def ingest_dataset(
                     catalog_dtypes=cat_dtypes,
                     duckdb_threads=settings.duckdb_threads,
                     duckdb_memory_limit=settings.duckdb_memory_limit,
+                    progress_callback=_on_file_progress,
                 )
-            )
+            finally:
+                shutil.rmtree(t_dir, ignore_errors=True)
     else:
-        tasks = [
-            (
-                str(f),
-                str(out_dir),
-                str(settings.tmp_dir),
-                ds_id,
-                disp,
-                idx,
-                scs_khz,
-                cat_dtypes,
-                settings.duckdb_threads,
-                settings.duckdb_memory_limit,
-            )
-            for idx, f in enumerate(files, start=1)
-        ]
-        with concurrent.futures.ProcessPoolExecutor(max_workers=w_cnt) as pool:
-            results.extend(pool.map(_worker_ingest, tasks))
+        # 使用 ThreadPoolExecutor（DuckDB C++ 内核释放 GIL）避免在 FastAPI/uvicorn 中 ProcessPoolExecutor fork 死锁，同时实现零延迟实时进度上报
+        per_worker_threads = max(1, settings.duckdb_threads // w_cnt)
 
+        def _run_one(idx: int, fpath: Path) -> tuple[int, EtlFileResult]:
+            t_dir = settings.tmp_dir / f"t_{ds_id}_{idx}"
+            try:
+                res = ingest_single_srs_file(
+                    fpath,
+                    out_dir,
+                    t_dir,
+                    dataset_id=ds_id,
+                    display_name=disp,
+                    file_seq=idx,
+                    scs_khz=scs_khz,
+                    catalog_dtypes=cat_dtypes,
+                    duckdb_threads=per_worker_threads,
+                    duckdb_memory_limit=settings.duckdb_memory_limit,
+                    progress_callback=_on_file_progress,
+                )
+                return idx, res
+            finally:
+                shutil.rmtree(t_dir, ignore_errors=True)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
+            futs = [pool.submit(_run_one, idx, f) for idx, f in enumerate(files, start=1)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, res = fut.result()
+                results_by_idx[idx] = res
+
+    results = [results_by_idx[i] for i in range(1, total_files + 1)]
+
+    _emit_job(_snapshot("COMMITTING", f"正在写入 SQLite 元数据与审计日志（共 {len(results)} 份文件）..."))
     logger = StructuredLogger(settings.logs_dir)
     ok_cnt = 0
     for r in results:
@@ -683,4 +822,10 @@ def ingest_dataset(
 
     final_status = "READY" if ok_cnt == len(results) else ("PARTIAL_READY" if ok_cnt > 0 else "FAILED")
     ds = db.update_dataset(ds_id, status=final_status) or ds
+    _emit_job(
+        _snapshot(
+            "COMPLETED",
+            f"入库完成：{disp}（成功 {ok_cnt}/{len(results)} 份，有效流控行 {sum(r.valid_flow_rows for r in results)}）",
+        )
+    )
     return ds, results

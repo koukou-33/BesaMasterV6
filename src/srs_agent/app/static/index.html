@@ -51,6 +51,13 @@
             <span>数据集</span>
             <button class="link-action" onclick="openImportModal()" style="padding:1px 4px;">+ 导入数据</button>
           </div>
+          <div class="bg-import-banner" id="bgImportBanner" onclick="openImportModal()" title="点击查看实时导入进度">
+            <div style="display:flex;justify-content:space-between;gap:6px;">
+              <span id="bgImportLabel">正在导入...</span>
+              <span id="bgImportPct" style="font-weight:700;font-variant-numeric:tabular-nums;">0%</span>
+            </div>
+            <div class="imp-bar-track" style="height:4px;"><div class="imp-bar-fill" id="bgImportBar"></div></div>
+          </div>
           <div class="rail-scroll" id="datasetList"></div>
         </section>
       </div>
@@ -176,10 +183,20 @@
         <label style="font-size:var(--text-sm);display:flex;align-items:center;gap:7px;color:var(--text-secondary);cursor:pointer;">
           <input type="checkbox" id="impAutoMount" checked style="accent-color:var(--accent);" /> 导入完成后自动挂载到当前会话
         </label>
+        <div id="importProgressPanel" class="imp-progress" aria-live="polite">
+          <div class="imp-prog-top">
+            <span class="imp-prog-stage" id="impStageText">准备导入...</span>
+            <span class="imp-prog-pct" id="impPctText">0%</span>
+          </div>
+          <div class="imp-bar-track"><div class="imp-bar-fill" id="impBarFill"></div></div>
+          <div class="imp-prog-meta" id="impMetaText"></div>
+          <div class="imp-files" id="impFileList" style="display:none;"></div>
+          <div class="imp-logs" id="impLogBox"></div>
+        </div>
         <div id="importStatus" style="font-size:var(--text-sm);color:var(--accent);"></div>
       </div>
       <div class="modal-ft">
-        <button onclick="closeImportModal()">取消</button>
+        <button id="impCancelBtn" onclick="closeImportModal()">关闭</button>
         <button class="primary" id="impSubmitBtn" onclick="submitImport()">开始导入</button>
       </div>
     </div>
@@ -966,10 +983,34 @@ function renderChartFromSpec(spec) {
   }
 }
 
-/* ---------------- File Browser & Upload Modal ---------------- */
+/* ---------------- File Browser, Upload Modal & Live ETL Progress ---------------- */
+let activeImportJobId = null;
+let importPollTimer = null;
+let pendingAutoMount = true;
+
+const STAGE_LABEL_MAP = {
+  UPLOADING: "上传本地文件",
+  QUEUED: "排队等待",
+  RESOLVING: "解析文件与目录",
+  PREPARING: "准备 ETL 管道",
+  STAGING: "暂存远程文件",
+  HEADER_DETECT: "编码与表头探测",
+  PRESCAN: "行结构预扫描",
+  PASS1: "Pass 1 列活跃度与类型推断",
+  PASS2_MAIN: "Pass 2A 流控与主表转码",
+  PASS2_ARRAYS: "Pass 2B 长数组 Parquet 压缩",
+  FILE_DONE: "单文件处理完成",
+  FILE_FAILED: "单文件处理失败",
+  COMMITTING: "写入 SQLite 元数据",
+  COMPLETED: "入库完成",
+  FAILED: "入库失败"
+};
+
 function openImportModal() {
   document.getElementById("importModal").classList.add("open");
-  document.getElementById("importStatus").textContent = "";
+  if (!activeImportJobId) {
+    document.getElementById("importStatus").textContent = "";
+  }
   if (!fsCurrentPath) browseDir("");
 }
 
@@ -1043,22 +1084,152 @@ function onLocalFilesChanged(fileList) {
   ).join("");
 }
 
+function renderImportProgress(job) {
+  const panel = document.getElementById("importProgressPanel");
+  panel.classList.add("active");
+  const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
+  const stageTxt = STAGE_LABEL_MAP[job.stage] || job.stage || "处理中";
+  document.getElementById("impStageText").textContent = stageTxt + (job.current_file_name ? ` · ${job.current_file_name}` : "");
+  document.getElementById("impPctText").textContent = `${pct}%`;
+
+  const fill = document.getElementById("impBarFill");
+  fill.style.width = `${pct}%`;
+  fill.classList.toggle("ok", job.status === "COMPLETED");
+  fill.classList.toggle("err", job.status === "FAILED");
+
+  const metaParts = [];
+  if (job.total_files) metaParts.push(`文件进度 ${job.completed_files || 0}/${job.total_files}`);
+  if (job.rows_scanned) metaParts.push(`总行数 ${job.rows_scanned}`);
+  if (job.valid_flow_rows) metaParts.push(`有效流控行 ${job.valid_flow_rows}`);
+  document.getElementById("impMetaText").textContent = metaParts.join("  ·  ") || (job.message || "");
+
+  const fileListEl = document.getElementById("impFileList");
+  const files = job.files || [];
+  if (files.length) {
+    fileListEl.style.display = "flex";
+    fileListEl.innerHTML = files.map(f => {
+      const cls = f.status === "DONE" ? "done" : (f.status === "FAILED" ? "failed" : (f.status === "RUNNING" ? "running" : ""));
+      let st = STAGE_LABEL_MAP[f.stage] || f.stage || "等待中";
+      if (f.status === "DONE") st = `完成 · ${f.valid_flow_rows || 0} 行 (${Number(f.elapsed_s || 0).toFixed(1)}s)`;
+      else if (f.status === "FAILED") st = `失败: ${f.error || "ETL错误"}`;
+      else if (f.status === "RUNNING") st = `${st} (${Math.round((f.progress || 0) * 100)}%)`;
+      return `<div class="imp-file-row"><span class="imp-file-name" title="${escapeHtml(f.file_name)}">${escapeHtml(f.file_name)}</span><span class="imp-file-state ${cls}">${escapeHtml(st)}</span></div>`;
+    }).join("");
+  } else {
+    fileListEl.style.display = "none";
+  }
+
+  const logBox = document.getElementById("impLogBox");
+  logBox.textContent = (job.logs || []).join("\n") || job.message || "";
+  logBox.scrollTop = logBox.scrollHeight;
+
+  const banner = document.getElementById("bgImportBanner");
+  if (job.status === "RUNNING") {
+    banner.style.display = "flex";
+    document.getElementById("bgImportLabel").textContent = `导入中 (${job.completed_files || 0}/${job.total_files || 1})`;
+    document.getElementById("bgImportPct").textContent = `${pct}%`;
+    document.getElementById("bgImportBar").style.width = `${pct}%`;
+  } else {
+    banner.style.display = "none";
+  }
+}
+
+function uploadWithProgress(url, formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.round((ev.loaded / ev.total) * 100), ev.loaded, ev.total);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try { resolve(JSON.parse(xhr.responseText)); }
+        catch (e) { reject(new Error(xhr.responseText || "返回 JSON 解析失败")); }
+      } else {
+        try {
+          const j = JSON.parse(xhr.responseText);
+          reject(new Error(j.detail || xhr.responseText));
+        } catch (_) {
+          reject(new Error(xhr.responseText || `HTTP ${xhr.status}`));
+        }
+      }
+    };
+    xhr.onerror = () => reject(new Error("网络传输中断"));
+    xhr.send(formData);
+  });
+}
+
+async function pollImportJob(jobId) {
+  if (importPollTimer) { clearTimeout(importPollTimer); importPollTimer = null; }
+  const stEl = document.getElementById("importStatus");
+  const btn = document.getElementById("impSubmitBtn");
+  try {
+    const job = await api(`/api/datasets/import-jobs/${encodeURIComponent(jobId)}`);
+    renderImportProgress(job);
+    if (job.status === "RUNNING") {
+      stEl.style.color = "var(--accent)";
+      stEl.textContent = job.message || "后台正在执行无损 ETL...";
+      importPollTimer = setTimeout(() => pollImportJob(jobId), 320);
+      return;
+    }
+
+    activeImportJobId = null;
+    btn.disabled = false;
+    btn.textContent = "开始导入";
+    if (job.status === "COMPLETED" && job.result) {
+      const res = job.result;
+      const ds = res.dataset;
+      if (pendingAutoMount && activeSessionId && ds?.dataset_id) {
+        await api(`/api/sessions/${activeSessionId}/datasets`, {
+          method: "PUT",
+          body: JSON.stringify({ dataset_id: ds.dataset_id, role_arm: "SINGLE", enabled: true })
+        });
+      }
+      selectedServerPaths.clear();
+      selectedUploadFiles = [];
+      renderSelectedPills();
+      document.getElementById("uploadPills").innerHTML = "";
+      document.getElementById("impDisplayName").value = "";
+      stEl.style.color = "var(--status-ok)";
+      stEl.textContent = `入库成功：${ds.display_name}（${res.files_ingested} 份文件，有效流控行 ${res.valid_flow_rows}）`;
+      await refreshAll();
+    } else {
+      stEl.style.color = "var(--status-err)";
+      stEl.textContent = `导入失败：${job.error || job.message || "未知错误"}`;
+    }
+  } catch (err) {
+    activeImportJobId = null;
+    btn.disabled = false;
+    btn.textContent = "开始导入";
+    stEl.style.color = "var(--status-err)";
+    stEl.textContent = `进度查询失败：${err.message}`;
+  }
+}
+
 async function submitImport() {
+  if (activeImportJobId) return;
   const stEl = document.getElementById("importStatus");
   const btn = document.getElementById("impSubmitBtn");
   const displayName = document.getElementById("impDisplayName").value.trim();
   const scsKhz = parseInt(document.getElementById("impScsKhz").value, 10) || 30;
-  const autoMount = document.getElementById("impAutoMount").checked;
+  pendingAutoMount = document.getElementById("impAutoMount").checked;
 
   btn.disabled = true;
+  btn.textContent = "导入中...";
   stEl.style.color = "var(--accent)";
-  stEl.textContent = "正在执行 Pass1/Pass2 无损 ETL 入库，请稍候...";
   try {
-    let res;
+    let job;
     if (importTab === "browse") {
       const paths = Array.from(selectedServerPaths);
       if (!paths.length) throw new Error("请至少勾选一个 CSV/ZIP/GZ 文件");
-      res = await api("/api/datasets", {
+      renderImportProgress({
+        status: "RUNNING", stage: "QUEUED", percent: 2, total_files: paths.length, completed_files: 0,
+        message: `正在提交 ${paths.length} 份服务器文件进入后台 ETL...`,
+        logs: [`已提交 ${paths.length} 份路径，正在启动后台无损入库...`]
+      });
+      job = await api("/api/datasets/import-jobs", {
         method: "POST",
         body: JSON.stringify({ input_paths: paths, display_name: displayName || null, scs_khz: scsKhz })
       });
@@ -1068,32 +1239,30 @@ async function submitImport() {
       selectedUploadFiles.forEach(f => fd.append("files", f));
       fd.append("display_name", displayName);
       fd.append("scs_khz", String(scsKhz));
-      const r = await fetch("/api/datasets/upload", { method: "POST", body: fd });
-      if (!r.ok) throw new Error(await r.text());
-      res = await r.json();
-    }
-
-    const ds = res.dataset;
-    if (autoMount && activeSessionId && ds?.dataset_id) {
-      await api(`/api/sessions/${activeSessionId}/datasets`, {
-        method: "PUT",
-        body: JSON.stringify({ dataset_id: ds.dataset_id, role_arm: "SINGLE", enabled: true })
+      renderImportProgress({
+        status: "RUNNING", stage: "UPLOADING", percent: 1, total_files: selectedUploadFiles.length, completed_files: 0,
+        message: `正在上传 ${selectedUploadFiles.length} 份本地文件...`,
+        logs: [`开始上传 ${selectedUploadFiles.length} 份本地文件到工作区...`]
+      });
+      job = await uploadWithProgress("/api/datasets/upload-jobs", fd, (upPct, loaded, total) => {
+        const mapped = Math.max(1, Math.min(18, Math.round(upPct * 0.18)));
+        renderImportProgress({
+          status: "RUNNING", stage: "UPLOADING", percent: mapped, total_files: selectedUploadFiles.length, completed_files: 0,
+          message: `正在上传本地文件：${upPct}%（${formatBytes(loaded)} / ${formatBytes(total)}）`,
+          logs: [`正在上传 ${selectedUploadFiles.length} 份本地文件：${upPct}%（${formatBytes(loaded)} / ${formatBytes(total)}）`]
+        });
       });
     }
-    selectedServerPaths.clear();
-    selectedUploadFiles = [];
-    renderSelectedPills();
-    document.getElementById("uploadPills").innerHTML = "";
-    document.getElementById("impDisplayName").value = "";
-    stEl.style.color = "var(--status-ok)";
-    stEl.textContent = `入库成功：${ds.display_name}（${res.files_ingested} 份文件，有效流控行 ${res.valid_flow_rows}）`;
-    await refreshAll();
-    setTimeout(() => closeImportModal(), 650);
+
+    activeImportJobId = job.job_id;
+    renderImportProgress(job);
+    pollImportJob(job.job_id);
   } catch (err) {
+    activeImportJobId = null;
+    btn.disabled = false;
+    btn.textContent = "开始导入";
     stEl.style.color = "var(--status-err)";
     stEl.textContent = `导入失败：${err.message}`;
-  } finally {
-    btn.disabled = false;
   }
 }
 

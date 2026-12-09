@@ -22,7 +22,9 @@
 | **V-12** | 2026-12-08 | 多轮对话架构 | 多轮追问缺失会话上下文，追问“时间点是什么时候，变化是怎么样的”回退默认 `usrRsrp` | `3241391` | 已修复并回归通过 |
 | **V-13** | 2026-12-08 | 时间过滤与变点鲁棒性 | 问句含时间限定（如“01:32:59 之后有几次突变，分别是什么，怎么变得”）输出空结果或未过滤时间 | `6b04d72` | 已修复并回归通过 |
 | **V-14** | 2026-12-08 | 前端视觉与空间配比 | 压缩左侧会话与数据管理栏至 196px，扩大中间对话与右侧图表/报告空间，拆分设计系统 CSS 并支持拖拽分栏、富文本 Markdown 报告与深浅主题切换 | `d43b940` | 已修复并回归通过 |
-| **V-15** | 2026-12-09 | `gemini-frontend-design` 深度打磨与浏览器多轮实测验收 | 安装官方 `gemini-frontend-design` skill，按规范重构全屏 1px 线框无嵌套卡片工作台（192px 紧凑侧栏 / 放大对话与右侧证据报告区），并完成 3 轮桌面深色/浅色与 `390×844` 移动端实测验收修复 | 当前提交 | 已修复并回归通过 |
+| **V-15** | 2026-12-09 | `gemini-frontend-design` 深度打磨与浏览器多轮实测验收 | 安装官方 `gemini-frontend-design` skill，按规范重构全屏 1px 线框无嵌套卡片工作台（192px 紧凑侧栏 / 放大对话与右侧证据报告区），并完成 3 轮桌面深色/浅色与 `390×844` 移动端实测验收修复 | `06e7158` | 已修复并回归通过 |
+| **V-16** | 2026-12-09 | 多文件入库阻塞与进度可视化 | 多个 CSV 文件同时导入时卡住且前端无进展提示；消除 `ProcessPoolExecutor` fork 死锁，新增非阻塞异步导入任务接口与前端实时进度条、逐文件状态及日志流 | 当前提交 | 已修复并回归通过 |
+| **V-17** | 2026-12-09 | 单数据集跨小区对比误判与同帧差距扫描 | 问“有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大”误报“A/B对比至少需要2份数据集”；新增跨小区对比意图护栏与同帧最大差距（`cross_cell_divergences`）扫描 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -160,4 +162,31 @@
      - 为 Markdown 报告表格补齐 `.table-wrap` 横向滚动容器与首列 `nowrap`，消除宽表在桌面与移动端的裁切及单字折行；
      - 浅色模式切换时同步重绘 ECharts 画布、坐标网格、图例与 `dataZoom` 滑块，确保深浅主题视觉高度统一。
 - **回归用例**：`tests/test_real_data_e2e.py::test_workbench_browse_upload_brush_and_readme`。
+
+---
+
+### V-16：多数据文件导入时卡住且前端无进展可视化
+- **复现现象**：前端一次选择多个 CSV 文件入库时界面长时间静止卡住，无法知晓当前执行阶段或已完成多少文件（仅后台日志可见）。
+- **根因定位**：
+  1. `data/etl_srs.py::ingest_dataset()` 在多文件分支使用 `concurrent.futures.ProcessPoolExecutor`；在 FastAPI/uvicorn 已加载 DuckDB/SQLite 锁的进程中 `fork()` 子进程极易发生死锁卡住，且 `pool.map()` 无法向前端流式回传逐文件进度；
+  2. `app/api_server.py` 的 `POST /api/datasets` 与 `POST /api/datasets/upload` 为同步阻塞式接口（其中 `async def upload_and_ingest_dataset` 直接同步调用 `ingest_dataset()` 更会卡死整个事件循环）；
+  3. 前端 `submitImport()` 缺少异步任务轮询、上传百分比以及逐文件/逐阶段进度可视化面板。
+- **修复方案**：
+  1. **消除 fork 死锁 + 细粒度回调（`data/etl_srs.py`）**：将多文件并发改用 `ThreadPoolExecutor`（DuckDB C++ 核心释放 GIL 且按文件隔离临时目录），并在 `ingest_single_srs_file()` 与 `ingest_dataset()` 增加线程安全的 `progress_callback`，实时上报 `HEADER_DETECT → PRESCAN → PASS1 → PASS2_MAIN → PASS2_ARRAYS → FILE_DONE → COMMITTING → COMPLETED` 逐阶段与逐文件状态；
+  2. **非阻塞异步导入任务 API（`app/api_server.py`）**：新增 `_ImportJobStore` 与 `POST /api/datasets/import-jobs`、`POST /api/datasets/upload-jobs`、`GET /api/datasets/import-jobs/{job_id}`，同时将兼容接口 `/api/datasets/upload` 放入 `run_in_threadpool` 杜绝阻塞事件循环；
+  3. **前端实时进度可视化（`app/static/index.html` + `styles.css`）**：导入弹窗新增实时进度条、百分比（`tabular-nums`）、逐文件状态清单与可滚动实时日志流；本地上传使用 `XMLHttpRequest` 上报真实传输进度，并在关闭弹窗时于左侧数据集顶部显示后台导入状态条。
+- **回归用例**：`tests/test_real_data_e2e.py::test_multifile_import_job_progress_and_cross_cell_comparison`。
+
+---
+
+### V-17：单份数据集内跨小区对比（`101小区` vs `302小区`）误判为 `AB_COMPARISON`
+- **复现问句**：`"有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大"`（当前会话仅挂载 1 份包含多个小区的数据集）。
+- **复现现象**：返回 `A/B 对比至少需要 2 份已启用数据集，当前仅挂载 1 份，严禁静默降级为单份分析，请补充对照组数据集`。
+- **根因定位**：
+  1. 在线 LLM 意图路由器（及规则层含“对比/对照”关键词时）未明确区分“**跨数据集 A/B 组对比**”与“**同一份数据集内部不同小区对比**”，将“101小区 vs 302小区 / 二者差距较大”误判为 `AB_COMPARISON` 并触发 2 份数据集硬门禁；
+  2. `waveform.py::scan_changepoints()` 虽已支持同帧非对称突变对照，但尚未输出“二者同帧差值显著偏大（`cross_cell_divergences`）”的量化峰值时刻。
+- **修复方案**：
+  1. **跨小区对比识别与 Post-LLM 护栏（`agent/intent_router.py`）**：新增 `_is_intra_dataset_cell_comparison()` 与 `_MULTI_DATASET_AB_RE` / `_ANOMALY_OR_GAP_RE`，在规则层、LLM 系统提示词及 LLM 返回后的后置护栏三重把关——同一数据集内比较不同小区（如 101 小区 vs 302 小区、二者差距较大）路由至 `ANOMALY_DIAGNOSE` 或 `METRIC_OBSERVE`，绝不误触发 `AB_COMPARISON` 门禁（同时保留真正多数据集 A/B 对比的 2 份门禁）；
+  2. **跨小区同帧最大差距扫描（`data/waveform.py` + `tools/analyze_series.py` + `agent/graph.py`）**：在 `scan_changepoints()` 中新增 `cross_cell_divergences`，按帧配对计算小区对同帧绝对差值、全时段中位差及 Top 3 峰值时刻，全量注册 `ClaimableMetric` 并在直答结论中走 `{{claim:...}}` 零幻觉输出。
+- **回归用例**：`tests/test_real_data_e2e.py::test_multifile_import_job_progress_and_cross_cell_comparison`。
 

@@ -434,5 +434,126 @@ def test_wall_time_filter_changepoint_and_zero_hit_diagnostics(tmp_path: Path) -
     assert "01:32:56" in ans_e and "01:33:03" in ans_e
 
 
+def test_multifile_import_job_progress_and_cross_cell_comparison(tmp_path: Path) -> None:
+    """回归实测新增 2 项问题：
+    1) 多文件导入改为 ThreadPoolExecutor + 异步导入任务接口，彻底消除多进程 fork 阻塞卡死并提供逐文件/逐阶段实时进度与日志；
+    2) 单份数据集内询问“有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大”（含在线 LLM 误判 AB_COMPARISON 的场景），
+       严禁误报“A/B 对比至少需要 2 份已启用数据集”，应正确执行跨小区非对称突变 + 同帧差值峰值扫描。
+    """
+    import time as _time
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    app = create_app(settings)
+    client = TestClient(app)
+
+    # 1. 多文件非阻塞导入任务（同时传入 2 份真实 CSV）并轮询实时进度
+    r_job = client.post(
+        "/api/datasets/import-jobs",
+        json={
+            "input_paths": [str(CSV_STD), str(CSV_TA)],
+            "display_name": "双文件并行入库测试",
+            "scs_khz": 30,
+        },
+    )
+    assert r_job.status_code == 200, r_job.text
+    job_id = r_job.json()["job_id"]
+
+    final_job = None
+    for _ in range(80):
+        st = client.get(f"/api/datasets/import-jobs/{job_id}").json()
+        if st["status"] in ("COMPLETED", "FAILED"):
+            final_job = st
+            break
+        _time.sleep(0.1)
+
+    assert final_job is not None, "多文件导入任务超时未完成"
+    assert final_job["status"] == "COMPLETED", final_job
+    assert final_job["percent"] == 100
+    assert final_job["total_files"] == 2
+    assert final_job["completed_files"] == 2
+    assert len(final_job["files"]) == 2
+    assert all(f["status"] == "DONE" for f in final_job["files"])
+    assert any("Pass 1" in ln for ln in final_job["logs"])
+    assert any("完成" in ln for ln in final_job["logs"])
+    assert final_job["result"]["files_ingested"] == 2
+    assert final_job["result"]["valid_flow_rows"] > 0
+
+    # 验证前端多文件上传异步任务接口 /api/datasets/upload-jobs
+    with CSV_STD.open("rb") as f1, CSV_TA.open("rb") as f2:
+        r_up = client.post(
+            "/api/datasets/upload-jobs",
+            files=[
+                ("files", (CSV_STD.name, f1, "text/csv")),
+                ("files", (CSV_TA.name, f2, "text/csv")),
+            ],
+            data={"display_name": "双文件上传进度测试", "scs_khz": "30"},
+        )
+    assert r_up.status_code == 200, r_up.text
+    up_job_id = r_up.json()["job_id"]
+    up_final = None
+    for _ in range(80):
+        st = client.get(f"/api/datasets/import-jobs/{up_job_id}").json()
+        if st["status"] in ("COMPLETED", "FAILED"):
+            up_final = st
+            break
+        _time.sleep(0.1)
+    assert up_final is not None and up_final["status"] == "COMPLETED"
+    assert up_final["result"]["files_ingested"] == 2
+
+    # 验证 SPA 进度可视化元素存在
+    html = client.get("/").text
+    for marker in ("importProgressPanel", "/api/datasets/import-jobs", "/api/datasets/upload-jobs", "bgImportBanner"):
+        assert marker in html
+
+    # 2. 单数据集内跨小区对比（101 小区突变但 302 小区未突变 / 二者差距较大）
+    # 构造带 1_101 阶跃突变（18 -> 74 -> 20）与 2_302 同帧平稳（20）的双小区数据集
+    csv_cells = tmp_path / "dual_cell_gap.csv"
+    hdr = "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,ueLayerNum,taValue,usrRsrp,srsUeNiDb,preSinr,bwpId,srsSpfSwitch,freqUserRbNum,resourceId,symIdx"
+    rows = [hdr]
+    tti = 100
+    for i in range(20):
+        frm = 500 + i
+        ta_101 = 18 if i < 6 else (74 if i < 14 else 20)
+        ta_302 = 20
+        rows.append(f"{tti},2026/05/26,10:11:21,1,0,{frm},6,0,1001,101,2,{ta_101},-90,-118,22,0,0,272,0,0")
+        tti += 1
+        rows.append(f"{tti},2026/05/26,10:11:21,2,0,{frm},6,0,1001,302,2,{ta_302},-91,-118,22,0,0,272,0,0")
+        tti += 1
+    csv_cells.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    rt = app.state.runtime
+    ds_single, _ = ingest_dataset([str(csv_cells)], settings=settings, db=rt.db, dataset_id="ds_cells_only", display_name="单份双小区测试集")
+    sess = rt.db.create_session("单份数据双小区对比测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds_single.dataset_id, role_arm="SINGLE"))
+
+    # 模拟在线 LLM 错误返回 AB_COMPARISON，验证后置护栏能将其纠偏为 ANOMALY_DIAGNOSE 而非误报“A/B对比至少需要2份数据集”
+    class _MisbehavingLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            return {"primary_intent": "AB_COMPARISON", "confidence": 0.91}
+
+    orch_llm = SRSOrchestrator(rt, llm_client=_MisbehavingLLM())  # type: ignore[arg-type]
+    # 先问一轮 taValue 确立会话活跃指标，再问实测原句
+    orch_llm.run_turn(session_id=sess.session_id, question="看看taValue变化")
+    q_cross = "有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大"
+    res_cross = orch_llm.run_turn(session_id=sess.session_id, question=q_cross)
+    assert res_cross["status"] == "COMPLETED", res_cross
+    assert res_cross["intent"]["primary_intent"] == "ANOMALY_DIAGNOSE"
+    assert res_cross["intent"]["target_metrics"] == ["taValue"]
+    assert res_cross["report"]["output_mode"] == "CONCLUSIVE"
+    ans = res_cross["report"]["direct_answer"]
+    assert "A/B" not in ans
+    assert "101_1" in ans and "302_2" in ans
+    assert "跨小区同帧最大差距" in ans
+    assert "54.0" in ans  # |74 - 20| = 54.0
+
+    # 同时验证：真正的多数据集 A/B 问法（仅挂 1 份数据集）仍严格触发 HITL 门禁
+    res_true_ab = orch_llm.run_turn(session_id=sess.session_id, question="对比两份数据的优化前后 taValue 效果")
+    assert res_true_ab["status"] == "WAITING_HITL"
+    assert "至少需要 2 份" in res_true_ab["hitl_prompt"]
+
+
+
 
 

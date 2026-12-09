@@ -143,6 +143,40 @@ def run_analyze_series(
                     otr = cp.get("observed_time_range")
                     otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {cp.get('total_samples', 0)} 条样本）" if otr else ""
                     highlights = f"{m} 未检出显著阶跃突变{otr_txt}（配置切换边界 {len(cp['config_boundaries'])} 处）"
+
+                # 同步注册跨小区同帧最大差距（cross_cell_divergences）可核验断言
+                divs = cp.get("cross_cell_divergences") or []
+                if divs:
+                    div_hl: list[str] = []
+                    for j, dv in enumerate(divs[:2]):
+                        claims[f"$.changepoint_scan.cross_cell_divergences[{j}].val_a"] = ClaimableMetric(
+                            metric_path=f"$.changepoint_scan.cross_cell_divergences[{j}].val_a",
+                            value=dv["val_a"],
+                            unit=unit,
+                            label=f"同帧差值峰#{j+1}({dv['wall_time']}/SFN {dv['sfn']}) 小区 {dv['cell_a']} 数值",
+                        )
+                        claims[f"$.changepoint_scan.cross_cell_divergences[{j}].val_b"] = ClaimableMetric(
+                            metric_path=f"$.changepoint_scan.cross_cell_divergences[{j}].val_b",
+                            value=dv["val_b"],
+                            unit=unit,
+                            label=f"同帧差值峰#{j+1}({dv['wall_time']}/SFN {dv['sfn']}) 小区 {dv['cell_b']} 数值",
+                        )
+                        claims[f"$.changepoint_scan.cross_cell_divergences[{j}].abs_diff"] = ClaimableMetric(
+                            metric_path=f"$.changepoint_scan.cross_cell_divergences[{j}].abs_diff",
+                            value=dv["abs_diff"],
+                            unit=unit,
+                            label=f"同帧差值峰#{j+1}({dv['cell_a']} vs {dv['cell_b']}) 绝对差值",
+                        )
+                        claims[f"$.changepoint_scan.cross_cell_divergences[{j}].median_abs_diff"] = ClaimableMetric(
+                            metric_path=f"$.changepoint_scan.cross_cell_divergences[{j}].median_abs_diff",
+                            value=dv["median_abs_diff"],
+                            unit=unit,
+                            label=f"{dv['cell_a']} vs {dv['cell_b']} 全时段同帧差值中位数",
+                        )
+                        div_hl.append(
+                            f"{dv['wall_time']}(SFN {dv['sfn']}): {dv['cell_a']}={dv['val_a']} vs {dv['cell_b']}={dv['val_b']} (|Δ|={dv['abs_diff']}, 中位差={dv['median_abs_diff']})"
+                        )
+                    highlights += "；跨小区同帧最大差距：" + " ｜ ".join(div_hl)
             else:
                 limitations.append(f"变点扫描指标 {metrics} 不可用")
                 highlights = "指标不可用"

@@ -23,13 +23,33 @@ _RECORD_DRILL_RE = re.compile(r"(record_id\s*=?\s*\d+|原始行|回查|展开\s*
 _EXCLUDE_SENTINEL_RE = re.compile(r"剔除\s*(\-?\d+)|把\s*(\-?\d+)\s*(?:设为|当成|作为)[^，。,.]{0,12}哨兵", re.IGNORECASE)
 _ROLE_ASSIGN_RE = re.compile(r"(?:标成|设为|指派为)\s*([AB])\s*组", re.IGNORECASE)
 _FOLLOWUP_ANOMALY_RE = re.compile(
-    r"(时间点|什么时候|何时|几点|在哪|怎么变|变化是怎么样的|变化过程|如何变化|具体变化|跳变|幅度|哪个小区|哪几个小区|原因是什么|为什么)",
+    r"(时间点|什么时候|何时|几点|在哪|怎么变|变化是怎么样的|变化过程|如何变化|具体变化|跳变|幅度|哪个小区|哪几个小区|原因是什么|为什么|差距|没有突变)",
     re.IGNORECASE,
 )
 _ASSERTION_CLAUSE_RE = re.compile(
     r"([^，。；;\n]*(?:均为|都是|其实是|视为|按同一个|同一(?:个)?用户|同一个终端|假设|前提)[^，。；;\n]*)",
     re.IGNORECASE,
 )
+_CELL_MENTION_RE = re.compile(r"(?:\d+_)?\d+\s*小区|小区\s*(?:\d+_)?\d+", re.IGNORECASE)
+_CROSS_CELL_PHRASE_RE = re.compile(
+    r"(两个小区|不同小区|跨小区|各小区|另一个小区|另外一个小区|小区之间|小区间|小区对比|小区差距|小区差异|二者差距|两者差距|同帧[^，。]{0,12}小区|小区[^，。]{0,12}同帧)",
+    re.IGNORECASE,
+)
+_MULTI_DATASET_AB_RE = re.compile(
+    r"(A/B|两份|两个数据集|两个版本|版本对比|开关前后|优化前后|升级前后|A\s*组|B\s*组|对照组)",
+    re.IGNORECASE,
+)
+_ANOMALY_OR_GAP_RE = re.compile(
+    r"(什么时候开始|恶化|掉坑|突变|没有突变|为什么.*高|毛刺|大气波导|局部差异|时间点是什么时候|差距较大|差距大|差异较大|差异大|偏大|不同步)",
+    re.IGNORECASE,
+)
+
+
+def _is_intra_dataset_cell_comparison(q: str) -> bool:
+    """判断问句是否在比较同一份数据集内部的不同小区（例如 101 小区 vs 302 小区），而非跨数据集 A/B 对比。"""
+    if _MULTI_DATASET_AB_RE.search(q):
+        return False
+    return len(_CELL_MENTION_RE.findall(q)) >= 2 or bool(_CROSS_CELL_PHRASE_RE.search(q))
 
 
 _TIME_TOKEN = r"\d{1,2}:\d{2}:\d{2}(?:\.\d+)?"
@@ -201,8 +221,11 @@ def parse_intent_two_stage(
             sys_prompt = (
                 "你是 5G NR SRS 意图路由器。请结合会话历史上下文（不得遗忘初始核心问题与当前关注的指标），"
                 "从以下 10 类标准意图中选择 primary_intent 并返回 JSON: "
-                '{"primary_intent": "...", "confidence": 0.9}。合法值: '
-                + ", ".join(p.value for p in PrimaryIntent)
+                '{"primary_intent": "...", "confidence": 0.9}。\n'
+                "重要规则：AB_COMPARISON 仅用于对比 2 份及以上不同数据集（如优化前后、开关前后、A组与B组）；"
+                "若用户比较的是同一份数据集内部的不同小区（如 101 小区 vs 302 小区、某小区突变另一小区未突变、两个小区差距较大），"
+                "严禁返回 AB_COMPARISON，应返回 ANOMALY_DIAGNOSE（涉及突变/差距大/异常）或 METRIC_OBSERVE（纯分布/趋势观察）。\n"
+                "合法值: " + ", ".join(p.value for p in PrimaryIntent)
             )
             if ctx_block:
                 sys_prompt += "\n\n" + ctx_block
@@ -214,6 +237,13 @@ def parse_intent_two_stage(
                 primary = PrimaryIntent(llm_res["primary_intent"])
         except Exception:
             pass
+
+    # 后置硬护栏：单数据集内跨小区对比（如 101 小区 vs 302 小区、二者差距较大）严禁误归类为跨数据集 AB_COMPARISON
+    if primary == PrimaryIntent.AB_COMPARISON and not _MULTI_DATASET_AB_RE.search(q):
+        if _is_intra_dataset_cell_comparison(q) or (
+            len(enabled_ids) == 1 and ("小区" in q or bool(_ANOMALY_OR_GAP_RE.search(q)))
+        ):
+            primary = PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
 
     # 复合问句检测（如 特性审计 + 联动归因）
     if primary == PrimaryIntent.FEATURE_AUDIT and re.search(r"干扰|NI|RSRP|耦合|关系", q, re.IGNORECASE):
@@ -314,13 +344,15 @@ def _classify_primary_intent_rules(q: str, enabled_cnt: int, has_ctrl: bool) -> 
         enabled_cnt >= 3 and re.search(r"统计.*(?:中位数|P95|占比)", q)
     ):
         return PrimaryIntent.MULTI_BENCHMARK
-    if re.search(r"A/B|对比|两份|两个版本|开关前后|对照", q, re.IGNORECASE):
+    if _is_intra_dataset_cell_comparison(q):
+        return PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
+    if _MULTI_DATASET_AB_RE.search(q) or re.search(r"对比|对照", q, re.IGNORECASE):
         return PrimaryIntent.AB_COMPARISON
     if re.search(r"SPF|3D/4D|生效比例|生效占比|为什么\s*OFF|开关.*生效", q, re.IGNORECASE):
         return PrimaryIntent.FEATURE_AUDIT
     if re.search(r"同步|联动|符合预期|相关性|跟.*有关系", q, re.IGNORECASE):
         return PrimaryIntent.METRIC_COUPLING
-    if re.search(r"什么时候开始|恶化|掉坑|突变|为什么.*高|毛刺|大气波导|局部差异|时间点是什么时候", q, re.IGNORECASE):
+    if _ANOMALY_OR_GAP_RE.search(q):
         return PrimaryIntent.ANOMALY_DIAGNOSE
     if re.search(r"有哪些字段|盘点|流控丢了多少|坏行|体检|质量", q, re.IGNORECASE):
         return PrimaryIntent.DATA_AUDIT

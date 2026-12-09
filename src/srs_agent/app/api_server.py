@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import shutil
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -78,15 +81,137 @@ class CrystallizePatchRequest(BaseModel):
     dry_run: bool = False
 
 
+class _ImportJobStore:
+    """线程安全的后台 ETL 导入任务状态仓库，向前端实时暴露多文件解析、Pass1/Pass2 与入库进展。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _now_hms() -> str:
+        return dt.datetime.now().strftime("%H:%M:%S")
+
+    def create(self, *, display_name: str | None, input_count: int) -> dict[str, Any]:
+        job_id = f"imp_{uuid.uuid4().hex[:10]}"
+        now = self._now_hms()
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "RUNNING",
+            "stage": "QUEUED",
+            "percent": 1,
+            "display_name": display_name or "",
+            "dataset_id": "",
+            "total_files": input_count,
+            "completed_files": 0,
+            "current_file_index": 0,
+            "current_file_name": "",
+            "rows_scanned": 0,
+            "valid_flow_rows": 0,
+            "message": f"已创建导入任务（共 {input_count} 项输入），正在启动后台 ETL...",
+            "files": [],
+            "logs": [f"[{now}] 导入任务已创建（输入项: {input_count}）"],
+            "result": None,
+            "error": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self._lock:
+            self._jobs[job_id] = job
+            return self._clone(job)
+
+    def update(self, job_id: str, payload: dict[str, Any]) -> None:
+        now = self._now_hms()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            for k in (
+                "dataset_id",
+                "display_name",
+                "stage",
+                "percent",
+                "total_files",
+                "completed_files",
+                "current_file_index",
+                "current_file_name",
+                "rows_scanned",
+                "valid_flow_rows",
+                "message",
+            ):
+                if k in payload and payload[k] is not None:
+                    job[k] = payload[k]
+            if "files" in payload and isinstance(payload["files"], list):
+                job["files"] = [dict(f) for f in payload["files"]]
+            msg = str(payload.get("message") or "").strip()
+            if msg:
+                line = f"[{now}] {msg}"
+                if not job["logs"] or not job["logs"][-1].endswith(msg):
+                    job["logs"].append(line)
+                    if len(job["logs"]) > 80:
+                        job["logs"] = job["logs"][-80:]
+            job["updated_at"] = now
+
+    def complete(self, job_id: str, result: dict[str, Any]) -> None:
+        now = self._now_hms()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job["status"] = "COMPLETED"
+            job["stage"] = "COMPLETED"
+            job["percent"] = 100
+            job["result"] = result
+            ds_name = (result.get("dataset") or {}).get("display_name") or job.get("display_name") or ""
+            job["message"] = (
+                f"入库成功：{ds_name}（{result.get('files_ingested', 0)} 份文件，"
+                f"有效流控行 {result.get('valid_flow_rows', 0)}）"
+            )
+            job["logs"].append(f"[{now}] {job['message']}")
+            job["updated_at"] = now
+
+    def fail(self, job_id: str, error: str) -> None:
+        now = self._now_hms()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job["status"] = "FAILED"
+            job["stage"] = "FAILED"
+            job["error"] = error
+            job["message"] = f"导入失败：{error}"
+            job["logs"].append(f"[{now}] 导入失败：{error}")
+            job["updated_at"] = now
+
+    def get(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return self._clone(job) if job is not None else None
+
+    def list_recent(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            items = list(self._jobs.values())[-limit:]
+            return [self._clone(j) for j in reversed(items)]
+
+    @staticmethod
+    def _clone(job: dict[str, Any]) -> dict[str, Any]:
+        c = dict(job)
+        c["files"] = [dict(f) for f in job.get("files", [])]
+        c["logs"] = list(job.get("logs", []))
+        return c
+
+
 def create_app(settings: AppSettings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     rt = ToolRuntime(cfg)
     orchestrator = SRSOrchestrator(rt)
+    import_jobs = _ImportJobStore()
 
     app = FastAPI(title="5G NR SRS Agent API", version="6.1.0")
     app.state.settings = cfg
     app.state.runtime = rt
     app.state.orchestrator = orchestrator
+    app.state.import_jobs = import_jobs
 
     static_dir = Path(__file__).parent / "static"
     if static_dir.exists():
@@ -98,6 +223,44 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if idx.exists():
             return idx.read_text(encoding="utf-8")
         return "<h1>5G NR SRS Agent v6.1 API Running</h1>"
+
+    def _launch_import_job(
+        *,
+        input_paths: list[str],
+        display_name: str | None,
+        description: str = "",
+        tags: list[str] | None = None,
+        scs_khz: int = 30,
+    ) -> dict[str, Any]:
+        job = import_jobs.create(display_name=display_name, input_count=len(input_paths))
+        job_id = job["job_id"]
+
+        def _worker() -> None:
+            try:
+                ds, results = ingest_dataset(
+                    input_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    display_name=display_name,
+                    description=description,
+                    tags=tags or [],
+                    scs_khz=scs_khz,
+                    progress_callback=lambda ev: import_jobs.update(job_id, ev),
+                )
+                import_jobs.complete(
+                    job_id,
+                    {
+                        "dataset": ds.model_dump(),
+                        "files_ingested": len(results),
+                        "valid_flow_rows": sum(r.valid_flow_rows for r in results),
+                    },
+                )
+            except Exception as exc:
+                import_jobs.fail(job_id, str(exc))
+
+        t = threading.Thread(target=_worker, name=f"srs-import-{job_id}", daemon=True)
+        t.start()
+        return job
 
     # ---------------- Datasets ----------------
     @app.get("/api/datasets")
@@ -123,6 +286,64 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             }
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/datasets/import-jobs")
+    def start_import_job(req: DatasetIngestRequest) -> dict[str, Any]:
+        """非阻塞启动后台多文件 ETL 入库任务，配合 GET /api/datasets/import-jobs/{job_id} 实时展示进度。"""
+        if not req.input_paths:
+            raise HTTPException(status_code=400, detail="请至少选择一个输入文件或目录")
+        return _launch_import_job(
+            input_paths=req.input_paths,
+            display_name=req.display_name,
+            description=req.description,
+            tags=req.tags,
+            scs_khz=req.scs_khz,
+        )
+
+    @app.post("/api/datasets/upload-jobs")
+    async def start_upload_import_job(
+        files: list[UploadFile] = File(...),
+        display_name: str = Form(""),
+        description: str = Form(""),
+        scs_khz: int = Form(30),
+    ) -> dict[str, Any]:
+        """非阻塞上传本地多文件并立即返回后台 ETL 任务 ID，支持实时可视化进度轮询。"""
+        if not files:
+            raise HTTPException(status_code=400, detail="请至少选择一个 CSV/ZIP/GZ 文件")
+        batch_dir = cfg.workspace_dir / "uploads" / f"up_{uuid.uuid4().hex[:10]}"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        saved_paths: list[str] = []
+        try:
+            for f in files:
+                safe_name = Path(f.filename or f"upload_{len(saved_paths)}.csv").name
+                dst = batch_dir / safe_name
+
+                def _save_one(src_file: Any, target: Path) -> None:
+                    with target.open("wb") as out:
+                        shutil.copyfileobj(src_file, out)
+
+                await run_in_threadpool(_save_one, f.file, dst)
+                saved_paths.append(str(dst))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"文件接收失败: {exc}") from exc
+
+        return _launch_import_job(
+            input_paths=saved_paths,
+            display_name=display_name.strip() or None,
+            description=description.strip(),
+            scs_khz=scs_khz,
+        )
+
+    @app.get("/api/datasets/import-jobs")
+    def list_import_jobs() -> list[dict[str, Any]]:
+        return import_jobs.list_recent()
+
+    @app.get("/api/datasets/import-jobs/{job_id}")
+    def get_import_job(job_id: str) -> dict[str, Any]:
+        job = import_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="导入任务不存在")
+        return job
 
     @app.get("/api/fs/browse")
     def browse_filesystem(path: str = Query("")) -> dict[str, Any]:
@@ -166,7 +387,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         description: str = Form(""),
         scs_khz: int = Form(30),
     ) -> dict[str, Any]:
-        """前端浏览器本地选文件/多文件直传入库。"""
+        """前端浏览器本地选文件/多文件直传入库（同步兼容接口，内部放线程池防止卡死事件循环）。"""
         if not files:
             raise HTTPException(status_code=400, detail="请至少选择一个 CSV/ZIP/GZ 文件")
         batch_dir = cfg.workspace_dir / "uploads" / f"up_{uuid.uuid4().hex[:10]}"
@@ -176,16 +397,22 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             for f in files:
                 safe_name = Path(f.filename or f"upload_{len(saved_paths)}.csv").name
                 dst = batch_dir / safe_name
-                with dst.open("wb") as out:
-                    shutil.copyfileobj(f.file, out)
+
+                def _save_one(src_file: Any, target: Path) -> None:
+                    with target.open("wb") as out:
+                        shutil.copyfileobj(src_file, out)
+
+                await run_in_threadpool(_save_one, f.file, dst)
                 saved_paths.append(str(dst))
-            ds, results = ingest_dataset(
-                saved_paths,
-                settings=cfg,
-                db=rt.db,
-                display_name=display_name.strip() or None,
-                description=description.strip(),
-                scs_khz=scs_khz,
+            ds, results = await run_in_threadpool(
+                lambda: ingest_dataset(
+                    saved_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    display_name=display_name.strip() or None,
+                    description=description.strip(),
+                    scs_khz=scs_khz,
+                )
             )
             return {
                 "dataset": ds.model_dump(),
