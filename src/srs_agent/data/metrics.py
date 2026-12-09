@@ -309,28 +309,76 @@ def compute_activation_ratios_three_tier(
     dataset_id: str | None = None,
     available_cols: set[str] | None = None,
 ) -> dict[str, Any]:
-    """并列输出条目级(record)、轮发去重级(sounding_round)与连接段级(segment)三值守恒占比（含 partial 禁报精确比率）。"""
+    """并列输出条目级(record)、轮发去重级(sounding_round)与连接段级(segment)三值守恒占比（含完整流控/空值漏斗与 partial 禁报精确比率）。"""
     cols = available_cols or set()
-    if flag_field not in cols:
-        return {
-            "flag_field": flag_field,
-            "available": False,
-            "reason": f"字段 {flag_field} 在当前数据集中缺失或全空",
-        }
-
-    fq = sql_ident(flag_field)
     ds_where = f"dataset_id = '{dataset_id.replace(chr(39), chr(39)*2)}'" if dataset_id else "TRUE"
 
-    # 检查是否存在流控丢弃（partial 覆盖语义）
+    # 统计完整漏斗：原始总行数 -> 流控/坏行过滤数 -> 流控后有效行数 -> DTX 剔除数 -> 纳入统计行数
+    raw_row = con.execute(f"SELECT COUNT(*) FROM v_l1_srs_raw WHERE {ds_where}").fetchone()
+    raw_total_rows = int(raw_row[0] or 0) if raw_row else 0
+
+    valid_row = con.execute(f"SELECT COUNT(*) FROM v_l1_srs_valid WHERE {ds_where}").fetchone()
+    valid_flow_rows = int(valid_row[0] or 0) if valid_row else 0
+
     aud = con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE {ds_where}").fetchone()
-    is_partial = bool(aud and int(aud[0] or 0) > 0)
+    audit_rows = int(aud[0] or 0) if aud else 0
+    dropped_flow_rows = max(0, raw_total_rows - valid_flow_rows)
+    is_partial = bool(audit_rows > 0 or dropped_flow_rows > 0)
     cov_status = "partial" if is_partial else "complete"
 
     dtx_cond = "(resourceDtxStatus = 0 OR resourceDtxStatus IS NULL)" if "resourceDtxStatus" in cols else "TRUE"
 
-    def _pack(on_c: int, off_c: int, unk_c: int) -> dict[str, Any]:
-        tot = on_c + off_c + unk_c
+    # 若存在 srsSpfSwitch 开关列，补充开关态分布便于排查未生效原因
+    switch_summary: dict[str, int] | None = None
+    if "srsSpfSwitch" in cols:
+        sw_row = con.execute(
+            f"""
+            SELECT
+                SUM(CASE WHEN srsSpfSwitch = 1 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN srsSpfSwitch = 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN srsSpfSwitch IS NULL THEN 1 ELSE 0 END)
+            FROM v_l1_srs_valid
+            WHERE {ds_where} AND {dtx_cond}
+            """
+        ).fetchone()
+        if sw_row:
+            switch_summary = {
+                "switch_on_cnt": int(sw_row[0] or 0),
+                "switch_off_cnt": int(sw_row[1] or 0),
+                "switch_null_cnt": int(sw_row[2] or 0),
+            }
+
+    if flag_field not in cols:
+        eval_row = con.execute(f"SELECT COUNT(*) FROM v_l1_srs_valid WHERE {ds_where} AND {dtx_cond}").fetchone()
+        evaluated_rows = int(eval_row[0] or 0) if eval_row else 0
+        dtx_excluded_rows = max(0, valid_flow_rows - evaluated_rows)
         return {
+            "flag_field": flag_field,
+            "available": False,
+            "coverage_status": cov_status,
+            "reason": f"字段 {flag_field} 在当前数据集中缺失或全为空（ETL 已裁剪全空列）",
+            "funnel": {
+                "raw_total_rows": raw_total_rows,
+                "dropped_flow_rows": dropped_flow_rows,
+                "audit_rows": audit_rows,
+                "valid_flow_rows": valid_flow_rows,
+                "dtx_excluded_rows": dtx_excluded_rows,
+                "evaluated_rows": evaluated_rows,
+                "flag_on_cnt": 0,
+                "flag_off_cnt": 0,
+                "flag_null_cnt": evaluated_rows,
+                "flag_other_cnt": 0,
+                "flag_non_null_cnt": 0,
+                "on_ratio_among_non_null": None,
+            },
+            "switch_summary": switch_summary,
+        }
+
+    fq = sql_ident(flag_field)
+
+    def _pack(on_c: int, off_c: int, unk_c: int, *, null_c: int | None = None, other_c: int | None = None) -> dict[str, Any]:
+        tot = on_c + off_c + unk_c
+        out: dict[str, Any] = {
             "on_cnt": on_c,
             "off_cnt": off_c,
             "unknown_cnt": unk_c,
@@ -340,20 +388,49 @@ def compute_activation_ratios_three_tier(
             "unknown_ratio": None if (is_partial or tot == 0) else round(unk_c / tot, 6),
             "coverage_status": cov_status,
         }
+        if null_c is not None:
+            out["null_cnt"] = null_c
+        if other_c is not None:
+            out["other_cnt"] = other_c
+        return out
 
-    # 1. 条目级 (record)
+    # 1. 条目级 (record)：明确拆出 ON(=1)、OFF(=0)、NULL(标志位为空) 与其他异常枚举值
     r_row = con.execute(
         f"""
         SELECT
             SUM(CASE WHEN {fq} = 1 THEN 1 ELSE 0 END),
             SUM(CASE WHEN {fq} = 0 THEN 1 ELSE 0 END),
-            SUM(CASE WHEN {fq} IS NULL OR {fq} NOT IN (0, 1) THEN 1 ELSE 0 END)
+            SUM(CASE WHEN {fq} IS NULL THEN 1 ELSE 0 END),
+            SUM(CASE WHEN {fq} IS NOT NULL AND {fq} NOT IN (0, 1) THEN 1 ELSE 0 END)
         FROM v_l1_srs_valid
         WHERE {ds_where} AND {dtx_cond}
         """
     ).fetchone()
     assert r_row is not None
-    rec_stats = _pack(int(r_row[0] or 0), int(r_row[1] or 0), int(r_row[2] or 0))
+    r_on = int(r_row[0] or 0)
+    r_off = int(r_row[1] or 0)
+    r_null = int(r_row[2] or 0)
+    r_other = int(r_row[3] or 0)
+    rec_stats = _pack(r_on, r_off, r_null + r_other, null_c=r_null, other_c=r_other)
+
+    evaluated_rows = rec_stats["total"]
+    dtx_excluded_rows = max(0, valid_flow_rows - evaluated_rows)
+    non_null_rows = r_on + r_off + r_other
+
+    funnel = {
+        "raw_total_rows": raw_total_rows,
+        "dropped_flow_rows": dropped_flow_rows,
+        "audit_rows": audit_rows,
+        "valid_flow_rows": valid_flow_rows,
+        "dtx_excluded_rows": dtx_excluded_rows,
+        "evaluated_rows": evaluated_rows,
+        "flag_on_cnt": r_on,
+        "flag_off_cnt": r_off,
+        "flag_null_cnt": r_null,
+        "flag_other_cnt": r_other,
+        "flag_non_null_cnt": non_null_rows,
+        "on_ratio_among_non_null": None if (is_partial or non_null_rows == 0) else round(r_on / non_null_rows, 6),
+    }
 
     # 2. 轮发去重级 (sounding_round): 同 segment_id 内按 resourceId 回卷聚为一轮
     if "resourceId" in cols:
@@ -426,6 +503,8 @@ def compute_activation_ratios_three_tier(
         "flag_field": flag_field,
         "available": True,
         "coverage_status": cov_status,
+        "funnel": funnel,
+        "switch_summary": switch_summary,
         "record": rec_stats,
         "sounding_round": round_stats,
         "segment": seg_stats,

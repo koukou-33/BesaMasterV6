@@ -267,30 +267,111 @@ def run_compute_stats(
 
         elif op_enum == ComputeStatsOp.ACTIVATION_RATIO:
             per_ds: dict[str, Any] = {}
+            hl_parts: list[str] = []
             for did in dataset_ids:
                 ar = compute_activation_ratios_three_tier(con, flag_field, dataset_id=did, available_cols=avail)
                 per_ds[did] = ar
+                ds_cov = ar.get("coverage_status") or cov_status
+                fn = ar.get("funnel") or {}
+                if fn:
+                    # 无论 flag 列非空还是全空，都注册完整漏斗计数（原始总行数 -> 流控过滤 -> 流控后有效 -> DTX剔除 -> 纳入统计 -> ON / OFF / NULL为空）
+                    funnel_specs = [
+                        ("raw_total_rows", "原始总行数"),
+                        ("dropped_flow_rows", "流控/异常过滤行数"),
+                        ("valid_flow_rows", "流控后有效行数"),
+                        ("dtx_excluded_rows", "DTX 剔除行数"),
+                        ("evaluated_rows", "纳入统计条目数"),
+                        ("flag_on_cnt", f"{flag_field}=1 生效行数"),
+                        ("flag_off_cnt", f"{flag_field}=0 未生效行数"),
+                        ("flag_null_cnt", f"{flag_field} 为空(NULL)行数"),
+                        ("flag_other_cnt", f"{flag_field} 其他异常值行数"),
+                    ]
+                    for fk, flabel in funnel_specs:
+                        if fk in fn and fn[fk] is not None:
+                            claims[f"$.activation.{did}.funnel.{fk}"] = ClaimableMetric(
+                                metric_path=f"$.activation.{did}.funnel.{fk}",
+                                value=fn[fk],
+                                unit="条",
+                                label=f"{labels[did]} {flabel}",
+                                coverage_status=ds_cov,
+                            )
+
+                sw = ar.get("switch_summary") or {}
+                if sw:
+                    for sk, slabel in (
+                        ("switch_on_cnt", "srsSpfSwitch=1 开关开启行数"),
+                        ("switch_off_cnt", "srsSpfSwitch=0 开关关闭行数"),
+                        ("switch_null_cnt", "srsSpfSwitch 为空行数"),
+                    ):
+                        claims[f"$.activation.{did}.switch_summary.{sk}"] = ClaimableMetric(
+                            metric_path=f"$.activation.{did}.switch_summary.{sk}",
+                            value=sw[sk],
+                            unit="条",
+                            label=f"{labels[did]} {slabel}",
+                            coverage_status=ds_cov,
+                        )
+
                 if ar.get("available"):
                     row_count += int(ar["record"]["total"])
+                    tier_units = {"record": "条", "sounding_round": "轮", "segment": "段"}
+                    tier_names = {"record": "条目级", "sounding_round": "轮发去重级", "segment": "连接段级"}
                     for tier in ("record", "sounding_round", "segment"):
                         t_info = ar[tier]
-                        claims[f"$.activation.{did}.{tier}.on_ratio"] = ClaimableMetric(
-                            metric_path=f"$.activation.{did}.{tier}.on_ratio",
-                            value=t_info["on_ratio"],
-                            unit="ratio",
-                            label=f"{labels[did]} {tier} 生效占比",
-                            is_exact_ratio=True,
+                        u = tier_units[tier]
+                        tn = tier_names[tier]
+                        claims[f"$.activation.{did}.{tier}.total"] = ClaimableMetric(
+                            metric_path=f"$.activation.{did}.{tier}.total",
+                            value=t_info["total"],
+                            unit=u,
+                            label=f"{labels[did]} {tn}总数",
                             coverage_status=t_info["coverage_status"],
                         )
                         claims[f"$.activation.{did}.{tier}.on_cnt"] = ClaimableMetric(
                             metric_path=f"$.activation.{did}.{tier}.on_cnt",
                             value=t_info["on_cnt"],
-                            unit="条",
-                            label=f"{labels[did]} {tier} 生效条数",
+                            unit=u,
+                            label=f"{labels[did]} {tn}生效数",
                             coverage_status=t_info["coverage_status"],
                         )
+                        claims[f"$.activation.{did}.{tier}.off_cnt"] = ClaimableMetric(
+                            metric_path=f"$.activation.{did}.{tier}.off_cnt",
+                            value=t_info["off_cnt"],
+                            unit=u,
+                            label=f"{labels[did]} {tn}未生效数",
+                            coverage_status=t_info["coverage_status"],
+                        )
+                        claims[f"$.activation.{did}.{tier}.unknown_cnt"] = ClaimableMetric(
+                            metric_path=f"$.activation.{did}.{tier}.unknown_cnt",
+                            value=t_info["unknown_cnt"],
+                            unit=u,
+                            label=f"{labels[did]} {tn}为空/混态数",
+                            coverage_status=t_info["coverage_status"],
+                        )
+                        claims[f"$.activation.{did}.{tier}.on_ratio"] = ClaimableMetric(
+                            metric_path=f"$.activation.{did}.{tier}.on_ratio",
+                            value=t_info["on_ratio"],
+                            unit="ratio",
+                            label=f"{labels[did]} {tn}生效占比",
+                            is_exact_ratio=True,
+                            coverage_status=t_info["coverage_status"],
+                        )
+                    hl_parts.append(
+                        f"{labels[did]}({flag_field}): 原始={fn.get('raw_total_rows')}条, 流控过滤={fn.get('dropped_flow_rows')}条, "
+                        f"流控后有效={fn.get('valid_flow_rows')}条, 纳入统计={fn.get('evaluated_rows')}条 "
+                        f"[ON={fn.get('flag_on_cnt')}, OFF={fn.get('flag_off_cnt')}, NULL为空={fn.get('flag_null_cnt')}], "
+                        f"轮发={ar['sounding_round']['on_cnt']}/{ar['sounding_round']['total']}轮, "
+                        f"连接段={ar['segment']['on_cnt']}/{ar['segment']['total']}段 (覆盖={ds_cov})"
+                    )
+                else:
+                    row_count += int(fn.get("evaluated_rows") or 0)
+                    limitations.append(str(ar.get("reason") or f"字段 {flag_field} 不可用"))
+                    hl_parts.append(
+                        f"{labels[did]}({flag_field}全空/缺失): 原始={fn.get('raw_total_rows')}条, 流控过滤={fn.get('dropped_flow_rows')}条, "
+                        f"流控后有效={fn.get('valid_flow_rows')}条, 标志位为空={fn.get('flag_null_cnt')}条"
+                    )
             summary_dict["activation"] = per_ds
-            highlights = f"三层粒度 ({flag_field}) 生效统计完成，覆盖状态={cov_status}"
+            summary_dict["flag_field"] = flag_field
+            highlights = "；".join(hl_parts) if hl_parts else f"字段 {flag_field} 在当前数据集中不可用"
 
         elif op_enum == ComputeStatsOp.WINDOW_SERIES:
             m = valid_metrics[0] if valid_metrics else None

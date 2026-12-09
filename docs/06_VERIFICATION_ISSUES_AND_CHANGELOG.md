@@ -25,8 +25,9 @@
 | **V-15** | 2026-12-09 | `gemini-frontend-design` 深度打磨与浏览器多轮实测验收 | 安装官方 `gemini-frontend-design` skill，按规范重构全屏 1px 线框无嵌套卡片工作台（192px 紧凑侧栏 / 放大对话与右侧证据报告区），并完成 3 轮桌面深色/浅色与 `390×844` 移动端实测验收修复 | `06e7158` | 已修复并回归通过 |
 | **V-16** | 2026-12-09 | 多文件入库阻塞与进度可视化 | 多个 CSV 文件同时导入时卡住且前端无进展提示；消除 `ProcessPoolExecutor` fork 死锁，新增非阻塞异步导入任务接口与前端实时进度条、逐文件状态及日志流 | `b0940c0` | 已修复并回归通过 |
 | **V-17** | 2026-12-09 | 单数据集跨小区对比误判与同帧差距扫描 | 问“有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大”误报“A/B对比至少需要2份数据集”；新增跨小区对比意图护栏与同帧最大差距（`cross_cell_divergences`）扫描 | `b0940c0` | 已修复并回归通过 |
-| **V-18** | 2026-12-09 | 时间解析鲁棒性（缺省秒补零） | 问“01:32之后”与“01:33之后”因缺少秒导致时间过滤失效并输出相同结果；升级支持 `HH:MM` 秒级可选自动补零 `:00`、全角冒号与中文时间写法 | 当前提交 | 已修复并回归通过 |
-| **V-19** | 2026-12-09 | 未识别时间显式告警（杜绝静默降级） | 时间限定信息未被理解时直接沉默按全量数据输出；新增 `unparsed_time_warning` 与数据集覆盖时间提示，杜绝静默忽略时间条件 | 当前提交 | 已修复并回归通过 |
+| **V-18** | 2026-12-09 | 时间解析鲁棒性（缺省秒补零） | 问“01:32之后”与“01:33之后”因缺少秒导致时间过滤失效并输出相同结果；升级支持 `HH:MM` 秒级可选自动补零 `:00`、全角冒号与中文时间写法 | `c8e46d5` | 已修复并回归通过 |
+| **V-19** | 2026-12-09 | 未识别时间显式告警（杜绝静默降级） | 时间限定信息未被理解时直接沉默按全量数据输出；新增 `unparsed_time_warning` 与数据集覆盖时间提示，杜绝静默忽略时间条件 | `c8e46d5` | 已修复并回归通过 |
+| **V-20** | 2026-12-09 | SPF 生效分析全链路漏斗可读性增强 | 存在流控且 `codeUsrSpfFlag` 部分为空时，问“这份数据的spf生效情况怎么样”仅报孤立生效条数；补充原始总行数、流控过滤数、有效行数、ON/OFF/NULL 空值行数、开关态与去重口径完整漏斗 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -209,4 +210,19 @@
      - 在 `compute_stats` / `analyze_series` 产物中透传 `actual_time_range`，`graph.py` 在直答开头与 `boundary_and_gaps` 显式输出 `【时间未识别提示：...；当前数据集实际覆盖时间范围：...】`，并补齐全意图 0 样本时间诊断；
      - `verifier.py` 豁免 `HH:MM`、`:00`、中文时钟与系统告警块，避免核验误杀。
 - **回归用例**：`tests/test_real_data_e2e.py::test_optional_seconds_time_filter_and_unparsed_time_warning`。
+
+---
+
+### V-20：流控与空标志位场景下 SPF 生效分析缺少完整数据漏斗，可读性不足
+- **复现问句**：`"这份数据的spf生效情况怎么样"`（数据同时存在流控截断 `partial` 与 `codeUsrSpfFlag` 部分行为空 `NULL`）。
+- **复现现象**：仅零散输出 `record 生效条数`、`sounding_round 生效条数` 等孤立数字，未展示原始总行数、流控过滤数、流控后有效行数以及 `codeUsrSpfFlag` 为空（`NULL`）与未生效（`OFF`）行数，无法快速理解全貌。
+- **根因定位**：
+  1. `data/metrics.py::compute_activation_ratios_three_tier()` 未查询 `v_l1_srs_raw` 总行数、流控过滤数与 DTX 剔除数，且把 `IS NULL` 与非法枚举值合并在 `unknown_cnt` 中未单独拆出；
+  2. `tools/compute_stats.py` 的 `ACTIVATION_RATIO` 分支仅向 `claimable_metrics` 注册了 `on_ratio`（在 `partial` 模式下被规范屏蔽）和 `on_cnt`；
+  3. `agent/graph.py` 对 `ACTIVATION_RATIO` 缺少专属漏斗合成模板，落入通用 `claims[:4]` 拼接分支。
+- **修复方案**：
+  1. **全链路数据漏斗（`data/metrics.py`）**：在 `compute_activation_ratios_three_tier()` 中新增 `funnel`（`raw_total_rows`、`dropped_flow_rows`、`valid_flow_rows`、`dtx_excluded_rows`、`evaluated_rows`、`flag_on_cnt`、`flag_off_cnt`、`flag_null_cnt`、`flag_other_cnt`）以及 `switch_summary`（`srsSpfSwitch` 开/关/空行数）；
+  2. **全量可核验断言注册（`tools/compute_stats.py`）**：将完整漏斗计数、开关态分布与三层粒度（`record / sounding_round / segment`）总数/ON/OFF/空混态全部注册为 `ClaimableMetric`，保留 `partial` 覆盖下禁报精确比率的强约束；
+  3. **专属高可读性结论合成（`agent/graph.py`）**：为 `ACTIVATION_RATIO` 构建结构化中文漏斗结论（原始总数据 → 流控/异常过滤 → 流控处理后有效数据 → `codeUsrSpfFlag` ON/OFF/NULL 空值分布 → `srsSpfSwitch` 开关状态 → 轮发级/连接段级去重口径 + `partial` 覆盖说明），全数字走 `{{claim:...}}` 零幻觉核验。
+- **回归用例**：`tests/test_real_data_e2e.py::test_spf_activation_funnel_with_flow_ctrl_and_null_flags`。
 

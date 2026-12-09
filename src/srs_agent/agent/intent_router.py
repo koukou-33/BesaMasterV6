@@ -475,7 +475,7 @@ def _classify_primary_intent_rules(q: str, enabled_cnt: int, has_ctrl: bool) -> 
         return PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
     if _MULTI_DATASET_AB_RE.search(q) or re.search(r"对比|对照", q, re.IGNORECASE):
         return PrimaryIntent.AB_COMPARISON
-    if re.search(r"SPF|3D/4D|生效比例|生效占比|为什么\s*OFF|开关.*生效", q, re.IGNORECASE):
+    if re.search(r"SPF|3D/4D|生效情况|生效比例|生效占比|为什么\s*OFF|开关.*生效", q, re.IGNORECASE):
         return PrimaryIntent.FEATURE_AUDIT
     if re.search(r"同步|联动|符合预期|相关性|跟.*有关系", q, re.IGNORECASE):
         return PrimaryIntent.METRIC_COUPLING

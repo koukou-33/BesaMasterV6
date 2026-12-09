@@ -633,6 +633,64 @@ def test_optional_seconds_time_filter_and_unparsed_time_warning(tmp_path: Path) 
     assert "第3分钟" in r_rel["report"]["direct_answer"]
 
 
+def test_spf_activation_funnel_with_flow_ctrl_and_null_flags(tmp_path: Path) -> None:
+    """回归实测新增问题（V-20）：
+    在存在流控截断且 codeUsrSpfFlag 列部分行为空的场景下，询问“这份数据的spf生效情况怎么样”，
+    必须完整呈现数据漏斗：原始总数据数 -> 流控/异常过滤数 -> 流控处理后有效数 -> 标志位生效(ON)/未生效(OFF)/为空(NULL)行数，
+    以及开关状态与去重口径，并 100% 通过零幻觉核验（output_mode=CONCLUSIVE）。
+    """
+    csv_p = tmp_path / "spf_flow_null.csv"
+    hdr = (
+        "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,"
+        "ueLayerNum,taValue,usrRsrp,srsUeNiDb,preSinr,bwpId,srsSpfSwitch,codeUsrSpfFlag,freqUserRbNum,resourceId,symIdx"
+    )
+    rows = [hdr]
+    # Block 1 (uwTtiCnt1=100): 8 行完整有效（3 行 ON=1, 3 行 OFF=0, 2 行 NULL 空标志位）
+    for i in range(8):
+        flg = "1" if i < 3 else ("0" if i < 6 else "")
+        rows.append(f"100,2026/05/26,10:11:21,1,0,{10 + i},6,0,1001,101,2,20,-90,-118,22,0,1,{flg},272,{i % 2},0")
+    # Block 2 (uwTtiCnt1=101): 4 行中第 4 行 crnti 为空 -> 触发保守流控截断（idx 2, 3 被剔除为 INVALID_FLOW_CTRL，idx 0, 1 保留）
+    rows.append("101,2026/05/26,10:11:21,1,0,20,6,0,1001,101,2,20,-90,-118,22,0,1,1,272,0,0")
+    rows.append("101,2026/05/26,10:11:21,1,0,21,6,0,1001,101,2,20,-90,-118,22,0,1,0,272,1,0")
+    rows.append("101,2026/05/26,10:11:21,1,0,22,6,0,1001,101,2,20,-90,-118,22,0,1,1,272,0,0")  # 被 first_bad_idx-1 保守丢弃
+    rows.append("101,2026/05/26,10:11:21,1,0,23,6,0,,101,2,20,-90,-118,22,0,1,1,272,1,0")     # crnti 为空（流控坏行）
+    csv_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_spf_fn", display_name="SPF流控空值测试集")
+    sess = rt.db.create_session("SPF生效漏斗测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    orch = SRSOrchestrator(rt)
+
+    res = orch.run_turn(session_id=sess.session_id, question="这份数据的spf生效情况怎么样")
+    assert res["status"] == "COMPLETED", res
+    assert res["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    assert res["report"]["output_mode"] == "CONCLUSIVE"
+
+    ans = res["report"]["direct_answer"]
+    # 验证完整漏斗数字全部清晰呈现：原始 12 条 -> 流控过滤 2 条 -> 有效 10 条 -> ON=4、OFF=4、NULL为空=2
+    assert "原始总数据 12 条" in ans
+    assert "流控/异常过滤 2 条" in ans
+    assert "流控处理后有效数据 10 条" in ans
+    assert "生效（ON）4 条" in ans
+    assert "未生效（OFF）4 条" in ans
+    assert "标志位为空（NULL）2 条" in ans
+    assert "coverage=partial" in ans
+    assert "轮发级" in ans and "连接段级" in ans
+
+    # 同时验证真实参考 CSV（CSV_STD）跑“这份数据的spf生效情况怎么样”也能输出完整漏斗且 100% 核验通过
+    ds_real, _ = ingest_dataset([str(CSV_STD)], settings=settings, db=rt.db, dataset_id="ds_spf_real", display_name="真实参考集")
+    sess_r = rt.db.create_session("真实数据SPF测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess_r.session_id, dataset_id=ds_real.dataset_id, role_arm="SINGLE"))
+    res_r = orch.run_turn(session_id=sess_r.session_id, question="这份数据的spf生效情况怎么样")
+    assert res_r["status"] == "COMPLETED"
+    assert res_r["report"]["output_mode"] == "CONCLUSIVE"
+    ans_r = res_r["report"]["direct_answer"]
+    assert "原始总数据" in ans_r and "流控处理后有效数据" in ans_r and "标志位为空（NULL）" in ans_r
+
+
+
 
 
 

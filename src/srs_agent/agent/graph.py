@@ -582,10 +582,12 @@ class SRSOrchestrator:
         boundaries: list[str] = []
         c_idx = 0
 
-        # 优先收集 changepoint_scan 产物中的变点断言，再收集其他产物
+        # 优先收集 changepoint_scan 与 activation_ratio 核心产物断言，再收集其他产物
         ordered_arts = sorted(
             artifacts,
-            key=lambda a: (0 if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN else 1),
+            key=lambda a: (
+                0 if a.evidence_type in (EvidenceType.CHANGEPOINT_SCAN, EvidenceType.ACTIVATION_RATIO) else 1
+            ),
         )
         for a in ordered_arts:
             boundaries.extend(a.limitations)
@@ -675,6 +677,8 @@ class SRSOrchestrator:
                 )
             return ""
 
+        act_art = next((a for a in artifacts if a.evidence_type == EvidenceType.ACTIVATION_RATIO), None)
+
         if cp_art is not None:
             metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
             div_note = _build_div_note()
@@ -710,6 +714,89 @@ class SRSOrchestrator:
                 otr = cp_data.get("observed_time_range")
                 otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {n_obs} 条样本）" if otr else f"（共 {n_obs} 条样本）"
                 tpl = f"{unparsed_warn_prefix}{prefix}{metric_name} 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳{div_note}。"
+        elif act_art is not None:
+            act_map = act_art.summary_dict.get("activation") or {}
+            ds_labels = act_art.summary_dict.get("dataset_labels") or {}
+            flag_col = act_art.summary_dict.get("flag_field") or "codeUsrSpfFlag"
+            ds_clauses: list[str] = []
+            for did, ar in act_map.items():
+                d_label = ds_labels.get(did) or did
+
+                def _c(mp: str) -> str | None:
+                    cid = claim_index.get((act_art.artifact_id, mp))
+                    return f"{{{{claim:{cid}}}}}" if cid else None
+
+                fn = ar.get("funnel") or {}
+                c_raw = _c(f"$.activation.{did}.funnel.raw_total_rows")
+                c_drop = _c(f"$.activation.{did}.funnel.dropped_flow_rows")
+                c_valid = _c(f"$.activation.{did}.funnel.valid_flow_rows")
+                c_dtx = _c(f"$.activation.{did}.funnel.dtx_excluded_rows")
+                c_eval = _c(f"$.activation.{did}.funnel.evaluated_rows")
+                c_on = _c(f"$.activation.{did}.funnel.flag_on_cnt")
+                c_off = _c(f"$.activation.{did}.funnel.flag_off_cnt")
+                c_null = _c(f"$.activation.{did}.funnel.flag_null_cnt")
+                c_other = _c(f"$.activation.{did}.funnel.flag_other_cnt")
+
+                seg_parts: list[str] = []
+                if c_raw and c_drop and c_valid:
+                    dtx_txt = f"，DTX 剔除 {c_dtx}，实际纳入统计 {c_eval}" if (int(fn.get("dtx_excluded_rows") or 0) > 0 and c_dtx and c_eval) else ""
+                    seg_parts.append(
+                        f"数据漏斗：原始总数据 {c_raw}，流控/异常过滤 {c_drop}，流控处理后有效数据 {c_valid}{dtx_txt}"
+                    )
+
+                if not ar.get("available"):
+                    null_txt = f"（等效标志位为空（NULL）{c_null}，无生效记录）" if c_null else ""
+                    seg_parts.append(f"生效标志位（{flag_col}）在当前数据集中缺失或全为空{null_txt}")
+                    sw = ar.get("switch_summary") or {}
+                    if sw:
+                        c_sw_on = _c(f"$.activation.{did}.switch_summary.switch_on_cnt")
+                        c_sw_off = _c(f"$.activation.{did}.switch_summary.switch_off_cnt")
+                        c_sw_null = _c(f"$.activation.{did}.switch_summary.switch_null_cnt")
+                        if c_sw_on and c_sw_off and c_sw_null:
+                            seg_parts.append(
+                                f"特性开关（srsSpfSwitch）状态：开启 {c_sw_on}、关闭 {c_sw_off}、为空 {c_sw_null}"
+                            )
+                    ds_clauses.append(f"数据集「{d_label}」的 SPF（{flag_col}）生效情况——" + "；".join(seg_parts))
+                    continue
+
+                c_rnd_on = _c(f"$.activation.{did}.sounding_round.on_cnt")
+                c_rnd_tot = _c(f"$.activation.{did}.sounding_round.total")
+                c_rnd_off = _c(f"$.activation.{did}.sounding_round.off_cnt")
+                c_rnd_unk = _c(f"$.activation.{did}.sounding_round.unknown_cnt")
+                c_seg_on = _c(f"$.activation.{did}.segment.on_cnt")
+                c_seg_tot = _c(f"$.activation.{did}.segment.total")
+                c_rec_ratio = _c(f"$.activation.{did}.record.on_ratio")
+                c_rnd_ratio = _c(f"$.activation.{did}.sounding_round.on_ratio")
+                if c_on and c_off and c_null:
+                    other_txt = f"、其他异常枚举值 {c_other}" if (int(fn.get("flag_other_cnt") or 0) > 0 and c_other) else ""
+                    ratio_txt = f"（条目级生效占比 {c_rec_ratio}）" if c_rec_ratio else ""
+                    seg_parts.append(
+                        f"生效标志位（{flag_col}）分布：生效（ON）{c_on}、未生效（OFF）{c_off}、标志位为空（NULL）{c_null}{other_txt}{ratio_txt}"
+                    )
+
+                sw = ar.get("switch_summary") or {}
+                if sw:
+                    c_sw_on = _c(f"$.activation.{did}.switch_summary.switch_on_cnt")
+                    c_sw_off = _c(f"$.activation.{did}.switch_summary.switch_off_cnt")
+                    c_sw_null = _c(f"$.activation.{did}.switch_summary.switch_null_cnt")
+                    if c_sw_on and c_sw_off and c_sw_null:
+                        seg_parts.append(
+                            f"特性开关（srsSpfSwitch）状态：开启 {c_sw_on}、关闭 {c_sw_off}、为空 {c_sw_null}"
+                        )
+
+                if c_rnd_on and c_rnd_tot and c_seg_on and c_seg_tot:
+                    rnd_detail = f"（未生效 {c_rnd_off}、空/混态 {c_rnd_unk}）" if (c_rnd_off and c_rnd_unk) else ""
+                    rnd_r_txt = f"（轮发级生效占比 {c_rnd_ratio}）" if c_rnd_ratio else ""
+                    seg_parts.append(
+                        f"去重口径：轮发级（sounding_round）生效 {c_rnd_on} / 共 {c_rnd_tot}{rnd_detail}{rnd_r_txt}，连接段级（segment）全程生效 {c_seg_on} / 共 {c_seg_tot}"
+                    )
+
+                if ar.get("coverage_status") == "partial":
+                    seg_parts.append("由于存在流控丢弃（coverage=partial），按防误导规范不输出全量精确生效占比，请以上述完整漏斗计数为准")
+
+                ds_clauses.append(f"数据集「{d_label}」的 SPF（{flag_col}）生效情况——" + "；".join(seg_parts))
+
+            tpl = f"{unparsed_warn_prefix}{prefix}" + "。".join(ds_clauses) + "。"
         elif claims:
             parts = [f"{c.claim_text}为 {{{{claim:{c.claim_id}}}}}" for c in claims[:4]]
             tpl = f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"
