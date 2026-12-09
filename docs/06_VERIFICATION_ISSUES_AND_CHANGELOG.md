@@ -21,7 +21,8 @@
 | **V-11** | 2026-12-08 | 变点算法与结论 | 突变点仅报前后均值差 `delta`，未说明何时（时间/SFN）、哪小区、如何变化及同帧小区对照 | `3241391` | 已修复并回归通过 |
 | **V-12** | 2026-12-08 | 多轮对话架构 | 多轮追问缺失会话上下文，追问“时间点是什么时候，变化是怎么样的”回退默认 `usrRsrp` | `3241391` | 已修复并回归通过 |
 | **V-13** | 2026-12-08 | 时间过滤与变点鲁棒性 | 问句含时间限定（如“01:32:59 之后有几次突变，分别是什么，怎么变得”）输出空结果或未过滤时间 | `6b04d72` | 已修复并回归通过 |
-| **V-14** | 2026-12-08 | 前端视觉与空间配比 | 压缩左侧会话与数据管理栏至 196px，扩大中间对话与右侧图表/报告空间，拆分设计系统 CSS 并支持拖拽分栏、富文本 Markdown 报告与深浅主题切换 | 当前提交 | 已修复并回归通过 |
+| **V-14** | 2026-12-08 | 前端视觉与空间配比 | 压缩左侧会话与数据管理栏至 196px，扩大中间对话与右侧图表/报告空间，拆分设计系统 CSS 并支持拖拽分栏、富文本 Markdown 报告与深浅主题切换 | `d43b940` | 已修复并回归通过 |
+| **V-15** | 2026-12-09 | `gemini-frontend-design` 深度打磨与浏览器多轮实测验收 | 安装官方 `gemini-frontend-design` skill，按规范重构全屏 1px 线框无嵌套卡片工作台（192px 紧凑侧栏 / 放大对话与右侧证据报告区），并完成 3 轮桌面深色/浅色与 `390×844` 移动端实测验收修复 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -142,4 +143,21 @@
   2. **高鲁棒性多变点检测与零漂移时间戳**：`waveform.py` 先按 `(cell_key, domain_id, radio_slot)` 取中位数去重，采用逐秒真实 `uwTime` 锚定（兼容 `uwDate=NULL`）与局部四分位差分阈值，支持最多 8 处变点并全量注册 `ClaimableMetric`；
   3. **零结果显式可解释诊断 + 前端异常兜底**：`graph.py` 针对 0 样本/0 突变明确报告实际时间范围或平稳结论；`api_server.py` 与 `index.html` 补齐结构化异常捕获、分析中提示与界面错误卡片，彻底杜绝静默空结果。
 - **回归用例**：`tests/test_real_data_e2e.py::test_wall_time_filter_changepoint_and_zero_hit_diagnostics`。
+
+---
+
+### V-14 & V-15：安装官方 `gemini-frontend-design` Skill 并按规范重构与视觉实测验收工作台
+- **用户诉求**：安装 `gemini-frontend-design` skill，用其全面优化工具台前端视觉与交互——压缩左侧数据和会话管理栏，将更多空间留给中间对话流和右侧证据图表/核验报告区。
+- **实施与改造**：
+  1. **Skill 安装**：从 Google 官方 `google-gemini/demolab` 拉取并安装 `gemini-frontend-design` skill；
+  2. **架构级空间配比与视觉系统重构（`styles.css` + `index.html`）**：
+     - 采用 **Architectural Marine-Ink + Signal Cyan** 深色/浅色双主题与全屏 edge-to-edge 1px 细线分栏，消除冗余嵌套卡片盒，去除装饰性徽章/胶囊标签；
+     - 严格收敛为双字体族（`IBM Plex Sans` + `Noto Sans SC` + `tabular-nums`）与三档清晰正文阶梯（`16px` / `14px` / `13px`，首屏无 `<13px` 微字），保留原生拨动开关（`侧栏` / `浅色` / `框选`）、显式 CSS 过渡与 `prefers-reduced-motion` 支持；
+     - 压缩左侧数据与会话管理栏至 **`192px`**（且可一键折叠），显著放大中间诊断对话区（`minmax(360px, 0.92fr)`）与右侧证据画布+核验报告区（`minmax(560px, 1.52fr)`），支持垂直拖拽调节图/文比例及 `图文分栏 / 大图 / 报告` 三模式切换。
+  3. **真实数据浏览器 3 轮视觉实测验收与修复（桌面深色 `1440×900` / 桌面浅色 `1440×900` / 移动端 `390×844`）**：
+     - 修复底部输入框长占位文案纵向截断与移动端标题截断；
+     - 重构 `renderChartFromSpec()` 与 `scheduleChartReflow()`，采用像素级无重叠多小区子图计算、水平错位变点标注（`rotate: 0` + `insideEndTop / insideEndBottom`）与 `hideOverlap + showMaxLabel: false`，消除图例与子图 Y 轴标题重叠、变点标签互撞及右侧时间刻度裁切；
+     - 为 Markdown 报告表格补齐 `.table-wrap` 横向滚动容器与首列 `nowrap`，消除宽表在桌面与移动端的裁切及单字折行；
+     - 浅色模式切换时同步重绘 ECharts 画布、坐标网格、图例与 `dataZoom` 滑块，确保深浅主题视觉高度统一。
+- **回归用例**：`tests/test_real_data_e2e.py::test_workbench_browse_upload_brush_and_readme`。
 

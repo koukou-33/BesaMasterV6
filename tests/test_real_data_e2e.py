@@ -288,7 +288,8 @@ def test_workbench_browse_upload_brush_and_readme(tmp_path: Path) -> None:
 
     # 4. 首页 SPA 与外部设计系统样式表含导入按钮、文件浏览、紧凑侧栏与放大对话/图表报告布局、框选与会话联动
     r_css = client.get("/static/styles.css")
-    assert r_css.status_code == 200 and "workspace-grid" in r_css.text and "196px" in r_css.text
+    assert r_css.status_code == 200 and "workspace-grid" in r_css.text and "192px" in r_css.text
+    assert "table-wrap" in r_css.text and "prefers-reduced-motion" in r_css.text
     r_idx = client.get("/")
     assert r_idx.status_code == 200
     html = r_idx.text
@@ -305,6 +306,9 @@ def test_workbench_browse_upload_brush_and_readme(tmp_path: Path) -> None:
         "turnLoadSeq",
         "splitHandle",
         "renderMarkdownSafe",
+        "renderChartFromSpec",
+        "scheduleChartReflow",
+        "table-wrap",
     ):
         assert marker in html
 
