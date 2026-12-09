@@ -564,6 +564,7 @@ class SRSOrchestrator:
     ) -> None:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         status = "COMPLETED" if report.output_mode == "CONCLUSIVE" else "COMPLETED_FACT_ONLY"
+        art_refs = [ArtifactRef.model_validate(a.model_dump()).model_dump() for a in artifacts]
         self.rt.db.save_turn(
             analysis_id=ctx.analysis_id,
             session_id=ctx.session_id,
@@ -574,6 +575,7 @@ class SRSOrchestrator:
             stop_reason=report.stop_reason,
             mount_config_hash=ctx.mount_config_hash,
             report=report.model_dump(),
+            artifacts=art_refs,
         )
         self.rt.db.record_turn_metrics(
             analysis_id=ctx.analysis_id,

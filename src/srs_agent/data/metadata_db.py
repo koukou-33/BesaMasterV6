@@ -122,6 +122,7 @@ class MetadataDB:
                     mount_config_hash TEXT DEFAULT '',
                     checkpoint_json TEXT DEFAULT '{}',
                     report_json TEXT DEFAULT '{}',
+                    artifacts_json TEXT DEFAULT '[]',
                     created_at TEXT NOT NULL,
                     finished_at TEXT,
                     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
@@ -149,6 +150,10 @@ class MetadataDB:
                 );
                 """
             )
+            # 兼容既有 SQLite 库的平滑列迁移
+            cols = {r["name"] for r in con.execute("PRAGMA table_info(analysis_turns)").fetchall()}
+            if "artifacts_json" not in cols:
+                con.execute("ALTER TABLE analysis_turns ADD COLUMN artifacts_json TEXT DEFAULT '[]'")
 
     # ---------------- Datasets ----------------
     def upsert_dataset(self, ds: DatasetAsset) -> DatasetAsset:
@@ -469,6 +474,7 @@ class MetadataDB:
         mount_config_hash: str = "",
         checkpoint: dict[str, Any] | None = None,
         report: dict[str, Any] | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
         error_code: str = "",
         error_message: str = "",
     ) -> None:
@@ -480,8 +486,8 @@ class MetadataDB:
                 INSERT INTO analysis_turns(
                     analysis_id, session_id, parent_analysis_id, question, parsed_intent_json,
                     status, stop_reason, error_code, error_message, mount_config_hash,
-                    checkpoint_json, report_json, created_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    checkpoint_json, report_json, artifacts_json, created_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(analysis_id) DO UPDATE SET
                     parsed_intent_json=excluded.parsed_intent_json,
                     status=excluded.status,
@@ -491,6 +497,7 @@ class MetadataDB:
                     mount_config_hash=excluded.mount_config_hash,
                     checkpoint_json=excluded.checkpoint_json,
                     report_json=excluded.report_json,
+                    artifacts_json=excluded.artifacts_json,
                     finished_at=excluded.finished_at
                 """,
                 (
@@ -506,6 +513,7 @@ class MetadataDB:
                     mount_config_hash,
                     safe_json_dumps(checkpoint or {}),
                     safe_json_dumps(report or {}),
+                    safe_json_dumps(artifacts or []),
                     now,
                     finished,
                 ),
@@ -520,6 +528,7 @@ class MetadataDB:
         d["parsed_intent"] = json.loads(d.pop("parsed_intent_json") or "{}")
         d["checkpoint"] = json.loads(d.pop("checkpoint_json") or "{}")
         d["report"] = json.loads(d.pop("report_json") or "{}")
+        d["artifacts"] = json.loads(d.pop("artifacts_json", "[]") or "[]")
         return d
 
     def list_turns(self, session_id: str) -> list[dict[str, Any]]:
@@ -534,6 +543,7 @@ class MetadataDB:
             d["parsed_intent"] = json.loads(d.pop("parsed_intent_json") or "{}")
             d["checkpoint"] = json.loads(d.pop("checkpoint_json") or "{}")
             d["report"] = json.loads(d.pop("report_json") or "{}")
+            d["artifacts"] = json.loads(d.pop("artifacts_json", "[]") or "[]")
             out.append(d)
         return out
 

@@ -113,6 +113,7 @@
     <div class="col-bd">
       <div class="evidence-toolbar">
         <span id="chartHint">提示：在散点图上按住左键横向拖动可框选异常时间段；点击任意数据点可毫秒级回查原始 CSV 行号。</span>
+        <div id="chartTabs" style="display:flex;gap:5px;flex-wrap:wrap;"></div>
       </div>
       <div id="chartBox"></div>
       <div id="brushBar">
@@ -294,27 +295,76 @@ async function toggleMount(did, enabled, arm) {
   await refreshAll();
 }
 
+let turnLoadSeq = 0;
+let activeTurnIdx = -1;
+
+function resetChartPanel(emptyMsg) {
+  selectedSlotRange = null;
+  currentSpec = null;
+  document.getElementById("brushBar").style.display = "none";
+  document.getElementById("drillBox").style.display = "none";
+  document.getElementById("chartTabs").innerHTML = "";
+  const el = document.getElementById("chartBox");
+  const existing = window.echarts ? echarts.getInstanceByDom(el) : null;
+  if (existing) existing.dispose();
+  currentChart = null;
+  el.style.height = "260px";
+  el.innerHTML = `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:12px;padding:16px;text-align:center;">${emptyMsg || "当前会话/轮次暂无图表产物"}</div>`;
+}
+
+async function displayTurn(turn, idx, seq) {
+  activeTurnIdx = idx;
+  document.querySelectorAll("#turnStream .item").forEach((el, i) => {
+    el.classList.toggle("active", i === idx);
+  });
+  if (!turn) {
+    document.getElementById("reportBox").textContent = "发起诊断后在此展示已通过 verifier.py 核验的报告...";
+    resetChartPanel("当前会话尚未发起诊断，暂无证据图表");
+    return;
+  }
+  document.getElementById("reportBox").textContent =
+    turn.report?.rendered_markdown || turn.report?.direct_answer || turn.checkpoint?.hitl_prompt || "本轮暂无报告正文";
+
+  const chartArts = (turn.artifacts || []).filter(a => a && a.chart_spec_path);
+  const tabsEl = document.getElementById("chartTabs");
+  if (!chartArts.length) {
+    resetChartPanel("本轮分析未生成图表产物（如纯盘点/控制指令/超域拒答）");
+    return;
+  }
+  tabsEl.innerHTML = chartArts.map((a, ci) =>
+    `<button class="sm ${ci === 0 ? 'active-btn' : ''}" onclick="switchTurnChart('${a.artifact_id}', this)">${a.evidence_type || 'chart'} #${ci + 1}</button>`
+  ).join("");
+  await renderChartArtifact(chartArts[0].artifact_id, seq);
+}
+
+async function switchTurnChart(aid, btnEl) {
+  document.querySelectorAll("#chartTabs button").forEach(b => b.classList.remove("active-btn"));
+  if (btnEl) btnEl.classList.add("active-btn");
+  await renderChartArtifact(aid, turnLoadSeq);
+}
+
 async function loadTurns() {
-  const turns = await api(`/api/sessions/${activeSessionId}/turns`);
+  const mySeq = ++turnLoadSeq;
+  const sid = activeSessionId;
+  const turns = await api(`/api/sessions/${sid}/turns`);
+  if (mySeq !== turnLoadSeq || sid !== activeSessionId) return;
+
   const box = document.getElementById("turnStream");
   box.innerHTML = turns.map((t, idx) => `
-    <div class="item" onclick="showTurnReport(${idx})">
+    <div class="item ${idx === turns.length - 1 ? 'active' : ''}" onclick="showTurnReport(${idx})">
       <div><strong>Q:</strong> ${t.question} <span class="badge">${t.status}</span></div>
       <div style="margin-top:6px;color:#cbd5e1;line-height:1.45;">${t.report?.direct_answer || t.checkpoint?.hitl_prompt || ""}</div>
     </div>
   `).join("") || '<div style="color:var(--muted);font-size:12px;">输入问题开始首轮分析，例如：看看TA变化</div>';
   window._lastTurns = turns;
-  const last = turns[turns.length - 1];
-  if (last?.report?.rendered_markdown) {
-    document.getElementById("reportBox").textContent = last.report.rendered_markdown;
-  }
+  const lastIdx = turns.length - 1;
+  await displayTurn(lastIdx >= 0 ? turns[lastIdx] : null, lastIdx, mySeq);
 }
 
-function showTurnReport(idx) {
+async function showTurnReport(idx) {
+  const mySeq = ++turnLoadSeq;
   const t = (window._lastTurns || [])[idx];
-  if (t?.report?.rendered_markdown) {
-    document.getElementById("reportBox").textContent = t.report.rendered_markdown;
-  }
+  await displayTurn(t || null, idx, mySeq);
 }
 
 async function sendQuestion(customQ, customScope) {
@@ -325,15 +375,10 @@ async function sendQuestion(customQ, customScope) {
   if (customQ == null) inputEl.value = "";
   const payload = { question: q };
   if (customScope) payload.scope = customScope;
-  const res = await api(`/api/sessions/${activeSessionId}/turns`, {
+  await api(`/api/sessions/${activeSessionId}/turns`, {
     method: "POST",
     body: JSON.stringify(payload)
   });
-  if (res.report?.rendered_markdown) {
-    document.getElementById("reportBox").textContent = res.report.rendered_markdown;
-  }
-  const chartArt = (res.artifacts || []).find(a => a.chart_spec_path);
-  if (chartArt) await renderChartArtifact(chartArt.artifact_id);
   await loadTurns();
 }
 
@@ -416,8 +461,9 @@ async function triggerBrushRawPeek() {
     + JSON.stringify(data.sample_rows.slice(0, 6), null, 2);
 }
 
-async function renderChartArtifact(aid) {
+async function renderChartArtifact(aid, seq) {
   const spec = await api(`/api/artifacts/${aid}/spec`);
+  if (seq != null && seq !== turnLoadSeq) return;
   currentSpec = spec;
   selectedSlotRange = null;
   document.getElementById("brushBar").style.display = "none";
@@ -431,6 +477,7 @@ async function renderChartArtifact(aid) {
 
   const existing = echarts.getInstanceByDom(el);
   if (existing) existing.dispose();
+  el.innerHTML = "";
   const chart = echarts.init(el, "dark");
   currentChart = chart;
 

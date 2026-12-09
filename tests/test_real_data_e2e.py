@@ -268,11 +268,39 @@ def test_workbench_browse_upload_brush_and_readme(tmp_path: Path) -> None:
     assert up_body["valid_flow_rows"] == 97
     assert up_body["dataset"]["display_name"] == "前端上传测试集"
 
-    # 3. 首页 SPA 含导入按钮、文件浏览、放大右侧布局及 ECharts 框选回调
+    # 3. 两个会话分别提问不同指标，校验 GET /api/sessions/{sid}/turns 持久化返回各自独立的图表产物
+    s1 = client.post("/api/sessions", json={"session_name": "会话A-TA"}).json()
+    s2 = client.post("/api/sessions", json={"session_name": "会话B-NI"}).json()
+    did = up_body["dataset"]["dataset_id"]
+    client.put(f"/api/sessions/{s1['session_id']}/datasets", json={"dataset_id": did, "role_arm": "SINGLE", "enabled": True})
+    client.put(f"/api/sessions/{s2['session_id']}/datasets", json={"dataset_id": did, "role_arm": "SINGLE", "enabled": True})
+
+    client.post(f"/api/sessions/{s1['session_id']}/turns", json={"question": "看看TA变化"})
+    client.post(f"/api/sessions/{s2['session_id']}/turns", json={"question": "看看NI变化"})
+
+    t1 = client.get(f"/api/sessions/{s1['session_id']}/turns").json()
+    t2 = client.get(f"/api/sessions/{s2['session_id']}/turns").json()
+    c1 = next(a for a in t1[-1]["artifacts"] if a.get("chart_spec_path"))
+    c2 = next(a for a in t2[-1]["artifacts"] if a.get("chart_spec_path"))
+    assert c1["artifact_id"] != c2["artifact_id"]
+    assert "taValue" in client.get(f"/api/artifacts/{c1['artifact_id']}/spec").json()["title"]
+    assert "srsUeNiDb" in client.get(f"/api/artifacts/{c2['artifact_id']}/spec").json()["title"]
+
+    # 4. 首页 SPA 含导入按钮、文件浏览、放大右侧布局、ECharts 框选及会话切换图表联动重置逻辑
     r_idx = client.get("/")
     assert r_idx.status_code == 200
     html = r_idx.text
-    for marker in ("+ 导入数据", "/api/fs/browse", "/api/datasets/upload", "brushEnd", "triggerBrushDeepDive", "wide-right"):
+    for marker in (
+        "+ 导入数据",
+        "/api/fs/browse",
+        "/api/datasets/upload",
+        "brushEnd",
+        "triggerBrushDeepDive",
+        "wide-right",
+        "resetChartPanel",
+        "displayTurn",
+        "turnLoadSeq",
+    ):
         assert marker in html
 
 
