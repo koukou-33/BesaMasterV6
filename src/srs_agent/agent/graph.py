@@ -614,20 +614,44 @@ class SRSOrchestrator:
             if len(claims) >= 32:
                 break
 
+        # 提取任意产物携带的数据集实际覆盖时间范围，用于时间过滤 0 命中或未识别时间告警时提供参照
+        actual_time_range = None
+        for a in artifacts:
+            atr_cand = a.summary_dict.get("actual_time_range") or (
+                (a.summary_dict.get("changepoint_scan") or {}).get("actual_time_range")
+            )
+            if atr_cand:
+                actual_time_range = atr_cand
+                break
+
         prefix_notes: list[str] = []
         if ctx.intent.inherited_from_context and ctx.intent.target_metrics:
             prefix_notes.append(f"延续会话上下文（目标指标：{', '.join(ctx.intent.target_metrics)}）")
         if ctx.scope.wall_time_range is not None:
             ts0, ts1 = ctx.scope.wall_time_range
             if ts0 and ts1:
-                prefix_notes.append(f"时间过滤：{ts0} ~ {ts1}")
+                tf_txt = f"时间过滤：{ts0} ~ {ts1}"
             elif ts0:
-                prefix_notes.append(f"时间过滤：{ts0} 之后")
+                tf_txt = f"时间过滤：{ts0} 之后"
             elif ts1:
-                prefix_notes.append(f"时间过滤：{ts1} 之前")
+                tf_txt = f"时间过滤：{ts1} 之前"
+            else:
+                tf_txt = ""
+            if tf_txt:
+                if ctx.intent.time_parse_note:
+                    tf_txt += f"（{ctx.intent.time_parse_note}）"
+                    boundaries.append(f"时间解析说明：{ctx.intent.time_parse_note}")
+                prefix_notes.append(tf_txt)
         if ctx.subject_assertion:
             prefix_notes.append(f"已沿用前提「{ctx.subject_assertion}」")
         prefix = f"（{'；'.join(prefix_notes)}）" if prefix_notes else ""
+
+        unparsed_warn_prefix = ""
+        if ctx.intent.unparsed_time_warning:
+            atr_hint = f"；当前数据集实际覆盖时间范围：{actual_time_range[0]} ~ {actual_time_range[1]}" if actual_time_range else ""
+            full_warn = f"{ctx.intent.unparsed_time_warning}{atr_hint}"
+            boundaries.append(f"未识别时间过滤提示：{full_warn}")
+            unparsed_warn_prefix = f"【时间未识别提示：{full_warn}】"
 
         # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区 + 跨小区同帧最大差距”的结构化回答
         cp_art = next((a for a in artifacts if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN), None)
@@ -671,26 +695,29 @@ class SRSOrchestrator:
                     if stable_cells:
                         asym_note = f"；同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变"
                 tpl = (
-                    f"{prefix}{metric_name} 共检出 {len(cps)} 处显著突变："
+                    f"{unparsed_warn_prefix}{prefix}{metric_name} 共检出 {len(cps)} 处显著突变："
                     + "；".join(ev_clauses)
                     + asym_note
                     + div_note
                     + "。"
                 )
             elif int(cp_data.get("total_samples") or 0) == 0:
-                atr = cp_data.get("actual_time_range")
+                atr = cp_data.get("actual_time_range") or actual_time_range
                 atr_txt = f"，当前数据集实际覆盖时间范围为 {atr[0]} ~ {atr[1]}" if atr else ""
-                tpl = f"{prefix}{metric_name} 在指定时间/过滤范围内命中 0 条样本{atr_txt}，请核对时间点后重试。"
+                tpl = f"{unparsed_warn_prefix}{prefix}{metric_name} 在指定时间/过滤范围内命中 0 条样本{atr_txt}，请核对时间点后重试。"
             else:
                 n_obs = int(cp_data.get("total_samples") or 0)
                 otr = cp_data.get("observed_time_range")
                 otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {n_obs} 条样本）" if otr else f"（共 {n_obs} 条样本）"
-                tpl = f"{prefix}{metric_name} 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳{div_note}。"
+                tpl = f"{unparsed_warn_prefix}{prefix}{metric_name} 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳{div_note}。"
         elif claims:
             parts = [f"{c.claim_text}为 {{{{claim:{c.claim_id}}}}}" for c in claims[:4]]
-            tpl = f"{prefix}基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"
+            tpl = f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"
+        elif ctx.scope.wall_time_range is not None and all(a.row_count == 0 for a in artifacts):
+            atr_txt = f"，当前数据集实际覆盖时间范围为 {actual_time_range[0]} ~ {actual_time_range[1]}" if actual_time_range else ""
+            tpl = f"{unparsed_warn_prefix}{prefix}在指定时间过滤范围内命中 0 条有效样本{atr_txt}，请核对时间点后重试。"
         else:
-            tpl = f"{prefix}已完成 {ctx.intent.primary_intent.value} 盘点，详见下方证据产物与局限性说明。"
+            tpl = f"{unparsed_warn_prefix}{prefix}已完成 {ctx.intent.primary_intent.value} 盘点，详见下方证据产物与局限性说明。"
 
         claim_errs = verify_claims_against_artifacts(claims, art_map)
         rendered_ans, ans_errs = render_and_verify_direct_answer(tpl, claims)

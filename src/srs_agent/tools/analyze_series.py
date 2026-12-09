@@ -62,6 +62,8 @@ def run_analyze_series(
         memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
         avail = set(meta["l1_columns"])
+        if meta.get("actual_time_range"):
+            summary_dict["actual_time_range"] = meta["actual_time_range"]
         ds_target = dataset_ids[0] if dataset_ids else None
 
         if op_enum == AnalyzeSeriesOp.PROFILE:

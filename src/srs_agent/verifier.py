@@ -22,7 +22,10 @@ _EXEMPT_CONTEXT_PATTERNS = [
     re.compile(r"\b\d{1,2}T\d{1,2}R\b", re.IGNORECASE),                 # 1T4R, 2T4R, 64T64R
     re.compile(r"\b[234]D\b", re.IGNORECASE),                           # 3D, 4D 模型
     re.compile(r"\b5G\b|\bL[123]\b|\bTLV\s*\d+\b", re.IGNORECASE),      # 5G, L1/L2/L3, TLV1
-    re.compile(r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b"),                     # 10:05:12.500 时间戳
+    re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b"),              # 01:32 或 10:05:12.500 时间戳
+    re.compile(r":00\b"),                                               # 自动补零秒说明 :00
+    re.compile(r"\d{1,2}\s*[点时](?:\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?)?"),  # 中文时钟写法如 1点32分
+    re.compile(r"【时间未识别提示：[^】]*】"),                           # 系统显式时间格式告警块（非指标声明）
     re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b"),                         # 2026-11-26 或 2026/10/11 日期
     re.compile(r"[+\-]?\d+(?:\.\d+)?s\b"),                              # +0.236s 相对时间
     re.compile(r"\b(?:15|30|60|120)\s*kHz\b", re.IGNORECASE),           # 子载波间隔

@@ -88,6 +88,8 @@ def run_compute_stats(
         memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
         avail = set(meta["l1_columns"])
+        if meta.get("actual_time_range"):
+            summary_dict["actual_time_range"] = meta["actual_time_range"]
         valid_metrics = [m for m in target_metrics if m in avail]
         if not valid_metrics and op_enum not in (ComputeStatsOp.CHECK_CONFOUNDERS, ComputeStatsOp.ACTIVATION_RATIO):
             limitations.append(f"所请求指标 {target_metrics} 在当前数据集中均不可用")

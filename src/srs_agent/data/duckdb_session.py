@@ -37,10 +37,12 @@ def _get_unified_columns(con: duckdb.DuckDBPyConnection, parquet_paths: list[str
 
 
 def _normalize_hms_8(t_str: str) -> str:
-    core = t_str.strip().split(".")[0]
+    core = t_str.strip().replace("：", ":").split(".")[0]
     parts = core.split(":")
     if len(parts) == 3:
         return f"{int(parts[0]):02d}:{int(parts[1]):02d}:{int(parts[2]):02d}"
+    if len(parts) == 2:
+        return f"{int(parts[0]):02d}:{int(parts[1]):02d}:00"
     return core.zfill(8)[:8]
 
 
@@ -212,7 +214,7 @@ def open_session_duckdb(
                 """
             )
 
-            if scope and scope.wall_time_range is not None and "uwTime" in cols_set:
+            if "uwTime" in cols_set:
                 try:
                     tr = con.execute(
                         f"""

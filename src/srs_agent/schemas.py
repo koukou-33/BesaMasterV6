@@ -296,6 +296,8 @@ class IntentParseResult(BaseModel):
     inherited_from_context: bool = False
     detected_subject_assertion: str | None = None
     detected_time_range: tuple[str | None, str | None] | None = None
+    time_parse_note: str | None = None
+    unparsed_time_warning: str | None = None
     control_actions: list[dict[str, Any]] = Field(default_factory=list)
     dataset_bindings: dict[str, str] = Field(default_factory=dict)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)

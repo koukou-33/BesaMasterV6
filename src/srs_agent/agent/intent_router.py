@@ -52,35 +52,160 @@ def _is_intra_dataset_cell_comparison(q: str) -> bool:
     return len(_CELL_MENTION_RE.findall(q)) >= 2 or bool(_CROSS_CELL_PHRASE_RE.search(q))
 
 
-_TIME_TOKEN = r"\d{1,2}:\d{2}:\d{2}(?:\.\d+)?"
-_TIME_BETWEEN_RE = re.compile(rf"({_TIME_TOKEN})\s*(?:~|～|\-|到|至)\s*({_TIME_TOKEN})")
-_TIME_AFTER_RE = re.compile(rf"(?:从\s*)?({_TIME_TOKEN})\s*(?:之后|以后|开始|往后|起|后)")
-_TIME_BEFORE_RE = re.compile(rf"({_TIME_TOKEN})\s*(?:之前|以前|为止|前)")
+_CLOCK_TOKEN = r"(?<!\d)(?:\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\d{1,2}\s*[点时](?:\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?|\s*半|\s*整)?)(?!\d)"
+_TIME_BETWEEN_RE = re.compile(rf"({_CLOCK_TOKEN})\s*(?:~|～|\-|到|至)\s*({_CLOCK_TOKEN})")
+_TIME_AFTER_RE = re.compile(rf"(?:从\s*)?({_CLOCK_TOKEN})\s*(?:之后|以后|开始|往后|起|后)")
+_TIME_BEFORE_RE = re.compile(rf"(?:到\s*|截至\s*|截止\s*)?({_CLOCK_TOKEN})\s*(?:之前|以前|为止|前)")
+_TIME_AT_RE = re.compile(rf"(?:在\s*)?({_CLOCK_TOKEN})\s*(?:左右|附近|前后|时|时刻|这段|这一分钟|期间)")
+
+_RAW_COLON_CLOCK_RE = re.compile(r"(?<!\d)(\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?!\d)")
+_UNPARSED_REL_TIME_RE = re.compile(
+    r"(前半段|后半段|前\s*\d+\s*(?:分钟|秒钟?)|后\s*\d+\s*(?:分钟|秒钟?)|第\s*\d+\s*(?:分钟|秒钟?)"
+    r"|刚才[^，。；;\n]{0,6}时间|那个时间点?|上一[轮次][^，。；;\n]{0,6}时间"
+    r"|\d+\s*(?:分钟|秒钟?)\s*(?:之后|以后|之前|以前|开始|为止)"
+    r"|(?<!\d)\d{3,6}\s*(?:之后|以后|之前|以前|为止))",
+    re.IGNORECASE,
+)
 
 
-def _norm_time_str(t: str) -> str:
-    t = t.strip()
-    if "." in t:
-        hms, frac = t.split(".", 1)
-    else:
-        hms, frac = t, ""
-    parts = hms.split(":")
-    if len(parts) == 3:
-        hms = f"{int(parts[0]):02d}:{int(parts[1]):02d}:{int(parts[2]):02d}"
-    return f"{hms}.{frac}" if frac else hms
+def _parse_single_clock_token(raw_tok: str) -> tuple[str | None, bool, str | None]:
+    """解析单个时间标记，返回 (规范化 HH:MM:SS[.mmm], 是否省略了秒并补零, 失败原因)。"""
+    tok = raw_tok.strip().replace("：", ":")
+    # 1) 数字冒号格式 HH:MM 或 HH:MM:SS(.mmm)
+    if ":" in tok:
+        frac = ""
+        core = tok
+        if "." in core:
+            core, frac = core.split(".", 1)
+        parts = core.split(":")
+        if len(parts) not in (2, 3):
+            return None, False, f"时间格式「{raw_tok.strip()}」不规范"
+        try:
+            hh = int(parts[0])
+            mm = int(parts[1])
+            ss = int(parts[2]) if len(parts) == 3 else 0
+        except ValueError:
+            return None, False, f"时间格式「{raw_tok.strip()}」包含非数字字符"
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None, False, f"时间「{raw_tok.strip()}」超出 24 小时合法范围（时 00~23、分/秒 00~59）"
+        sec_padded = len(parts) == 2
+        hms = f"{hh:02d}:{mm:02d}:{ss:02d}"
+        return (f"{hms}.{frac}" if frac else hms), sec_padded, None
+
+    # 2) 中文时间格式：X点Y分Z秒 / X点Y分 / X点半 / X点(整)
+    m_cn = re.fullmatch(r"(\d{1,2})\s*[点时](?:\s*(\d{1,2})\s*分(?:\s*(\d{1,2})\s*秒)?|\s*(半)|\s*整)?", tok)
+    if m_cn:
+        hh = int(m_cn.group(1))
+        if m_cn.group(4) == "半":
+            mm, ss, sec_padded = 30, 0, True
+        elif m_cn.group(2) is not None:
+            mm = int(m_cn.group(2))
+            ss = int(m_cn.group(3)) if m_cn.group(3) is not None else 0
+            sec_padded = m_cn.group(3) is None
+        else:
+            mm, ss, sec_padded = 0, 0, True
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None, False, f"时间「{raw_tok.strip()}」超出 24 小时合法范围（时 00~23、分/秒 00~59）"
+        return f"{hh:02d}:{mm:02d}:{ss:02d}", sec_padded, None
+
+    return None, False, f"无法解析时间「{raw_tok.strip()}」"
 
 
-def _extract_wall_time_range(q: str) -> tuple[str | None, str | None] | None:
-    m = _TIME_BETWEEN_RE.search(q)
+def _parse_wall_time_expression(q: str) -> tuple[tuple[str | None, str | None] | None, str | None, str | None]:
+    """解析自然语言墙钟时间范围：
+    - 支持 HH:MM:SS(.mmm)、缺省秒 HH:MM（默认补零 :00）、全角冒号与中文 X点Y分(Z秒)；
+    - 若问句明显包含时间限定线索但未能成功解析，绝不静默丢弃，返回明确的 unparsed_time_warning。
+    """
+    q_norm = q.replace("：", ":")
+    invalid_reasons: list[str] = []
+
+    def _try_pair(t1_raw: str, t2_raw: str) -> tuple[tuple[str | None, str | None] | None, str | None]:
+        t1, p1, e1 = _parse_single_clock_token(t1_raw)
+        t2, p2, e2 = _parse_single_clock_token(t2_raw)
+        if e1:
+            invalid_reasons.append(e1)
+        if e2:
+            invalid_reasons.append(e2)
+        if t1 and t2:
+            padded_raws = ([t1_raw.strip()] if p1 else []) + ([t2_raw.strip()] if p2 else [])
+            note = (
+                f"输入时间 {'、'.join(padded_raws)} 省略秒，已自动补零为 :00"
+                if padded_raws
+                else None
+            )
+            return (t1, t2), note
+        return None, None
+
+    m = _TIME_BETWEEN_RE.search(q_norm)
     if m:
-        return (_norm_time_str(m.group(1)), _norm_time_str(m.group(2)))
-    m = _TIME_AFTER_RE.search(q)
+        tr, note = _try_pair(m.group(1), m.group(2))
+        if tr is not None:
+            return tr, note, None
+
+    m = _TIME_AFTER_RE.search(q_norm)
     if m:
-        return (_norm_time_str(m.group(1)), None)
-    m = _TIME_BEFORE_RE.search(q)
+        t1, p1, e1 = _parse_single_clock_token(m.group(1))
+        if t1:
+            note = f"输入时间 {m.group(1).strip()} 省略秒，已自动补零为 {t1}" if p1 else None
+            return (t1, None), note, None
+        if e1:
+            invalid_reasons.append(e1)
+
+    m = _TIME_BEFORE_RE.search(q_norm)
     if m:
-        return (None, _norm_time_str(m.group(1)))
-    return None
+        t2, p2, e2 = _parse_single_clock_token(m.group(1))
+        if t2:
+            note = f"输入时间 {m.group(1).strip()} 省略秒，已自动补零为 {t2}" if p2 else None
+            return (None, t2), note, None
+        if e2:
+            invalid_reasons.append(e2)
+
+    m = _TIME_AT_RE.search(q_norm)
+    if m:
+        t0, p0, e0 = _parse_single_clock_token(m.group(1))
+        if t0:
+            if p0:
+                end_min = t0[:6] + "59"
+                return (t0, end_min), f"输入时间 {m.group(1).strip()} 省略秒，已按整分钟窗口 {t0} ~ {end_min} 过滤", None
+            return (t0, t0), None, None
+        if e0:
+            invalid_reasons.append(e0)
+
+    # 检测问句是否存在明显时间限定线索但未能成功解析（绝不静默丢弃）
+    if invalid_reasons:
+        warn = (
+            f"{'；'.join(dict.fromkeys(invalid_reasons))}，未能应用时间过滤"
+            "（支持格式：HH:MM、HH:MM:SS 或 X点X分，如 01:32 之后 / 01:32:59 ~ 01:33:10）"
+        )
+        return None, None, warn
+
+    # 检查是否存在超界或孤立未绑定方位的时钟数字（如 "25:99" 或 "01:32的变化"）
+    m_raw = _RAW_COLON_CLOCK_RE.search(q_norm)
+    if m_raw:
+        t_solo, p_solo, e_solo = _parse_single_clock_token(m_raw.group(1))
+        if e_solo:
+            return None, None, f"{e_solo}，未能应用时间过滤（支持 HH:MM 或 HH:MM:SS，如 01:32 / 01:32:59）"
+        if t_solo:
+            # 问句直接写了合法时钟如 "看看01:32的变化"（无之后/之前词），按对应分钟/秒段自动生效并显式告知
+            if p_solo:
+                end_min = t_solo[:6] + "59"
+                return (
+                    (t_solo, end_min),
+                    f"检测到单点分钟时间 {m_raw.group(1)}（省略秒），已按整分钟窗口 {t_solo} ~ {end_min} 过滤",
+                    None,
+                )
+            return (t_solo, t_solo), f"检测到单点时间 {t_solo}，已按该秒过滤", None
+
+    m_rel = _UNPARSED_REL_TIME_RE.search(q_norm)
+    if m_rel:
+        cue = m_rel.group(1).strip()
+        warn = (
+            f"检测到时间限定线索「{cue}」，但未能解析为标准墙钟时间"
+            "（支持格式：HH:MM、HH:MM:SS 或 X点X分，如 01:32 之后 / 01:32:59 ~ 01:33:10），本次仍基于全量数据输出"
+        )
+        return None, None, warn
+
+    return None, None, None
 
 
 def _extract_subject_assertion(q: str) -> str | None:
@@ -130,7 +255,7 @@ def parse_intent_two_stage(
     enabled_ids = [m.dataset_id for m in enabled_mounts]
     ds_map = {d.dataset_id: d for d in datasets}
     detected_assertion = _extract_subject_assertion(q)
-    detected_time_range = _extract_wall_time_range(q)
+    detected_time_range, time_parse_note, unparsed_time_warning = _parse_wall_time_expression(q)
 
     # ---------- Stage 1: 确定性控制动作提取 ----------
     control_actions: list[dict[str, Any]] = []
@@ -330,6 +455,8 @@ def parse_intent_two_stage(
         inherited_from_context=inherited_flag,
         detected_subject_assertion=detected_assertion,
         detected_time_range=detected_time_range,
+        time_parse_note=time_parse_note,
+        unparsed_time_warning=unparsed_time_warning,
         control_actions=control_actions,
         dataset_bindings=bindings,
         confidence=0.92 if ambiguity is None else 0.65,

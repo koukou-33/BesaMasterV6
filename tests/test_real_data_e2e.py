@@ -554,6 +554,86 @@ def test_multifile_import_job_progress_and_cross_cell_comparison(tmp_path: Path)
     assert "至少需要 2 份" in res_true_ab["hitl_prompt"]
 
 
+def test_optional_seconds_time_filter_and_unparsed_time_warning(tmp_path: Path) -> None:
+    """回归实测新增 2 项时间解析问题（V-18 / V-19）：
+    1) 询问“01:32之后的变化情况”与“01:33之后的变化情况”时，秒级可选且默认补零为 :00，
+       两次查询严格下推不同 SQL 时间过滤并输出差异化结果（同时兼容全角冒号与中文“1点33分”）；
+    2) 问句包含非法或未识别的时间线索（如“25:99之后”、“第3分钟之后”）时，绝不静默丢弃，
+       必须在直答结论与局限性说明中显式提示未识别原因及当前数据集实际覆盖时间范围。
+    """
+    csv_p = tmp_path / "minute_split_ta.csv"
+    hdr = "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,ueLayerNum,taValue,usrRsrp,srsUeNiDb,preSinr,bwpId,srsSpfSwitch,freqUserRbNum,resourceId,symIdx"
+    rows = [hdr]
+    tti = 100
+    # 01:32:10 ~ 01:32:50: taValue = 15 (20 rows)
+    for i in range(20):
+        sec = f"01:32:{10 + i * 2:02d}"
+        rows.append(f"{tti},2026/10/11,{sec},1,0,{10 + i},6,0,1001,101,2,15,-92,-118,22,0,0,272,0,0")
+        tti += 1
+    # 01:33:05 ~ 01:33:43: taValue = 80 (20 rows)
+    for i in range(20):
+        sec = f"01:33:{5 + i * 2:02d}"
+        rows.append(f"{tti},2026/10/11,{sec},1,0,{50 + i},6,0,1001,101,2,80,-92,-118,22,0,0,272,0,0")
+        tti += 1
+    csv_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_min_split", display_name="分钟切分测试集")
+    sess = rt.db.create_session("缺省秒与未识别时间提示测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    orch = SRSOrchestrator(rt)
+
+    # 1) 01:32之后（省略秒 -> 自动补零 01:32:00）
+    r_32 = orch.run_turn(session_id=sess.session_id, question="看看01:32之后taValue的变化情况")
+    assert r_32["status"] == "COMPLETED"
+    assert r_32["intent"]["detected_time_range"] == ("01:32:00", None)
+    assert "补零" in (r_32["intent"]["time_parse_note"] or "")
+    ans_32 = r_32["report"]["direct_answer"]
+    assert "时间过滤：01:32:00 之后" in ans_32
+
+    # 2) 再问 01:33之后的变化情况 -> 自动补零 01:33:00，结果严格区别于 01:32 之后（全为 80.0）
+    r_33 = orch.run_turn(session_id=sess.session_id, question="01:33之后的变化情况")
+    assert r_33["status"] == "COMPLETED"
+    assert r_33["intent"]["detected_time_range"] == ("01:33:00", None)
+    assert r_33["intent"]["target_metrics"] == ["taValue"]
+    ans_33 = r_33["report"]["direct_answer"]
+    assert "时间过滤：01:33:00 之后" in ans_33
+    assert "80.0" in ans_33
+    assert ans_33 != ans_32
+
+    # 3) 全角冒号与中文时间写法均能准确解析
+    r_cn = orch.run_turn(session_id=sess.session_id, question="01：33之后的变化情况")
+    assert r_cn["intent"]["detected_time_range"] == ("01:33:00", None)
+    r_cn2 = orch.run_turn(session_id=sess.session_id, question="1点33分之后的变化情况")
+    assert r_cn2["intent"]["detected_time_range"] == ("01:33:00", None)
+
+    # 4) 超出数据实际覆盖范围的 METRIC_OBSERVE 查询（01:35之后）-> 显式报告 0 条样本与实际时间范围
+    r_zero = orch.run_turn(session_id=sess.session_id, question="01:35之后的变化情况")
+    assert r_zero["status"] == "COMPLETED"
+    ans_zero = r_zero["report"]["direct_answer"]
+    assert "命中 0 条有效样本" in ans_zero
+    assert "01:32:10" in ans_zero and "01:33:43" in ans_zero
+
+    # 5) 非法/未识别时间表达绝不静默丢弃 -> 必须显式输出【时间未识别提示】与数据集覆盖范围
+    r_bad = orch.run_turn(session_id=sess.session_id, question="25:99之后的变化情况")
+    assert r_bad["status"] == "COMPLETED"
+    assert r_bad["intent"]["detected_time_range"] is None
+    assert r_bad["intent"]["unparsed_time_warning"] is not None
+    ans_bad = r_bad["report"]["direct_answer"]
+    assert "【时间未识别提示：" in ans_bad
+    assert "25:99" in ans_bad
+    assert "01:32:10" in ans_bad and "01:33:43" in ans_bad
+    assert any("未识别时间过滤提示" in b for b in r_bad["report"]["boundary_and_gaps"])
+
+    r_rel = orch.run_turn(session_id=sess.session_id, question="第3分钟之后的变化情况")
+    assert r_rel["status"] == "COMPLETED"
+    assert r_rel["intent"]["unparsed_time_warning"] is not None
+    assert "【时间未识别提示：" in r_rel["report"]["direct_answer"]
+    assert "第3分钟" in r_rel["report"]["direct_answer"]
+
+
+
 
 
 

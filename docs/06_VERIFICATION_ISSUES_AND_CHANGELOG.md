@@ -23,8 +23,10 @@
 | **V-13** | 2026-12-08 | 时间过滤与变点鲁棒性 | 问句含时间限定（如“01:32:59 之后有几次突变，分别是什么，怎么变得”）输出空结果或未过滤时间 | `6b04d72` | 已修复并回归通过 |
 | **V-14** | 2026-12-08 | 前端视觉与空间配比 | 压缩左侧会话与数据管理栏至 196px，扩大中间对话与右侧图表/报告空间，拆分设计系统 CSS 并支持拖拽分栏、富文本 Markdown 报告与深浅主题切换 | `d43b940` | 已修复并回归通过 |
 | **V-15** | 2026-12-09 | `gemini-frontend-design` 深度打磨与浏览器多轮实测验收 | 安装官方 `gemini-frontend-design` skill，按规范重构全屏 1px 线框无嵌套卡片工作台（192px 紧凑侧栏 / 放大对话与右侧证据报告区），并完成 3 轮桌面深色/浅色与 `390×844` 移动端实测验收修复 | `06e7158` | 已修复并回归通过 |
-| **V-16** | 2026-12-09 | 多文件入库阻塞与进度可视化 | 多个 CSV 文件同时导入时卡住且前端无进展提示；消除 `ProcessPoolExecutor` fork 死锁，新增非阻塞异步导入任务接口与前端实时进度条、逐文件状态及日志流 | 当前提交 | 已修复并回归通过 |
-| **V-17** | 2026-12-09 | 单数据集跨小区对比误判与同帧差距扫描 | 问“有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大”误报“A/B对比至少需要2份数据集”；新增跨小区对比意图护栏与同帧最大差距（`cross_cell_divergences`）扫描 | 当前提交 | 已修复并回归通过 |
+| **V-16** | 2026-12-09 | 多文件入库阻塞与进度可视化 | 多个 CSV 文件同时导入时卡住且前端无进展提示；消除 `ProcessPoolExecutor` fork 死锁，新增非阻塞异步导入任务接口与前端实时进度条、逐文件状态及日志流 | `b0940c0` | 已修复并回归通过 |
+| **V-17** | 2026-12-09 | 单数据集跨小区对比误判与同帧差距扫描 | 问“有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大”误报“A/B对比至少需要2份数据集”；新增跨小区对比意图护栏与同帧最大差距（`cross_cell_divergences`）扫描 | `b0940c0` | 已修复并回归通过 |
+| **V-18** | 2026-12-09 | 时间解析鲁棒性（缺省秒补零） | 问“01:32之后”与“01:33之后”因缺少秒导致时间过滤失效并输出相同结果；升级支持 `HH:MM` 秒级可选自动补零 `:00`、全角冒号与中文时间写法 | 当前提交 | 已修复并回归通过 |
+| **V-19** | 2026-12-09 | 未识别时间显式告警（杜绝静默降级） | 时间限定信息未被理解时直接沉默按全量数据输出；新增 `unparsed_time_warning` 与数据集覆盖时间提示，杜绝静默忽略时间条件 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -189,4 +191,22 @@
   1. **跨小区对比识别与 Post-LLM 护栏（`agent/intent_router.py`）**：新增 `_is_intra_dataset_cell_comparison()` 与 `_MULTI_DATASET_AB_RE` / `_ANOMALY_OR_GAP_RE`，在规则层、LLM 系统提示词及 LLM 返回后的后置护栏三重把关——同一数据集内比较不同小区（如 101 小区 vs 302 小区、二者差距较大）路由至 `ANOMALY_DIAGNOSE` 或 `METRIC_OBSERVE`，绝不误触发 `AB_COMPARISON` 门禁（同时保留真正多数据集 A/B 对比的 2 份门禁）；
   2. **跨小区同帧最大差距扫描（`data/waveform.py` + `tools/analyze_series.py` + `agent/graph.py`）**：在 `scan_changepoints()` 中新增 `cross_cell_divergences`，按帧配对计算小区对同帧绝对差值、全时段中位差及 Top 3 峰值时刻，全量注册 `ClaimableMetric` 并在直答结论中走 `{{claim:...}}` 零幻觉输出。
 - **回归用例**：`tests/test_real_data_e2e.py::test_multifile_import_job_progress_and_cross_cell_comparison`。
+
+---
+
+### V-18 & V-19：时间过滤支持秒级可选自动补零 + 未识别时间显式告警（杜绝静默忽略）
+- **复现现象**：
+  1. 先问 `"01:32之后的变化情况"`，再问 `"01:33之后的变化情况"`，两次返回完全相同的结果；
+  2. 当问句中的时间信息未能被系统解析时，界面不给任何提示直接按全量数据静默输出，严重误导分析结论。
+- **根因定位**：
+  1. `agent/intent_router.py` 原正则 `_TIME_TOKEN` 强制要求 `HH:MM:SS` 三段，`01:32` / `01:33` 省略秒时直接匹配失败（`detected_time_range=None`）；且 `data/duckdb_session.py::_normalize_hms_8()` 对两段 `HH:MM` 未补 `:00`；
+  2. 系统未检测“问句含时间线索但解析失败”的场景，也未在 `IntentParseResult` / `FinalReport` 中向上游与前端暴露解析说明或告警；
+  3. `METRIC_OBSERVE` 路径在时间过滤命中 0 样本时缺少与 `CHANGEPOINT_SCAN` 同等的 0 样本 + 数据集覆盖时间范围诊断。
+- **修复方案**：
+  1. **秒级可选 + 默认补零 `:00`（`agent/intent_router.py` + `data/duckdb_session.py`）**：升级 `_parse_wall_time_expression()` 支持 `HH:MM`（默认补零 `:00` 并记录 `time_parse_note`）、`HH:MM:SS(.mmm)`、全角冒号 `：` 及中文写法（`1点33分`、`1点半`、`1点之后`），同步在 `_normalize_hms_8()` 对 `HH:MM` 防御性补 `:00`；
+  2. **杜绝静默丢弃（`schemas.py` + `agent/intent_router.py` + `agent/graph.py` + `verifier.py`）**：
+     - 对超界时钟（如 `25:99`、`01:75`）、未识别相对时间（如 `第3分钟之后`、`前半段`、`13259之后`）统一生成 `unparsed_time_warning`；
+     - 在 `compute_stats` / `analyze_series` 产物中透传 `actual_time_range`，`graph.py` 在直答开头与 `boundary_and_gaps` 显式输出 `【时间未识别提示：...；当前数据集实际覆盖时间范围：...】`，并补齐全意图 0 样本时间诊断；
+     - `verifier.py` 豁免 `HH:MM`、`:00`、中文时钟与系统告警块，避免核验误杀。
+- **回归用例**：`tests/test_real_data_e2e.py::test_optional_seconds_time_filter_and_unparsed_time_warning`。
 
