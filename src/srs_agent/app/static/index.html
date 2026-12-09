@@ -375,11 +375,25 @@ async function sendQuestion(customQ, customScope) {
   if (customQ == null) inputEl.value = "";
   const payload = { question: q };
   if (customScope) payload.scope = customScope;
-  await api(`/api/sessions/${activeSessionId}/turns`, {
-    method: "POST",
-    body: JSON.stringify(payload)
-  });
-  await loadTurns();
+
+  const repBox = document.getElementById("reportBox");
+  const prevRep = repBox.textContent;
+  repBox.textContent = `正在分析「${q}」，请稍候...`;
+  try {
+    await api(`/api/sessions/${activeSessionId}/turns`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+    await loadTurns();
+  } catch (err) {
+    repBox.textContent = `请求失败：${err.message}\n\n${prevRep}`;
+    const box = document.getElementById("turnStream");
+    const errDiv = document.createElement("div");
+    errDiv.className = "item";
+    errDiv.style.borderColor = "var(--danger)";
+    errDiv.innerHTML = `<div><strong>Q:</strong> ${q} <span class="badge" style="background:#7f1d1d;color:#fecaca;">ERROR</span></div><div style="margin-top:6px;color:#fca5a5;">${err.message}</div>`;
+    box.appendChild(errDiv);
+  }
 }
 
 /* ---------------- 布局切换（放大右侧证据与报告） ---------------- */

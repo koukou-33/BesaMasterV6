@@ -89,14 +89,20 @@ def run_analyze_series(
         elif op_enum == AnalyzeSeriesOp.CHANGEPOINT:
             m = next((x for x in metrics if x in avail), None)
             if m:
-                cp = scan_changepoints(con, m, dataset_id=ds_target, available_cols=avail)
+                cp = scan_changepoints(
+                    con,
+                    m,
+                    dataset_id=ds_target,
+                    available_cols=avail,
+                    actual_time_range=meta.get("actual_time_range"),
+                )
                 summary_dict["changepoint_scan"] = cp
                 cps = cp["changepoints"]
                 row_count = len(cps)
                 unit = rt.catalog.get_field_unit(m)
                 if cps:
                     parts_hl: list[str] = []
-                    for i, ev in enumerate(cps[:3]):
+                    for i, ev in enumerate(cps[:8]):
                         claims[f"$.changepoint_scan.changepoints[{i}].value_before"] = ClaimableMetric(
                             metric_path=f"$.changepoint_scan.changepoints[{i}].value_before",
                             value=ev["value_before"],
@@ -128,8 +134,15 @@ def run_analyze_series(
                             f"发生{ev['pattern']}: {ev['value_before']} → {ev['value_after']} (Δ={ev['step_delta']:+g}){peer_txt}"
                         )
                     highlights = f"检出 {len(cps)} 处 {m} 显著突变：" + " ｜ ".join(parts_hl)
+                elif cp.get("total_samples", 0) == 0:
+                    atr = cp.get("actual_time_range")
+                    atr_txt = f"（当前数据集实际覆盖时间范围：{atr[0]} ~ {atr[1]}）" if atr else ""
+                    limitations.append(f"指定过滤条件下 {m} 命中 0 条有效样本{atr_txt}")
+                    highlights = f"{m} 在当前时间/过滤范围内命中 0 条样本{atr_txt}"
                 else:
-                    highlights = f"{m} 未检出显著阶跃变点（配置切换边界 {len(cp['config_boundaries'])} 处）"
+                    otr = cp.get("observed_time_range")
+                    otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {cp.get('total_samples', 0)} 条样本）" if otr else ""
+                    highlights = f"{m} 未检出显著阶跃突变{otr_txt}（配置切换边界 {len(cp['config_boundaries'])} 处）"
             else:
                 limitations.append(f"变点扫描指标 {metrics} 不可用")
                 highlights = "指标不可用"

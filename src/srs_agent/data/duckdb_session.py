@@ -36,6 +36,14 @@ def _get_unified_columns(con: duckdb.DuckDBPyConnection, parquet_paths: list[str
     return cols
 
 
+def _normalize_hms_8(t_str: str) -> str:
+    core = t_str.strip().split(".")[0]
+    parts = core.split(":")
+    if len(parts) == 3:
+        return f"{int(parts[0]):02d}:{int(parts[1]):02d}:{int(parts[2]):02d}"
+    return core.zfill(8)[:8]
+
+
 def _build_scope_where(scope: ScopeFilter | None, cols_set: set[str]) -> str:
     if scope is None:
         return "TRUE"
@@ -69,6 +77,15 @@ def _build_scope_where(scope: ScopeFilter | None, cols_set: set[str]) -> str:
             clauses.append(f"(freqUserRbStart + COALESCE(freqUserRbNum, 1) - 1 >= {r0} AND freqUserRbStart <= {r1})")
         else:
             clauses.append(f"(freqUserRbStart >= {r0} AND freqUserRbStart <= {r1})")
+    if scope.wall_time_range is not None and "uwTime" in cols_set:
+        t_start, t_end = scope.wall_time_range
+        norm_t = "LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0')"
+        if t_start:
+            s8 = _normalize_hms_8(t_start).replace("'", "''")
+            clauses.append(f"({norm_t} >= '{s8}')")
+        if t_end:
+            e8 = _normalize_hms_8(t_end).replace("'", "''")
+            clauses.append(f"({norm_t} <= '{e8}')")
     return " AND ".join(clauses)
 
 
@@ -194,6 +211,21 @@ def open_session_duckdb(
                    OR src.csv_structure_status != 'COMPLETE';
                 """
             )
+
+            if scope and scope.wall_time_range is not None and "uwTime" in cols_set:
+                try:
+                    tr = con.execute(
+                        f"""
+                        SELECT MIN(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0')),
+                               MAX(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0'))
+                        FROM read_parquet({plist}, union_by_name=true)
+                        WHERE flow_status = 'VALID_FLOW' AND uwTime IS NOT NULL
+                        """
+                    ).fetchone()
+                    if tr and tr[0] and tr[1]:
+                        meta["actual_time_range"] = [str(tr[0]), str(tr[1])]
+                except Exception:
+                    pass
 
             if l1_arr_paths:
                 aplist = _parquet_list_sql(l1_arr_paths)

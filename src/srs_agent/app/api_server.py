@@ -265,6 +265,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"诊断执行异常: {exc}") from exc
 
     @app.get("/api/turns/{analysis_id}/events")
     def stream_turn_events(analysis_id: str) -> StreamingResponse:

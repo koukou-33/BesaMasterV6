@@ -32,6 +32,37 @@ _ASSERTION_CLAUSE_RE = re.compile(
 )
 
 
+_TIME_TOKEN = r"\d{1,2}:\d{2}:\d{2}(?:\.\d+)?"
+_TIME_BETWEEN_RE = re.compile(rf"({_TIME_TOKEN})\s*(?:~|～|\-|到|至)\s*({_TIME_TOKEN})")
+_TIME_AFTER_RE = re.compile(rf"(?:从\s*)?({_TIME_TOKEN})\s*(?:之后|以后|开始|往后|起|后)")
+_TIME_BEFORE_RE = re.compile(rf"({_TIME_TOKEN})\s*(?:之前|以前|为止|前)")
+
+
+def _norm_time_str(t: str) -> str:
+    t = t.strip()
+    if "." in t:
+        hms, frac = t.split(".", 1)
+    else:
+        hms, frac = t, ""
+    parts = hms.split(":")
+    if len(parts) == 3:
+        hms = f"{int(parts[0]):02d}:{int(parts[1]):02d}:{int(parts[2]):02d}"
+    return f"{hms}.{frac}" if frac else hms
+
+
+def _extract_wall_time_range(q: str) -> tuple[str | None, str | None] | None:
+    m = _TIME_BETWEEN_RE.search(q)
+    if m:
+        return (_norm_time_str(m.group(1)), _norm_time_str(m.group(2)))
+    m = _TIME_AFTER_RE.search(q)
+    if m:
+        return (_norm_time_str(m.group(1)), None)
+    m = _TIME_BEFORE_RE.search(q)
+    if m:
+        return (None, _norm_time_str(m.group(1)))
+    return None
+
+
 def _extract_subject_assertion(q: str) -> str | None:
     m = _ASSERTION_CLAUSE_RE.search(q)
     if not m:
@@ -79,6 +110,7 @@ def parse_intent_two_stage(
     enabled_ids = [m.dataset_id for m in enabled_mounts]
     ds_map = {d.dataset_id: d for d in datasets}
     detected_assertion = _extract_subject_assertion(q)
+    detected_time_range = _extract_wall_time_range(q)
 
     # ---------- Stage 1: 确定性控制动作提取 ----------
     control_actions: list[dict[str, Any]] = []
@@ -267,6 +299,7 @@ def parse_intent_two_stage(
         target_metrics=target_metrics,
         inherited_from_context=inherited_flag,
         detected_subject_assertion=detected_assertion,
+        detected_time_range=detected_time_range,
         control_actions=control_actions,
         dataset_bindings=bindings,
         confidence=0.92 if ambiguity is None else 0.65,

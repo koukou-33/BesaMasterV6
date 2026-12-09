@@ -252,6 +252,7 @@ class ScopeFilter(BaseModel):
     serving_only: bool = False
     slot_range: tuple[int, int] | None = None
     rb_range: tuple[int, int] | None = None
+    wall_time_range: tuple[str | None, str | None] | None = None  # (start_hms, end_hms), 如 ("01:32:59", None)
     exclude_values: dict[str, list[int | float | str]] = Field(default_factory=dict)
 
 
@@ -294,6 +295,7 @@ class IntentParseResult(BaseModel):
     target_metrics: list[str] = Field(default_factory=list)
     inherited_from_context: bool = False
     detected_subject_assertion: str | None = None
+    detected_time_range: tuple[str | None, str | None] | None = None
     control_actions: list[dict[str, Any]] = Field(default_factory=list)
     dataset_bindings: dict[str, str] = Field(default_factory=dict)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)

@@ -123,6 +123,10 @@ class SRSOrchestrator:
         if intent.detected_subject_assertion and intent.detected_subject_assertion != sess.subject_assertion:
             self.rt.db.update_session(session_id, subject_assertion=intent.detected_subject_assertion)
 
+        # 若本轮问句包含墙钟时间范围限定（如 "01:32:59 之后"），仅作用于本轮 scope（不污染会话持久化范围）
+        if intent.detected_time_range is not None and scope.wall_time_range is None:
+            scope = scope.model_copy(update={"wall_time_range": intent.detected_time_range})
+
         # 若存在前置控制动作（如剔除哨兵值 / 修改 role_arm），先确定性落盘
         if intent.control_actions:
             for act in intent.control_actions:
@@ -605,14 +609,22 @@ class SRSOrchestrator:
                     )
                 )
                 claim_index[(a.artifact_id, mp)] = cid
-                if len(claims) >= 12:
+                if len(claims) >= 24:
                     break
-            if len(claims) >= 12:
+            if len(claims) >= 24:
                 break
 
         prefix_notes: list[str] = []
         if ctx.intent.inherited_from_context and ctx.intent.target_metrics:
             prefix_notes.append(f"延续会话上下文（目标指标：{', '.join(ctx.intent.target_metrics)}）")
+        if ctx.scope.wall_time_range is not None:
+            ts0, ts1 = ctx.scope.wall_time_range
+            if ts0 and ts1:
+                prefix_notes.append(f"时间过滤：{ts0} ~ {ts1}")
+            elif ts0:
+                prefix_notes.append(f"时间过滤：{ts0} 之后")
+            elif ts1:
+                prefix_notes.append(f"时间过滤：{ts1} 之前")
         if ctx.subject_assertion:
             prefix_notes.append(f"已沿用前提「{ctx.subject_assertion}」")
         prefix = f"（{'；'.join(prefix_notes)}）" if prefix_notes else ""
@@ -622,29 +634,39 @@ class SRSOrchestrator:
         cp_data = (cp_art.summary_dict.get("changepoint_scan") or {}) if cp_art else {}
         cps = cp_data.get("changepoints") or []
 
-        if cp_art is not None and cps:
+        if cp_art is not None:
             metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
-            ev_clauses: list[str] = []
-            for i, ev in enumerate(cps[:3]):
-                cid_b = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_before"))
-                cid_a = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_after"))
-                cid_d = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].step_delta"))
-                if cid_b and cid_a and cid_d:
-                    ev_clauses.append(
-                        f"小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}, slot={ev['radio_slot']}) "
-                        f"发生{ev['pattern']}（{{{{claim:{cid_b}}}}} → {{{{claim:{cid_a}}}}}，跳变 {{{{claim:{cid_d}}}}}）"
-                    )
-            asym_note = ""
-            if cp_data.get("has_same_frame_asymmetric_changepoint"):
-                stable_cells = [c["cell_key"] for c in (cp_data.get("cell_summaries") or []) if c.get("stable")]
-                if stable_cells:
-                    asym_note = f"；同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变"
-            tpl = (
-                f"{prefix}{metric_name} 共检出 {len(cps)} 处显著突变："
-                + "；".join(ev_clauses)
-                + asym_note
-                + "。"
-            )
+            if cps:
+                ev_clauses: list[str] = []
+                for i, ev in enumerate(cps[:8]):
+                    cid_b = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_before"))
+                    cid_a = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_after"))
+                    cid_d = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].step_delta"))
+                    if cid_b and cid_a and cid_d:
+                        ev_clauses.append(
+                            f"小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}, slot={ev['radio_slot']}) "
+                            f"发生{ev['pattern']}（{{{{claim:{cid_b}}}}} → {{{{claim:{cid_a}}}}}，跳变 {{{{claim:{cid_d}}}}}）"
+                        )
+                asym_note = ""
+                if cp_data.get("has_same_frame_asymmetric_changepoint"):
+                    stable_cells = [c["cell_key"] for c in (cp_data.get("cell_summaries") or []) if c.get("stable")]
+                    if stable_cells:
+                        asym_note = f"；同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变"
+                tpl = (
+                    f"{prefix}{metric_name} 共检出 {len(cps)} 处显著突变："
+                    + "；".join(ev_clauses)
+                    + asym_note
+                    + "。"
+                )
+            elif int(cp_data.get("total_samples") or 0) == 0:
+                atr = cp_data.get("actual_time_range")
+                atr_txt = f"，当前数据集实际覆盖时间范围为 {atr[0]} ~ {atr[1]}" if atr else ""
+                tpl = f"{prefix}{metric_name} 在指定时间/过滤范围内命中 0 条样本{atr_txt}，请核对时间点后重试。"
+            else:
+                n_obs = int(cp_data.get("total_samples") or 0)
+                otr = cp_data.get("observed_time_range")
+                otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {n_obs} 条样本）" if otr else f"（共 {n_obs} 条样本）"
+                tpl = f"{prefix}{metric_name} 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳。"
         elif claims:
             parts = [f"{c.claim_text}为 {{{{claim:{c.claim_id}}}}}" for c in claims[:4]]
             tpl = f"{prefix}基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"

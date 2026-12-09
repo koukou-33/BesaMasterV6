@@ -12,11 +12,14 @@ from .header_norm import sql_ident
 
 
 def _parse_wall_utc_ms(date_str: Any, time_str: Any) -> int | None:
-    if not date_str or not time_str:
+    if not time_str:
         return None
-    ds, ts = str(date_str).strip(), str(time_str).strip()
-    if not ds or not ts:
+    ts = str(time_str).strip()
+    if not ts:
         return None
+    ds = str(date_str).strip() if date_str else "1970-01-01"
+    if not ds or ds.lower() == "none":
+        ds = "1970-01-01"
     for fmt in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
         try:
             return int(round(dt.datetime.strptime(f"{ds} {ts}", fmt).replace(tzinfo=dt.timezone.utc).timestamp() * 1000))
@@ -112,11 +115,9 @@ def extract_6d_waveform_profile(
     p10, p25, p50, p75, p95 = _pct(0.10), _pct(0.25), _pct(0.50), _pct(0.75), _pct(0.95)
     iqr = p75 - p25
 
-    # 一阶差分抖动
     diffs = [abs(vals[i] - vals[i - 1]) for i in range(1, n)]
     mean_abs_diff = sum(diffs) / len(diffs) if diffs else 0.0
 
-    # 线性回归斜率（单位：每 1000 slot / 0.5s 的变化量）
     ms = sum(slots) / n
     denom = sum((s - ms) ** 2 for s in slots)
     slope_per_1k_slot = (
@@ -141,6 +142,35 @@ def extract_6d_waveform_profile(
     }
 
 
+def _row_wall_time(
+    rec: dict[str, Any],
+    *,
+    sec_first_slot: dict[tuple[str, str, str], int],
+    global_anchor_slot: int | None,
+    global_anchor_ms: int | None,
+    scs_khz: int,
+) -> tuple[str, str]:
+    """优先锚定当前行真实 uwTime（避免跨 domain_id 缺口漂移），秒内毫秒由同秒首 slot 偏移推算。"""
+    sps = max(1, scs_khz // 15)
+    slot_ms = 1.0 / sps
+    wt = rec.get("uw_time")
+    wd = rec.get("uw_date")
+    if wt:
+        base_ms = _parse_wall_utc_ms(wd, wt)
+        if base_ms is not None:
+            sec_key = (rec["domain_id"], str(wd or ""), str(wt))
+            f_slot = sec_first_slot.get(sec_key, rec["radio_slot"])
+            offset_ms = max(0.0, min(999.0, (rec["radio_slot"] - f_slot) * slot_ms))
+            # 若全文件只有一个 uwTime 秒，退回与图表对齐的整帧锚点偏移，保持与图表毫秒完全一致
+            if len(sec_first_slot) <= 1 and global_anchor_slot is not None and global_anchor_ms is not None:
+                return _fmt_wall_time(rec["radio_slot"], global_anchor_slot, global_anchor_ms, scs_khz)
+            d = dt.datetime.fromtimestamp((base_ms + offset_ms) / 1000.0, tz=dt.timezone.utc)
+            hms = d.strftime("%H:%M:%S.") + f"{d.microsecond // 1000:03d}"
+            full = (f"{wd} " if wd else "") + hms
+            return hms, full
+    return _fmt_wall_time(rec["radio_slot"], global_anchor_slot, global_anchor_ms, scs_khz)
+
+
 def scan_changepoints(
     con: duckdb.DuckDBPyConnection,
     metric: str,
@@ -149,9 +179,10 @@ def scan_changepoints(
     available_cols: set[str] | None = None,
     scs_khz: int = 30,
     max_points: int = 8,
+    actual_time_range: list[str] | None = None,
 ) -> dict[str, Any]:
-    """在同 (cell_key, domain_id) 内精确定位突变发生时刻（墙钟时间 + SFN + radio_slot）、突变形态（前后精确值与均值跳变），
-    并执行跨小区同帧对照（识别某小区突变而同帧期其他小区平稳的不对称事件）。"""
+    """在同 (cell_key, domain_id) 内按 slot 中位数去重后精确定位突变时刻（真实墙钟时间 + SFN + radio_slot）、
+    突变形态（前后精确值与均值跳变），并执行跨小区同帧对照。"""
     q = sql_ident(metric)
     cols = available_cols or set()
     bwp_expr = "bwpId" if "bwpId" in cols else "NULL"
@@ -159,8 +190,8 @@ def scan_changepoints(
     frm_expr = "frmNum" if "frmNum" in cols else "NULL"
     subf_expr = "subFrmNum" if "subFrmNum" in cols else "NULL"
     sid_expr = "slotId" if "slotId" in cols else "NULL"
-    date_expr = "uwDate" if "uwDate" in cols else "NULL"
-    time_expr = "uwTime" if "uwTime" in cols else "NULL"
+    date_expr = "CAST(uwDate AS VARCHAR)" if "uwDate" in cols else "NULL"
+    time_expr = "CAST(uwTime AS VARCHAR)" if "uwTime" in cols else "NULL"
     where = f"dataset_id = '{dataset_id.replace(chr(39), chr(39)*2)}'" if dataset_id else "TRUE"
 
     rows = con.execute(
@@ -177,16 +208,55 @@ def scan_changepoints(
     spf = 10 * sps
     slot_ms = 1.0 / sps
 
-    # 与 chart_spec.py 完全同源的墙钟时间锚点（对齐到最小整 SFN 帧边界）
     min_slot: int | None = None
     first_wall_ref: tuple[int, int] | None = None
+    sec_first_slot: dict[tuple[str, str, str], int] = {}
+    observed_times: list[str] = []
+
+    # 按 (cell_key, domain_id, radio_slot) 聚合，消除同 slot 多 resourceId/symIdx 引起的伪抖动
+    slot_buckets: dict[tuple[str, str, int], dict[str, Any]] = {}
     for r in rows:
+        try:
+            fv = float(r[3])
+            if not math.isfinite(fv):
+                continue
+        except (TypeError, ValueError):
+            continue
+        ck, dom = str(r[0]), str(r[1])
         rs = int(r[2])
+        wd = str(r[9]).strip() if r[9] is not None else ""
+        wt = str(r[10]).strip() if r[10] is not None else ""
+        if wt:
+            observed_times.append(wt.split(".")[0].zfill(8))
+            sk = (dom, wd, wt)
+            if sk not in sec_first_slot or rs < sec_first_slot[sk]:
+                sec_first_slot[sk] = rs
         min_slot = rs if min_slot is None else min(min_slot, rs)
-        if first_wall_ref is None:
-            w_ms = _parse_wall_utc_ms(r[9], r[10])
+        if first_wall_ref is None and wt:
+            w_ms = _parse_wall_utc_ms(wd, wt)
             if w_ms is not None:
                 first_wall_ref = (rs, w_ms)
+
+        bkey = (ck, dom, rs)
+        b = slot_buckets.get(bkey)
+        if b is None:
+            sfn = int(float(r[6])) if r[6] is not None else (rs // spf)
+            b = {
+                "cell_key": ck,
+                "domain_id": dom,
+                "radio_slot": rs,
+                "vals": [fv],
+                "bwp": r[4],
+                "rb": r[5],
+                "sfn": sfn,
+                "subframe": int(float(r[7])) if r[7] is not None else None,
+                "slot_id": int(float(r[8])) if r[8] is not None else None,
+                "uw_date": wd,
+                "uw_time": wt,
+            }
+            slot_buckets[bkey] = b
+        else:
+            b["vals"].append(fv)
 
     anchor_slot = (min_slot // spf) * spf if min_slot is not None else None
     anchor_ms = (
@@ -195,24 +265,13 @@ def scan_changepoints(
         else None
     )
 
-    # 按 (cell_key, domain_id) 分组，同时构建 cell 级全量观测表用于同帧跨小区比对
     by_dom: dict[tuple[str, str], list[dict[str, Any]]] = {}
     by_cell: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        ck, dom = str(r[0]), str(r[1])
-        rs = int(r[2])
-        sfn = int(r[6]) if r[6] is not None else (rs // spf)
-        rec = {
-            "radio_slot": rs,
-            "val": float(r[3]),
-            "bwp": r[4],
-            "rb": r[5],
-            "sfn": sfn,
-            "subframe": int(r[7]) if r[7] is not None else None,
-            "slot_id": int(r[8]) if r[8] is not None else None,
-        }
-        by_dom.setdefault((ck, dom), []).append(rec)
-        by_cell.setdefault(ck, []).append(rec)
+    for b in slot_buckets.values():
+        vs = sorted(b["vals"])
+        b["val"] = vs[len(vs) // 2]
+        by_dom.setdefault((b["cell_key"], b["domain_id"]), []).append(b)
+        by_cell.setdefault(b["cell_key"], []).append(b)
 
     events: list[dict[str, Any]] = []
     config_boundaries: list[dict[str, Any]] = []
@@ -231,21 +290,20 @@ def scan_changepoints(
                     {"cell_key": ck, "radio_slot": pts[i]["radio_slot"], "kind": "rb_num_change", "from": pts[i - 1]["rb"], "to": pts[i]["rb"]}
                 )
 
-        if n < 4:
+        if n < 3:
             continue
 
         vals = [p["val"] for p in pts]
         mean_all = sum(vals) / n
         global_std = math.sqrt(sum((v - mean_all) ** 2 for v in vals) / n)
         if global_std < 1e-6:
-            # 序列完全平稳（如小区 2_302 taValue 恒定 16.0）
             continue
 
         abs_diffs = sorted(abs(vals[i] - vals[i - 1]) for i in range(1, n))
         mad_diff = abs_diffs[len(abs_diffs) // 2] if abs_diffs else 0.0
-        jump_thr = max(3.0 * mad_diff, 0.8 * global_std, 1e-6)
+        q75_diff = abs_diffs[min(len(abs_diffs) - 1, int(0.75 * len(abs_diffs)))] if abs_diffs else 0.0
+        jump_thr = max(3.5 * mad_diff, 2.0 * q75_diff, 0.45 * global_std, 1e-6)
 
-        # 阶段 1：精准定位逐点阶跃/突变边界（直接锁定跳变发生的首个采样点，不被长滑窗抹平）
         step_candidates: list[tuple[float, int]] = []
         for i in range(1, n):
             step_d = abs(vals[i] - vals[i - 1])
@@ -257,7 +315,6 @@ def scan_changepoints(
             if all(abs(idx - s_idx) >= 3 for s_idx in selected_idxs):
                 selected_idxs.append(idx)
 
-        # 阶段 2：若无明显单点阶跃（如缓慢斜坡漂移），回退至局部滑动窗扫描
         if not selected_idxs and n >= 6:
             win = max(3, min(12, n // 4))
             best_idx, best_score = -1, 0.0
@@ -280,7 +337,6 @@ def scan_changepoints(
             step_delta = val_after - val_before
             win_delta = m_after - m_before
 
-            # 判定突变形态：阶跃抬升 / 阶跃回落 / 正向尖峰 / 负向掉坑
             is_sustained = (loc_w >= 2 and abs(win_delta) >= 0.5 * abs(step_delta)) or (idx == n - 1)
             if step_delta > 0:
                 pattern = "阶跃抬升" if is_sustained else "正向尖峰"
@@ -290,8 +346,12 @@ def scan_changepoints(
             cp_pt = pts[idx]
             prev_pt = pts[idx - 1]
             cp_slot = cp_pt["radio_slot"]
-            hms, full_dt = _fmt_wall_time(cp_slot, anchor_slot, anchor_ms, scs_khz)
-            prev_hms, _ = _fmt_wall_time(prev_pt["radio_slot"], anchor_slot, anchor_ms, scs_khz)
+            hms, full_dt = _row_wall_time(
+                cp_pt, sec_first_slot=sec_first_slot, global_anchor_slot=anchor_slot, global_anchor_ms=anchor_ms, scs_khz=scs_khz
+            )
+            prev_hms, _ = _row_wall_time(
+                prev_pt, sec_first_slot=sec_first_slot, global_anchor_slot=anchor_slot, global_anchor_ms=anchor_ms, scs_khz=scs_khz
+            )
             near_cfg = any(abs(b["radio_slot"] - cp_slot) <= 200 and b["cell_key"] == ck for b in config_boundaries)
             z_sc = abs(step_delta if abs(step_delta) > abs(win_delta) else win_delta) / max(global_std, 0.5)
 
@@ -321,12 +381,10 @@ def scan_changepoints(
             )
             cell_cp_counts[ck] = cell_cp_counts.get(ck, 0) + 1
 
-    # 筛选最显著的 max_points 处变点后，按时间顺序（radio_slot）排列便于阅读变化过程
     events.sort(key=lambda e: e["z_score"], reverse=True)
     events = events[:max_points]
-    events.sort(key=lambda e: (e["radio_slot"], e["cell_key"]))
+    events.sort(key=lambda e: (e["wall_time"], e["radio_slot"], e["cell_key"]))
 
-    # 跨小区同帧（±2 帧即 ±2*spf slots）对照检查
     has_asymmetric = False
     for ev in events:
         ck = ev["cell_key"]
@@ -371,8 +429,13 @@ def scan_changepoints(
             }
         )
 
+    obs_tr = [min(observed_times), max(observed_times)] if observed_times else None
     return {
         "metric": metric,
+        "total_samples": len(rows),
+        "slot_samples": len(slot_buckets),
+        "observed_time_range": obs_tr,
+        "actual_time_range": actual_time_range or obs_tr,
         "changepoint_count": len(events),
         "changepoints": events,
         "cell_summaries": cell_summaries,

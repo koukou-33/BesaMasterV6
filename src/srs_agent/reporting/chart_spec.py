@@ -14,12 +14,14 @@ from ..schemas import ChartMarkLine, ChartSeriesSpec, ChartSpec, ChartType, Dril
 
 def _parse_wall_utc_ms(date_str: Any, time_str: Any) -> int | None:
     """将 CSV 的 uwDate/uwTime 解析为墙钟 UTC 毫秒（前端统一用 getUTC* 渲染，杜绝跨时区偏移）。"""
-    if not date_str or not time_str:
+    if not time_str:
         return None
-    ds = str(date_str).strip()
     ts = str(time_str).strip()
-    if not ds or not ts:
+    if not ts:
         return None
+    ds = str(date_str).strip() if date_str else "1970-01-01"
+    if not ds or ds.lower() == "none":
+        ds = "1970-01-01"
     for fmt in ("%Y/%m/%d %H:%M:%S.%f", "%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
         try:
             parsed = dt.datetime.strptime(f"{ds} {ts}", fmt).replace(tzinfo=dt.timezone.utc)

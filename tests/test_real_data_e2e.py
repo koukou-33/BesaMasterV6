@@ -370,4 +370,60 @@ def test_crnti_premise_changepoint_time_and_multiturn_followup(tmp_path: Path) -
     assert "taValue" in spec2["title"] and "usrRsrp" not in spec2["title"]
 
 
+def test_wall_time_filter_changepoint_and_zero_hit_diagnostics(tmp_path: Path) -> None:
+    """回归实测问题 V-13：问句 '01:32:59 之后有几次突变，分别是什么，怎么变得'
+    1) 构造 01:32:55~01:33:05 真实多秒含多资源同 slot 数据（01:32:59 前有 1 次大跳变，01:32:59 后有 2 次跳变）
+       -> 仅统计 01:32:59 之后的 2 次突变，精确报出墙钟时间、SFN、前值→后值与形态；
+    2) 在时间范围完全不重叠的区间（如 01:32:59 之后查 01:33:59 之后）-> 严禁输出空结果，明确提示命中 0 条样本与数据集实际时间范围。
+    """
+    csv_p = tmp_path / "drive_013259.csv"
+    header = "uwTtiCnt1,uwDate,uwTime,logicCellId,symIdx,frmNum,subFrmNum,slotId,crnti,l2PhyCellInst,ueLayerNum,taValue,usrRsrp,srsUeNiDb,preSinr,bwpId,freqUserRbStart,freqUserRbNum,resourceId,compFlag"
+    lines = [header]
+    # 01:32:56~01:32:58（前置大跳变 10 -> 200，不应混入 01:32:59 之后的结果）
+    tti = 1000
+    for i in range(12):
+        sec = f"01:32:{56 + i // 4:02d}"
+        ta = 10 if i < 6 else 200
+        lines.append(f"{tti},2026/10/11,{sec},1,0,{10 + i},6,0,1001,101,2,{ta},-92,-118,22,0,0,272,0,0")
+        tti += 1
+    # 01:32:59~01:33:03（同 slot 含 2 个 resourceId；2 次清晰阶跃：20->65 与 65->25）
+    for i in range(24):
+        sec_idx = 59 + (i // 5)
+        mm = 32 if sec_idx < 60 else 33
+        ss = sec_idx if sec_idx < 60 else sec_idx - 60
+        sec = f"01:{mm:02d}:{ss:02d}"
+        ta = 20 if i < 8 else (65 if i < 16 else 25)
+        for res_id in (0, 1):
+            lines.append(f"{tti},2026/10/11,{sec},1,0,{40 + i},6,0,1001,101,2,{ta + res_id * 0},-92,-118,22,0,0,272,{res_id},0")
+            tti += 1
+    csv_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_tfilt", display_name="013259实测集")
+    sess = rt.db.create_session("时间过滤突变测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    orch = SRSOrchestrator(rt)
+
+    # 先确立主题为 taValue，再追问 "01:32:59 之后有几次突变，分别是什么，怎么变得"
+    orch.run_turn(session_id=sess.session_id, question="看看taValue变化")
+    r_after = orch.run_turn(session_id=sess.session_id, question="01:32:59 之后有几次突变，分别是什么，怎么变得")
+    assert r_after["status"] == "COMPLETED"
+    assert r_after["intent"]["detected_time_range"] == ("01:32:59", None)
+    assert r_after["intent"]["target_metrics"] == ["taValue"]
+    ans = r_after["report"]["direct_answer"]
+    assert "时间过滤：01:32:59 之后" in ans
+    assert "2 处显著突变" in ans
+    assert "20.0" in ans and "65.0" in ans and "25.0" in ans
+    assert "200.0" not in ans  # 01:32:59 之前的跳变已被严格过滤
+
+    # 边界：查询超出数据范围的时间点（01:35:00 之后）-> 严禁空结果，必须明确提示 0 条样本与实际时间范围
+    r_empty = orch.run_turn(session_id=sess.session_id, question="01:35:00 之后有几次突变，分别是什么，怎么变得")
+    assert r_empty["status"] == "COMPLETED"
+    ans_e = r_empty["report"]["direct_answer"]
+    assert "命中 0 条样本" in ans_e
+    assert "01:32:56" in ans_e and "01:33:03" in ans_e
+
+
+
 
