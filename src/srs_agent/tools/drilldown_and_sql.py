@@ -32,6 +32,12 @@ def run_explain_result(
 ) -> ToolArtifact:
     """毫秒级回查原始宽表行、source_file:file_row_id 及按 rxAntNum 清洗后的有效长数组。"""
     t0 = time.perf_counter()
+    eff_scope = scope.model_copy() if scope else ScopeFilter()
+    if slot_range is not None:
+        eff_scope.slot_range = slot_range
+    if rb_range is not None:
+        eff_scope.rb_range = rb_range
+
     qfp = compute_query_fingerprint(
         {
             "tool": "explain_result",
@@ -40,17 +46,13 @@ def run_explain_result(
             "slot_range": slot_range,
             "rb_range": rb_range,
             "limit": limit,
+            "scope": eff_scope.model_dump(),
         }
     )
     if (cached := rt.get_cached(qfp)) is not None:
         return cached
 
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
-    eff_scope = scope.model_copy() if scope else ScopeFilter()
-    if slot_range is not None:
-        eff_scope.slot_range = slot_range
-    if rb_range is not None:
-        eff_scope.rb_range = rb_range
 
     with open_session_duckdb(
         rt.db,
@@ -131,7 +133,14 @@ def run_safe_sql_tool(
 ) -> ToolArtifact:
     """在 `SET enable_external_access = false;` + 白名单视图沙箱中执行只读 SQL。"""
     t0 = time.perf_counter()
-    qfp = compute_query_fingerprint({"tool": "run_safe_sql", "ds": sorted(dataset_ids), "sql": sql.strip()})
+    qfp = compute_query_fingerprint(
+        {
+            "tool": "run_safe_sql",
+            "ds": sorted(dataset_ids),
+            "sql": sql.strip(),
+            "scope": scope.model_dump() if scope else {},
+        }
+    )
     if (cached := rt.get_cached(qfp)) is not None:
         return cached
 

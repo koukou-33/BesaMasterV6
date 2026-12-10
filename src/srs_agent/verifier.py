@@ -27,7 +27,7 @@ _EXEMPT_CONTEXT_PATTERNS = [
     re.compile(r"\d{1,2}\s*[点时](?:\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?)?"),  # 中文时钟写法如 1点32分
     re.compile(r"【时间未识别提示：[^】]*】"),                           # 系统显式时间格式告警块（非指标声明）
     re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b"),                         # 2026-11-26 或 2026/10/11 日期
-    re.compile(r"[+\-]?\d+(?:\.\d+)?s\b"),                              # +0.236s 相对时间
+    re.compile(r"[+\-]?\d+(?:\.\d+)?\s*(?:ms|s)\b", re.IGNORECASE),     # +0.236s / 100ms 相对时间
     re.compile(r"\b(?:15|30|60|120)\s*kHz\b", re.IGNORECASE),           # 子载波间隔
     re.compile(r"\bP(?:05|10|25|50|75|90|95|99)\b", re.IGNORECASE),     # 分位数名称
     re.compile(r"\bTop[\-\s]?\d+\b", re.IGNORECASE),                    # Top-1 / Top-3 排名标识

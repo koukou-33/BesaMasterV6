@@ -28,7 +28,10 @@
 | **V-18** | 2026-12-09 | 时间解析鲁棒性（缺省秒补零） | 问“01:32之后”与“01:33之后”因缺少秒导致时间过滤失效并输出相同结果；升级支持 `HH:MM` 秒级可选自动补零 `:00`、全角冒号与中文时间写法 | `c8e46d5` | 已修复并回归通过 |
 | **V-19** | 2026-12-09 | 未识别时间显式告警（杜绝静默降级） | 时间限定信息未被理解时直接沉默按全量数据输出；新增 `unparsed_time_warning` 与数据集覆盖时间提示，杜绝静默忽略时间条件 | `c8e46d5` | 已修复并回归通过 |
 | **V-20** | 2026-12-09 | SPF 生效分析全链路漏斗可读性增强 | 存在流控且 `codeUsrSpfFlag` 部分为空时，问“这份数据的spf生效情况怎么样”仅报孤立生效条数；补充原始总行数、流控过滤数、有效行数、ON/OFF/NULL 空值行数、开关态与去重口径完整漏斗 | `6492137` | 已修复并回归通过 |
-| **V-21** | 2026-12-09 | 大文件多份上传 `WinError 64` 与前端状态同步 | Windows 在线上传 10×200MB（2GB）报 `WinError 64` 且界面不见新数据需重启才见；改为 16MB 幂等分片直写上传（3 次重试）、加固 uvicorn 与前端断线自愈自动刷新 | 当前提交 | 已修复并回归通过 |
+| **V-21** | 2026-12-09 | 大文件多份上传 `WinError 64` 与前端状态同步 | Windows 在线上传 10×200MB（2GB）报 `WinError 64` 且界面不见新数据需重启才见；改为 16MB 幂等分片直写上传（3 次重试）、加固 uvicorn 与前端断线自愈自动刷新 | `6e68626` | 已修复并回归通过 |
+| **V-22** | 2026-12-09 | 变点打分排位与全局截断丢平台阶跃 | 强震荡单点 ±80 尖峰霸占全局 Top-8 挤掉 `01:34:56` 平台阶跃（18→74→20→58）；升级局部平稳平台突变加权、后续 160ms 快速震荡追踪、全量分时段计数与分桶轮询保底选取 | 当前提交 | 已修复并回归通过 |
+| **V-23** | 2026-12-09 | 跨小区同帧分歧与对端核查截断丢失 | `peer_cells_same_frame` 基于截断集合核查且 `cross_cell_divergences` 被前段尖峰占满 Top-3/claim 截断；改为全量未截断双轨对齐计算、按分钟分桶保留与优先配额注册 | 当前提交 | 已修复并回归通过 |
+| **V-24** | 2026-12-09 | Post-LLM 护栏缺口与同类截断/缓存排查 | 追问“01:34之后有几次突变…”被 LLM 改判 `MICRO_DRILLDOWN` 跳过继承护栏致输出空；全套后置硬护栏移至 LLM 之后并同步修复 `drilldown/safe_sql` 缺 scope 缓存键及散点图 `LIMIT` 尾部截断 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -240,4 +243,25 @@
      - `uploadFilesChunked()` 将大文件按 16MB 切片逐片上传，单片支持 3 次指数退避自动重试并实时展示逐文件、逐分片与吞吐率（MB/s）进度；
      - 新增 `syncBackgroundImports()`、`refreshDatasetsOnly()`、`scheduleIngestingSync()` 与左侧手动 `刷新` 按钮：页面加载、轮询推进、上传波动或存在 `INGESTING` 数据集时自动接管后台任务并实时刷新数据集列表，杜绝“重启才可见”。
 - **回归用例**：`tests/test_real_data_e2e.py::test_chunked_upload_session_idempotent_retry_and_auto_sync`。
+
+---
+
+### V-22 / V-23 / V-24：单用户双小区拉网实测暴露的 3 类算法/路由截断缺陷与同类全链路排查
+- **复现场景**：单用户 UDT 拉网数据（`01:31:59 ~ 01:35:08`，`101` 与 `302` 双小区）：
+  - `101` 小区：`01:32~01:34` 剧烈震荡夹杂大量 `±80` 单点尖峰，至 `01:34:44` 进入 `ta=18` 平稳平台；`01:34:56 frm151` 从 `18` 跳到 `74` 并于 100ms 内快速震荡回落 `74→20→58`；
+  - `302` 小区：同时段平稳在 `16`，无同步跳变。
+  - 第 1 轮问“这是一份udt数据，这个用户在不同小区的ta变化怎么样”仅答出 `01:32~01:34` 内的 8 次尖峰；第 2 轮追问“01:34之后有几次突变，分别在什么时候，是什么现象”输出空。
+- **根因定位（含同类排查）**：
+  1. **打分排位与全局 Top-8 截断（V-22）**：`waveform.py::scan_changepoints()` 仅按裸 `abs(step_delta)/global_std` 排全球 Top-8，大量 `±80` 单点尖峰把 `01:34:56` 真正从平稳平台爆发的 `18→74` 平台阶跃挤掉，且不报全量真实总数；
+  2. **跨小区同帧分歧与对端核查受截断污染（V-23）**：`peer_cells_same_frame` 在截断后 `events` 上查对端是否突变；`cross_cell_divergences` 全局 Top-3 截断与 `analyze_series.py`/`graph.py` 32 条 claim 上限将 `01:34:56`（`101=74 vs 302=16`）的跨小区同帧分歧吞没；
+  3. **Post-LLM 护栏缺口导致 `MICRO_DRILLDOWN` 劫持（V-24）**：`intent_router.py` 多轮继承逻辑写在 LLM 调用**之前**，LLM 把带时间范围的追问改判为 `MICRO_DRILLDOWN` 绕过护栏并走向 `run_explain_result`（无变点无图表无 claims），呈现空答复；
+  4. **同类排查同步发现的 2 处隐藏同源坑**：
+     - `tools/drilldown_and_sql.py` 的 `run_explain_result` 与 `run_safe_sql_tool` 缓存指纹 `qfp` 遗漏 `scope`（含 `wall_time_range`）；
+     - `reporting/chart_spec.py::build_scatter_chart_spec()` 对超 10 万行大图使用 `ORDER BY radio_slot LIMIT 100000` 头部硬截断，会把 `01:34~01:35` 尾部数据直接从散点图裁掉。
+- **修复方案**：
+  1. **局部平台突破加权 + 160ms 震荡追踪 + 分时段轮询保底（`data/waveform.py`）**：新增局部平稳背景检测与平台阶跃加权评分、后续 160ms 快速震荡轨迹追踪（`post_oscillation`）、全量未截断总数（`total_detected_changepoints`）与按分钟分布（`time_bucket_summary`），采用分钟分桶轮询选取（上限 12 处），确保任何活跃分钟段的关键突变都不被高噪尖峰挤掉；
+  2. **全量未截断跨小区同帧对照与分歧保留（`data/waveform.py` + `tools/analyze_series.py` + `agent/graph.py`）**：`peer_cells_same_frame` 基于全量 `all_events` 判定；`cross_cell_divergences` 基于全量未截断配对集合（优先 `(uw_sec, sfn)` 对齐 + `radio_slot // spf` 兜底）按分钟分桶保留最多 6 处，并在 `analyze_series.py` 优先注册分歧 claims、`graph.py` 提额至 60 条且展示多时段代表分歧；
+  3. **不可绕过的 Post-LLM 护栏体系（`agent/intent_router.py`）**：在 LLM 返回之后强制拦截无凭证 `MICRO_DRILLDOWN` / `SESSION_CONTROL` / `EXPLORATORY_OR_OOS` 误判，强制锁定含突变/时间范围追问至 `ANOMALY_DIAGNOSE` 并二次复核多轮指标继承；
+  4. **同类隐患清零**：补齐 `drilldown_and_sql.py` 的 `scope` 缓存指纹；将 `chart_spec.py` 超 10 万点散点图改为全时段分小区均匀步长抽样（杜绝尾部裁切）。
+- **回归用例**：`tests/test_real_data_e2e.py::test_udt_spike_plateau_stratified_changepoint_divergence_and_llm_micro_guardrail`。
 

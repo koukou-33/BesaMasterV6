@@ -611,9 +611,9 @@ class SRSOrchestrator:
                     )
                 )
                 claim_index[(a.artifact_id, mp)] = cid
-                if len(claims) >= 32:
+                if len(claims) >= 60:
                     break
-            if len(claims) >= 32:
+            if len(claims) >= 60:
                 break
 
         # 提取任意产物携带的数据集实际覆盖时间范围，用于时间过滤 0 命中或未识别时间告警时提供参照
@@ -655,7 +655,7 @@ class SRSOrchestrator:
             boundaries.append(f"未识别时间过滤提示：{full_warn}")
             unparsed_warn_prefix = f"【时间未识别提示：{full_warn}】"
 
-        # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区 + 跨小区同帧最大差距”的结构化回答
+        # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区 + 跨小区同帧分歧”的结构化回答
         cp_art = next((a for a in artifacts if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN), None)
         cp_data = (cp_art.summary_dict.get("changepoint_scan") or {}) if cp_art else {}
         cps = cp_data.get("changepoints") or []
@@ -664,42 +664,54 @@ class SRSOrchestrator:
         def _build_div_note() -> str:
             if not cp_art or not divs:
                 return ""
-            dv = divs[0]
-            cid_va = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].val_a"))
-            cid_vb = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].val_b"))
-            cid_ad = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].abs_diff"))
-            cid_md = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.cross_cell_divergences[0].median_abs_diff"))
-            if cid_va and cid_vb and cid_ad and cid_md:
-                return (
-                    f"；跨小区同帧最大差距出现在 {dv['wall_time']} (SFN {dv['sfn']})，"
-                    f"小区 {dv['cell_a']} 为 {{{{claim:{cid_va}}}}}、小区 {dv['cell_b']} 为 {{{{claim:{cid_vb}}}}}，"
-                    f"同帧差值 {{{{claim:{cid_ad}}}}}（全时段同帧差值中位数 {{{{claim:{cid_md}}}}}）"
-                )
-            return ""
+            div_clauses: list[str] = []
+            for j, dv in enumerate(divs[:3]):
+                cid_va = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.cross_cell_divergences[{j}].val_a"))
+                cid_vb = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.cross_cell_divergences[{j}].val_b"))
+                cid_ad = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.cross_cell_divergences[{j}].abs_diff"))
+                cid_md = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.cross_cell_divergences[{j}].median_abs_diff"))
+                if cid_va and cid_vb and cid_ad and cid_md:
+                    med_suffix = f"（全时段同帧差值中位数 {{{{claim:{cid_md}}}}}）" if j == 0 else ""
+                    div_clauses.append(
+                        f"{dv['wall_time']} (SFN {dv['sfn']}) 小区 {dv['cell_a']} 为 {{{{claim:{cid_va}}}}}、"
+                        f"小区 {dv['cell_b']} 为 {{{{claim:{cid_vb}}}}}，同帧差值 {{{{claim:{cid_ad}}}}}{med_suffix}"
+                    )
+            if not div_clauses:
+                return ""
+            if len(div_clauses) == 1:
+                return f"；跨小区同帧最大差距出现在 {div_clauses[0]}"
+            return "；跨小区同帧最大差距与代表分歧：" + "；".join(div_clauses)
 
         act_art = next((a for a in artifacts if a.evidence_type == EvidenceType.ACTIVATION_RATIO), None)
 
         if cp_art is not None:
             metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
             div_note = _build_div_note()
+            total_det = int(cp_data.get("total_detected_changepoints") or len(cps))
+            bucket_map = cp_data.get("time_bucket_summary") or {}
             if cps:
                 ev_clauses: list[str] = []
-                for i, ev in enumerate(cps[:8]):
+                for i, ev in enumerate(cps[:12]):
                     cid_b = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_before"))
                     cid_a = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_after"))
                     cid_d = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].step_delta"))
                     if cid_b and cid_a and cid_d:
+                        osc_note = "，随后短时快速震荡回落" if ev.get("post_oscillation") else ""
                         ev_clauses.append(
                             f"小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}, slot={ev['radio_slot']}) "
-                            f"发生{ev['pattern']}（{{{{claim:{cid_b}}}}} → {{{{claim:{cid_a}}}}}，跳变 {{{{claim:{cid_d}}}}}）"
+                            f"发生{ev['pattern']}（{{{{claim:{cid_b}}}}} → {{{{claim:{cid_a}}}}}，跳变 {{{{claim:{cid_d}}}}}{osc_note}）"
                         )
                 asym_note = ""
                 if cp_data.get("has_same_frame_asymmetric_changepoint"):
                     stable_cells = [c["cell_key"] for c in (cp_data.get("cell_summaries") or []) if c.get("stable")]
                     if stable_cells:
                         asym_note = f"；同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变"
+                header_cnt = f"{metric_name} 共检出 {total_det} 处显著突变"
+                if total_det > len(cps):
+                    b_txt = "、".join(f"{k} 段 {v} 次" for k, v in bucket_map.items())
+                    header_cnt += f"（按时间分段与平台显著性精选展示 {len(cps)} 处代表事件；分时段分布：{b_txt}）"
                 tpl = (
-                    f"{unparsed_warn_prefix}{prefix}{metric_name} 共检出 {len(cps)} 处显著突变："
+                    f"{unparsed_warn_prefix}{prefix}{header_cnt}："
                     + "；".join(ev_clauses)
                     + asym_note
                     + div_note

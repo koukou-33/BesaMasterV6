@@ -313,31 +313,37 @@ def parse_intent_two_stage(
             ambiguity_reason=None,
         )
 
-    # ---------- Stage 2: 规则 + 多轮上下文继承 + 可选内网 LLM 结构化分类 ----------
-    primary = _classify_primary_intent_rules(q, len(enabled_ids), bool(control_actions))
+    # ---------- Stage 2: 规则 + 多轮上下文继承 + 可选内网 LLM 结构化分类 + 后置硬护栏 ----------
+    rule_primary = _classify_primary_intent_rules(q, len(enabled_ids), bool(control_actions))
+    primary = rule_primary
     inherited_flag = False
     target_metrics: list[str] = list(explicit_metrics)
 
-    # 多轮追问上下文继承：当追问未显式提及新指标时，沿用本会话活跃指标与异常排查主线
-    if inherited_context is not None and primary not in (
-        PrimaryIntent.SESSION_CONTROL,
-        PrimaryIntent.DATA_AUDIT,
-        PrimaryIntent.EXPLORATORY_OR_OOS,
-    ):
-        if not target_metrics and inherited_context.active_metrics:
-            target_metrics = list(inherited_context.active_metrics)
-            inherited_flag = True
-
-        # 若上一轮是突变/异常诊断，且本轮追问“时间点是什么时候 / 变化是怎么样的 / 为什么 / 哪个小区”等，保持 ANOMALY_DIAGNOSE 不断链
-        if (
-            inherited_context.active_intent == PrimaryIntent.ANOMALY_DIAGNOSE
-            and primary == PrimaryIntent.METRIC_OBSERVE
-            and (not explicit_metrics or set(explicit_metrics) == set(inherited_context.active_metrics))
-            and _FOLLOWUP_ANOMALY_RE.search(q)
+    def _apply_context_inheritance(cur_primary: PrimaryIntent) -> tuple[PrimaryIntent, bool]:
+        inh = False
+        if inherited_context is not None and cur_primary not in (
+            PrimaryIntent.SESSION_CONTROL,
+            PrimaryIntent.DATA_AUDIT,
+            PrimaryIntent.EXPLORATORY_OR_OOS,
         ):
-            primary = PrimaryIntent.ANOMALY_DIAGNOSE
-            inherited_flag = True
+            nonlocal target_metrics
+            if not target_metrics and inherited_context.active_metrics:
+                target_metrics = list(inherited_context.active_metrics)
+                inh = True
 
+            # 若上一轮是突变/异常诊断，且本轮追问时间点/变化/现象或带墙钟时间过滤，保持 ANOMALY_DIAGNOSE 不断链
+            if (
+                inherited_context.active_intent == PrimaryIntent.ANOMALY_DIAGNOSE
+                and cur_primary == PrimaryIntent.METRIC_OBSERVE
+                and (not explicit_metrics or set(explicit_metrics) == set(inherited_context.active_metrics))
+                and (_FOLLOWUP_ANOMALY_RE.search(q) or detected_time_range is not None)
+            ):
+                cur_primary = PrimaryIntent.ANOMALY_DIAGNOSE
+                inh = True
+        return cur_primary, inh
+
+    primary, inherited_flag = _apply_context_inheritance(primary)
+    rule_with_ctx_primary = primary
     secondary: list[PrimaryIntent] = []
 
     if llm_client and llm_client.is_live:
@@ -347,9 +353,12 @@ def parse_intent_two_stage(
                 "你是 5G NR SRS 意图路由器。请结合会话历史上下文（不得遗忘初始核心问题与当前关注的指标），"
                 "从以下 10 类标准意图中选择 primary_intent 并返回 JSON: "
                 '{"primary_intent": "...", "confidence": 0.9}。\n'
-                "重要规则：AB_COMPARISON 仅用于对比 2 份及以上不同数据集（如优化前后、开关前后、A组与B组）；"
+                "重要规则：\n"
+                "1) AB_COMPARISON 仅用于对比 2 份及以上不同数据集（如优化前后、开关前后、A组与B组）；"
                 "若用户比较的是同一份数据集内部的不同小区（如 101 小区 vs 302 小区、某小区突变另一小区未突变、两个小区差距较大），"
                 "严禁返回 AB_COMPARISON，应返回 ANOMALY_DIAGNOSE（涉及突变/差距大/异常）或 METRIC_OBSERVE（纯分布/趋势观察）。\n"
+                "2) MICRO_DRILLDOWN 仅用于明确指定 record_id、原始 CSV 行回查、展开 isRsrp 长数组或前端框选区间；"
+                "若用户按墙钟时间追问突变次数/时间/现象（如“01:34之后有几次突变，分别在什么时候，是什么现象”），严禁返回 MICRO_DRILLDOWN，必须返回 ANOMALY_DIAGNOSE。\n"
                 "合法值: " + ", ".join(p.value for p in PrimaryIntent)
             )
             if ctx_block:
@@ -363,12 +372,31 @@ def parse_intent_two_stage(
         except Exception:
             pass
 
-    # 后置硬护栏：单数据集内跨小区对比（如 101 小区 vs 302 小区、二者差距较大）严禁误归类为跨数据集 AB_COMPARISON
+    # ---------- 后置硬护栏（全部在 LLM 返回后强制执行，绝不允许 LLM 绕过！） ----------
+    # 1) 严禁 LLM 在无 record_id / 框选 / 原始行回查信号时误改判为 MICRO_DRILLDOWN
+    if primary == PrimaryIntent.MICRO_DRILLDOWN:
+        primary = rule_with_ctx_primary
+
+    # 2) 严禁 LLM 在无控制动作时误改判为 SESSION_CONTROL，或在有数据集且非超域问法时误判为 OOS
+    if primary == PrimaryIntent.SESSION_CONTROL and not control_actions:
+        primary = rule_with_ctx_primary
+    if primary == PrimaryIntent.EXPLORATORY_OR_OOS and enabled_ids and not _OOS_RE.search(q):
+        primary = rule_with_ctx_primary
+
+    # 3) 单数据集内跨小区对比（如 101 小区 vs 302 小区、二者差距较大）严禁误归类为跨数据集 AB_COMPARISON
     if primary == PrimaryIntent.AB_COMPARISON and not _MULTI_DATASET_AB_RE.search(q):
         if _is_intra_dataset_cell_comparison(q) or (
             len(enabled_ids) == 1 and ("小区" in q or bool(_ANOMALY_OR_GAP_RE.search(q)))
         ):
             primary = PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
+
+    # 4) 明确询问突变/掉坑/恶化/现象（尤其带时间范围限定）时，强制锁定 ANOMALY_DIAGNOSE，防止 LLM 降级为 DATA_AUDIT/METRIC_OBSERVE
+    if _ANOMALY_OR_GAP_RE.search(q) and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT):
+        primary = PrimaryIntent.ANOMALY_DIAGNOSE
+
+    # 5) LLM 返回后再次复核多轮上下文继承（确保追问时间范围时指标与异常主线 100% 不断链）
+    primary, inh_after = _apply_context_inheritance(primary)
+    inherited_flag = inherited_flag or inh_after
 
     # 复合问句检测（如 特性审计 + 联动归因）
     if primary == PrimaryIntent.FEATURE_AUDIT and re.search(r"干扰|NI|RSRP|耦合|关系", q, re.IGNORECASE):

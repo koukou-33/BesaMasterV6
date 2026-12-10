@@ -777,6 +777,116 @@ def test_chunked_upload_session_idempotent_retry_and_auto_sync(tmp_path: Path) -
         assert marker in html
 
 
+def test_udt_spike_plateau_stratified_changepoint_divergence_and_llm_micro_guardrail(tmp_path: Path) -> None:
+    """高保真复现实测拉网 UDT 场景（01:31:59 ~ 01:35:08，101 & 302 双小区，V-22 / V-23 / V-24）：
+    - 101 小区：01:32~01:34 夹杂大量 ±80 级别单点尖峰（超过 15 处）；01:34:44~01:34:55 进入 ta=18 平稳平台；
+      01:34:56 frm151 从 18 跳变至 74，随后 100ms 内快速震荡 74 -> 20 -> 58；同时混有 32767 哨兵行。
+    - 302 小区：同时段基本平稳在 16，无同步跳变。
+    验证：
+    1) 全时段扫描不被 01:32~01:33 的 ±80 单点尖峰全局截断吞掉 01:34:56 的平台阶跃（18->74）及分时段总数；
+    2) cross_cell_divergences 基于全量未截断配对集合按分钟分桶保留，01:34:56 (101=74 vs 302=16, |Δ|=58) 分歧不丢失；
+    3) 第 2 轮追问“01:34之后有几次突变，分别在什么时候，是什么现象”即使在线 LLM 误改判为 MICRO_DRILLDOWN，
+       后置护栏必须将其拦回 ANOMALY_DIAGNOSE，继承 taValue 与 01:34:00 之后时间过滤并精准定位 01:34:56 (SFN 151) 跳变与震荡现象。
+    """
+    csv_p = tmp_path / "udt_dual_cell_real_pattern.csv"
+    hdr = (
+        "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,"
+        "ueLayerNum,taValue,usrRsrp,srsUeNiDb,preSinr,bwpId,srsSpfSwitch,freqUserRbNum,resourceId,symIdx"
+    )
+    rows = [hdr]
+    tti = 1000
+
+    def _add_pair(sec_str: str, frm: int, ta101: int, ta302: int = 16) -> None:
+        nonlocal tti
+        rows.append(f"{tti},2026/10/11,{sec_str},1,0,{frm % 1024},6,0,1001,101,2,{ta101},-90,-118,22,0,0,272,0,0")
+        tti += 1
+        rows.append(f"{tti},2026/10/11,{sec_str},2,0,{frm % 1024},6,0,1001,302,2,{ta302},-91,-118,22,0,0,272,0,0")
+        tti += 1
+
+    # 01:32:05 ~ 01:33:50: 101 小区大幅震荡并穿插 16 个 ±80 单点尖峰（远超旧 Top-8 截断上限），中间夹杂 32767 哨兵
+    frm_cur = 10
+    base_wave = [8, 16, 0, -8, -24, 16]
+    for idx in range(96):
+        total_sec = 32 * 60 + 5 + idx
+        mm, ss = divmod(total_sec, 60)
+        sec_str = f"01:{mm:02d}:{ss:02d}"
+        if idx % 6 == 3:
+            ta_v = 80 if (idx // 6) % 2 == 0 else -80
+        elif idx % 15 == 0:
+            ta_v = 32767  # 哨兵值，应被视图剔除
+        else:
+            ta_v = base_wave[idx % len(base_wave)]
+        _add_pair(sec_str, frm_cur, ta_v, 16)
+        frm_cur += 5
+
+    # 01:34:44 ~ 01:34:55: 101 小区进入 ta=18 平稳平台（连续 12 帧，SFN 139..150）
+    for k in range(12):
+        _add_pair(f"01:34:{44 + k:02d}", 139 + k, 18, 16)
+
+    # 01:34:56 frm151: 18 -> 74，随后 100ms（10 帧）内快速震荡 74 -> 20 -> 58 -> 20
+    _add_pair("01:34:56", 151, 74, 16)
+    _add_pair("01:34:56", 154, 20, 16)
+    _add_pair("01:34:56", 157, 58, 16)
+    _add_pair("01:34:56", 160, 20, 16)
+    for k in range(1, 9):
+        _add_pair(f"01:34:{56 + k:02d}" if 56 + k < 60 else f"01:35:{56 + k - 60:02d}", 165 + k * 5, 20, 16)
+
+    csv_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_udt_real", display_name="UDT双小区拉网测试集")
+    sess = rt.db.create_session("UDT拉网突变与护栏测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    # 模拟在线 LLM：第 1 轮返回 ANOMALY_DIAGNOSE；第 2 轮（带 01:34 之后）恶意误改判为 MICRO_DRILLDOWN
+    class _HijackingLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            if "01:34之后" in user_prompt:
+                return {"primary_intent": "MICRO_DRILLDOWN", "confidence": 0.92}
+            return {"primary_intent": "ANOMALY_DIAGNOSE", "confidence": 0.90}
+
+    orch = SRSOrchestrator(rt, llm_client=_HijackingLLM())  # type: ignore[arg-type]
+
+    # Turn 1: 全时段问询（01:32~01:35），不能被 01:32~01:33 尖峰截断挤掉 01:34:56 平台突变与分歧
+    r1 = orch.run_turn(session_id=sess.session_id, question="这是一份udt数据，这个用户在不同小区的ta变化怎么样")
+    assert r1["status"] == "COMPLETED", r1
+    assert r1["intent"]["target_metrics"] == ["taValue"]
+    assert r1["report"]["output_mode"] == "CONCLUSIVE"
+    cp1_art = next(a for a in r1["artifacts"] if a["evidence_type"] == "changepoint_scan")
+    cp1_summary = json.loads(Path(cp1_art["summary_json_path"]).read_text(encoding="utf-8"))["summary_dict"]["changepoint_scan"]
+    assert cp1_summary["total_detected_changepoints"] > 8
+    assert "01:34" in cp1_summary["time_bucket_summary"]
+    assert any(ev["wall_time"].startswith("01:34:56") and ev["sfn"] == 151 for ev in cp1_summary["changepoints"])
+    assert any(dv["wall_time"].startswith("01:34:56") and dv["abs_diff"] == 58.0 for dv in cp1_summary["cross_cell_divergences"])
+    assert "01:34:56" in r1["report"]["direct_answer"]
+    assert "跨小区同帧代表分歧" in r1["report"]["direct_answer"] or "跨小区同帧最大差距" in r1["report"]["direct_answer"]
+
+    # Turn 2: 追问“01:34之后有几次突变，分别在什么时候，是什么现象” -> 严禁被 LLM 劫持到 MICRO_DRILLDOWN 返回空！
+    r2 = orch.run_turn(session_id=sess.session_id, question="01:34之后有几次突变，分别在什么时候，是什么现象")
+    assert r2["status"] == "COMPLETED", r2
+    assert r2["intent"]["primary_intent"] == "ANOMALY_DIAGNOSE"
+    assert r2["intent"]["target_metrics"] == ["taValue"]
+    assert r2["intent"]["detected_time_range"] == ("01:34:00", None)
+    assert r2["report"]["output_mode"] == "CONCLUSIVE"
+
+    ans2 = r2["report"]["direct_answer"]
+    assert "时间过滤：01:34:00 之后" in ans2
+    assert "01:34:56" in ans2
+    assert "SFN 151" in ans2
+    assert "18.0" in ans2 and "74.0" in ans2
+    assert "302_2" in ans2 and "平稳" in ans2
+    assert "58.0" in ans2  # |74 - 16| = 58.0 跨小区同帧分歧
+    cp2_art = next(a for a in r2["artifacts"] if a["evidence_type"] == "changepoint_scan")
+    cp2_summary = json.loads(Path(cp2_art["summary_json_path"]).read_text(encoding="utf-8"))["summary_dict"]["changepoint_scan"]
+    ev_151 = next(ev for ev in cp2_summary["changepoints"] if ev["sfn"] == 151)
+    assert ev_151["is_plateau_breakout"] is True
+    assert "震荡" in ev_151["pattern"] or "震荡" in ev_151["post_oscillation"]
+
+
+
 
 
 

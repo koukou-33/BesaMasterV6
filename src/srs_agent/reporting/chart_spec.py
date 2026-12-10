@@ -134,15 +134,37 @@ def build_scatter_chart_spec(
     date_expr = "uwDate" if "uwDate" in available_cols else "NULL"
     time_expr = "uwTime" if "uwTime" in available_cols else "NULL"
 
-    rows = con.execute(
-        f"""
-        SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}, {cell_expr}, {date_expr}, {time_expr}
-        FROM v_l1_srs_raw
-        WHERE flow_status = 'VALID_FLOW' AND radio_slot IS NOT NULL AND {mq} IS NOT NULL
-        ORDER BY radio_slot, file_row_id
-        LIMIT {int(max_points)}
-        """
-    ).fetchall()
+    base_where = f"flow_status = 'VALID_FLOW' AND radio_slot IS NOT NULL AND {mq} IS NOT NULL"
+    cnt_row = con.execute(f"SELECT COUNT(*) FROM v_l1_srs_raw WHERE {base_where}").fetchone()
+    total_raw_pts = int(cnt_row[0] or 0) if cnt_row else 0
+    if total_raw_pts > int(max_points):
+        stride = max(2, (total_raw_pts + int(max_points) - 1) // int(max_points))
+        rows = con.execute(
+            f"""
+            WITH numbered AS (
+                SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr} AS _sym, {mq} AS _val,
+                       {res_expr} AS _res, {bwp_expr} AS _bwp, {rb_expr} AS _rb, {cell_expr} AS _ck,
+                       {date_expr} AS _wd, {time_expr} AS _wt,
+                       ROW_NUMBER() OVER (PARTITION BY {cell_expr} ORDER BY radio_slot, file_row_id) - 1 AS _rn
+                FROM v_l1_srs_raw
+                WHERE {base_where}
+            )
+            SELECT record_id, file_id, file_row_id, radio_slot, _sym, _val, _res, _bwp, _rb, _ck, _wd, _wt
+            FROM numbered
+            WHERE (_rn % {stride}) = 0
+            ORDER BY radio_slot, file_row_id
+            LIMIT {int(max_points)}
+            """
+        ).fetchall()
+    else:
+        rows = con.execute(
+            f"""
+            SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}, {cell_expr}, {date_expr}, {time_expr}
+            FROM v_l1_srs_raw
+            WHERE {base_where}
+            ORDER BY radio_slot, file_row_id
+            """
+        ).fetchall()
 
     sent_set = set(float(v) for v in (sentinels or []))
     cells_ordered = sorted({str(r[9]) for r in rows}) or ["default_cell"]
