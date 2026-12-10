@@ -499,6 +499,21 @@ def compute_activation_ratios_three_tier(
     assert s_row is not None
     seg_stats = _pack(int(s_row[0] or 0), int(s_row[1] or 0), int(s_row[2] or 0))
 
+    # 4. 固化 SPF 5 必要条件（c1..c5）三值未生效多因拆解、Layer-2 共现核查与三值异常象限（对齐 features/spf.md）
+    off_breakdown = _compute_spf_off_breakdown(
+        con,
+        flag_field=flag_field,
+        ds_where=ds_where,
+        dtx_cond=dtx_cond,
+        cols=cols,
+        off_total=r_off,
+        evaluated_total=evaluated_rows,
+    )
+
+    funnel["observed_on_pct"] = round(r_on / evaluated_rows * 100.0, 2) if evaluated_rows > 0 else 0.0
+    funnel["observed_off_pct"] = round(r_off / evaluated_rows * 100.0, 2) if evaluated_rows > 0 else 0.0
+    funnel["observed_null_pct"] = round(r_null / evaluated_rows * 100.0, 2) if evaluated_rows > 0 else 0.0
+
     return {
         "flag_field": flag_field,
         "available": True,
@@ -508,4 +523,210 @@ def compute_activation_ratios_three_tier(
         "record": rec_stats,
         "sounding_round": round_stats,
         "segment": seg_stats,
+        "off_breakdown": off_breakdown,
+    }
+
+
+def _compute_spf_off_breakdown(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    flag_field: str,
+    ds_where: str,
+    dtx_cond: str,
+    cols: set[str],
+    off_total: int,
+    evaluated_total: int,
+) -> dict[str, Any]:
+    """按 knowledge_assets/features/spf.md 固化 SPF 未生效（OFF）非互斥 5 条件拆解与三值异常象限。"""
+    fq = sql_ident(flag_field)
+
+    # 5 项必要条件规格定义（TRUE/FALSE/UNKNOWN 三值严格区分）
+    cond_specs: list[dict[str, Any]] = [
+        {
+            "condition_id": "c1",
+            "label": "小区 SPF 总开关关闭 (srsSpfSwitch=0)",
+            "short_label": "c1 小区开关关闭",
+            "req_cols": ["srsSpfSwitch"],
+            "true_sql": "TRY_CAST(srsSpfSwitch AS DOUBLE) = 1",
+            "false_sql": "TRY_CAST(srsSpfSwitch AS DOUBLE) = 0",
+        },
+        {
+            "condition_id": "c2",
+            "label": "SPF 模型未激活 (isAiranActInd=0)",
+            "short_label": "c2 模型未激活",
+            "req_cols": ["isAiranActInd"],
+            "true_sql": "TRY_CAST(isAiranActInd AS DOUBLE) = 1",
+            "false_sql": "TRY_CAST(isAiranActInd AS DOUBLE) = 0",
+        },
+        {
+            "condition_id": "c3",
+            "label": "历史频分 preSinr > spfPreSinrThd（信道好于门限）",
+            "short_label": "c3 历史SINR超门限",
+            "req_cols": ["preSinr", "spfPreSinrThd"],
+            "true_sql": "TRY_CAST(preSinr AS DOUBLE) <= TRY_CAST(spfPreSinrThd AS DOUBLE)",
+            "false_sql": "TRY_CAST(preSinr AS DOUBLE) > TRY_CAST(spfPreSinrThd AS DOUBLE)",
+        },
+        {
+            "condition_id": "c4",
+            "label": "码分用户形态开关未满足 (codeUsrSpfSw=0)",
+            "short_label": "c4 用户形态开关关闭",
+            "req_cols": ["codeUsrSpfSw"],
+            "true_sql": "TRY_CAST(codeUsrSpfSw AS DOUBLE) = 1",
+            "false_sql": "TRY_CAST(codeUsrSpfSw AS DOUBLE) = 0",
+        },
+        {
+            "condition_id": "c5",
+            "label": "瞬时 preSinrUeCurr > spfPreSinrThd（瞬时信道好于门限）",
+            "short_label": "c5 瞬时SINR超门限",
+            "req_cols": ["preSinrUeCurr", "spfPreSinrThd"],
+            "true_sql": "TRY_CAST(preSinrUeCurr AS DOUBLE) <= TRY_CAST(spfPreSinrThd AS DOUBLE)",
+            "false_sql": "TRY_CAST(preSinrUeCurr AS DOUBLE) > TRY_CAST(spfPreSinrThd AS DOUBLE)",
+        },
+    ]
+
+    reasons: list[dict[str, Any]] = []
+    missing_cond_cols: list[str] = []
+    cond_state_exprs: list[str] = []
+
+    for spec in cond_specs:
+        req = spec["req_cols"]
+        missing = [c for c in req if c not in cols]
+        if missing:
+            missing_cond_cols.extend(missing)
+            cond_state_exprs.append("'UNKNOWN'")
+            reasons.append(
+                {
+                    "condition_id": spec["condition_id"],
+                    "label": spec["label"],
+                    "short_label": spec["short_label"],
+                    "available": False,
+                    "missing_columns": missing,
+                    "cnt": 0,
+                    "unknown_cnt": off_total,
+                    "pct_of_off": 0.0,
+                    "pct_of_evaluated": 0.0,
+                }
+            )
+        else:
+            non_null = " AND ".join(f"{sql_ident(c)} IS NOT NULL" for c in req)
+            st_expr = (
+                f"CASE WHEN {non_null} AND ({spec['true_sql']}) THEN 'TRUE' "
+                f"WHEN {non_null} AND ({spec['false_sql']}) THEN 'FALSE' "
+                f"ELSE 'UNKNOWN' END"
+            )
+            cond_state_exprs.append(st_expr)
+            if off_total > 0:
+                row = con.execute(
+                    f"""
+                    SELECT
+                        SUM(CASE WHEN ({st_expr}) = 'FALSE' THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN ({st_expr}) = 'UNKNOWN' THEN 1 ELSE 0 END)
+                    FROM v_l1_srs_valid
+                    WHERE {ds_where} AND {dtx_cond} AND TRY_CAST({fq} AS DOUBLE) = 0
+                    """
+                ).fetchone()
+                f_cnt = int((row[0] or 0) if row else 0)
+                u_cnt = int((row[1] or 0) if row else 0)
+            else:
+                f_cnt, u_cnt = 0, 0
+            reasons.append(
+                {
+                    "condition_id": spec["condition_id"],
+                    "label": spec["label"],
+                    "short_label": spec["short_label"],
+                    "available": True,
+                    "missing_columns": [],
+                    "cnt": f_cnt,
+                    "unknown_cnt": u_cnt,
+                    "pct_of_off": round(f_cnt / off_total * 100.0, 2) if off_total > 0 else 0.0,
+                    "pct_of_evaluated": round(f_cnt / evaluated_total * 100.0, 2) if evaluated_total > 0 else 0.0,
+                }
+            )
+
+    # 三值聚合判定（针对 OFF 与 ON 双象限）
+    any_false_sql = " OR ".join(f"({e}) = 'FALSE'" for e in cond_state_exprs)
+    all_true_sql = " AND ".join(f"({e}) = 'TRUE'" for e in cond_state_exprs)
+    any_unknown_sql = " OR ".join(f"({e}) = 'UNKNOWN'" for e in cond_state_exprs)
+
+    quad_row = con.execute(
+        f"""
+        SELECT
+            SUM(CASE WHEN TRY_CAST({fq} AS DOUBLE) = 0 AND ({all_true_sql}) THEN 1 ELSE 0 END) AS residual_off,
+            SUM(CASE WHEN TRY_CAST({fq} AS DOUBLE) = 0 AND NOT ({any_false_sql}) AND ({any_unknown_sql}) THEN 1 ELSE 0 END) AS unknown_off,
+            SUM(CASE WHEN TRY_CAST({fq} AS DOUBLE) = 0 AND ({any_false_sql}) THEN 1 ELSE 0 END) AS explained_off,
+            SUM(CASE WHEN TRY_CAST({fq} AS DOUBLE) = 1 AND ({any_false_sql}) THEN 1 ELSE 0 END) AS unexpected_on,
+            SUM(CASE WHEN TRY_CAST({fq} AS DOUBLE) = 1 AND NOT ({any_false_sql}) AND ({any_unknown_sql}) THEN 1 ELSE 0 END) AS unfilled_on
+        FROM v_l1_srs_valid
+        WHERE {ds_where} AND {dtx_cond}
+        """
+    ).fetchone()
+    residual_off = int((quad_row[0] or 0) if quad_row else 0)
+    unknown_off = int((quad_row[1] or 0) if quad_row else 0)
+    explained_off = int((quad_row[2] or 0) if quad_row else 0)
+    unexpected_on = int((quad_row[3] or 0) if quad_row else 0)
+    unfilled_on = int((quad_row[4] or 0) if quad_row else 0)
+
+    # Layer-2 共现核查（c4 失败切片：非 1T4R/2T4R 终端形态、非服务协作用户；残余异常切片：频分筛选/CDT 筛选标志）
+    layer2_clues: dict[str, Any] = {}
+    if off_total > 0:
+        if "codeUsrSpfSw" in cols:
+            if "ueLayerNum" in cols and "selLayerNum" in cols:
+                r_shape = con.execute(
+                    f"""
+                    SELECT COUNT(*) FROM v_l1_srs_valid
+                    WHERE {ds_where} AND {dtx_cond}
+                      AND TRY_CAST({fq} AS DOUBLE) = 0 AND TRY_CAST(codeUsrSpfSw AS DOUBLE) = 0
+                      AND NOT (TRY_CAST(ueLayerNum AS DOUBLE) = 4 AND TRY_CAST(selLayerNum AS DOUBLE) IN (1, 2))
+                    """
+                ).fetchone()
+                layer2_clues["terminal_shape_mismatch_cnt"] = int((r_shape[0] or 0) if r_shape else 0)
+            if "compFlag" in cols:
+                r_comp = con.execute(
+                    f"""
+                    SELECT COUNT(*) FROM v_l1_srs_valid
+                    WHERE {ds_where} AND {dtx_cond}
+                      AND TRY_CAST({fq} AS DOUBLE) = 0 AND TRY_CAST(codeUsrSpfSw AS DOUBLE) = 0
+                      AND compFlag IS NOT NULL AND TRY_CAST(compFlag AS DOUBLE) != 0
+                    """
+                ).fetchone()
+                layer2_clues["non_serving_comp_cnt"] = int((r_comp[0] or 0) if r_comp else 0)
+        if residual_off > 0:
+            if "spfFreqEnFlag" in cols:
+                r_scr = con.execute(
+                    f"""
+                    SELECT COUNT(*) FROM v_l1_srs_valid
+                    WHERE {ds_where} AND {dtx_cond}
+                      AND TRY_CAST({fq} AS DOUBLE) = 0 AND ({all_true_sql})
+                      AND TRY_CAST(spfFreqEnFlag AS DOUBLE) = 0
+                    """
+                ).fetchone()
+                layer2_clues["residual_screening_disabled_cnt"] = int((r_scr[0] or 0) if r_scr else 0)
+            if "spfFreqCdtEnFlag" in cols:
+                r_cdt = con.execute(
+                    f"""
+                    SELECT COUNT(*) FROM v_l1_srs_valid
+                    WHERE {ds_where} AND {dtx_cond}
+                      AND TRY_CAST({fq} AS DOUBLE) = 0 AND ({all_true_sql})
+                      AND TRY_CAST(spfFreqCdtEnFlag AS DOUBLE) = 0
+                    """
+                ).fetchone()
+                layer2_clues["residual_cdt_disabled_cnt"] = int((r_cdt[0] or 0) if r_cdt else 0)
+
+    # 按命中条数降序排列已可用条件，方便报告与条形图展示主因
+    reasons_sorted = sorted(reasons, key=lambda x: (x["cnt"], 1 if x["available"] else 0), reverse=True)
+
+    return {
+        "off_total": off_total,
+        "mutually_exclusive": False,
+        "explained_off_cnt": explained_off,
+        "explained_off_pct": round(explained_off / off_total * 100.0, 2) if off_total > 0 else 0.0,
+        "residual_off_cnt": residual_off,
+        "residual_off_pct": round(residual_off / off_total * 100.0, 2) if off_total > 0 else 0.0,
+        "unfilled_off_unknown_cnt": unknown_off,
+        "unfilled_off_unknown_pct": round(unknown_off / off_total * 100.0, 2) if off_total > 0 else 0.0,
+        "unexpected_on_cnt": unexpected_on,
+        "unfilled_on_unknown_cnt": unfilled_on,
+        "missing_condition_columns": sorted(set(missing_cond_cols)),
+        "reasons": reasons_sorted,
+        "layer2_clues": layer2_clues,
     }

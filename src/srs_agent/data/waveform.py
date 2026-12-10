@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import statistics
 from typing import Any
 
 import duckdb
@@ -705,4 +706,308 @@ def analyze_metric_coupling(
         "pearson_r": r_p,
         "coupling_strength": strength,
         "direction": "positive" if (rho is not None and rho > 0) else ("negative" if (rho is not None and rho < 0) else "flat"),
+    }
+
+
+_NON_METRIC_COORD_COLS = {
+    "record_id",
+    "file_row_id",
+    "file_id",
+    "dataset_id",
+    "cell_key",
+    "segment_id",
+    "domain_id",
+    "radio_slot",
+    "role_arm",
+    "alias_label",
+    "uwTtiCnt1",
+    "uwDate",
+    "uwTime",
+    "frmNum",
+    "subFrmNum",
+    "slotId",
+    "symIdx",
+    "crnti",
+    "logicCellId",
+    "l2PhyCellInst",
+    "domainFlag",
+    "resourceId",
+    "bwpId",
+    "is_filled",
+    "srsSpfSwitch_is_filled",
+    "spfPreSinrThd_is_filled",
+    "spfPreSinr3D4DThd_is_filled",
+}
+
+_PRIORITY_PHYSICAL_METRICS = [
+    "usrRsrp",
+    "srsUeNiDb",
+    "preSinr",
+    "preSinrUeCurr",
+    "taValue",
+    "srsMaxTmDelay",
+    "srsMaxTmDelayDiff",
+    "srsDopplerFreq",
+    "freqUserRbNum",
+    "freqUserRbStart",
+    "ueLayerNum",
+    "selLayerNum",
+    "compFlag",
+    "resourceDtxStatus",
+    "userLevelRsrp",
+    "userLevelNi",
+    "codeUsrSpfFlag",
+    "srsSpfSwitch",
+    "codeUsrSpfSw",
+    "isAiranActInd",
+    "spfModelType",
+    "rhoHSpf",
+]
+
+
+def scan_co_moving_metrics(
+    con: duckdb.DuckDBPyConnection,
+    anchor_metric: str,
+    *,
+    available_cols: set[str],
+    dataset_id: str | None = None,
+    event_anchor: dict[str, Any] | None = None,
+    scs_khz: int = 30,
+    top_k: int = 8,
+) -> dict[str, Any]:
+    """1-to-N 全表伴随变化与联动扫描：
+    在目标时间窗（或锚定事件前后短窗）内扫描所有数值观测指标，
+    同时计算：
+      1) 与锚点指标的同帧 Spearman 秩相关 / Pearson 相关；
+      2) 若存在事件锚点（如 01:34:56 SFN 151, 18→74），计算每个指标在事件前平稳基线 vs 事件后瞬态窗的跳变幅度 (delta / z_shift)；
+    并输出“显著跟随变化指标”、“保持平稳未跟随变化的关键对照指标”以及基于观测事实的物理成因假设。
+    """
+    sps = {15: 1000, 30: 2000, 60: 4000, 120: 8000}.get(scs_khz, 2000)
+
+    # 查询列类型，自动筛选纯数值候选列（排除坐标/ID/填充标记/长数组列）
+    desc_rows = con.execute("DESCRIBE v_l1_srs_valid").fetchall()
+    numeric_cols: set[str] = set()
+    for r in desc_rows:
+        cname = str(r[0])
+        ctype = str(r[1]).upper()
+        if cname in _NON_METRIC_COORD_COLS or cname == anchor_metric or cname.endswith("_is_filled"):
+            continue
+        if any(t in ctype for t in ("INT", "DOUBLE", "FLOAT", "DECIMAL", "REAL", "HUGEINT", "BIGINT", "SMALLINT", "TINYINT")):
+            if cname in available_cols:
+                numeric_cols.add(cname)
+
+    # 按物理核心优先级排序，最多扫描 24 列
+    ordered_cands: list[str] = [c for c in _PRIORITY_PHYSICAL_METRICS if c in numeric_cols]
+    ordered_cands.extend(sorted(c for c in numeric_cols if c not in ordered_cands))
+    candidates = ordered_cands[:24]
+
+    where_parts: list[str] = []
+    if dataset_id:
+        where_parts.append(f"dataset_id = '{dataset_id.replace(chr(39), chr(39)*2)}'")
+
+    # 若有事件锚点，优先限定到锚点所在小区（回退全小区）
+    target_cell: str | None = None
+    ev_slot: int | None = None
+    if event_anchor:
+        if event_anchor.get("cell_key") and "cell_key" in available_cols:
+            target_cell = str(event_anchor["cell_key"])
+        if event_anchor.get("radio_slot") is not None:
+            ev_slot = int(event_anchor["radio_slot"])
+
+    def _build_where(with_cell: bool) -> str:
+        ps = list(where_parts)
+        if with_cell and target_cell:
+            ps.append(f"cell_key = '{target_cell.replace(chr(39), chr(39)*2)}'")
+        return " AND ".join(ps) if ps else "TRUE"
+
+    q_anchor = sql_ident(anchor_metric)
+    base_where = _build_where(with_cell=True)
+    # 若限定小区后样本太少，放宽到全小区
+    n_chk = int(
+        con.execute(f"SELECT COUNT(*) FROM v_l1_srs_valid WHERE ({base_where}) AND {q_anchor} IS NOT NULL").fetchone()[0]
+    )
+    if n_chk < 4 and target_cell:
+        target_cell = None
+        base_where = _build_where(with_cell=False)
+
+    # 拉取锚点与所有候选列（按 radio_slot 排序，最多 8000 行保证毫秒级响应）
+    sel_cols = ["radio_slot", f"TRY_CAST({q_anchor} AS DOUBLE) AS __anchor"] + [
+        f"TRY_CAST({sql_ident(c)} AS DOUBLE) AS {sql_ident('__c_' + str(idx))}"
+        for idx, c in enumerate(candidates)
+    ]
+    rows = con.execute(
+        f"""
+        SELECT {', '.join(sel_cols)}
+        FROM v_l1_srs_valid
+        WHERE ({base_where}) AND radio_slot IS NOT NULL AND {q_anchor} IS NOT NULL
+        ORDER BY radio_slot, file_row_id
+        LIMIT 8000
+        """
+    ).fetchall()
+
+    # 若锚点事件没有明确 radio_slot 或锚点 slot 不在当前行范围内，尝试在行内定位最大跳变点作为局部中心
+    slots = [int(r[0]) for r in rows]
+    anchors = [float(r[1]) for r in rows]
+    if ev_slot is None and len(rows) >= 6:
+        best_d = 0.0
+        best_s = None
+        for i in range(1, len(anchors)):
+            d = abs(anchors[i] - anchors[i - 1])
+            if d > best_d:
+                best_d = d
+                best_s = slots[i]
+        if best_d > 0:
+            ev_slot = best_s
+
+    # 锚点本身事件前后数值（用于 100% 核验直答）
+    anchor_before: float | None = None
+    anchor_after: float | None = None
+    pre_win_slots = int(12 * sps)   # 事件前 12s 平稳基线
+    post_win_slots = int(2 * sps)   # 事件后 2s 瞬态窗
+    if ev_slot is not None and rows:
+        pre_a = [anchors[i] for i in range(len(rows)) if ev_slot - pre_win_slots <= slots[i] < ev_slot]
+        post_a = [anchors[i] for i in range(len(rows)) if ev_slot <= slots[i] <= ev_slot + post_win_slots]
+        if not pre_a:
+            pre_a = [anchors[i] for i in range(len(rows)) if slots[i] < ev_slot][-8:]
+        if not post_a:
+            post_a = [anchors[i] for i in range(len(rows)) if slots[i] >= ev_slot][:8]
+        if pre_a:
+            anchor_before = round(float(statistics.median(pre_a)), 4)
+        if post_a:
+            # 瞬态峰/首个事件值与后窗均兼顾：若有明确 event_anchor 的 value_after 则与首值对齐
+            anchor_after = round(float(post_a[0]), 4)
+
+    co_moving: list[dict[str, Any]] = []
+    stable_refs: list[dict[str, Any]] = []
+
+    for idx, cname in enumerate(candidates):
+        xs: list[float] = []
+        ys: list[float] = []
+        pre_y: list[float] = []
+        post_y: list[float] = []
+        for r_i, r in enumerate(rows):
+            yv = r[2 + idx]
+            if yv is None:
+                continue
+            fy = float(yv)
+            xs.append(anchors[r_i])
+            ys.append(fy)
+            if ev_slot is not None:
+                sl = slots[r_i]
+                if ev_slot - pre_win_slots <= sl < ev_slot:
+                    pre_y.append(fy)
+                elif ev_slot <= sl <= ev_slot + post_win_slots:
+                    post_y.append(fy)
+
+        if len(ys) < 4:
+            continue
+
+        # 常数列检查：完全无变化直接归入平稳对照
+        y_min, y_max = min(ys), max(ys)
+        rho = spearman_corr(xs, ys) if y_max > y_min else 0.0
+        r_p = _pearson(xs, ys) if y_max > y_min else 0.0
+
+        val_before: float | None = None
+        val_after: float | None = None
+        delta_ev: float | None = None
+        z_shift: float = 0.0
+
+        if ev_slot is not None:
+            if not pre_y:
+                pre_y = [float(rows[i][2 + idx]) for i in range(len(rows)) if slots[i] < ev_slot and rows[i][2 + idx] is not None][-8:]
+            if not post_y:
+                post_y = [float(rows[i][2 + idx]) for i in range(len(rows)) if slots[i] >= ev_slot and rows[i][2 + idx] is not None][:8]
+            if pre_y and post_y:
+                val_before = round(float(statistics.median(pre_y)), 4)
+                # 取后窗中与前基线偏离最显著的瞬态响应值（同时记录后窗中位数）
+                post_med = float(statistics.median(post_y))
+                post_peak = max(post_y, key=lambda v: abs(v - val_before))
+                # 如果首点/峰点比中位数更贴合瞬态联动且与事件对齐，取前 3 点中最显著响应
+                near_post = post_y[:4]
+                near_peak = max(near_post, key=lambda v: abs(v - val_before))
+                eff_after = near_peak if abs(near_peak - val_before) > abs(post_med - val_before) * 1.35 else post_med
+                val_after = round(float(eff_after), 4)
+                delta_ev = round(val_after - val_before, 4)
+                pre_std = statistics.pstdev(pre_y) if len(pre_y) >= 2 else 0.0
+                all_std = statistics.pstdev(ys) if len(ys) >= 2 else 0.0
+                denom = max(pre_std, all_std * 0.25, 0.5)
+                z_shift = round(abs(delta_ev) / denom, 3)
+
+        abs_rho = abs(rho) if rho is not None else 0.0
+        is_co_moving = bool(
+            (y_max > y_min)
+            and (
+                (z_shift >= 2.0 and delta_ev is not None and abs(delta_ev) >= 1.0)
+                or (abs_rho >= 0.40 and (delta_ev is None or abs(delta_ev) > 0.0))
+            )
+        )
+        direction = (
+            "positive"
+            if (delta_ev is not None and delta_ev > 0) or (delta_ev is None and rho is not None and rho > 0)
+            else ("negative" if (delta_ev is not None and delta_ev < 0) or (delta_ev is None and rho is not None and rho < 0) else "flat")
+        )
+        strength = "strong" if (z_shift >= 3.5 or abs_rho >= 0.65) else ("moderate" if (z_shift >= 2.0 or abs_rho >= 0.40) else "weak")
+        score = round(z_shift * 1.2 + abs_rho * 3.0, 4)
+
+        item = {
+            "metric": cname,
+            "paired_samples": len(ys),
+            "spearman_rho": rho,
+            "pearson_r": r_p,
+            "val_before": val_before,
+            "val_after": val_after,
+            "delta": delta_ev,
+            "z_shift": z_shift,
+            "direction": direction,
+            "coupling_strength": strength,
+            "score": score,
+        }
+        if is_co_moving:
+            co_moving.append(item)
+        else:
+            stable_refs.append(item)
+
+    co_moving.sort(key=lambda x: x["score"], reverse=True)
+    # 平稳对照按核心无线指标优先级排序，突出 usrRsrp / srsUeNiDb / preSinr / freqUserRbNum 等关键排除项
+    prio_rank = {m: i for i, m in enumerate(_PRIORITY_PHYSICAL_METRICS)}
+    stable_refs.sort(key=lambda x: prio_rank.get(x["metric"], 999))
+
+    # 基于观测结果归纳物理可能成因线索（仅陈述观测关联与假设方向，不越界编造确定性根因）
+    co_names = {c["metric"] for c in co_moving[:top_k]}
+    stable_names = {s["metric"] for s in stable_refs[:8]}
+    hypothesis_clues: list[str] = []
+    if anchor_metric == "taValue":
+        if "srsMaxTmDelay" in co_names or "srsMaxTmDelayDiff" in co_names:
+            hypothesis_clues.append("时延扩展类指标（srsMaxTmDelay/Diff）同步跳变，指向多径主径切换或反射强径突现触发的上行定时跟踪偏移")
+        if "usrRsrp" in co_names or "preSinr" in co_names or "preSinrUeCurr" in co_names:
+            hypothesis_clues.append("RSRP/SINR 同步变化，指向瞬时无线信道衰落/遮挡或小区重选/切换边缘导致定时估计波动")
+        if "srsUeNiDb" in co_names:
+            hypothesis_clues.append("底噪干扰（srsUeNiDb）同步变化，指向突发性上行强干扰劣化 SRS 信道估计并拉偏 TA")
+        if "freqUserRbNum" in co_names or "freqUserRbStart" in co_names:
+            hypothesis_clues.append("SRS 频域带宽/起始 RB 同步变化，需排查配置切换或窄带调度变化对定时估计的影响")
+        if not co_moving:
+            checked = [m for m in ("usrRsrp", "srsUeNiDb", "preSinr", "freqUserRbNum") if m in stable_names]
+            chk_txt = "、".join(checked) if checked else "其他可观测数值指标"
+            hypothesis_clues.append(
+                f"在事件窗内 {chk_txt} 均保持平稳未同步跳变，可初步排除突发强干扰或覆盖骤降；更可能为单小区上行多径主径瞬时切换、定时跟踪环(TA 估计)单点毛刺或 UE 上行发包定时抖动，建议结合基带 TA 估计源码与 L1 原始行进一步核实"
+            )
+    else:
+        if co_moving:
+            top_ms = "、".join(c["metric"] for c in co_moving[:3])
+            hypothesis_clues.append(f"锚点指标 {anchor_metric} 与 {top_ms} 在同一窗口存在显著同步变化，建议按同帧序列联合排查物理层关联链路")
+        else:
+            hypothesis_clues.append(f"在当前窗口内未发现与 {anchor_metric} 显著同步跳变的伴随指标，偏向该指标自身测量/估计通道局部异常")
+
+    return {
+        "mode": "co_moving_scan",
+        "anchor_metric": anchor_metric,
+        "target_cell": target_cell,
+        "event_anchor": event_anchor,
+        "anchor_before": anchor_before,
+        "anchor_after": anchor_after,
+        "paired_samples": len(rows),
+        "scanned_metric_count": len(candidates),
+        "co_moving_metrics": co_moving[:top_k],
+        "stable_reference_metrics": stable_refs[:6],
+        "hypothesis_clues": hypothesis_clues,
     }

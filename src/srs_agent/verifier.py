@@ -19,9 +19,14 @@ _CLAIM_TAG_RE = re.compile(r"\{\{\s*claim:([A-Za-z0-9_\-]+)\s*\}\}")
 
 # 豁免无线协议固定代号、天线形态、时钟时间戳、标识符紧邻编号与已知标准哨兵常量
 _EXEMPT_CONTEXT_PATTERNS = [
-    re.compile(r"\b\d{1,2}T\d{1,2}R\b", re.IGNORECASE),                 # 1T4R, 2T4R, 64T64R
+    re.compile(r"\b\d{1,2}T\d{1,2}R\b|\b[1248]R\b", re.IGNORECASE),      # 1T4R, 2T4R, 64T64R, 4R
     re.compile(r"\b[234]D\b", re.IGNORECASE),                           # 3D, 4D 模型
     re.compile(r"\b5G\b|\bL[123]\b|\bTLV\s*\d+\b", re.IGNORECASE),      # 5G, L1/L2/L3, TLV1
+    re.compile(r"\b[cC][1-9]\b|\b5\s*条件"),                            # c1..c5 / 5 条件规格代号
+    re.compile(
+        r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum)\s*(?:=|!=|≠|==)\s*\d+",
+        re.IGNORECASE,
+    ),
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b"),              # 01:32 或 10:05:12.500 时间戳
     re.compile(r":00\b"),                                               # 自动补零秒说明 :00
     re.compile(r"\d{1,2}\s*[点时](?:\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?)?"),  # 中文时钟写法如 1点32分
@@ -37,7 +42,7 @@ _EXEMPT_CONTEXT_PATTERNS = [
         r"\s*[=:：#\[~～\-]*\s*\d+(?:\s*[~～:\-]\s*\d+)?",
         re.IGNORECASE,
     ),
-    re.compile(r"\d+\s*(?:处|次|条|个小区|个变点|个突变)"),
+    re.compile(r"\d+\s*(?:处|次|条|个小区|个变点|个突变|个[^\s，。；（）]{0,8}指标|项条件)"),
 ]
 
 _KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0, 255.0}

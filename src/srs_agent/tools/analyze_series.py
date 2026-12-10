@@ -6,7 +6,12 @@ import time
 from typing import Any
 
 from ..data.duckdb_session import open_session_duckdb
-from ..data.waveform import analyze_metric_coupling, extract_6d_waveform_profile, scan_changepoints
+from ..data.waveform import (
+    analyze_metric_coupling,
+    extract_6d_waveform_profile,
+    scan_changepoints,
+    scan_co_moving_metrics,
+)
 from ..schemas import (
     ANALYZE_SERIES_OP_TO_EVIDENCE,
     AnalyzeSeriesOp,
@@ -28,6 +33,8 @@ def run_analyze_series(
     drill_level: DrillLevel = DrillLevel.RESOURCE,
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
+    event_anchor: dict[str, Any] | None = None,
+    scan_all: bool = False,
 ) -> ToolArtifact:
     t0 = time.perf_counter()
     op_enum = AnalyzeSeriesOp(op)
@@ -40,6 +47,8 @@ def run_analyze_series(
             "metrics": sorted(metrics),
             "grain": drill_level.value,
             "scope": scope.model_dump() if scope else {},
+            "event_anchor": event_anchor or {},
+            "scan_all": bool(scan_all),
         }
     )
     if (cached := rt.get_cached(qfp)) is not None:
@@ -190,7 +199,91 @@ def run_analyze_series(
 
         elif op_enum == AnalyzeSeriesOp.COUPLING:
             valid = [m for m in metrics if m in avail]
-            if len(valid) >= 2:
+            if (scan_all or len(valid) == 1) and valid:
+                anchor = valid[0]
+                coup = scan_co_moving_metrics(
+                    con,
+                    anchor,
+                    available_cols=avail,
+                    dataset_id=ds_target,
+                    event_anchor=event_anchor,
+                )
+                summary_dict["coupling"] = coup
+                row_count = int(coup["paired_samples"])
+                if coup.get("anchor_before") is not None:
+                    claims["$.coupling.anchor_before"] = ClaimableMetric(
+                        metric_path="$.coupling.anchor_before",
+                        value=coup["anchor_before"],
+                        unit="",
+                        label=f"{anchor} 事件前基线值",
+                    )
+                if coup.get("anchor_after") is not None:
+                    claims["$.coupling.anchor_after"] = ClaimableMetric(
+                        metric_path="$.coupling.anchor_after",
+                        value=coup["anchor_after"],
+                        unit="",
+                        label=f"{anchor} 事件后瞬态值",
+                    )
+                co_list = coup.get("co_moving_metrics") or []
+                for idx, item in enumerate(co_list[:6]):
+                    m_name = item["metric"]
+                    if item.get("val_before") is not None:
+                        claims[f"$.coupling.co_moving_metrics[{idx}].val_before"] = ClaimableMetric(
+                            metric_path=f"$.coupling.co_moving_metrics[{idx}].val_before",
+                            value=item["val_before"],
+                            unit="",
+                            label=f"伴随指标 {m_name} 事件前值",
+                        )
+                    if item.get("val_after") is not None:
+                        claims[f"$.coupling.co_moving_metrics[{idx}].val_after"] = ClaimableMetric(
+                            metric_path=f"$.coupling.co_moving_metrics[{idx}].val_after",
+                            value=item["val_after"],
+                            unit="",
+                            label=f"伴随指标 {m_name} 事件后值",
+                        )
+                    if item.get("delta") is not None:
+                        claims[f"$.coupling.co_moving_metrics[{idx}].delta"] = ClaimableMetric(
+                            metric_path=f"$.coupling.co_moving_metrics[{idx}].delta",
+                            value=item["delta"],
+                            unit="",
+                            label=f"伴随指标 {m_name} 变化量",
+                        )
+                    if item.get("spearman_rho") is not None:
+                        claims[f"$.coupling.co_moving_metrics[{idx}].spearman_rho"] = ClaimableMetric(
+                            metric_path=f"$.coupling.co_moving_metrics[{idx}].spearman_rho",
+                            value=item["spearman_rho"],
+                            unit="",
+                            label=f"{anchor} 与 {m_name} Spearman ρ",
+                        )
+                st_list = coup.get("stable_reference_metrics") or []
+                for idx, item in enumerate(st_list[:4]):
+                    m_name = item["metric"]
+                    if item.get("val_before") is not None:
+                        claims[f"$.coupling.stable_reference_metrics[{idx}].val_before"] = ClaimableMetric(
+                            metric_path=f"$.coupling.stable_reference_metrics[{idx}].val_before",
+                            value=item["val_before"],
+                            unit="",
+                            label=f"平稳对照 {m_name} 事件前值",
+                        )
+                    if item.get("val_after") is not None:
+                        claims[f"$.coupling.stable_reference_metrics[{idx}].val_after"] = ClaimableMetric(
+                            metric_path=f"$.coupling.stable_reference_metrics[{idx}].val_after",
+                            value=item["val_after"],
+                            unit="",
+                            label=f"平稳对照 {m_name} 事件后值",
+                        )
+                if co_list:
+                    top_desc = "；".join(
+                        f"{c['metric']}({c['val_before']}→{c['val_after']}, ρ={c['spearman_rho']})"
+                        if c.get("val_before") is not None
+                        else f"{c['metric']}(ρ={c['spearman_rho']})"
+                        for c in co_list[:4]
+                    )
+                    highlights = f"以 {anchor} 为锚点全表扫描 {coup['scanned_metric_count']} 个数值指标，发现 {len(co_list)} 个显著伴随变化指标：{top_desc}"
+                else:
+                    st_names = "、".join(s["metric"] for s in st_list[:4])
+                    highlights = f"以 {anchor} 为锚点全表扫描 {coup['scanned_metric_count']} 个数值指标，事件窗内未发现显著跟随跳变指标（平稳对照：{st_names}）"
+            elif len(valid) >= 2:
                 mx, my = valid[0], valid[1]
                 coup = analyze_metric_coupling(con, mx, my, dataset_id=ds_target)
                 summary_dict["coupling"] = coup
@@ -204,8 +297,8 @@ def run_analyze_series(
                     )
                 highlights = f"{mx} ↔ {my} 配对 {row_count} 点，Spearman ρ={coup['spearman_rho']} ({coup['coupling_strength']})"
             else:
-                limitations.append("coupling 需要至少 2 个有效指标")
-                highlights = "有效配对指标不足"
+                limitations.append("coupling 需要至少 1 个有效锚点指标")
+                highlights = "有效锚点指标不足"
 
     return rt.register_artifact(
         tool_name="analyze_series",

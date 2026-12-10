@@ -32,7 +32,10 @@
 | **V-22** | 2026-12-09 | 变点打分排位与全局截断丢平台阶跃 | 强震荡单点 ±80 尖峰霸占全局 Top-8 挤掉 `01:34:56` 平台阶跃（18→74→20→58）；升级局部平稳平台突变加权、后续 160ms 快速震荡追踪、全量分时段计数与分桶轮询保底选取 | `b7ccb4b` | 已修复并回归通过 |
 | **V-23** | 2026-12-09 | 跨小区同帧分歧与对端核查截断丢失 | `peer_cells_same_frame` 基于截断集合核查且 `cross_cell_divergences` 被前段尖峰占满 Top-3/claim 截断；改为全量未截断双轨对齐计算、按分钟分桶保留与优先配额注册 | `b7ccb4b` | 已修复并回归通过 |
 | **V-24** | 2026-12-09 | Post-LLM 护栏缺口与同类截断/缓存排查 | 追问“01:34之后有几次突变…”被 LLM 改判 `MICRO_DRILLDOWN` 跳过继承护栏致输出空；全套后置硬护栏移至 LLM 之后并同步修复 `drilldown/safe_sql` 缺 scope 缓存键及散点图 `LIMIT` 尾部截断 | `b7ccb4b` | 已修复并回归通过 |
-| **V-25** | 2026-12-09 | 全意图 Post-LLM 双向护栏与 SPF 环形图字段绑定 | DeepSeek V4 将“这份数据中的spf生效情况”从 `FEATURE_AUDIT` 误改判为 `METRIC_OBSERVE` 导致画出 `usrRsrp` 时序散点图；建立覆盖全部 10 类意图的 Post-LLM 双向护栏与日志审计字段，并修复 `FEATURE_AUDIT` 环形图未传 `category_field="codeUsrSpfFlag"` 的同源缺陷 | 当前提交 | 已修复并回归通过 |
+| **V-25** | 2026-12-09 | 全意图 Post-LLM 双向护栏与 SPF 环形图字段绑定 | DeepSeek V4 将“这份数据中的spf生效情况”从 `FEATURE_AUDIT` 误改判为 `METRIC_OBSERVE` 导致画出 `usrRsrp` 时序散点图；建立覆盖全部 10 类意图的 Post-LLM 双向护栏与日志审计字段，并修复 `FEATURE_AUDIT` 环形图未传 `category_field="codeUsrSpfFlag"` 的同源缺陷 | `9934507` | 已修复并回归通过 |
+| **V-26** | 2026-12-10 | SPF 未生效原因固化拆解、饼图占比显示与追问继承修复 | 轮 1 SPF 饼图仅显示数值无占比，轮 2 追问“未生效原因和占比”因词表缺口+继承阻断+反向护栏误打回返回空结果；固化 `features/spf.md` 5 条件 OFF 多因拆解与横向条形图、饼图/条形图同步显示数值与百分比，并打通 `FEATURE_AUDIT` 多轮继承与反向护栏豁免 | 当前提交 | 已修复并回归通过 |
+| **V-27** | 2026-12-10 | 1-to-N 全表伴随指标联动扫描执行体与耦合词表升级 | 轮 4 追问“18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的”被打回 `ANOMALY_DIAGNOSE` 且耦合轨道仅支持固定 2 指标；扩展跟随/成因词表与护栏优先级，新增 `scan_co_moving_metrics` 1-to-N 事件窗口全表扫描与专属报告合成 | 当前提交 | 已修复并回归通过 |
+| **V-28** | 2026-12-10 | 历史事件指代解析与跨轮 `wall_time_range` 继承（消除答案回转） | 轮 3 细化 `01:34` 窗口后，轮 4 含事件指代“18突变到74这个时间点”因无事件解析且时间窗未跨轮继承导致回转成轮 2 全时段逐字答复；建立 `known_events` 历史事件库、数值跳变/SFN/回指解析器与 `wall_time_range` 跨轮继承通道 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -284,5 +287,45 @@
      - `FEATURE_AUDIT`（主/副意图）派发 `PIE_CHART`/`BAR_CHART` 时显式传入 `category_field="codeUsrSpfFlag"`；
      - `render_chart.py` 将 `codeUsrSpfFlag` 映射为人类可读的互斥分类（`生效 (ON=1)` / `未生效 (OFF=0)` / `标志位为空 (NULL)` / `DTX 排除 (resourceDtxStatus≠0)`），并在全空被 ETL 裁剪场景下依然精准渲染“标志位为空 (NULL)”环形图并标记 `coverage_status="partial"`。
 - **回归用例**：`tests/test_real_data_e2e.py::test_post_llm_guardrails_protect_feature_audit_coupling_and_data_audit`。
+
+---
+
+### V-26：SPF 饼图缺占比、追问“未生效原因和占比”返回空结果，以及固化 OFF 5 条件拆解
+- **复现场景**：轮 1 询问 `"这份数据中的spf生效情况"` 输出正常但饼图仅见数值未显占比；轮 2 追问 `"未生效原因和占比"` 返回空结果。
+- **根因定位**：
+  1. **规则词表 + 继承阻断 + 反向护栏三重叠加**：`"未生效原因和占比"` 不含 `SPF` 关键字未命中 `_FEATURE_AUDIT_RE`，规则层落入兜底 `DATA_AUDIT`；`_apply_context_inheritance()` 又将 `DATA_AUDIT` 直接排除在继承之外，且未实现 `FEATURE_AUDIT` 追问延续；当在线 LLM 正确判回 `FEATURE_AUDIT` 时，反被 V-25 反向护栏 `unjustified_feature_audit` 打回 `DATA_AUDIT`；
+  2. **缺少固化的 SPF OFF 多因拆解引擎**：`data/metrics.py` 此前未固化执行 `knowledge_assets/features/spf.md` 定义的 5 必要条件（`c1..c5`）三值判定、Layer-2 共现核查与残余待查异常象限；
+  3. **饼图渲染未配置百分比格式化器**：`app/static/index.html` 与 `reporting/chart_html.py` 的 `pie` 系列未设置 `label.formatter` 与 `tooltip.formatter`，仅见名称/数值不见 `%`。
+- **修复方案**：
+  1. **固化 SPF 5 条件 OFF 多因拆解与条件步条形图（`data/metrics.py` + `tools/compute_stats.py` + `tools/render_chart.py` + `agent/graph.py`）**：
+     - 在 `compute_activation_ratios_three_tier()` 中固化 `_compute_spf_off_breakdown()`，对 `codeUsrSpfFlag=0` 样本自动按 `c1(srsSpfSwitch=0)`、`c2(isAiranActInd=0)`、`c3(preSinr>spfPreSinrThd)`、`c4(codeUsrSpfSw=0)`、`c5(preSinrUeCurr>spfPreSinrThd)` 执行三值判定，统计非互斥命中条数与占 OFF 内部 `%`、残余待查（`residual_off_anomaly` + `spfFreqEnFlag=0`/`spfFreqCdtEnFlag=0`）、缺列/空值未明原因，以及 `c4` 的 Layer-2 共现（非 1T4R/2T4R 终端形态、`compFlag!=0`），全量注册 `ClaimableMetric`；
+     - 存在 `OFF > 0` 时自动追加 `BAR_CHART`（`category_field="spf_off_reasons"`）展示未生效原因条形图，并在 `graph.py` 报告合成中完整呈现（追问未生效原因时自动置顶）；
+  2. **饼图与条形图双显数值 + 占比（`index.html` + `chart_html.py` + `render_chart.py`）**：`pie` 配置 `label.formatter: "{b}\n{c} ({d}%)"` 与 `tooltip.formatter: "{b}: {c} ({d}%)"`，并在 ChartSpec 扇区数据中直接写入 `pct`；`bar` 配置自适应中文左侧边距与右侧 `数值 (占比%)` 标签；
+  3. **修复 `FEATURE_AUDIT` 词表、继承与反向护栏（`agent/intent_router.py`）**：扩展 `_FEATURE_AUDIT_RE` 涵盖 `未生效/不生效/OFF原因/生效原因`；区分显式 `DATA_AUDIT` 与兜底 `DATA_AUDIT`，在 `_apply_context_inheritance()` 打通 `FEATURE_AUDIT` 追问延续；反向护栏 `unjustified_feature_audit` 充分尊重 `FEATURE_AUDIT` 会话上下文。
+- **回归用例**：`tests/test_real_data_e2e.py::test_spf_off_reason_breakdown_followup_and_pie_percentages`。
+
+---
+
+### V-27 & V-28：1-to-N 伴随指标联动扫描执行体、历史事件指代解析与跨轮时间窗继承（消除答案回转）
+- **复现场景（4 轮实测对话）**：
+  - 轮 1：`"ta在不同小区变化"` → `METRIC_OBSERVE` 正常；
+  - 轮 2：`"存在相同时间一个小区ta突变另一个没突变的时间吗"` → `ANOMALY_DIAGNOSE` 全时段 294 处变点；
+  - 轮 3：`"01:34这个时间内的变化是怎么样"` → `01:34` 窗口内细化出 `01:34:56 (SFN 151)` 小区 `101_1` `18→74` 突变；
+  - 轮 4：`"从数据上看18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的"` → 被打回 `ANOMALY_DIAGNOSE` 无任何耦合分析，且返回与轮 2 **逐字相同**的全时段答复（答案回转）。
+- **根因定位**：
+  1. **耦合词表、护栏与执行体三重缺失（V-27）**：`_COUPLING_RE` 缺少“跟随/一起变化/伴随/可能是什么引起”类措辞，被“突变”抢走给 `ANOMALY_DIAGNOSE`；更核心的是 `graph.py` 与 `analyze_series.py` 原来只支持固定 2 指标（缺省硬编码 `["taValue", "srsUeNiDb"]`），没有 1-to-N 全表伴随指标扫描执行体，也缺少 `METRIC_COUPLING` 专属报告合成模板；
+  2. **无事件指代解析机制且 `wall_time_range` 无跨轮继承通道（V-28）**：轮 3 检出的变点事件与 `01:34` 时间窗均未保存在 `InheritedSessionContext` 中，轮 4 说 `"18突变到74这个时间点"` 时无法映射到 `01:34:56 (SFN 151)`，时间范围重置为 `None`（全时段），叠加上意图回退 `ANOMALY_DIAGNOSE`，直接命中轮 2 同口径查询导致答案逐字回转。
+- **修复方案**：
+  1. **1-to-N 全表伴随变化/耦合扫描引擎（`data/waveform.py` + `tools/analyze_series.py` + `agent/graph.py`）**：
+     - 新增 `scan_co_moving_metrics()`：以锚点指标（如继承的 `taValue`）与锚定事件（如 `小区 101_1, 01:34:56, SFN 151`）为中心，自动扫描 `v_l1_srs_valid` 全表数值观测指标（排除 ID/坐标列），同时计算全窗 Spearman $\rho$ / Pearson $r$ 与事件前后瞬态跳变（`val_before → val_after`、`delta`、`z_shift`），区分**显著跟随变化指标**与**保持平稳的关键排除参考指标**，输出基于观测数据的物理成因假设线索并支持 `taValue/srsMaxTmDelay` `code_handoff_payload`；
+     - 在 `graph.py::_synthesize_verified_report()` 新增 `EvidenceType.METRIC_COUPLING` 专属零幻觉报告模板，并在 `verifier.py` 补齐描述性中文指标计数豁免；
+  2. **历史事件库 + 事件指代解析 + 跨轮时间窗继承（`schemas.py` + `agent/graph.py` + `agent/intent_router.py`）**：
+     - `InheritedSessionContext` 新增 `active_time_range` 与 `known_events`（`_build_inherited_context()` 自动从历史 `changepoint_scan` 产物按最新轮次优先提取结构化变点）；
+     - `IntentParseResult` 新增 `resolved_event_anchor` 与 `time_range_source`（`explicit / event_anchor / inherited_turn / none`）；
+     - 新增 `_resolve_event_reference()`：支持数值跳变指代（`18突变到74` / `从18跳到74`）、SFN 指代（`SFN 151` / `frm151`）与回指代词（`这个时间点/这个突变/刚才的突变`），命中后自动生成事件局部时间窗 `[t-15s, t+10s]` 并清除误触发的未识别时间告警；
+     - 建立 `wall_time_range` 跨轮继承通道（聚焦追问自动沿用上一轮时间窗，显式说“全时段/全局”时重置），同时扩展 `_TIME_AT_RE` 直接匹配 `01:34这个时间内`；
+  3. **耦合意图词表与 Post-LLM 护栏优先级修复（`agent/intent_router.py`）**：扩展 `_COUPLING_RE` 覆盖跟随/一起变化/伴随/什么引起类措辞，强化 LLM 提示词，并确保有耦合伴随信号时 `METRIC_COUPLING` 优先于 `ANOMALY_DIAGNOSE`（不被打回变点扫描）。
+- **回归用例**：`tests/test_real_data_e2e.py::test_four_turn_event_reference_comoving_coupling_and_no_rollback`。
+
 
 

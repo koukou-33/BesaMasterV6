@@ -976,13 +976,53 @@ function renderChartFromSpec(spec) {
     }));
   } else if (spec.chart_type === "pie") {
     const s0 = spec.series[0]?.data || [];
-    opt.series = [{ type: "pie", radius: ["44%", "70%"], center: ["50%", "58%"], data: s0 }];
+    opt.tooltip = { trigger: "item", formatter: "{b}: {c} ({d}%)" };
+    opt.legend = { type: "scroll", bottom: 8, textStyle: { color: subColor, fontSize: 12 } };
+    opt.series = [{
+      type: "pie",
+      radius: ["40%", "66%"],
+      center: ["50%", "54%"],
+      label: {
+        show: true,
+        color: textColor,
+        fontSize: 12,
+        formatter: "{b}\n{c} ({d}%)",
+      },
+      labelLine: { show: true, length: 12, length2: 14 },
+      data: s0,
+    }];
   } else {
     const s0 = spec.series[0]?.data || [];
-    opt.grid = { left: 96, right: 24, top: 76, bottom: 28 };
+    const maxLen = s0.reduce((m, x) => Math.max(m, String(x.name || x.key || "").length), 6);
+    const leftPad = Math.min(220, Math.max(108, maxLen * 12));
+    opt.tooltip = {
+      trigger: "axis",
+      axisPointer: { type: "shadow" },
+      formatter: (params) => {
+        const p = Array.isArray(params) ? params[0] : params;
+        const raw = s0[p?.dataIndex] || {};
+        const pctTxt = raw.pct != null ? ` (${raw.pct}%)` : "";
+        return `${p?.name || ""}: ${p?.value ?? 0} 条${pctTxt}`;
+      },
+    };
+    opt.grid = { left: leftPad, right: 86, top: 72, bottom: 28 };
     opt.xAxis = { type: "value", axisLabel: { color: subColor } };
-    opt.yAxis = { type: "category", data: s0.map(x => x.name || x.key), axisLabel: { color: subColor } };
-    opt.series = [{ type: "bar", data: s0.map(x => x.value ?? x.count) }];
+    opt.yAxis = { type: "category", inverse: true, data: s0.map(x => x.name || x.key), axisLabel: { color: subColor, fontSize: 12 } };
+    opt.series = [{
+      type: "bar",
+      barMaxWidth: 26,
+      data: s0.map(x => ({ value: x.value ?? x.count, pct: x.pct })),
+      label: {
+        show: true,
+        position: "right",
+        color: textColor,
+        fontSize: 12,
+        formatter: (p) => {
+          const pct = p?.data?.pct;
+          return pct != null ? `${p.value} (${pct}%)` : `${p.value}`;
+        },
+      },
+    }];
   }
 
   chart.setOption(opt, true);

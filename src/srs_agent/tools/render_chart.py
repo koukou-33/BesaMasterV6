@@ -122,7 +122,44 @@ def run_render_chart(
             chart_title = f"{cat_col} 构成统计"
             pie_cov = "complete"
 
-            if cat_col == "codeUsrSpfFlag":
+            if cat_col == "spf_off_reasons":
+                from ..data.metrics import compute_activation_ratios_three_tier
+
+                ds_t = dataset_ids[0] if dataset_ids else None
+                ar = compute_activation_ratios_three_tier(
+                    con, "codeUsrSpfFlag", dataset_id=ds_t, available_cols=avail
+                )
+                ob = ar.get("off_breakdown") or {}
+                off_tot = int(ob.get("off_total") or 0)
+                for r_item in ob.get("reasons") or []:
+                    if r_item.get("available"):
+                        categories.append(
+                            {
+                                "name": str(r_item["short_label"]),
+                                "value": int(r_item["cnt"]),
+                                "pct": float(r_item["pct_of_off"]),
+                            }
+                        )
+                if int(ob.get("residual_off_cnt") or 0) > 0:
+                    categories.append(
+                        {
+                            "name": "残余待查 (5条件全满足)",
+                            "value": int(ob["residual_off_cnt"]),
+                            "pct": float(ob.get("residual_off_pct") or 0.0),
+                        }
+                    )
+                if int(ob.get("unfilled_off_unknown_cnt") or 0) > 0:
+                    categories.append(
+                        {
+                            "name": "条件列缺失/为空未明",
+                            "value": int(ob["unfilled_off_unknown_cnt"]),
+                            "pct": float(ob.get("unfilled_off_unknown_pct") or 0.0),
+                        }
+                    )
+                chart_title = f"SPF 未生效原因非互斥拆解（OFF 总计 {off_tot} 条）"
+                mutually_exclusive = False
+                pie_cov = str(ar.get("coverage_status") or "complete")
+            elif cat_col == "codeUsrSpfFlag":
                 dtx_has = "resourceDtxStatus" in avail
                 dtx_case = (
                     "CASE WHEN resourceDtxStatus IS NOT NULL AND TRY_CAST(resourceDtxStatus AS DOUBLE) != 0 THEN 'DTX 排除 (resourceDtxStatus≠0)' "
@@ -182,6 +219,13 @@ def run_render_chart(
                 ).fetchall()
                 categories = [{"name": str(r[0]), "value": int(r[1])} for r in rows]
 
+            # 为互斥环形图每个扇区附加百分比 pct，便于前端与 JSON 直接展示“数值 + 占比”
+            tot_v = sum(int(c["value"]) for c in categories)
+            if tot_v > 0:
+                for c in categories:
+                    if "pct" not in c:
+                        c["pct"] = round(int(c["value"]) / tot_v * 100.0, 2)
+
             spec = build_pie_or_bar_chart_spec(
                 artifact_id="pending",
                 title=chart_title,
@@ -189,10 +233,10 @@ def run_render_chart(
                 dataset_labels=labels,
                 drill_level=drill_level,
                 mutually_exclusive=mutually_exclusive,
-                force_bar=(req_ct == ChartType.BAR),
+                force_bar=(req_ct == ChartType.BAR or cat_col == "spf_off_reasons"),
                 coverage_status=pie_cov,
             )
-            pts_cnt = sum(int(c["value"]) for c in categories)
+            pts_cnt = tot_v
             hl = f"已生成 {cat_col} {'条形图(BAR)' if spec.chart_type == ChartType.BAR else '环形图(PIE)'}（{len(categories)} 类，总样本 {pts_cnt}）"
 
     final_ev = CHART_TYPE_TO_EVIDENCE[spec.chart_type]

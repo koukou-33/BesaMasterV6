@@ -26,6 +26,14 @@ _FOLLOWUP_ANOMALY_RE = re.compile(
     r"(时间点|什么时候|何时|几点|在哪|怎么变|变化是怎么样的|变化过程|如何变化|具体变化|跳变|幅度|哪个小区|哪几个小区|原因是什么|为什么|差距|没有突变)",
     re.IGNORECASE,
 )
+_FOLLOWUP_FEATURE_RE = re.compile(
+    r"(原因|为什么|占比|比例|多少|未生效|不生效|生效|OFF|ON|开关|门限|3D|4D|筛选|空|为空|漏斗|分布|分别)",
+    re.IGNORECASE,
+)
+_FULL_RANGE_RESET_RE = re.compile(
+    r"(全时段|全局|全量|全部时间|整个过程|整份数据|所有时间|回到全局)",
+    re.IGNORECASE,
+)
 _ASSERTION_CLAUSE_RE = re.compile(
     r"([^，。；;\n]*(?:均为|都是|其实是|视为|按同一个|同一(?:个)?用户|同一个终端|假设|前提)[^，。；;\n]*)",
     re.IGNORECASE,
@@ -42,11 +50,15 @@ _MULTI_DATASET_AB_RE = re.compile(
 _AB_VERB_RE = re.compile(r"(对比|对照)", re.IGNORECASE)
 _MULTI_BENCHMARK_RE = re.compile(r"(批量|排行|多份|10\s*份|横向对比)", re.IGNORECASE)
 _FEATURE_AUDIT_RE = re.compile(
-    r"(SPF|codeUsrSpfFlag|srsSpfSwitch|3D/4D|生效情况|生效比例|生效占比|生效次数|生效统计|生效状态|特性生效|为什么\s*OFF|开关.*生效)",
+    r"(SPF|codeUsrSpfFlag|srsSpfSwitch|3D/4D|生效情况|生效比例|生效占比|生效次数|生效统计|生效状态|特性生效"
+    r"|未生效|不生效|OFF\s*原因|生效原因|为什么\s*OFF|开关.*生效)",
     re.IGNORECASE,
 )
 _COUPLING_RE = re.compile(
-    r"(同步|联动|符合预期|相关性|相关系数|耦合|跟.{0,12}有关系)",
+    r"(同步|联动|符合预期|相关性|相关系数|耦合|跟.{0,12}有关系"
+    r"|跟随|跟着.{0,8}变|一起变|同时变|共同变|伴随|随.{0,8}一起"
+    r"|什么指标.{0,12}变|有哪些指标.{0,12}变|哪些指标.{0,12}变|关联指标|其他指标.{0,12}变"
+    r"|可能是什么引起|什么引起|什么导致)",
     re.IGNORECASE,
 )
 _DATA_AUDIT_RE = re.compile(
@@ -70,7 +82,9 @@ _CLOCK_TOKEN = r"(?<!\d)(?:\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\d{1,2}\s*[点时]
 _TIME_BETWEEN_RE = re.compile(rf"({_CLOCK_TOKEN})\s*(?:~|～|\-|到|至)\s*({_CLOCK_TOKEN})")
 _TIME_AFTER_RE = re.compile(rf"(?:从\s*)?({_CLOCK_TOKEN})\s*(?:之后|以后|开始|往后|起|后)")
 _TIME_BEFORE_RE = re.compile(rf"(?:到\s*|截至\s*|截止\s*)?({_CLOCK_TOKEN})\s*(?:之前|以前|为止|前)")
-_TIME_AT_RE = re.compile(rf"(?:在\s*)?({_CLOCK_TOKEN})\s*(?:左右|附近|前后|时|时刻|这段|这一分钟|期间)")
+_TIME_AT_RE = re.compile(
+    rf"(?:在\s*)?({_CLOCK_TOKEN})\s*(?:左右|附近|前后|时|时刻|这段|这个时间(?:内|段)?|该时间(?:内|段)?|这一分钟|分钟内|期间|内)"
+)
 
 _RAW_COLON_CLOCK_RE = re.compile(r"(?<!\d)(\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?!\d)")
 _UNPARSED_REL_TIME_RE = re.compile(
@@ -78,6 +92,19 @@ _UNPARSED_REL_TIME_RE = re.compile(
     r"|刚才[^，。；;\n]{0,6}时间|那个时间点?|上一[轮次][^，。；;\n]{0,6}时间"
     r"|\d+\s*(?:分钟|秒钟?)\s*(?:之后|以后|之前|以前|开始|为止)"
     r"|(?<!\d)\d{3,6}\s*(?:之后|以后|之前|以前|为止))",
+    re.IGNORECASE,
+)
+_EVENT_JUMP_REF_RE = re.compile(
+    r"(?:从\s*)?([+\-]?\d+(?:\.\d+)?)\s*(?:突变到|跳变到|跳到|变到|飙升到|骤降到|跃升到|→|->)\s*([+\-]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
+_EVENT_SFN_REF_RE = re.compile(r"(?:SFN|frm|帧号?)\s*[=:：#]?\s*(\d{1,4})", re.IGNORECASE)
+_EVENT_ANAPHORA_RE = re.compile(
+    r"(这个时间点|那个时间点|该时间点|这个突变|这次突变|该突变|刚才的突变|上述突变|上述跳变|这次跳变|这个跳变|此时|当时)",
+    re.IGNORECASE,
+)
+_TIME_INHERIT_HINT_RE = re.compile(
+    r"(这个时间|该时间|这段时间|该时段|这[一]?分钟|此时|当时|跟随|一起变|同时变|伴随|为什么|什么引起|什么导致|原因|详情|详细|继续)",
     re.IGNORECASE,
 )
 
@@ -222,6 +249,81 @@ def _parse_wall_time_expression(q: str) -> tuple[tuple[str | None, str | None] |
     return None, None, None
 
 
+def _shift_hms(hms_str: str, delta_sec: int) -> str | None:
+    """将 HH:MM:SS(.mmm) 按秒偏移并钳位在 00:00:00 ~ 23:59:59，返回 HH:MM:SS。"""
+    s = (hms_str or "").strip().split(".")[0]
+    parts = s.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        hh, mm, ss = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+    total = max(0, min(86399, hh * 3600 + mm * 60 + ss + int(delta_sec)))
+    nh, rem = divmod(total, 3600)
+    nm, ns = divmod(rem, 60)
+    return f"{nh:02d}:{nm:02d}:{ns:02d}"
+
+
+def _resolve_event_reference(
+    q: str,
+    inherited_context: InheritedSessionContext | None,
+) -> tuple[dict[str, Any] | None, tuple[str | None, str | None] | None, str | None]:
+    """将事件指代（如“18突变到74这个时间点” / “SFN 151” / “这个突变”）解析为历史事件锚点与局部时间窗口。"""
+    if inherited_context is None or not inherited_context.known_events:
+        return None, None, None
+
+    events = inherited_context.known_events  # 按最新轮次优先排列
+    matched_ev: dict[str, Any] | None = None
+
+    # 1) 优先匹配数值跳变指代（如 "18突变到74" / "从18跳到74" / "18→74"）
+    m_jump = _EVENT_JUMP_REF_RE.search(q)
+    if m_jump:
+        v_from = float(m_jump.group(1))
+        v_to = float(m_jump.group(2))
+        for ev in events:
+            eb = ev.get("value_before")
+            ea = ev.get("value_after")
+            if eb is not None and ea is not None:
+                tol_b = max(1.0, abs(v_from) * 0.05)
+                tol_a = max(1.0, abs(v_to) * 0.05)
+                if abs(float(eb) - v_from) <= tol_b and abs(float(ea) - v_to) <= tol_a:
+                    matched_ev = ev
+                    break
+
+    # 2) 其次匹配 SFN / 帧号指代（如 "frm151" / "SFN 151"）
+    if matched_ev is None:
+        m_sfn = _EVENT_SFN_REF_RE.search(q)
+        if m_sfn:
+            target_sfn = int(m_sfn.group(1))
+            for ev in events:
+                if ev.get("sfn") is not None and int(ev["sfn"]) == target_sfn:
+                    matched_ev = ev
+                    break
+
+    # 3) 再次匹配回指代词（如 "这个时间点" / "这个突变" / "刚才的突变"），取最近一轮最显著事件
+    if matched_ev is None and _EVENT_ANAPHORA_RE.search(q):
+        matched_ev = events[0]
+
+    if matched_ev is None:
+        return None, None, None
+
+    wt = str(matched_ev.get("wall_time") or "")
+    t_start = _shift_hms(wt, -15)
+    t_end = _shift_hms(wt, 10)
+    ev_tr = (t_start, t_end) if (t_start and t_end) else None
+    ck = matched_ev.get("cell_key") or "目标小区"
+    sfn = matched_ev.get("sfn")
+    sfn_txt = f"SFN {sfn}" if sfn is not None else ""
+    wt_short = wt.split(".")[0] if wt else ""
+    note = (
+        f"已解析事件指代为小区 {ck} 于 {wt_short} ({sfn_txt})，聚焦局部窗口 {t_start} ~ {t_end}"
+        if ev_tr
+        else f"已解析事件指代为小区 {ck} ({sfn_txt})"
+    )
+    return matched_ev, ev_tr, note
+
+
 def _extract_subject_assertion(q: str) -> str | None:
     m = _ASSERTION_CLAUSE_RE.search(q)
     if not m:
@@ -231,7 +333,7 @@ def _extract_subject_assertion(q: str) -> str | None:
 
 
 def _build_stacked_context_prompt(ctx: InheritedSessionContext | None) -> str:
-    """将会话初始核心问题（root_question）、用户声明的前提假设与历史轮次叠加为系统提示词上下文。"""
+    """将会话初始核心问题（root_question）、用户声明的前提假设、活跃时间窗与历史事件叠加为系统提示词上下文。"""
     if ctx is None:
         return ""
     lines: list[str] = []
@@ -243,6 +345,14 @@ def _build_stacked_context_prompt(ctx: InheritedSessionContext | None) -> str:
         lines.append(f"[当前延续关注的指标] {', '.join(ctx.active_metrics)}")
     if ctx.active_intent:
         lines.append(f"[上一轮诊断意图] {ctx.active_intent.value}")
+    if ctx.active_time_range:
+        lines.append(f"[上一轮聚焦时间窗] {ctx.active_time_range[0] or '起始'} ~ {ctx.active_time_range[1] or '结束'}")
+    if ctx.known_events:
+        ev_str = "；".join(
+            f"小区{e.get('cell_key')}@{e.get('wall_time')}(SFN {e.get('sfn')}, {e.get('value_before')}→{e.get('value_after')})"
+            for e in ctx.known_events[:4]
+        )
+        lines.append(f"[近期已检出突变事件] {ev_str}")
     if ctx.stacked_history:
         lines.append("[历史对话轨迹]")
         for i, h in enumerate(ctx.stacked_history[-4:], start=1):
@@ -263,13 +373,27 @@ def parse_intent_two_stage(
     inherited_context: InheritedSessionContext | None = None,
     catalog: KnowledgeCatalog | None = None,
 ) -> IntentParseResult:
-    """正交四维十类意图解析：先执行 Stage 1 确定性规则与门禁，再融合多轮上下文继承与 Stage 2 分类。"""
+    """正交四维十类意图解析：先执行 Stage 1 确定性规则与门禁，再融合多轮上下文继承、事件指代与 Stage 2 分类。"""
     q = (question or "").strip()
     enabled_mounts = [m for m in mounts if m.enabled]
     enabled_ids = [m.dataset_id for m in enabled_mounts]
     ds_map = {d.dataset_id: d for d in datasets}
     detected_assertion = _extract_subject_assertion(q)
     detected_time_range, time_parse_note, unparsed_time_warning = _parse_wall_time_expression(q)
+    time_range_source: str = "explicit" if detected_time_range is not None else "none"
+    resolved_event_anchor: dict[str, Any] | None = None
+
+    # 若本轮未直接写出标准墙钟时间，尝试解析事件指代（如“18突变到74这个时间点” / “SFN 151” / “这个突变”）
+    if detected_time_range is None and not _FULL_RANGE_RESET_RE.search(q):
+        ev_anchor, ev_tr, ev_note = _resolve_event_reference(q, inherited_context)
+        if ev_anchor is not None:
+            resolved_event_anchor = ev_anchor
+            if ev_tr is not None:
+                detected_time_range = ev_tr
+                time_range_source = "event_anchor"
+                time_parse_note = ev_note
+                # 已成功将“这个时间点/那个时间点”解析为真实事件，清除误触发的未识别时间告警
+                unparsed_time_warning = None
 
     # ---------- Stage 1: 确定性控制动作提取 ----------
     control_actions: list[dict[str, Any]] = []
@@ -332,28 +456,47 @@ def parse_intent_two_stage(
     primary = rule_primary
     inherited_flag = False
     target_metrics: list[str] = list(explicit_metrics)
+    is_explicit_data_audit = bool(_DATA_AUDIT_RE.search(q))
+    is_feature_ctx = bool(inherited_context is not None and inherited_context.active_intent == PrimaryIntent.FEATURE_AUDIT)
 
     def _apply_context_inheritance(cur_primary: PrimaryIntent) -> tuple[PrimaryIntent, bool]:
         inh = False
-        if inherited_context is not None and cur_primary not in (
+        if inherited_context is None or cur_primary in (
             PrimaryIntent.SESSION_CONTROL,
-            PrimaryIntent.DATA_AUDIT,
             PrimaryIntent.EXPLORATORY_OR_OOS,
         ):
-            nonlocal target_metrics
-            if not target_metrics and inherited_context.active_metrics:
-                target_metrics = list(inherited_context.active_metrics)
-                inh = True
+            return cur_primary, inh
 
-            # 若上一轮是突变/异常诊断，且本轮追问时间点/变化/现象或带墙钟时间过滤，保持 ANOMALY_DIAGNOSE 不断链
-            if (
-                inherited_context.active_intent == PrimaryIntent.ANOMALY_DIAGNOSE
-                and cur_primary == PrimaryIntent.METRIC_OBSERVE
-                and (not explicit_metrics or set(explicit_metrics) == set(inherited_context.active_metrics))
-                and (_FOLLOWUP_ANOMALY_RE.search(q) or detected_time_range is not None)
-            ):
-                cur_primary = PrimaryIntent.ANOMALY_DIAGNOSE
-                inh = True
+        # 1) 特性审计多轮追问延续（如第1轮问“spf生效情况”，第2轮追问“未生效原因和占比”或“为什么不生效、各占多少”）
+        # 注意：若本轮只是未命中其他规则而落入默认 DATA_AUDIT 兜底（非显式字段盘点），必须允许继承 FEATURE_AUDIT！
+        if (
+            inherited_context.active_intent == PrimaryIntent.FEATURE_AUDIT
+            and not explicit_metrics
+            and not is_explicit_data_audit
+            and cur_primary in (PrimaryIntent.DATA_AUDIT, PrimaryIntent.METRIC_OBSERVE)
+            and _FOLLOWUP_FEATURE_RE.search(q)
+        ):
+            cur_primary = PrimaryIntent.FEATURE_AUDIT
+            inh = True
+
+        if cur_primary == PrimaryIntent.DATA_AUDIT and is_explicit_data_audit:
+            return cur_primary, inh
+
+        nonlocal target_metrics
+        if not target_metrics and inherited_context.active_metrics and cur_primary != PrimaryIntent.FEATURE_AUDIT:
+            target_metrics = list(inherited_context.active_metrics)
+            inh = True
+
+        # 2) 若上一轮是突变/异常诊断，且本轮追问时间点/变化/现象或带墙钟时间过滤，保持 ANOMALY_DIAGNOSE 不断链
+        if (
+            inherited_context.active_intent == PrimaryIntent.ANOMALY_DIAGNOSE
+            and cur_primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT)
+            and not is_explicit_data_audit
+            and (not explicit_metrics or set(explicit_metrics) == set(inherited_context.active_metrics))
+            and (_FOLLOWUP_ANOMALY_RE.search(q) or detected_time_range is not None)
+        ):
+            cur_primary = PrimaryIntent.ANOMALY_DIAGNOSE
+            inh = True
         return cur_primary, inh
 
     primary, inherited_flag = _apply_context_inheritance(primary)
@@ -370,8 +513,8 @@ def parse_intent_two_stage(
                 "从以下 10 类标准意图中选择 primary_intent 并返回 JSON: "
                 '{"primary_intent": "...", "confidence": 0.9}。\n'
                 "重要规则（严格遵守）：\n"
-                "1) FEATURE_AUDIT：凡询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 3D/4D 特性生效情况、生效占比、生效统计、开关是否生效或为什么 OFF（如“这份数据中的spf生效情况”），必须返回 FEATURE_AUDIT，严禁误判为 METRIC_OBSERVE 或 DATA_AUDIT。\n"
-                "2) METRIC_COUPLING：凡询问两个及以上指标之间的联动、同步、相关性、耦合或是否符合预期，必须返回 METRIC_COUPLING，严禁降级为 METRIC_OBSERVE。\n"
+                "1) FEATURE_AUDIT：凡询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 3D/4D 特性生效情况、未生效原因、生效/未生效占比、开关是否生效或为什么 OFF（包括在 SPF 上下文追问“未生效原因和占比”），必须返回 FEATURE_AUDIT，严禁误判为 METRIC_OBSERVE 或 DATA_AUDIT。\n"
+                "2) METRIC_COUPLING：凡询问指标之间的联动、同步、相关性、耦合，或在某突变时间点追问“有没有什么指标跟随一起变化、可能是什么引起的”（1-to-N 全指标伴随联动扫描），必须返回 METRIC_COUPLING，严禁退回 ANOMALY_DIAGNOSE 或 METRIC_OBSERVE。\n"
                 "3) DATA_AUDIT：凡询问字段盘点（有哪些字段）、流控丢包/过滤行数、坏行或数据质量体检，必须返回 DATA_AUDIT，严禁降级为 METRIC_OBSERVE。\n"
                 "4) AB_COMPARISON 仅用于对比 2 份及以上不同数据集（如优化前后、开关前后、A组与B组）；"
                 "若用户比较的是同一份数据集内部的不同小区（如 101 小区 vs 302 小区、某小区突变另一小区未突变、两个小区差距较大），"
@@ -426,40 +569,72 @@ def parse_intent_two_stage(
     if _MULTI_BENCHMARK_RE.search(q) and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT):
         _override_primary(PrimaryIntent.MULTI_BENCHMARK, "multi_benchmark_keyword_lock")
 
-    # 4) FEATURE_AUDIT 双向护栏：有 SPF/特性生效明确信号时禁止 LLM 降级为 METRIC_OBSERVE/DATA_AUDIT/ANOMALY_DIAGNOSE；无信号时禁止误升格
-    if _FEATURE_AUDIT_RE.search(q) and primary not in (
+    # 4) FEATURE_AUDIT 双向护栏（充分尊重上下文继承，杜绝打回追问“未生效原因和占比”）
+    has_feature_signal = bool(_FEATURE_AUDIT_RE.search(q)) or (is_feature_ctx and bool(_FOLLOWUP_FEATURE_RE.search(q)) and not explicit_metrics)
+    if has_feature_signal and primary not in (
         PrimaryIntent.FEATURE_AUDIT,
         PrimaryIntent.AB_COMPARISON,
         PrimaryIntent.MULTI_BENCHMARK,
     ):
         _override_primary(PrimaryIntent.FEATURE_AUDIT, "feature_audit_keyword_lock")
-    elif primary == PrimaryIntent.FEATURE_AUDIT and not _FEATURE_AUDIT_RE.search(q):
+    elif primary == PrimaryIntent.FEATURE_AUDIT and not has_feature_signal and not is_feature_ctx:
         _override_primary(rule_with_ctx_primary, "unjustified_feature_audit")
 
-    # 5) METRIC_COUPLING 双向护栏：有联动/相关性明确信号时禁止 LLM 降级为 METRIC_OBSERVE/DATA_AUDIT；无信号且单指标时禁止误升格
-    if (
-        _COUPLING_RE.search(q)
-        and rule_primary == PrimaryIntent.METRIC_COUPLING
-        and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT)
+    # 5) METRIC_COUPLING 双向护栏：有联动/伴随/成因排查信号时，禁止降级为 METRIC_OBSERVE/DATA_AUDIT/ANOMALY_DIAGNOSE
+    has_coupling_signal = bool(_COUPLING_RE.search(q)) and not _is_intra_dataset_cell_comparison(q)
+    if has_coupling_signal and primary in (
+        PrimaryIntent.METRIC_OBSERVE,
+        PrimaryIntent.DATA_AUDIT,
+        PrimaryIntent.ANOMALY_DIAGNOSE,
     ):
         _override_primary(PrimaryIntent.METRIC_COUPLING, "metric_coupling_keyword_lock")
-    elif primary == PrimaryIntent.METRIC_COUPLING and not _COUPLING_RE.search(q) and len(explicit_metrics) < 2:
+    elif (
+        primary == PrimaryIntent.METRIC_COUPLING
+        and not _COUPLING_RE.search(q)
+        and len(explicit_metrics) < 2
+        and rule_with_ctx_primary != PrimaryIntent.METRIC_COUPLING
+    ):
         _override_primary(rule_with_ctx_primary, "unjustified_metric_coupling")
 
-    # 6) 明确询问突变/掉坑/恶化/现象（尤其带时间范围限定）时，强制锁定 ANOMALY_DIAGNOSE，防止 LLM 降级为 DATA_AUDIT/METRIC_OBSERVE
-    if _ANOMALY_OR_GAP_RE.search(q) and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT):
+    # 6) 明确询问突变/掉坑/恶化/现象（且非多指标伴随耦合查询）时，强制锁定 ANOMALY_DIAGNOSE
+    if (
+        _ANOMALY_OR_GAP_RE.search(q)
+        and not has_coupling_signal
+        and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT)
+    ):
         _override_primary(PrimaryIntent.ANOMALY_DIAGNOSE, "anomaly_keyword_lock")
 
     # 7) 明确询问字段盘点/流控/坏行/质量体检时，禁止 LLM 降级为 METRIC_OBSERVE
-    if _DATA_AUDIT_RE.search(q) and rule_primary == PrimaryIntent.DATA_AUDIT and primary == PrimaryIntent.METRIC_OBSERVE:
+    if is_explicit_data_audit and rule_primary == PrimaryIntent.DATA_AUDIT and primary == PrimaryIntent.METRIC_OBSERVE:
         _override_primary(PrimaryIntent.DATA_AUDIT, "data_audit_keyword_lock")
 
-    # 8) LLM 返回后再次复核多轮上下文继承（确保追问时间范围时指标与异常主线 100% 不断链）
+    # 8) LLM 返回后再次复核多轮上下文继承（确保追问时间范围/特性原因/耦合锚点指标 100% 不断链）
     before_ctx = primary
     primary, inh_after = _apply_context_inheritance(primary)
     if primary != before_ctx:
         override_reasons.append(f"{before_ctx.value}->{primary.value}(context_inheritance)")
     inherited_flag = inherited_flag or inh_after
+
+    # 9) 跨轮 wall_time_range 继承通道：若本轮未指定显式时间或事件锚点、且未要求回全时段，且在同主线聚焦追问中，沿用上一轮时间窗
+    if (
+        detected_time_range is None
+        and inherited_context is not None
+        and inherited_context.active_time_range is not None
+        and not _FULL_RANGE_RESET_RE.search(q)
+        and primary in (PrimaryIntent.ANOMALY_DIAGNOSE, PrimaryIntent.METRIC_COUPLING, PrimaryIntent.METRIC_OBSERVE)
+        and (
+            _TIME_INHERIT_HINT_RE.search(q)
+            or _EVENT_ANAPHORA_RE.search(q)
+            or primary == PrimaryIntent.METRIC_COUPLING
+        )
+    ):
+        detected_time_range = inherited_context.active_time_range
+        time_range_source = "inherited_turn"
+        t0_s, t1_s = detected_time_range
+        rng_desc = f"{t0_s or '起始'} ~ {t1_s or '结束'}"
+        time_parse_note = f"沿用上一轮聚焦时间窗口 {rng_desc}"
+        unparsed_time_warning = None
+        inherited_flag = True
 
     guardrail_reason = "; ".join(override_reasons) if override_reasons else None
 
@@ -551,6 +726,8 @@ def parse_intent_two_stage(
         inherited_from_context=inherited_flag,
         detected_subject_assertion=detected_assertion,
         detected_time_range=detected_time_range,
+        time_range_source=time_range_source,  # type: ignore[arg-type]
+        resolved_event_anchor=resolved_event_anchor,
         time_parse_note=time_parse_note,
         unparsed_time_warning=unparsed_time_warning,
         control_actions=control_actions,

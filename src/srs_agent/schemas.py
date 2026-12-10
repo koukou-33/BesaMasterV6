@@ -276,6 +276,8 @@ class InheritedSessionContext(BaseModel):
     subject_assertion: str | None = None
     active_metrics: list[str] = Field(default_factory=list)
     active_intent: PrimaryIntent | None = None
+    active_time_range: tuple[str | None, str | None] | None = None
+    known_events: list[dict[str, Any]] = Field(default_factory=list)
     stacked_history: list[dict[str, Any]] = Field(default_factory=list)
     inherited_conclusions: list[str] = Field(default_factory=list)
     refuted_hypotheses: list[RefutedHypothesis] = Field(default_factory=list)
@@ -296,6 +298,8 @@ class IntentParseResult(BaseModel):
     inherited_from_context: bool = False
     detected_subject_assertion: str | None = None
     detected_time_range: tuple[str | None, str | None] | None = None
+    time_range_source: Literal["explicit", "event_anchor", "inherited_turn", "none"] = "none"
+    resolved_event_anchor: dict[str, Any] | None = None
     time_parse_note: str | None = None
     unparsed_time_warning: str | None = None
     control_actions: list[dict[str, Any]] = Field(default_factory=list)

@@ -246,13 +246,31 @@ function buildEChartsOption(spec) {{
     }}));
   }} else if (spec.chart_type === "pie") {{
     const cats = spec.series[0]?.data || [];
-    option.series = [{{ type: "pie", radius: ["46%", "72%"], center: ["50%", "56%"], data: cats.map(c => ({{ name: c.name || c.key, value: c.value ?? c.count }})) }}];
+    option.tooltip = {{ trigger: "item", formatter: "{{b}}: {{c}} ({{d}}%)" }};
+    option.series = [{{
+      type: "pie",
+      radius: ["40%", "66%"],
+      center: ["50%", "55%"],
+      label: {{ show: true, formatter: "{{b}}\\n{{c}} ({{d}}%)" }},
+      data: cats.map(c => ({{ name: c.name || c.key, value: c.value ?? c.count }}))
+    }}];
   }} else {{
     const cats = spec.series[0]?.data || [];
-    option.grid = {{ left: 100, right: 24, top: 72, bottom: 32 }};
+    const maxLen = cats.reduce((m, c) => Math.max(m, String(c.name || c.key || "").length), 6);
+    const leftPad = Math.min(220, Math.max(108, maxLen * 12));
+    option.grid = {{ left: leftPad, right: 86, top: 72, bottom: 32 }};
     option.xAxis = {{ type: "value" }};
-    option.yAxis = {{ type: "category", data: cats.map(c => c.name || c.key) }};
-    option.series = [{{ type: "bar", data: cats.map(c => c.value ?? c.count) }}];
+    option.yAxis = {{ type: "category", inverse: true, data: cats.map(c => c.name || c.key) }};
+    option.series = [{{
+      type: "bar",
+      barMaxWidth: 26,
+      data: cats.map(c => ({{ value: c.value ?? c.count, pct: c.pct }})),
+      label: {{
+        show: true,
+        position: "right",
+        formatter: p => (p && p.data && p.data.pct != null) ? `${{p.value}} (${{p.data.pct}}%)` : `${{p.value}}`
+      }}
+    }}];
   }}
   return option;
 }}

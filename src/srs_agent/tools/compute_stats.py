@@ -355,12 +355,98 @@ def run_compute_stats(
                             is_exact_ratio=True,
                             coverage_status=t_info["coverage_status"],
                         )
+
+                    # 注册已观测有效样本扇区占比（非全量精确比率，明确标注“已观测口径”）
+                    for obs_k, obs_lbl in (
+                        ("observed_on_pct", "已观测有效样本中生效(ON)占比"),
+                        ("observed_off_pct", "已观测有效样本中未生效(OFF)占比"),
+                        ("observed_null_pct", "已观测有效样本中标志位为空(NULL)占比"),
+                    ):
+                        if obs_k in fn and fn[obs_k] is not None:
+                            claims[f"$.activation.{did}.funnel.{obs_k}"] = ClaimableMetric(
+                                metric_path=f"$.activation.{did}.funnel.{obs_k}",
+                                value=fn[obs_k],
+                                unit="%",
+                                label=f"{labels[did]} {obs_lbl}",
+                                is_exact_ratio=False,
+                                coverage_status=ds_cov,
+                            )
+
+                    # 注册固化 SPF 未生效（OFF）5 条件多因拆解、残余待查与 Layer-2 共现线索
+                    ob = ar.get("off_breakdown") or {}
+                    if ob:
+                        for ok, olbl, ounit in (
+                            ("explained_off_cnt", "可由 5 条件明确解释的未生效数", "条"),
+                            ("explained_off_pct", "可由 5 条件明确解释的未生效占比", "%"),
+                            ("residual_off_cnt", "5 条件全满足仍未生效(残余待查)数", "条"),
+                            ("residual_off_pct", "5 条件全满足仍未生效(残余待查)占比", "%"),
+                            ("unfilled_off_unknown_cnt", "因条件列缺失/为空未明原因的未生效数", "条"),
+                            ("unfilled_off_unknown_pct", "因条件列缺失/为空未明原因的未生效占比", "%"),
+                            ("unexpected_on_cnt", "必要条件明确不满足但仍生效(异常误生效)数", "条"),
+                        ):
+                            if ok in ob and ob[ok] is not None:
+                                claims[f"$.activation.{did}.off_breakdown.{ok}"] = ClaimableMetric(
+                                    metric_path=f"$.activation.{did}.off_breakdown.{ok}",
+                                    value=ob[ok],
+                                    unit=ounit,
+                                    label=f"{labels[did]} {olbl}",
+                                    is_exact_ratio=False,
+                                    coverage_status=ds_cov,
+                                )
+                        for r_idx, r_item in enumerate(ob.get("reasons") or []):
+                            claims[f"$.activation.{did}.off_breakdown.reasons[{r_idx}].cnt"] = ClaimableMetric(
+                                metric_path=f"$.activation.{did}.off_breakdown.reasons[{r_idx}].cnt",
+                                value=r_item["cnt"],
+                                unit="条",
+                                label=f"{labels[did]} 未生效原因[{r_item['condition_id']}]命中数",
+                                is_exact_ratio=False,
+                                coverage_status=ds_cov,
+                            )
+                            claims[f"$.activation.{did}.off_breakdown.reasons[{r_idx}].pct_of_off"] = ClaimableMetric(
+                                metric_path=f"$.activation.{did}.off_breakdown.reasons[{r_idx}].pct_of_off",
+                                value=r_item["pct_of_off"],
+                                unit="%",
+                                label=f"{labels[did]} 未生效原因[{r_item['condition_id']}]占OFF内部比例",
+                                is_exact_ratio=False,
+                                coverage_status=ds_cov,
+                            )
+                        l2 = ob.get("layer2_clues") or {}
+                        for lk, llbl in (
+                            ("terminal_shape_mismatch_cnt", "c4失败且非1T4R/2T4R终端形态共现数"),
+                            ("non_serving_comp_cnt", "c4失败且非服务协作测量(compFlag!=0)共现数"),
+                            ("residual_screening_disabled_cnt", "残余未生效中频分筛选关闭(spfFreqEnFlag=0)数"),
+                            ("residual_cdt_disabled_cnt", "残余未生效中CDT筛选关闭(spfFreqCdtEnFlag=0)数"),
+                        ):
+                            if lk in l2 and l2[lk] is not None:
+                                claims[f"$.activation.{did}.off_breakdown.layer2_clues.{lk}"] = ClaimableMetric(
+                                    metric_path=f"$.activation.{did}.off_breakdown.layer2_clues.{lk}",
+                                    value=l2[lk],
+                                    unit="条",
+                                    label=f"{labels[did]} {llbl}",
+                                    is_exact_ratio=False,
+                                    coverage_status=ds_cov,
+                                )
+
+                    ob_hl = ""
+                    if ob and int(ob.get("off_total") or 0) > 0:
+                        top_r = [
+                            f"{r['short_label']}={r['cnt']}条({r['pct_of_off']}%)"
+                            for r in (ob.get("reasons") or [])
+                            if r.get("cnt", 0) > 0
+                        ][:3]
+                        if top_r:
+                            ob_hl = f", OFF主因=[{'; '.join(top_r)}]"
+                        elif ob.get("residual_off_cnt", 0) > 0:
+                            ob_hl = f", 残余待查={ob['residual_off_cnt']}条({ob['residual_off_pct']}%)"
+                        elif ob.get("unfilled_off_unknown_cnt", 0) > 0:
+                            ob_hl = f", 缺列/空值未明={ob['unfilled_off_unknown_cnt']}条({ob['unfilled_off_unknown_pct']}%)"
+
                     hl_parts.append(
                         f"{labels[did]}({flag_field}): 原始={fn.get('raw_total_rows')}条, 流控过滤={fn.get('dropped_flow_rows')}条, "
                         f"流控后有效={fn.get('valid_flow_rows')}条, 纳入统计={fn.get('evaluated_rows')}条 "
-                        f"[ON={fn.get('flag_on_cnt')}, OFF={fn.get('flag_off_cnt')}, NULL为空={fn.get('flag_null_cnt')}], "
+                        f"[ON={fn.get('flag_on_cnt')}({fn.get('observed_on_pct')}%), OFF={fn.get('flag_off_cnt')}({fn.get('observed_off_pct')}%), NULL为空={fn.get('flag_null_cnt')}({fn.get('observed_null_pct')}%)], "
                         f"轮发={ar['sounding_round']['on_cnt']}/{ar['sounding_round']['total']}轮, "
-                        f"连接段={ar['segment']['on_cnt']}/{ar['segment']['total']}段 (覆盖={ds_cov})"
+                        f"连接段={ar['segment']['on_cnt']}/{ar['segment']['total']}段{ob_hl} (覆盖={ds_cov})"
                     )
                 else:
                     row_count += int(fn.get("evaluated_rows") or 0)

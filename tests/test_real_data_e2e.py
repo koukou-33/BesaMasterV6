@@ -1000,6 +1000,213 @@ def test_post_llm_guardrails_protect_feature_audit_coupling_and_data_audit(tmp_p
     assert any("标志位为空" in item["name"] and item["value"] > 0 for item in pie_std_spec["series"][0]["data"])
 
 
+def test_spf_off_reason_breakdown_followup_and_pie_percentages(tmp_path: Path) -> None:
+    """实测回归 V-26（问题一）：
+    1) 第一轮问“这份数据中的spf生效情况”-> 饼图与离线 HTML 同时展示数值和占比(%)，并固化执行 5 条件 OFF 多因拆解与横向条形图；
+    2) 第二轮追问“未生效原因和占比”与更精简的“为什么会这样，各自占比多少”-> 上下文继承与反向护栏不再误打回 DATA_AUDIT，绝不返回空结果，完整给出 c1..c5 命中条数、占 OFF 内部 %、Layer-2 共现与残余待查。
+    """
+    csv_p = tmp_path / "spf_off_reasons_real.csv"
+    header = (
+        "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,"
+        "ueLayerNum,selLayerNum,compFlag,taValue,usrRsrp,srsUeNiDb,preSinr,preSinrUeCurr,spfPreSinrThd,"
+        "bwpId,resourceDtxStatus,srsSpfSwitch,isAiranActInd,codeUsrSpfSw,codeUsrSpfFlag,spfFreqEnFlag,freqUserRbNum,resourceId,symIdx"
+    )
+    rows = [header]
+    # 4 行 ON=1（5 条件全满足）
+    for i in range(4):
+        rows.append(f"100,2026/10/11,01:32:0{i},1,0,{10+i},6,0,1001,101,4,2,0,16,-90,-118,5,5,10,0,0,1,1,1,1,1,272,0,0")
+    # 6 行 OFF=0：
+    # - 2 行 c1 失败 (srsSpfSwitch=0)
+    rows.append("100,2026/10/11,01:32:10,1,0,20,6,0,1001,101,4,2,0,16,-90,-118,5,5,10,0,0,0,1,1,0,1,272,0,0")
+    rows.append("100,2026/10/11,01:32:11,1,0,21,6,0,1001,101,4,2,0,16,-90,-118,5,5,10,0,0,0,1,1,0,1,272,0,0")
+    # - 2 行 c3 & c5 失败 (preSinr=18 > 10, preSinrUeCurr=19 > 10)
+    rows.append("100,2026/10/11,01:32:12,1,0,22,6,0,1001,101,4,2,0,16,-90,-118,18,19,10,0,0,1,1,1,0,1,272,0,0")
+    rows.append("100,2026/10/11,01:32:13,1,0,23,6,0,1001,101,4,2,0,16,-90,-118,16,17,10,0,0,1,1,1,0,1,272,0,0")
+    # - 1 行 c4 失败 (codeUsrSpfSw=0, ueLayerNum=2 非 4R 终端形态)
+    rows.append("100,2026/10/11,01:32:14,1,0,24,6,0,1001,101,2,2,0,16,-90,-118,5,5,10,0,0,1,1,0,0,1,272,0,0")
+    # - 1 行 residual_off_anomaly（5 条件全满足仍 OFF=0，且 spfFreqEnFlag=0 卡死在频分筛选阶段）
+    rows.append("100,2026/10/11,01:32:15,1,0,25,6,0,1001,101,4,2,0,16,-90,-118,5,5,10,0,0,1,1,1,0,0,272,0,0")
+    csv_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_spf_v26", display_name="SPF五条件拆解实测集")
+    sess = rt.db.create_session("SPF未生效原因追问验证")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    # 模拟在线 LLM 在第二轮正确识别为 FEATURE_AUDIT（验证反向护栏不再错误打回 DATA_AUDIT）
+    class _CorrectFeatureLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            return {"primary_intent": "FEATURE_AUDIT", "confidence": 0.93}
+
+    orch = SRSOrchestrator(rt, llm_client=_CorrectFeatureLLM())  # type: ignore[arg-type]
+
+    # Turn 1: 询问 SPF 生效情况
+    r1 = orch.run_turn(session_id=sess.session_id, question="这份数据中的spf生效情况")
+    assert r1["status"] == "COMPLETED", r1
+    assert r1["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    assert r1["report"]["output_mode"] == "CONCLUSIVE"
+
+    # 校验饼图携带 pct 百分比，且离线 HTML 渲染包含 {d}%
+    pie_art = next(a for a in r1["artifacts"] if a["evidence_type"] == "pie_chart")
+    pie_spec = json.loads(Path(pie_art["chart_spec_path"]).read_text(encoding="utf-8"))
+    pie_items = {x["name"]: x for x in pie_spec["series"][0]["data"]}
+    assert pie_items["生效 (ON=1)"]["value"] == 4 and pie_items["生效 (ON=1)"]["pct"] == 40.0
+    assert pie_items["未生效 (OFF=0)"]["value"] == 6 and pie_items["未生效 (OFF=0)"]["pct"] == 60.0
+    pie_html = Path(pie_art["chart_html_path"]).read_text(encoding="utf-8")
+    assert "({d}%)" in pie_html
+
+    # 校验自动追加了 SPF 未生效原因横向条形图
+    bar_art = next(a for a in r1["artifacts"] if a["evidence_type"] == "bar_chart")
+    bar_spec = json.loads(Path(bar_art["chart_spec_path"]).read_text(encoding="utf-8"))
+    assert "SPF 未生效原因" in bar_spec["title"]
+    bar_map = {x["name"]: (x["value"], x["pct"]) for x in bar_spec["series"][0]["data"]}
+    assert bar_map["c1 小区开关关闭"] == (2, 33.33)
+    assert bar_map["c3 历史SINR超门限"] == (2, 33.33)
+    assert bar_map["c4 用户形态开关关闭"] == (1, 16.67)
+    assert bar_map["残余待查 (5条件全满足)"] == (1, 16.67)
+
+    # Turn 2: 追问“未生效原因和占比”
+    r2 = orch.run_turn(session_id=sess.session_id, question="未生效原因和占比")
+    assert r2["status"] == "COMPLETED", r2
+    assert r2["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    assert r2["report"]["output_mode"] == "CONCLUSIVE"
+    ans2 = r2["report"]["direct_answer"]
+    assert "未生效（OFF）非互斥多因拆解" in ans2
+    assert "srsSpfSwitch=0" in ans2 and "33.33%" in ans2
+    assert "preSinr > spfPreSinrThd" in ans2
+    assert "codeUsrSpfSw=0" in ans2 and "16.67%" in ans2
+    assert "残余待查" in ans2 and "spfFreqEnFlag=0" in ans2
+    assert "非 1T4R/2T4R" in ans2
+
+    # Turn 3: 极端精简无 SPF 关键词追问“为什么会这样，各自占比多少” -> 必须通过上下文继承留住 FEATURE_AUDIT，绝不打回 DATA_AUDIT
+    r3 = orch.run_turn(session_id=sess.session_id, question="为什么会这样，各自占比多少")
+    assert r3["status"] == "COMPLETED", r3
+    assert r3["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    assert r3["intent"]["guardrail_override_reason"] is None
+    assert "未生效（OFF）非互斥多因拆解" in r3["report"]["direct_answer"]
+
+
+def test_four_turn_event_reference_comoving_coupling_and_no_rollback(tmp_path: Path) -> None:
+    """实测回归 V-27 & V-28（问题二 & 问题三）：
+    完整复现 4 轮实测对话：
+      轮1: ta在不同小区变化 -> METRIC_OBSERVE
+      轮2: 存在相同时间一个小区ta突变另一个没突变的时间吗 -> ANOMALY_DIAGNOSE 全时段
+      轮3: 01:34这个时间内的变化是怎么样 -> ANOMALY_DIAGNOSE 聚焦 01:34:00~01:34:59，检出 01:34:56 SFN 151 (18→74)
+      轮4: 从数据上看18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的
+           -> 事件指代解析到 01:34:56 SFN 151 局部窗 (01:34:41~01:35:06)，路由锁定 METRIC_COUPLING（即使 LLM 误判 ANOMALY_DIAGNOSE），
+              执行 1-to-N 全表伴随指标扫描检出 srsMaxTmDelay 同步跳变 (12→86) 且 usrRsrp/srsUeNiDb/preSinr 平稳，绝不回转成轮2答复！
+      轮5: 这段时间还有其他明显异常吗 -> 验证 wall_time_range 跨轮继承通道生效（inherited_turn）。
+    """
+    csv_p = tmp_path / "udt_four_turn_coupling.csv"
+    header = (
+        "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,"
+        "ueLayerNum,taValue,usrRsrp,srsUeNiDb,preSinr,srsMaxTmDelay,bwpId,freqUserRbNum,resourceId,symIdx"
+    )
+    rows = [header]
+    tti = 1
+
+    def _add_pair(sec_str: str, frm: int, ta101: int, delay101: int, ta302: int = 16, delay302: int = 12) -> None:
+        nonlocal tti
+        rows.append(f"{tti},2026/10/11,{sec_str},1,0,{frm % 1024},6,0,1001,101,2,{ta101},-90,-118,22,{delay101},0,272,0,0")
+        tti += 1
+        rows.append(f"{tti},2026/10/11,{sec_str},2,0,{frm % 1024},6,0,1001,302,2,{ta302},-91,-118,22,{delay302},0,272,0,0")
+        tti += 1
+
+    # 01:32:05 ~ 01:33:40: 前段剧烈震荡与 ±80 尖峰
+    frm_cur = 10
+    for idx in range(72):
+        total_sec = 32 * 60 + 5 + idx
+        mm, ss = divmod(total_sec, 60)
+        ta_v = (80 if (idx // 5) % 2 == 0 else -80) if idx % 5 == 2 else [8, 16, 0, -8, 16][idx % 5]
+        _add_pair(f"01:{mm:02d}:{ss:02d}", frm_cur, ta_v, 12)
+        frm_cur += 5
+
+    # 01:34:44 ~ 01:34:55: 101 小区平稳平台 ta=18, srsMaxTmDelay=12
+    for k in range(12):
+        _add_pair(f"01:34:{44 + k:02d}", 139 + k, 18, 12)
+
+    # 01:34:56 SFN 151: 101 小区 ta 从 18 跳到 74，同时 srsMaxTmDelay 从 12 同步跳到 86；usrRsrp/srsUeNiDb/preSinr 保持平稳！
+    _add_pair("01:34:56", 151, 74, 86)
+    _add_pair("01:34:56", 154, 20, 22)
+    _add_pair("01:34:56", 157, 58, 68)
+    _add_pair("01:34:56", 160, 20, 20)
+    for k in range(1, 8):
+        _add_pair(f"01:34:{56 + k:02d}" if 56 + k < 60 else f"01:35:{56 + k - 60:02d}", 165 + k * 5, 20, 18)
+
+    csv_p.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_udt_4turn", display_name="UDT四轮耦合实测集")
+    sess = rt.db.create_session("四轮事件指代与伴随耦合测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    # 模拟在线 LLM 在轮4把耦合追问误判为 ANOMALY_DIAGNOSE
+    class _MisroutingCouplingLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            if "跟随一起变化" in user_prompt:
+                return {"primary_intent": "ANOMALY_DIAGNOSE", "confidence": 0.92}
+            return {"primary_intent": "ANOMALY_DIAGNOSE", "confidence": 0.88}
+
+    orch = SRSOrchestrator(rt, llm_client=_MisroutingCouplingLLM())  # type: ignore[arg-type]
+
+    # 轮1: ta在不同小区变化
+    r1 = orch.run_turn(session_id=sess.session_id, question="ta在不同小区变化")
+    assert r1["status"] == "COMPLETED", r1
+    assert r1["intent"]["target_metrics"] == ["taValue"]
+
+    # 轮2: 存在相同时间一个小区ta突变另一个没突变的时间吗
+    r2 = orch.run_turn(session_id=sess.session_id, question="存在相同时间一个小区ta突变另一个没突变的时间吗")
+    assert r2["status"] == "COMPLETED", r2
+    assert r2["intent"]["primary_intent"] == "ANOMALY_DIAGNOSE"
+    assert r2["intent"]["detected_time_range"] is None
+
+    # 轮3: 01:34这个时间内的变化是怎么样
+    r3 = orch.run_turn(session_id=sess.session_id, question="01:34这个时间内的变化是怎么样")
+    assert r3["status"] == "COMPLETED", r3
+    assert r3["intent"]["primary_intent"] == "ANOMALY_DIAGNOSE"
+    assert r3["intent"]["detected_time_range"] == ("01:34:00", "01:34:59")
+    assert r3["intent"]["time_range_source"] == "explicit"
+    assert "01:34:56" in r3["report"]["direct_answer"]
+    assert "18.0" in r3["report"]["direct_answer"] and "74.0" in r3["report"]["direct_answer"]
+
+    # 轮4: 事件指代 + 1-to-N 伴随变化耦合追问
+    r4 = orch.run_turn(
+        session_id=sess.session_id,
+        question="从数据上看18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的",
+    )
+    assert r4["status"] == "COMPLETED", r4
+    assert r4["intent"]["primary_intent"] == "METRIC_COUPLING"
+    assert "metric_coupling_keyword_lock" in (r4["intent"]["guardrail_override_reason"] or "")
+    assert r4["intent"]["time_range_source"] == "event_anchor"
+    assert r4["intent"]["resolved_event_anchor"] is not None
+    assert r4["intent"]["resolved_event_anchor"]["sfn"] == 151
+    assert r4["intent"]["detected_time_range"] == ("01:34:41", "01:35:06")
+    assert r4["intent"]["unparsed_time_warning"] is None
+    assert r4["report"]["output_mode"] == "CONCLUSIVE"
+
+    ans4 = r4["report"]["direct_answer"]
+    # 严禁回转到轮2的逐字答复！
+    assert ans4 != r2["report"]["direct_answer"]
+    assert "srsMaxTmDelay" in ans4
+    assert "86.0" in ans4
+    assert "平稳" in ans4 and ("usrRsrp" in ans4 or "srsUeNiDb" in ans4 or "preSinr" in ans4)
+    assert "可能成因假设" in ans4
+    assert r4["report"]["code_handoff_payload"] is not None
+
+    # 轮5: 不提具体数值，测试跨轮 wall_time_range 继承通道
+    r5 = orch.run_turn(session_id=sess.session_id, question="这段时间还有其他明显突变吗")
+    assert r5["status"] == "COMPLETED", r5
+    assert r5["intent"]["time_range_source"] == "inherited_turn"
+    assert r5["intent"]["detected_time_range"] == ("01:34:41", "01:35:06")
+
+
+
 
 
 

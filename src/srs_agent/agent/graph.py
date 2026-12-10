@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import re
 import time
 import uuid
@@ -230,7 +232,7 @@ class SRSOrchestrator:
     def _build_inherited_context(
         self, session_id: str, session_assertion: str | None
     ) -> InheritedSessionContext | None:
-        """从当前会话的历史轮次提取核心主线问题（root_question）、活跃指标、上一轮意图与结论轨迹。"""
+        """从当前会话的历史轮次提取核心主线问题（root_question）、活跃指标、上一轮意图、聚焦时间窗与历史突变事件库。"""
         prior_turns = self.rt.db.list_turns(session_id)
         if not prior_turns and not session_assertion:
             return None
@@ -238,10 +240,12 @@ class SRSOrchestrator:
         root_q = ""
         active_metrics: list[str] = []
         active_intent: PrimaryIntent | None = None
+        active_time_range: tuple[str | None, str | None] | None = None
         parent_id: str | None = None
         conclusions: list[str] = []
         stacked: list[dict[str, Any]] = []
         eff_assertion = session_assertion
+        known_events_by_turn: list[list[dict[str, Any]]] = []
 
         for t in prior_turns:
             q_txt = str(t.get("question") or "").strip()
@@ -260,6 +264,46 @@ class SRSOrchestrator:
 
             if pi_str in {p.value for p in PrimaryIntent} and pi_str != PrimaryIntent.SESSION_CONTROL.value:
                 active_intent = PrimaryIntent(pi_str)
+
+            # 跨轮追踪最近聚焦的时间过滤窗口（若某轮显式回到全时段则清空）
+            det_tr = pi.get("detected_time_range")
+            if isinstance(det_tr, (list, tuple)) and len(det_tr) == 2 and (det_tr[0] or det_tr[1]):
+                active_time_range = (str(det_tr[0]) if det_tr[0] else None, str(det_tr[1]) if det_tr[1] else None)
+            elif re.search(r"全时段|全局|全量|全部时间|整个过程|回到全局", q_txt):
+                active_time_range = None
+
+            # 从历史轮次落盘的 changepoint_scan 产物中提取已知突变事件，支撑后续“18突变到74这个时间点”事件指代解析
+            turn_events: list[dict[str, Any]] = []
+            for a_ref in t.get("artifacts") or []:
+                if a_ref.get("evidence_type") == EvidenceType.CHANGEPOINT_SCAN.value and a_ref.get("summary_json_path"):
+                    sp = Path(str(a_ref["summary_json_path"]))
+                    if sp.exists():
+                        try:
+                            payload = json.loads(sp.read_text(encoding="utf-8"))
+                            cps_raw = ((payload.get("summary_dict") or {}).get("changepoint_scan") or {}).get("changepoints") or []
+                            m_name = ((payload.get("summary_dict") or {}).get("changepoint_scan") or {}).get("metric")
+                            for ev in cps_raw:
+                                turn_events.append(
+                                    {
+                                        "turn_id": t.get("analysis_id"),
+                                        "metric": m_name or (t_metrics[0] if t_metrics else None),
+                                        "cell_key": ev.get("cell_key"),
+                                        "wall_time": ev.get("wall_time"),
+                                        "sfn": ev.get("sfn"),
+                                        "radio_slot": ev.get("radio_slot"),
+                                        "value_before": ev.get("value_before"),
+                                        "value_after": ev.get("value_after"),
+                                        "step_delta": ev.get("step_delta"),
+                                        "pattern": ev.get("pattern"),
+                                        "significance_score": ev.get("significance_score", 0.0),
+                                    }
+                                )
+                        except Exception:
+                            pass
+            if turn_events:
+                turn_events.sort(key=lambda e: float(e.get("significance_score") or 0.0), reverse=True)
+                known_events_by_turn.append(turn_events)
+
             parent_id = str(t.get("analysis_id") or parent_id or "") or None
 
             rep = t.get("report") or {}
@@ -272,9 +316,24 @@ class SRSOrchestrator:
                     "question": q_txt,
                     "intent": pi_str,
                     "metrics": t_metrics,
+                    "time_range": list(active_time_range) if active_time_range else None,
                     "direct_answer": ans[:200],
                 }
             )
+
+        # 按最新轮次优先合并历史已知事件并去重（确保 Turn 3 细化窗口检出的事件优先级高于 Turn 2 全时段）
+        known_events: list[dict[str, Any]] = []
+        seen_ev_keys: set[tuple[Any, ...]] = set()
+        for t_evs in reversed(known_events_by_turn[-4:]):
+            for ev in t_evs:
+                k = (ev.get("cell_key"), ev.get("wall_time"), ev.get("sfn"), ev.get("value_before"), ev.get("value_after"))
+                if k not in seen_ev_keys:
+                    seen_ev_keys.add(k)
+                    known_events.append(ev)
+                    if len(known_events) >= 30:
+                        break
+            if len(known_events) >= 30:
+                break
 
         return InheritedSessionContext(
             parent_analysis_id=parent_id,
@@ -282,6 +341,8 @@ class SRSOrchestrator:
             subject_assertion=eff_assertion,
             active_metrics=active_metrics,
             active_intent=active_intent,
+            active_time_range=active_time_range,
+            known_events=known_events,
             stacked_history=stacked[-6:],
             inherited_conclusions=conclusions[-4:],
         )
@@ -379,7 +440,10 @@ class SRSOrchestrator:
         messages: list[dict[str, Any]] = []
         dedup = SemanticDedupGuard()
         gate_rejections = 0
-        detected_changepoints: list[dict[str, Any]] = []
+        detected_changepoints: list[dict[str, Any]] = (
+            [ctx.intent.resolved_event_anchor] if ctx.intent.resolved_event_anchor else []
+        )
+        need_spf_off_bar = False
 
         # 处理超域 OOS 直接诚实拒答
         if ctx.intent.primary_intent == PrimaryIntent.EXPLORATORY_OR_OOS and not goals:
@@ -413,6 +477,13 @@ class SRSOrchestrator:
                     detected_changepoints = list(
                         (art.summary_dict.get("changepoint_scan") or {}).get("changepoints") or []
                     )
+                if ev == EvidenceType.ACTIVATION_RATIO and ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT:
+                    act_map = art.summary_dict.get("activation") or {}
+                    if any(
+                        int(((v or {}).get("off_breakdown") or {}).get("off_total") or 0) > 0
+                        for v in act_map.values()
+                    ):
+                        need_spf_off_bar = True
                 is_dup, dup_reason = dedup.check_and_record(art.semantic_fingerprint)
                 if is_dup:
                     self.rt.logger.emit("agent_trace", "semantic_dedup_blocked", {"reason": dup_reason})
@@ -431,6 +502,15 @@ class SRSOrchestrator:
                     }
                 )
                 messages = fold_old_tool_messages(messages, keep_recent=2)
+
+        # 条件步（对齐 feature_audit.yaml）：存在 SPF 未生效(OFF)样本时，自动追加非互斥多因拆解横向条形图
+        if need_spf_off_bar and not any(a.evidence_type == EvidenceType.BAR_CHART for a in artifacts):
+            step_no += 1
+            bind_log_context(node_name="analyze_loop", step_no=step_no)
+            bar_art = self._dispatch_evidence_step(
+                ctx, EvidenceType.BAR_CHART, target_ds_ids, metrics, changepoint_markers=detected_changepoints
+            )
+            artifacts.append(bar_art)
 
         # 纯 Python Closure Gate 验收
         art_refs = [ArtifactRef.model_validate(a.model_dump()) for a in artifacts]
@@ -537,10 +617,28 @@ class SRSOrchestrator:
                 drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
             )
         if ev == EvidenceType.METRIC_COUPLING:
-            pair = metrics[:2] if len(metrics) >= 2 else ["taValue", "srsUeNiDb"]
+            explicit_in_q = self.rt.catalog.extract_metrics_from_text(ctx.question, source_type="l1_srs")
+            is_open_co_move = bool(
+                re.search(
+                    r"(有没有什么指标|什么指标|哪些指标|其他指标|关联指标|跟随|一起变|同时变|共同变|伴随|可能是什么引起|什么引起|什么导致)",
+                    ctx.question,
+                    re.IGNORECASE,
+                )
+            )
+            if len(explicit_in_q) >= 2 and not is_open_co_move:
+                return run_analyze_series(
+                    self.rt, op=AnalyzeSeriesOp.COUPLING, dataset_ids=ds_ids, metrics=explicit_in_q[:2],
+                    drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
+                    event_anchor=ctx.intent.resolved_event_anchor, scan_all=False,
+                )
+            anchor_m = (
+                (ctx.intent.resolved_event_anchor or {}).get("metric")
+                or (metrics[0] if metrics else "taValue")
+            )
             return run_analyze_series(
-                self.rt, op=AnalyzeSeriesOp.COUPLING, dataset_ids=ds_ids, metrics=pair,
+                self.rt, op=AnalyzeSeriesOp.COUPLING, dataset_ids=ds_ids, metrics=[str(anchor_m)],
                 drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
+                event_anchor=ctx.intent.resolved_event_anchor, scan_all=True,
             )
         if ev in (EvidenceType.CDF_CHART, EvidenceType.SCATTER_CHART, EvidenceType.HEATMAP_CHART, EvidenceType.PIE_CHART, EvidenceType.BAR_CHART):
             ct = {
@@ -551,7 +649,12 @@ class SRSOrchestrator:
                 EvidenceType.BAR_CHART: ChartType.BAR,
             }[ev]
             cat_field: str | None = None
-            if ct in (ChartType.PIE, ChartType.BAR) and (
+            if ct == ChartType.BAR and (
+                ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT
+                or PrimaryIntent.FEATURE_AUDIT in ctx.intent.secondary_intents
+            ):
+                cat_field = "spf_off_reasons"
+            elif ct == ChartType.PIE and (
                 ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT
                 or PrimaryIntent.FEATURE_AUDIT in ctx.intent.secondary_intents
             ):
@@ -589,11 +692,14 @@ class SRSOrchestrator:
         boundaries: list[str] = []
         c_idx = 0
 
-        # 优先收集 changepoint_scan 与 activation_ratio 核心产物断言，再收集其他产物
+        # 优先收集 metric_coupling / changepoint_scan / activation_ratio 核心产物断言，再收集其他产物
         ordered_arts = sorted(
             artifacts,
             key=lambda a: (
-                0 if a.evidence_type in (EvidenceType.CHANGEPOINT_SCAN, EvidenceType.ACTIVATION_RATIO) else 1
+                0
+                if a.evidence_type
+                in (EvidenceType.METRIC_COUPLING, EvidenceType.CHANGEPOINT_SCAN, EvidenceType.ACTIVATION_RATIO)
+                else 1
             ),
         )
         for a in ordered_arts:
@@ -618,9 +724,9 @@ class SRSOrchestrator:
                     )
                 )
                 claim_index[(a.artifact_id, mp)] = cid
-                if len(claims) >= 60:
+                if len(claims) >= 80:
                     break
-            if len(claims) >= 60:
+            if len(claims) >= 80:
                 break
 
         # 提取任意产物携带的数据集实际覆盖时间范围，用于时间过滤 0 命中或未识别时间告警时提供参照
@@ -663,6 +769,7 @@ class SRSOrchestrator:
             unparsed_warn_prefix = f"【时间未识别提示：{full_warn}】"
 
         # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区 + 跨小区同帧分歧”的结构化回答
+        coup_art = next((a for a in artifacts if a.evidence_type == EvidenceType.METRIC_COUPLING), None)
         cp_art = next((a for a in artifacts if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN), None)
         cp_data = (cp_art.summary_dict.get("changepoint_scan") or {}) if cp_art else {}
         cps = cp_data.get("changepoints") or []
@@ -691,7 +798,85 @@ class SRSOrchestrator:
 
         act_art = next((a for a in artifacts if a.evidence_type == EvidenceType.ACTIVATION_RATIO), None)
 
-        if cp_art is not None:
+        if coup_art is not None and ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING:
+            coup_data = coup_art.summary_dict.get("coupling") or {}
+
+            def _cc(mp: str) -> str | None:
+                cid = claim_index.get((coup_art.artifact_id, mp))
+                return f"{{{{claim:{cid}}}}}" if cid else None
+
+            if coup_data.get("mode") == "co_moving_scan":
+                anchor_m = coup_data.get("anchor_metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
+                ev_a = coup_data.get("event_anchor") or ctx.intent.resolved_event_anchor or {}
+                t_cell = coup_data.get("target_cell") or ev_a.get("cell_key")
+                n_scan = int(coup_data.get("scanned_metric_count") or 0)
+                n_pts = int(coup_data.get("paired_samples") or 0)
+                c_ab = _cc("$.coupling.anchor_before")
+                c_aa = _cc("$.coupling.anchor_after")
+
+                ev_hdr_parts: list[str] = []
+                if t_cell:
+                    ev_hdr_parts.append(f"小区 {t_cell}")
+                if ev_a.get("wall_time"):
+                    ev_hdr_parts.append(f"{ev_a['wall_time']}")
+                if ev_a.get("sfn") is not None:
+                    ev_hdr_parts.append(f"SFN {ev_a['sfn']}")
+                ev_hdr = f"（{' · '.join(ev_hdr_parts)}）" if ev_hdr_parts else ""
+                anchor_jump = f"，锚点 {anchor_m} 呈现 {c_ab} → {c_aa}" if (c_ab and c_aa) else ""
+
+                co_list = coup_data.get("co_moving_metrics") or []
+                st_list = coup_data.get("stable_reference_metrics") or []
+                clues = coup_data.get("hypothesis_clues") or []
+
+                body_parts: list[str] = [
+                    f"以 {anchor_m} 为锚点{ev_hdr}在局部窗口（{n_pts} 条样本）全表扫描 {n_scan} 个数值观测指标{anchor_jump}"
+                ]
+
+                if co_list:
+                    co_clauses: list[str] = []
+                    for i, item in enumerate(co_list[:6]):
+                        m_name = item["metric"]
+                        cb = _cc(f"$.coupling.co_moving_metrics[{i}].val_before")
+                        ca = _cc(f"$.coupling.co_moving_metrics[{i}].val_after")
+                        cd = _cc(f"$.coupling.co_moving_metrics[{i}].delta")
+                        cr = _cc(f"$.coupling.co_moving_metrics[{i}].spearman_rho")
+                        segs: list[str] = []
+                        if cb and ca:
+                            d_txt = f"，变化 {cd}" if cd else ""
+                            segs.append(f"{cb} → {ca}{d_txt}")
+                        if cr:
+                            segs.append(f"Spearman ρ={cr}")
+                        co_clauses.append(f"{m_name}（{'，'.join(segs)}）" if segs else m_name)
+                    body_parts.append(f"检出 {len(co_list)} 个显著跟随变化指标：" + "；".join(co_clauses))
+                else:
+                    body_parts.append("在事件窗口内未检出与锚点显著同步跳变的伴随指标")
+
+                if st_list:
+                    st_clauses: list[str] = []
+                    for i, item in enumerate(st_list[:4]):
+                        m_name = item["metric"]
+                        cb = _cc(f"$.coupling.stable_reference_metrics[{i}].val_before")
+                        ca = _cc(f"$.coupling.stable_reference_metrics[{i}].val_after")
+                        if cb and ca:
+                            st_clauses.append(f"{m_name}（{cb} → {ca}，平稳）")
+                        else:
+                            st_clauses.append(m_name)
+                    body_parts.append("未跟随变化的关键平稳指标（排除参考）：" + "、".join(st_clauses))
+
+                if clues:
+                    body_parts.append("可能成因假设（基于当前可观测数据的物理线索，最终定因需结合基带源码核实）：" + "；".join(clues))
+
+                tpl = f"{unparsed_warn_prefix}{prefix}" + "；".join(body_parts) + "。"
+            else:
+                mx = coup_data.get("metric_x") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标X")
+                my = coup_data.get("metric_y") or (ctx.intent.target_metrics[1] if len(ctx.intent.target_metrics) > 1 else "指标Y")
+                c_rho = _cc("$.coupling.spearman_rho")
+                n_pts = int(coup_data.get("paired_samples") or 0)
+                strength = coup_data.get("coupling_strength") or "unknown"
+                direction = coup_data.get("direction") or "flat"
+                rho_txt = f"Spearman 秩相关系数为 {c_rho}（强度={strength}，方向={direction}）" if c_rho else "有效配对样本不足，无法计算相关系数"
+                tpl = f"{unparsed_warn_prefix}{prefix}{mx} 与 {my} 联动相关性分析（配对 {n_pts} 条样本）：{rho_txt}。"
+        elif cp_art is not None:
             metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
             div_note = _build_div_note()
             total_det = int(cp_data.get("total_detected_changepoints") or len(cps))
@@ -737,6 +922,7 @@ class SRSOrchestrator:
             act_map = act_art.summary_dict.get("activation") or {}
             ds_labels = act_art.summary_dict.get("dataset_labels") or {}
             flag_col = act_art.summary_dict.get("flag_field") or "codeUsrSpfFlag"
+            asks_off_reason = bool(re.search(r"(未生效|不生效|OFF|原因|为什么)", ctx.question, re.IGNORECASE))
             ds_clauses: list[str] = []
             for did, ar in act_map.items():
                 d_label = ds_labels.get(did) or did
@@ -755,6 +941,9 @@ class SRSOrchestrator:
                 c_off = _c(f"$.activation.{did}.funnel.flag_off_cnt")
                 c_null = _c(f"$.activation.{did}.funnel.flag_null_cnt")
                 c_other = _c(f"$.activation.{did}.funnel.flag_other_cnt")
+                c_on_pct = _c(f"$.activation.{did}.funnel.observed_on_pct")
+                c_off_pct = _c(f"$.activation.{did}.funnel.observed_off_pct")
+                c_null_pct = _c(f"$.activation.{did}.funnel.observed_null_pct")
 
                 seg_parts: list[str] = []
                 if c_raw and c_drop and c_valid:
@@ -788,10 +977,71 @@ class SRSOrchestrator:
                 c_rnd_ratio = _c(f"$.activation.{did}.sounding_round.on_ratio")
                 if c_on and c_off and c_null:
                     other_txt = f"、其他异常枚举值 {c_other}" if (int(fn.get("flag_other_cnt") or 0) > 0 and c_other) else ""
+                    obs_scope = "（已观测有效样本内占比）" if ar.get("coverage_status") == "partial" else ""
+                    on_p = f"（占 {c_on_pct}）" if c_on_pct else ""
+                    off_p = f"（占 {c_off_pct}）" if c_off_pct else ""
+                    null_p = f"（占 {c_null_pct}）" if c_null_pct else ""
                     ratio_txt = f"（条目级生效占比 {c_rec_ratio}）" if c_rec_ratio else ""
                     seg_parts.append(
-                        f"生效标志位（{flag_col}）分布：生效（ON）{c_on}、未生效（OFF）{c_off}、标志位为空（NULL）{c_null}{other_txt}{ratio_txt}"
+                        f"生效标志位（{flag_col}）分布{obs_scope}：生效（ON）{c_on}{on_p}、未生效（OFF）{c_off}{off_p}、标志位为空（NULL）{c_null}{null_p}{other_txt}{ratio_txt}"
                     )
+
+                # 固化 SPF 未生效（OFF）5 条件非互斥原因拆解（直接回答“未生效原因都是什么，占比多少”）
+                ob = ar.get("off_breakdown") or {}
+                off_part = ""
+                if ob and int(ob.get("off_total") or 0) > 0:
+                    r_clauses: list[str] = []
+                    for r_idx, r_item in enumerate(ob.get("reasons") or []):
+                        if r_item.get("available") and int(r_item.get("cnt") or 0) > 0:
+                            cr_cnt = _c(f"$.activation.{did}.off_breakdown.reasons[{r_idx}].cnt")
+                            cr_pct = _c(f"$.activation.{did}.off_breakdown.reasons[{r_idx}].pct_of_off")
+                            if cr_cnt and cr_pct:
+                                r_clauses.append(f"{r_item['label']} 命中 {cr_cnt}（占 OFF 内部 {cr_pct}）")
+                    c_res_cnt = _c(f"$.activation.{did}.off_breakdown.residual_off_cnt")
+                    c_res_pct = _c(f"$.activation.{did}.off_breakdown.residual_off_pct")
+                    c_unk_cnt = _c(f"$.activation.{did}.off_breakdown.unfilled_off_unknown_cnt")
+                    c_unk_pct = _c(f"$.activation.{did}.off_breakdown.unfilled_off_unknown_pct")
+                    if int(ob.get("residual_off_cnt") or 0) > 0 and c_res_cnt and c_res_pct:
+                        r_clauses.append(f"5 条件全满足仍未生效（残余待查）{c_res_cnt}（占 OFF 内部 {c_res_pct}）")
+                    if int(ob.get("unfilled_off_unknown_cnt") or 0) > 0 and c_unk_cnt and c_unk_pct:
+                        r_clauses.append(f"必要条件列缺失/为空暂未明原因 {c_unk_cnt}（占 OFF 内部 {c_unk_pct}）")
+
+                    l2 = ob.get("layer2_clues") or {}
+                    l2_parts: list[str] = []
+                    if int(l2.get("terminal_shape_mismatch_cnt") or 0) > 0:
+                        cl = _c(f"$.activation.{did}.off_breakdown.layer2_clues.terminal_shape_mismatch_cnt")
+                        if cl:
+                            l2_parts.append(f"非 1T4R/2T4R 终端形态共现 {cl}")
+                    if int(l2.get("non_serving_comp_cnt") or 0) > 0:
+                        cl = _c(f"$.activation.{did}.off_breakdown.layer2_clues.non_serving_comp_cnt")
+                        if cl:
+                            l2_parts.append(f"非服务协作测量(compFlag!=0)共现 {cl}")
+                    if int(l2.get("residual_screening_disabled_cnt") or 0) > 0:
+                        cl = _c(f"$.activation.{did}.off_breakdown.layer2_clues.residual_screening_disabled_cnt")
+                        if cl:
+                            l2_parts.append(f"残余未生效中频分筛选关闭(spfFreqEnFlag=0) {cl}")
+                    if int(l2.get("residual_cdt_disabled_cnt") or 0) > 0:
+                        cl = _c(f"$.activation.{did}.off_breakdown.layer2_clues.residual_cdt_disabled_cnt")
+                        if cl:
+                            l2_parts.append(f"残余未生效中 CDT 筛选关闭(spfFreqCdtEnFlag=0) {cl}")
+
+                    miss_cols = ob.get("missing_condition_columns") or []
+                    miss_txt = f"（当前数据缺少条件列：{', '.join(miss_cols)}）" if miss_cols else ""
+                    l2_txt = f"；Layer-2 辅助共现核查：{'、'.join(l2_parts)}" if l2_parts else ""
+                    if r_clauses:
+                        off_part = (
+                            "未生效（OFF）非互斥多因拆解（占已观测 OFF 切片内部比例，因多条件可重叠，各项之和可超过百分百）："
+                            + "；".join(r_clauses)
+                            + l2_txt
+                            + miss_txt
+                        )
+                    elif miss_cols:
+                        off_part = f"未生效（OFF）原因待补充条件列（当前缺少：{', '.join(miss_cols)}）"
+
+                if off_part and asks_off_reason:
+                    seg_parts.insert(0, off_part)
+                elif off_part:
+                    seg_parts.append(off_part)
 
                 sw = ar.get("switch_summary") or {}
                 if sw:
@@ -811,7 +1061,7 @@ class SRSOrchestrator:
                     )
 
                 if ar.get("coverage_status") == "partial":
-                    seg_parts.append("由于存在流控丢弃（coverage=partial），按防误导规范不输出全量精确生效占比，请以上述完整漏斗计数为准")
+                    seg_parts.append("由于存在流控丢弃（coverage=partial），按防误导规范不输出全量精确生效占比，上述占比仅为已观测有效/OFF 切片内部构成，请结合完整漏斗计数判读")
 
                 ds_clauses.append(f"数据集「{d_label}」的 SPF（{flag_col}）生效情况——" + "；".join(seg_parts))
 
@@ -829,10 +1079,19 @@ class SRSOrchestrator:
         rendered_ans, ans_errs = render_and_verify_direct_answer(tpl, claims)
         all_errs = claim_errs + ans_errs
 
-        # 检查是否命中 scale=null 待源码补齐边界（如 taValue/srsMaxTmDelay 耦合分析）
+        # 检查是否命中 scale=null 待源码补齐边界（如 taValue/srsMaxTmDelay 耦合分析，含上下文继承指标与伴随检出指标）
         code_handoff = None
-        if ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING and any(
-            m in ctx.question.lower() for m in ("ta", "tavalue", "ds", "srsmaxtmdelay")
+        coup_metrics_involved: set[str] = {m.lower() for m in ctx.intent.target_metrics}
+        if coup_art is not None:
+            cd = coup_art.summary_dict.get("coupling") or {}
+            if cd.get("anchor_metric"):
+                coup_metrics_involved.add(str(cd["anchor_metric"]).lower())
+            for cm_item in cd.get("co_moving_metrics") or []:
+                if cm_item.get("metric"):
+                    coup_metrics_involved.add(str(cm_item["metric"]).lower())
+        if ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING and (
+            any(m in ctx.question.lower() for m in ("ta", "tavalue", "ds", "srsmaxtmdelay"))
+            or bool(coup_metrics_involved & {"tavalue", "srsmaxtmdelay", "srsmaxtmdelaydiff"})
         ):
             code_handoff = build_code_handoff_payload(
                 analysis_id=ctx.analysis_id,
