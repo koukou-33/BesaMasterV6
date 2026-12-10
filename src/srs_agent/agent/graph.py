@@ -742,9 +742,9 @@ class SRSOrchestrator:
                     )
                 )
                 claim_index[(a.artifact_id, mp)] = cid
-                if len(claims) >= 140:
+                if len(claims) >= 400:
                     break
-            if len(claims) >= 140:
+            if len(claims) >= 400:
                 break
 
         # 提取任意产物携带的数据集实际覆盖时间范围，用于时间过滤 0 命中或未识别时间告警时提供参照

@@ -202,6 +202,7 @@ def run_joint_ambr_analysis(
                     f"两组数据集未找到相同 AMBR（{labels.get(did_a, did_a)} 独有: {ab_comparison['only_in_a']}；"
                     f"{labels.get(did_b, did_b)} 独有: {ab_comparison['only_in_b']}），严禁跨不同用户强行拉齐。"
                 )
+            ab_claims: dict[str, ClaimableMetric] = {}
             for ak in ab_comparison["common_ambrs"]:
                 cmp_item = ab_comparison["per_ambr"][ak]
                 for group_k, src_map in (("l2_diffs", cmp_item["l2_diffs"]), ("l1_diffs", cmp_item["l1_diffs"])):
@@ -209,13 +210,14 @@ def run_joint_ambr_analysis(
                         for sub_k in ("a", "b", "delta", "rel_pct"):
                             if dv.get(sub_k) is not None:
                                 unit = "%" if sub_k == "rel_pct" else ""
-                                claims[f"$.ab_comparison.per_ambr.{ak}.{group_k}.{mk}.{sub_k}"] = ClaimableMetric(
+                                ab_claims[f"$.ab_comparison.per_ambr.{ak}.{group_k}.{mk}.{sub_k}"] = ClaimableMetric(
                                     metric_path=f"$.ab_comparison.per_ambr.{ak}.{group_k}.{mk}.{sub_k}",
                                     value=dv[sub_k],
                                     unit=unit,
                                     label=f"AMBR={ak} {dv['label']} ({sub_k})",
                                     is_exact_ratio=False,
                                 )
+            claims = {**ab_claims, **claims}
 
     # ---------- 生成固化 5 组标准时序图表（单组单面板 / A-B 双组上下拉齐分面） ----------
     def _register_joint_chart(
