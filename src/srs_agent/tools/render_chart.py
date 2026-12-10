@@ -119,20 +119,78 @@ def run_render_chart(
             # PIE 或 BAR：按 category_field 统计构成，若非互斥或 >=3 数据集自动降级为 BAR_CHART
             cat_col = category_field or ("ueLayerNum" if "ueLayerNum" in avail else "cell_key")
             categories: list[dict[str, Any]] = []
-            if cat_col in avail:
+            chart_title = f"{cat_col} 构成统计"
+            pie_cov = "complete"
+
+            if cat_col == "codeUsrSpfFlag":
+                dtx_has = "resourceDtxStatus" in avail
+                dtx_case = (
+                    "CASE WHEN resourceDtxStatus IS NOT NULL AND TRY_CAST(resourceDtxStatus AS DOUBLE) != 0 THEN 'DTX 排除 (resourceDtxStatus≠0)' "
+                    if dtx_has
+                    else "CASE "
+                )
+                if cat_col in avail:
+                    cq = sql_ident(cat_col)
+                    rows = con.execute(
+                        f"""
+                        SELECT {dtx_case}
+                               WHEN {cq} IS NULL THEN '标志位为空 (NULL)'
+                               WHEN TRY_CAST({cq} AS DOUBLE) = 1 THEN '生效 (ON=1)'
+                               WHEN TRY_CAST({cq} AS DOUBLE) = 0 THEN '未生效 (OFF=0)'
+                               ELSE CONCAT('其他值 (', CAST({cq} AS VARCHAR), ')')
+                               END AS k,
+                               COUNT(*) AS c
+                        FROM v_l1_srs_valid
+                        GROUP BY k
+                        ORDER BY c DESC
+                        """
+                    ).fetchall()
+                    categories = [{"name": str(r[0]), "value": int(r[1])} for r in rows if int(r[1]) > 0]
+                    chart_title = "codeUsrSpfFlag (SPF 生效状态) 构成统计"
+                    if any("NULL" in c["name"] or "DTX" in c["name"] for c in categories):
+                        pie_cov = "partial"
+                else:
+                    # ETL 裁剪了全空列：按流控后有效样本显式展示“标志位为空 (NULL)”及 DTX 分布
+                    if dtx_has:
+                        rows = con.execute(
+                            """
+                            SELECT CASE WHEN resourceDtxStatus IS NOT NULL AND TRY_CAST(resourceDtxStatus AS DOUBLE) != 0
+                                        THEN 'DTX 排除 (resourceDtxStatus≠0)'
+                                        ELSE '标志位为空 (NULL)' END AS k,
+                                   COUNT(*) AS c
+                            FROM v_l1_srs_valid
+                            GROUP BY k
+                            ORDER BY c DESC
+                            """
+                        ).fetchall()
+                        categories = [{"name": str(r[0]), "value": int(r[1])} for r in rows if int(r[1]) > 0]
+                    else:
+                        cnt = int(con.execute("SELECT COUNT(*) FROM v_l1_srs_valid").fetchone()[0])
+                        if cnt > 0:
+                            categories = [{"name": "标志位为空 (NULL)", "value": cnt}]
+                    chart_title = "codeUsrSpfFlag (SPF 生效状态) 构成统计（标志位全空/缺失）"
+                    pie_cov = "partial"
+                try:
+                    if int(con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()[0]) > 0:
+                        pie_cov = "partial"
+                except Exception:
+                    pass
+            elif cat_col in avail:
                 cq = sql_ident(cat_col)
                 rows = con.execute(
                     f"SELECT COALESCE(CAST({cq} AS VARCHAR), 'NULL') AS k, COUNT(*) AS c FROM v_l1_srs_valid GROUP BY k ORDER BY c DESC LIMIT 20"
                 ).fetchall()
                 categories = [{"name": str(r[0]), "value": int(r[1])} for r in rows]
+
             spec = build_pie_or_bar_chart_spec(
                 artifact_id="pending",
-                title=f"{cat_col} 构成统计",
+                title=chart_title,
                 categories=categories,
                 dataset_labels=labels,
                 drill_level=drill_level,
                 mutually_exclusive=mutually_exclusive,
                 force_bar=(req_ct == ChartType.BAR),
+                coverage_status=pie_cov,
             )
             pts_cnt = sum(int(c["value"]) for c in categories)
             hl = f"已生成 {cat_col} {'条形图(BAR)' if spec.chart_type == ChartType.BAR else '环形图(PIE)'}（{len(categories)} 类，总样本 {pts_cnt}）"

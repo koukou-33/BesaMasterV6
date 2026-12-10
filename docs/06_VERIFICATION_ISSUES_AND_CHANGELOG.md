@@ -29,9 +29,10 @@
 | **V-19** | 2026-12-09 | 未识别时间显式告警（杜绝静默降级） | 时间限定信息未被理解时直接沉默按全量数据输出；新增 `unparsed_time_warning` 与数据集覆盖时间提示，杜绝静默忽略时间条件 | `c8e46d5` | 已修复并回归通过 |
 | **V-20** | 2026-12-09 | SPF 生效分析全链路漏斗可读性增强 | 存在流控且 `codeUsrSpfFlag` 部分为空时，问“这份数据的spf生效情况怎么样”仅报孤立生效条数；补充原始总行数、流控过滤数、有效行数、ON/OFF/NULL 空值行数、开关态与去重口径完整漏斗 | `6492137` | 已修复并回归通过 |
 | **V-21** | 2026-12-09 | 大文件多份上传 `WinError 64` 与前端状态同步 | Windows 在线上传 10×200MB（2GB）报 `WinError 64` 且界面不见新数据需重启才见；改为 16MB 幂等分片直写上传（3 次重试）、加固 uvicorn 与前端断线自愈自动刷新 | `6e68626` | 已修复并回归通过 |
-| **V-22** | 2026-12-09 | 变点打分排位与全局截断丢平台阶跃 | 强震荡单点 ±80 尖峰霸占全局 Top-8 挤掉 `01:34:56` 平台阶跃（18→74→20→58）；升级局部平稳平台突变加权、后续 160ms 快速震荡追踪、全量分时段计数与分桶轮询保底选取 | 当前提交 | 已修复并回归通过 |
-| **V-23** | 2026-12-09 | 跨小区同帧分歧与对端核查截断丢失 | `peer_cells_same_frame` 基于截断集合核查且 `cross_cell_divergences` 被前段尖峰占满 Top-3/claim 截断；改为全量未截断双轨对齐计算、按分钟分桶保留与优先配额注册 | 当前提交 | 已修复并回归通过 |
-| **V-24** | 2026-12-09 | Post-LLM 护栏缺口与同类截断/缓存排查 | 追问“01:34之后有几次突变…”被 LLM 改判 `MICRO_DRILLDOWN` 跳过继承护栏致输出空；全套后置硬护栏移至 LLM 之后并同步修复 `drilldown/safe_sql` 缺 scope 缓存键及散点图 `LIMIT` 尾部截断 | 当前提交 | 已修复并回归通过 |
+| **V-22** | 2026-12-09 | 变点打分排位与全局截断丢平台阶跃 | 强震荡单点 ±80 尖峰霸占全局 Top-8 挤掉 `01:34:56` 平台阶跃（18→74→20→58）；升级局部平稳平台突变加权、后续 160ms 快速震荡追踪、全量分时段计数与分桶轮询保底选取 | `b7ccb4b` | 已修复并回归通过 |
+| **V-23** | 2026-12-09 | 跨小区同帧分歧与对端核查截断丢失 | `peer_cells_same_frame` 基于截断集合核查且 `cross_cell_divergences` 被前段尖峰占满 Top-3/claim 截断；改为全量未截断双轨对齐计算、按分钟分桶保留与优先配额注册 | `b7ccb4b` | 已修复并回归通过 |
+| **V-24** | 2026-12-09 | Post-LLM 护栏缺口与同类截断/缓存排查 | 追问“01:34之后有几次突变…”被 LLM 改判 `MICRO_DRILLDOWN` 跳过继承护栏致输出空；全套后置硬护栏移至 LLM 之后并同步修复 `drilldown/safe_sql` 缺 scope 缓存键及散点图 `LIMIT` 尾部截断 | `b7ccb4b` | 已修复并回归通过 |
+| **V-25** | 2026-12-09 | 全意图 Post-LLM 双向护栏与 SPF 环形图字段绑定 | DeepSeek V4 将“这份数据中的spf生效情况”从 `FEATURE_AUDIT` 误改判为 `METRIC_OBSERVE` 导致画出 `usrRsrp` 时序散点图；建立覆盖全部 10 类意图的 Post-LLM 双向护栏与日志审计字段，并修复 `FEATURE_AUDIT` 环形图未传 `category_field="codeUsrSpfFlag"` 的同源缺陷 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -264,4 +265,24 @@
   3. **不可绕过的 Post-LLM 护栏体系（`agent/intent_router.py`）**：在 LLM 返回之后强制拦截无凭证 `MICRO_DRILLDOWN` / `SESSION_CONTROL` / `EXPLORATORY_OR_OOS` 误判，强制锁定含突变/时间范围追问至 `ANOMALY_DIAGNOSE` 并二次复核多轮指标继承；
   4. **同类隐患清零**：补齐 `drilldown_and_sql.py` 的 `scope` 缓存指纹；将 `chart_spec.py` 超 10 万点散点图改为全时段分小区均匀步长抽样（杜绝尾部裁切）。
 - **回归用例**：`tests/test_real_data_e2e.py::test_udt_spike_plateau_stratified_changepoint_divergence_and_llm_micro_guardrail`。
+
+---
+
+### V-25：DeepSeek V4 覆盖规则意图无护栏（`FEATURE_AUDIT → METRIC_OBSERVE`）及 SPF 环形图字段绑定缺陷
+- **复现场景**：使用 DeepSeek V4 作为在线 LLM 运行时，询问 `"这份数据中的spf生效情况"`。
+- **复现现象**：日志显示规则层已正确命中 `FEATURE_AUDIT`，但在线 LLM 将主意图改判为 `METRIC_OBSERVE`，最终因问句未提及 `usrRsrp` 而回退默认指标 `["usrRsrp", "srsUeNiDb", "preSinr"]`，产出 `usrRsrp` 时序散点图而非 SPF 生效漏斗与环形图。
+- **根因定位（含同类排查）**：
+  1. **Post-LLM 意图护栏覆盖不全（核心根因）**：`agent/intent_router.py` 在 V-24 中仅对 `MICRO_DRILLDOWN`、`SESSION_CONTROL`、`EXPLORATORY_OR_OOS`、`AB_COMPARISON` 与 `ANOMALY_DIAGNOSE` 建立了后置护栏，尚未覆盖 `FEATURE_AUDIT`、`METRIC_COUPLING`、`DATA_AUDIT`、`MULTI_BENCHMARK` 的防降级保护，也缺少防止 LLM 将普通趋势问句误升格为 `FEATURE_AUDIT`/`METRIC_COUPLING`/`AB_COMPARISON`/`MULTI_BENCHMARK` 的反向护栏；同时 LLM 系统提示词未显式约束 `FEATURE_AUDIT` / `METRIC_COUPLING` / `DATA_AUDIT` 边界；
+  2. **同类深挖发现 `FEATURE_AUDIT` 环形图未传 `category_field`**：`agent/graph.py::_dispatch_evidence_step()` 派发 `PIE_CHART` 时未传入 `category_field="codeUsrSpfFlag"`，导致 `tools/render_chart.py` 回退为 `ueLayerNum` 或 `cell_key`，且当 ETL 因 `codeUsrSpfFlag` 全空将其裁剪时无法正确渲染“标志位为空 (NULL)”构成图。
+- **修复方案**：
+  1. **全 10 类意图 Post-LLM 双向护栏矩阵 + 审计可观测性（`schemas.py` + `agent/intent_router.py`）**：
+     - 抽取共享强信号正则（`_FEATURE_AUDIT_RE`、`_COUPLING_RE`、`_DATA_AUDIT_RE`、`_MULTI_BENCHMARK_RE`、`_AB_VERB_RE`）作为规则层与后置护栏的单一事实源；
+     - 强化 LLM 路由系统提示词，明确 `FEATURE_AUDIT` / `METRIC_COUPLING` / `DATA_AUDIT` 判别边界；
+     - 在 LLM 返回后建立覆盖全部 10 类 `PrimaryIntent` 的双向硬护栏（既防止 LLM 将强信号问句降级为 `METRIC_OBSERVE`/`DATA_AUDIT`，也防止无信号误升格为 `FEATURE_AUDIT`/`METRIC_COUPLING`/`AB_COMPARISON`/`MULTI_BENCHMARK`/`MICRO_DRILLDOWN`/`SESSION_CONTROL`/`OOS`）；
+     - 在 `IntentParseResult` 新增 `rule_intent`、`llm_raw_intent`、`guardrail_override_reason` 三个审计字段，直接落盘至 `agent_trace` 的 `intent_parsed` 日志，便于一线排障一目了然；
+  2. **`FEATURE_AUDIT` 环形图字段绑定与全空兜底（`agent/graph.py` + `tools/render_chart.py`）**：
+     - `FEATURE_AUDIT`（主/副意图）派发 `PIE_CHART`/`BAR_CHART` 时显式传入 `category_field="codeUsrSpfFlag"`；
+     - `render_chart.py` 将 `codeUsrSpfFlag` 映射为人类可读的互斥分类（`生效 (ON=1)` / `未生效 (OFF=0)` / `标志位为空 (NULL)` / `DTX 排除 (resourceDtxStatus≠0)`），并在全空被 ETL 裁剪场景下依然精准渲染“标志位为空 (NULL)”环形图并标记 `coverage_status="partial"`。
+- **回归用例**：`tests/test_real_data_e2e.py::test_post_llm_guardrails_protect_feature_audit_coupling_and_data_audit`。
+
 

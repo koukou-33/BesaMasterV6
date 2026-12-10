@@ -302,6 +302,9 @@ class IntentParseResult(BaseModel):
     dataset_bindings: dict[str, str] = Field(default_factory=dict)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     ambiguity_reason: str | None = None
+    rule_intent: str | None = None
+    llm_raw_intent: str | None = None
+    guardrail_override_reason: str | None = None
 
 
 class AnalysisContext(BaseModel):

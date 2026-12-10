@@ -550,9 +550,16 @@ class SRSOrchestrator:
                 EvidenceType.PIE_CHART: ChartType.PIE,
                 EvidenceType.BAR_CHART: ChartType.BAR,
             }[ev]
+            cat_field: str | None = None
+            if ct in (ChartType.PIE, ChartType.BAR) and (
+                ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT
+                or PrimaryIntent.FEATURE_AUDIT in ctx.intent.secondary_intents
+            ):
+                cat_field = "codeUsrSpfFlag"
             return run_render_chart(
                 self.rt, chart_type=ct, dataset_ids=ds_ids, metric=metrics[0],
-                drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
+                drill_level=ctx.primary_grain, category_field=cat_field,
+                mounts=ctx.mounts, scope=ctx.scope,
                 changepoint_markers=changepoint_markers if ct == ChartType.SCATTER else None,
             )
         if ev == EvidenceType.EVIDENCE_DRILLDOWN:

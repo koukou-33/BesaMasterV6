@@ -39,6 +39,20 @@ _MULTI_DATASET_AB_RE = re.compile(
     r"(A/B|两份|两个数据集|两个版本|版本对比|开关前后|优化前后|升级前后|A\s*组|B\s*组|对照组)",
     re.IGNORECASE,
 )
+_AB_VERB_RE = re.compile(r"(对比|对照)", re.IGNORECASE)
+_MULTI_BENCHMARK_RE = re.compile(r"(批量|排行|多份|10\s*份|横向对比)", re.IGNORECASE)
+_FEATURE_AUDIT_RE = re.compile(
+    r"(SPF|codeUsrSpfFlag|srsSpfSwitch|3D/4D|生效情况|生效比例|生效占比|生效次数|生效统计|生效状态|特性生效|为什么\s*OFF|开关.*生效)",
+    re.IGNORECASE,
+)
+_COUPLING_RE = re.compile(
+    r"(同步|联动|符合预期|相关性|相关系数|耦合|跟.{0,12}有关系)",
+    re.IGNORECASE,
+)
+_DATA_AUDIT_RE = re.compile(
+    r"(有哪些字段|字段盘点|盘点|流控丢了多少|坏行|体检|数据质量|缺失列)",
+    re.IGNORECASE,
+)
 _ANOMALY_OR_GAP_RE = re.compile(
     r"(什么时候开始|恶化|掉坑|突变|没有突变|为什么.*高|毛刺|大气波导|局部差异|时间点是什么时候|差距较大|差距大|差异较大|差异大|偏大|不同步)",
     re.IGNORECASE,
@@ -345,6 +359,8 @@ def parse_intent_two_stage(
     primary, inherited_flag = _apply_context_inheritance(primary)
     rule_with_ctx_primary = primary
     secondary: list[PrimaryIntent] = []
+    llm_raw_intent: str | None = None
+    override_reasons: list[str] = []
 
     if llm_client and llm_client.is_live:
         try:
@@ -353,11 +369,14 @@ def parse_intent_two_stage(
                 "你是 5G NR SRS 意图路由器。请结合会话历史上下文（不得遗忘初始核心问题与当前关注的指标），"
                 "从以下 10 类标准意图中选择 primary_intent 并返回 JSON: "
                 '{"primary_intent": "...", "confidence": 0.9}。\n'
-                "重要规则：\n"
-                "1) AB_COMPARISON 仅用于对比 2 份及以上不同数据集（如优化前后、开关前后、A组与B组）；"
+                "重要规则（严格遵守）：\n"
+                "1) FEATURE_AUDIT：凡询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 3D/4D 特性生效情况、生效占比、生效统计、开关是否生效或为什么 OFF（如“这份数据中的spf生效情况”），必须返回 FEATURE_AUDIT，严禁误判为 METRIC_OBSERVE 或 DATA_AUDIT。\n"
+                "2) METRIC_COUPLING：凡询问两个及以上指标之间的联动、同步、相关性、耦合或是否符合预期，必须返回 METRIC_COUPLING，严禁降级为 METRIC_OBSERVE。\n"
+                "3) DATA_AUDIT：凡询问字段盘点（有哪些字段）、流控丢包/过滤行数、坏行或数据质量体检，必须返回 DATA_AUDIT，严禁降级为 METRIC_OBSERVE。\n"
+                "4) AB_COMPARISON 仅用于对比 2 份及以上不同数据集（如优化前后、开关前后、A组与B组）；"
                 "若用户比较的是同一份数据集内部的不同小区（如 101 小区 vs 302 小区、某小区突变另一小区未突变、两个小区差距较大），"
                 "严禁返回 AB_COMPARISON，应返回 ANOMALY_DIAGNOSE（涉及突变/差距大/异常）或 METRIC_OBSERVE（纯分布/趋势观察）。\n"
-                "2) MICRO_DRILLDOWN 仅用于明确指定 record_id、原始 CSV 行回查、展开 isRsrp 长数组或前端框选区间；"
+                "5) MICRO_DRILLDOWN 仅用于明确指定 record_id、原始 CSV 行回查、展开 isRsrp 长数组或前端框选区间；"
                 "若用户按墙钟时间追问突变次数/时间/现象（如“01:34之后有几次突变，分别在什么时候，是什么现象”），严禁返回 MICRO_DRILLDOWN，必须返回 ANOMALY_DIAGNOSE。\n"
                 "合法值: " + ", ".join(p.value for p in PrimaryIntent)
             )
@@ -368,35 +387,81 @@ def parse_intent_two_stage(
                 user_prompt=f"本轮追问/问题: {q}\n已启用数据集数: {len(enabled_ids)}",
             )
             if llm_res and llm_res.get("primary_intent") in {p.value for p in PrimaryIntent}:
-                primary = PrimaryIntent(llm_res["primary_intent"])
+                llm_raw_intent = str(llm_res["primary_intent"])
+                primary = PrimaryIntent(llm_raw_intent)
         except Exception:
             pass
+
+    def _override_primary(new_intent: PrimaryIntent, reason: str) -> None:
+        nonlocal primary
+        if primary != new_intent:
+            override_reasons.append(f"{primary.value}->{new_intent.value}({reason})")
+            primary = new_intent
 
     # ---------- 后置硬护栏（全部在 LLM 返回后强制执行，绝不允许 LLM 绕过！） ----------
     # 1) 严禁 LLM 在无 record_id / 框选 / 原始行回查信号时误改判为 MICRO_DRILLDOWN
     if primary == PrimaryIntent.MICRO_DRILLDOWN:
-        primary = rule_with_ctx_primary
+        _override_primary(rule_with_ctx_primary, "no_record_or_brush_signal")
 
     # 2) 严禁 LLM 在无控制动作时误改判为 SESSION_CONTROL，或在有数据集且非超域问法时误判为 OOS
     if primary == PrimaryIntent.SESSION_CONTROL and not control_actions:
-        primary = rule_with_ctx_primary
+        _override_primary(rule_with_ctx_primary, "no_control_actions")
     if primary == PrimaryIntent.EXPLORATORY_OR_OOS and enabled_ids and not _OOS_RE.search(q):
-        primary = rule_with_ctx_primary
+        _override_primary(rule_with_ctx_primary, "non_oos_with_enabled_datasets")
 
-    # 3) 单数据集内跨小区对比（如 101 小区 vs 302 小区、二者差距较大）严禁误归类为跨数据集 AB_COMPARISON
+    # 3) AB_COMPARISON / MULTI_BENCHMARK 双向防误判与防降级
     if primary == PrimaryIntent.AB_COMPARISON and not _MULTI_DATASET_AB_RE.search(q):
         if _is_intra_dataset_cell_comparison(q) or (
             len(enabled_ids) == 1 and ("小区" in q or bool(_ANOMALY_OR_GAP_RE.search(q)))
         ):
-            primary = PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
+            _override_primary(
+                PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE,
+                "intra_dataset_cell_comparison",
+            )
+        elif not _AB_VERB_RE.search(q) and rule_with_ctx_primary != PrimaryIntent.AB_COMPARISON:
+            _override_primary(rule_with_ctx_primary, "unjustified_ab_comparison")
 
-    # 4) 明确询问突变/掉坑/恶化/现象（尤其带时间范围限定）时，强制锁定 ANOMALY_DIAGNOSE，防止 LLM 降级为 DATA_AUDIT/METRIC_OBSERVE
+    if primary == PrimaryIntent.MULTI_BENCHMARK and not _MULTI_BENCHMARK_RE.search(q) and len(enabled_ids) < 3 and rule_with_ctx_primary != PrimaryIntent.MULTI_BENCHMARK:
+        _override_primary(rule_with_ctx_primary, "unjustified_multi_benchmark")
+    if _MULTI_BENCHMARK_RE.search(q) and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT):
+        _override_primary(PrimaryIntent.MULTI_BENCHMARK, "multi_benchmark_keyword_lock")
+
+    # 4) FEATURE_AUDIT 双向护栏：有 SPF/特性生效明确信号时禁止 LLM 降级为 METRIC_OBSERVE/DATA_AUDIT/ANOMALY_DIAGNOSE；无信号时禁止误升格
+    if _FEATURE_AUDIT_RE.search(q) and primary not in (
+        PrimaryIntent.FEATURE_AUDIT,
+        PrimaryIntent.AB_COMPARISON,
+        PrimaryIntent.MULTI_BENCHMARK,
+    ):
+        _override_primary(PrimaryIntent.FEATURE_AUDIT, "feature_audit_keyword_lock")
+    elif primary == PrimaryIntent.FEATURE_AUDIT and not _FEATURE_AUDIT_RE.search(q):
+        _override_primary(rule_with_ctx_primary, "unjustified_feature_audit")
+
+    # 5) METRIC_COUPLING 双向护栏：有联动/相关性明确信号时禁止 LLM 降级为 METRIC_OBSERVE/DATA_AUDIT；无信号且单指标时禁止误升格
+    if (
+        _COUPLING_RE.search(q)
+        and rule_primary == PrimaryIntent.METRIC_COUPLING
+        and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT)
+    ):
+        _override_primary(PrimaryIntent.METRIC_COUPLING, "metric_coupling_keyword_lock")
+    elif primary == PrimaryIntent.METRIC_COUPLING and not _COUPLING_RE.search(q) and len(explicit_metrics) < 2:
+        _override_primary(rule_with_ctx_primary, "unjustified_metric_coupling")
+
+    # 6) 明确询问突变/掉坑/恶化/现象（尤其带时间范围限定）时，强制锁定 ANOMALY_DIAGNOSE，防止 LLM 降级为 DATA_AUDIT/METRIC_OBSERVE
     if _ANOMALY_OR_GAP_RE.search(q) and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT):
-        primary = PrimaryIntent.ANOMALY_DIAGNOSE
+        _override_primary(PrimaryIntent.ANOMALY_DIAGNOSE, "anomaly_keyword_lock")
 
-    # 5) LLM 返回后再次复核多轮上下文继承（确保追问时间范围时指标与异常主线 100% 不断链）
+    # 7) 明确询问字段盘点/流控/坏行/质量体检时，禁止 LLM 降级为 METRIC_OBSERVE
+    if _DATA_AUDIT_RE.search(q) and rule_primary == PrimaryIntent.DATA_AUDIT and primary == PrimaryIntent.METRIC_OBSERVE:
+        _override_primary(PrimaryIntent.DATA_AUDIT, "data_audit_keyword_lock")
+
+    # 8) LLM 返回后再次复核多轮上下文继承（确保追问时间范围时指标与异常主线 100% 不断链）
+    before_ctx = primary
     primary, inh_after = _apply_context_inheritance(primary)
+    if primary != before_ctx:
+        override_reasons.append(f"{before_ctx.value}->{primary.value}(context_inheritance)")
     inherited_flag = inherited_flag or inh_after
+
+    guardrail_reason = "; ".join(override_reasons) if override_reasons else None
 
     # 复合问句检测（如 特性审计 + 联动归因）
     if primary == PrimaryIntent.FEATURE_AUDIT and re.search(r"干扰|NI|RSRP|耦合|关系", q, re.IGNORECASE):
@@ -438,6 +503,9 @@ def parse_intent_two_stage(
             detected_subject_assertion=detected_assertion,
             control_actions=control_actions,
             confidence=0.95,
+            rule_intent=rule_primary.value,
+            llm_raw_intent=llm_raw_intent,
+            guardrail_override_reason=guardrail_reason,
         )
 
     if not enabled_ids and primary != PrimaryIntent.EXPLORATORY_OR_OOS:
@@ -489,27 +557,30 @@ def parse_intent_two_stage(
         dataset_bindings=bindings,
         confidence=0.92 if ambiguity is None else 0.65,
         ambiguity_reason=ambiguity,
+        rule_intent=rule_primary.value,
+        llm_raw_intent=llm_raw_intent,
+        guardrail_override_reason=guardrail_reason,
     )
 
 
 def _classify_primary_intent_rules(q: str, enabled_cnt: int, has_ctrl: bool) -> PrimaryIntent:
     if has_ctrl and not re.search(r"对比|占比|变化|为什么|排查|统计|看看|分析|相关|体检", q):
         return PrimaryIntent.SESSION_CONTROL
-    if re.search(r"批量|排行|多份|10\s*份|横向对比", q, re.IGNORECASE) or (
+    if _MULTI_BENCHMARK_RE.search(q) or (
         enabled_cnt >= 3 and re.search(r"统计.*(?:中位数|P95|占比)", q)
     ):
         return PrimaryIntent.MULTI_BENCHMARK
     if _is_intra_dataset_cell_comparison(q):
         return PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
-    if _MULTI_DATASET_AB_RE.search(q) or re.search(r"对比|对照", q, re.IGNORECASE):
+    if _MULTI_DATASET_AB_RE.search(q) or _AB_VERB_RE.search(q):
         return PrimaryIntent.AB_COMPARISON
-    if re.search(r"SPF|3D/4D|生效情况|生效比例|生效占比|为什么\s*OFF|开关.*生效", q, re.IGNORECASE):
+    if _FEATURE_AUDIT_RE.search(q):
         return PrimaryIntent.FEATURE_AUDIT
-    if re.search(r"同步|联动|符合预期|相关性|跟.*有关系", q, re.IGNORECASE):
+    if _COUPLING_RE.search(q):
         return PrimaryIntent.METRIC_COUPLING
     if _ANOMALY_OR_GAP_RE.search(q):
         return PrimaryIntent.ANOMALY_DIAGNOSE
-    if re.search(r"有哪些字段|盘点|流控丢了多少|坏行|体检|质量", q, re.IGNORECASE):
+    if _DATA_AUDIT_RE.search(q):
         return PrimaryIntent.DATA_AUDIT
     if re.search(r"变化|趋势|分布|怎么样|看看|画出", q, re.IGNORECASE):
         return PrimaryIntent.METRIC_OBSERVE

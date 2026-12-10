@@ -886,6 +886,120 @@ def test_udt_spike_plateau_stratified_changepoint_divergence_and_llm_micro_guard
     assert "震荡" in ev_151["pattern"] or "震荡" in ev_151["post_oscillation"]
 
 
+def test_post_llm_guardrails_protect_feature_audit_coupling_and_data_audit(tmp_path: Path) -> None:
+    """实测回归 V-25：模拟 DeepSeek V4 恶意覆盖规则意图，验证全类后置双向护栏与 FEATURE_AUDIT 环形图字段绑定。
+    1) 问“这份数据中的spf生效情况”且 LLM 改判为 METRIC_OBSERVE -> 护栏强制锁回 FEATURE_AUDIT，产出 activation_ratio + codeUsrSpfFlag 环形图，严禁退化成 usrRsrp 散点图；
+    2) 问“taValue 和 srsUeNiDb 的相关性怎么样”且 LLM 改判为 METRIC_OBSERVE -> 护栏锁回 METRIC_COUPLING；
+    3) 问“这份数据有哪些字段，流控丢了多少行”且 LLM 改判为 METRIC_OBSERVE -> 护栏锁回 DATA_AUDIT；
+    4) 问“taValue 变化怎么样”且 LLM 误升格为 FEATURE_AUDIT -> 反向护栏拦截并恢复 METRIC_OBSERVE；
+    5) 在 codeUsrSpfFlag 全空数据集上，FEATURE_AUDIT 环形图仍能优雅呈现“标志位为空 (NULL)”而非错画 ueLayerNum。
+    """
+    csv_p = tmp_path / "spf_mixed_real.csv"
+    header = (
+        "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,"
+        "ueLayerNum,taValue,usrRsrp,srsUeNiDb,preSinr,bwpId,resourceDtxStatus,srsSpfSwitch,codeUsrSpfFlag,freqUserRbNum,resourceId,symIdx"
+    )
+    lines = [header]
+    # Block 1 (uwTtiCnt1=100): 4 行 ON=1, 3 行 OFF=0, 2 行 NULL(空), 1 行 DTX(resourceDtxStatus=1)
+    for i in range(4):
+        lines.append(f"100,2026/10/11,01:32:0{i},1,0,{10+i},6,0,1001,101,2,16,-90,-118,22,0,0,1,1,272,0,0")
+    for i in range(3):
+        lines.append(f"100,2026/10/11,01:32:1{i},1,0,{20+i},6,0,1001,101,2,18,-92,-116,20,0,0,1,0,272,0,0")
+    for i in range(2):
+        lines.append(f"100,2026/10/11,01:32:2{i},1,0,{30+i},6,0,1001,101,2,17,-91,-117,21,0,0,1,,272,0,0")
+    lines.append("100,2026/10/11,01:32:30,1,0,40,6,0,1001,101,2,16,-90,-118,22,0,1,1,0,272,0,0")
+    # Block 2 (uwTtiCnt1=101): 2 行中第 2 行 crnti 为空 -> 触发保守流控截断（2 行全部进入 v_audit_rows）
+    lines.append("101,2026/10/11,01:32:40,1,0,50,6,0,1001,101,2,16,-90,-118,22,0,0,1,1,272,0,0")
+    lines.append("101,2026/10/11,01:32:41,1,0,51,6,0,,101,2,16,-90,-118,22,0,0,1,1,272,0,0")
+    csv_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_spf_v25", display_name="SPF混合态实测集")
+    sess = rt.db.create_session("DeepSeekV4护栏验证")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    class _DeepSeekV4MisroutingLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            if "taValue 变化怎么样" in user_prompt:
+                return {"primary_intent": "FEATURE_AUDIT", "confidence": 0.91}
+            # 模拟 DeepSeek V4 把 FEATURE_AUDIT / METRIC_COUPLING / DATA_AUDIT 全部误判为 METRIC_OBSERVE
+            return {"primary_intent": "METRIC_OBSERVE", "confidence": 0.94}
+
+    orch = SRSOrchestrator(rt, llm_client=_DeepSeekV4MisroutingLLM())  # type: ignore[arg-type]
+
+    # 1) SPF 生效情况：严禁退化为 METRIC_OBSERVE + usrRsrp 散点图
+    r_spf = orch.run_turn(session_id=sess.session_id, question="这份数据中的spf生效情况")
+    assert r_spf["status"] == "COMPLETED", r_spf
+    assert r_spf["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    assert r_spf["intent"]["rule_intent"] == "FEATURE_AUDIT"
+    assert r_spf["intent"]["llm_raw_intent"] == "METRIC_OBSERVE"
+    assert "feature_audit_keyword_lock" in (r_spf["intent"]["guardrail_override_reason"] or "")
+
+    ev_types = {a["evidence_type"] for a in r_spf["artifacts"]}
+    assert "activation_ratio" in ev_types
+    assert "pie_chart" in ev_types
+    assert "scatter_chart" not in ev_types
+
+    pie_art = next(a for a in r_spf["artifacts"] if a["evidence_type"] == "pie_chart")
+    pie_spec = json.loads(Path(pie_art["chart_spec_path"]).read_text(encoding="utf-8"))
+    assert "codeUsrSpfFlag" in pie_spec["title"]
+    assert "usrRsrp" not in pie_spec["title"]
+    assert "ueLayerNum" not in pie_spec["title"]
+    assert pie_spec["coverage_status"] == "partial"
+    pie_names = {item["name"]: item["value"] for item in pie_spec["series"][0]["data"]}
+    assert pie_names.get("生效 (ON=1)") == 4
+    assert pie_names.get("未生效 (OFF=0)") == 3
+    assert pie_names.get("标志位为空 (NULL)") == 2
+    assert pie_names.get("DTX 排除 (resourceDtxStatus≠0)") == 1
+    assert "原始总数据 12 条" in r_spf["report"]["direct_answer"]
+    assert "生效（ON）4 条" in r_spf["report"]["direct_answer"]
+    assert "未生效（OFF）3 条" in r_spf["report"]["direct_answer"]
+    assert "标志位为空（NULL）2 条" in r_spf["report"]["direct_answer"]
+
+    # 2) METRIC_COUPLING 防降级
+    sess2 = rt.db.create_session("联动护栏验证")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess2.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    r_cpl = orch.run_turn(session_id=sess2.session_id, question="taValue 和 srsUeNiDb 的相关性怎么样")
+    assert r_cpl["status"] == "COMPLETED", r_cpl
+    assert r_cpl["intent"]["primary_intent"] == "METRIC_COUPLING"
+    assert r_cpl["intent"]["llm_raw_intent"] == "METRIC_OBSERVE"
+    assert "metric_coupling_keyword_lock" in (r_cpl["intent"]["guardrail_override_reason"] or "")
+
+    # 3) DATA_AUDIT 防降级
+    sess3 = rt.db.create_session("体检护栏验证")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess3.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    r_aud = orch.run_turn(session_id=sess3.session_id, question="这份数据有哪些字段，流控丢了多少行")
+    assert r_aud["status"] == "COMPLETED", r_aud
+    assert r_aud["intent"]["primary_intent"] == "DATA_AUDIT"
+    assert r_aud["intent"]["llm_raw_intent"] == "METRIC_OBSERVE"
+    assert "data_audit_keyword_lock" in (r_aud["intent"]["guardrail_override_reason"] or "")
+
+    # 4) 反向防误升格：普通指标趋势问句严禁被 LLM 误改判为 FEATURE_AUDIT
+    sess4 = rt.db.create_session("反向护栏验证")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess4.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    r_obs = orch.run_turn(session_id=sess4.session_id, question="taValue 变化怎么样")
+    assert r_obs["status"] == "COMPLETED", r_obs
+    assert r_obs["intent"]["primary_intent"] == "METRIC_OBSERVE"
+    assert r_obs["intent"]["llm_raw_intent"] == "FEATURE_AUDIT"
+    assert "unjustified_feature_audit" in (r_obs["intent"]["guardrail_override_reason"] or "")
+
+    # 5) codeUsrSpfFlag 全空数据集（真实标准 CSV）的环形图同样准确展示“标志位为空 (NULL)”
+    ds_std, _ = ingest_dataset([str(CSV_STD)], settings=settings, db=rt.db, dataset_id="ds_std_v25", display_name="标准实测集")
+    sess5 = rt.db.create_session("全空SPF环形图验证")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess5.session_id, dataset_id=ds_std.dataset_id, role_arm="SINGLE"))
+    r_std = orch.run_turn(session_id=sess5.session_id, question="这份数据中的spf生效情况")
+    assert r_std["status"] == "COMPLETED", r_std
+    assert r_std["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    pie_std = next(a for a in r_std["artifacts"] if a["evidence_type"] == "pie_chart")
+    pie_std_spec = json.loads(Path(pie_std["chart_spec_path"]).read_text(encoding="utf-8"))
+    assert "codeUsrSpfFlag" in pie_std_spec["title"]
+    assert pie_std_spec["coverage_status"] == "partial"
+    assert any("标志位为空" in item["name"] and item["value"] > 0 for item in pie_std_spec["series"][0]["data"])
+
+
 
 
 
