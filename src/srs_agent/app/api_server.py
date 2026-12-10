@@ -18,10 +18,12 @@ from pydantic import BaseModel, Field
 
 from ..agent.graph import SRSOrchestrator
 from ..config import AppSettings, load_settings
+from ..data.etl_l2_537 import attach_l2_537_to_dataset
 from ..data.etl_srs import ingest_dataset
 from ..knowledge.crystallizer import aggregate_probe_leaderboard, apply_field_catalog_patch
 from ..schemas import ScopeFilter, SessionDatasetMount, safe_json_dumps
 from ..tools.drilldown_and_sql import run_explain_result
+from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
 
 
@@ -31,6 +33,18 @@ class DatasetIngestRequest(BaseModel):
     description: str = ""
     tags: list[str] = Field(default_factory=list)
     scs_khz: int = 30
+
+
+class AttachL2Request(BaseModel):
+    input_paths: list[str]
+    scs_khz: int = 30
+
+
+class JointAnalysisRequest(BaseModel):
+    dataset_ids: list[str]
+    feature_flag_field: str = "codeUsrSpfFlag"
+    target_ambrs: list[str] | None = None
+    max_ambr_charts: int = 3
 
 
 class UploadSessionCreateRequest(BaseModel):
@@ -725,6 +739,66 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     events.append(rec)
         events.sort(key=lambda e: e.get("timestamp", ""))
         return {"turn_id": turn_id, "events": events}
+
+    @app.post("/api/datasets/{dataset_id}/attach-l2")
+    async def attach_l2_dataset(dataset_id: str, req: AttachL2Request) -> dict[str, Any]:
+        """将 L2 537 调度跟踪 CSV 挂载入库至既有数据集，启用基于 AMBR 的联合对照分析。"""
+        if rt.db.get_dataset(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="目标数据集不存在")
+        try:
+            res = await run_in_threadpool(
+                lambda: attach_l2_537_to_dataset(
+                    req.input_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    dataset_id=dataset_id,
+                    scs_khz=req.scs_khz,
+                )
+            )
+            ds = rt.db.get_dataset(dataset_id)
+            return {
+                "dataset": ds.model_dump() if ds else {"dataset_id": dataset_id},
+                "l2_files_attached": len(res),
+                "total_l2_rows": sum(int(r.get("total_rows") or 0) for r in res),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/joint-analysis")
+    async def run_joint_analysis_endpoint(req: JointAnalysisRequest) -> dict[str, Any]:
+        """直接执行固化 5 步 L2 537 + L1 SRS 基于 AMBR 拉齐的联合对照分析，返回指标表与 5 组标准图表产物。"""
+        if not req.dataset_ids:
+            raise HTTPException(status_code=400, detail="请至少传入 1 个 dataset_id")
+        try:
+            summary_art, chart_arts = await run_in_threadpool(
+                lambda: run_joint_ambr_analysis(
+                    rt,
+                    dataset_ids=req.dataset_ids,
+                    feature_flag_field=req.feature_flag_field,
+                    target_ambrs=req.target_ambrs,
+                    max_ambr_charts=req.max_ambr_charts,
+                )
+            )
+            return {
+                "summary_artifact_id": summary_art.artifact_id,
+                "highlights": summary_art.brief_highlights,
+                "summary": summary_art.summary_dict,
+                "limitations": summary_art.limitations,
+                "charts": [
+                    {
+                        "artifact_id": c.artifact_id,
+                        "title": c.summary_dict.get("title"),
+                        "chart_tag": c.summary_dict.get("chart_tag"),
+                        "ambr": c.summary_dict.get("ambr"),
+                        "mark_line_count": c.summary_dict.get("mark_line_count", 0),
+                        "spec_url": f"/api/artifacts/{c.artifact_id}/spec",
+                        "export_html_url": f"/api/artifacts/{c.artifact_id}/export-html",
+                    }
+                    for c in chart_arts
+                ],
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/crystallize")
     def crystallize_patch(req: CrystallizePatchRequest) -> dict[str, Any]:

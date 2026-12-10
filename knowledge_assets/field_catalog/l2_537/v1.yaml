@@ -99,4 +99,131 @@ fields:
     unit: step
     sentinels: []
     notes: "用于与 L1 SRS taValue 阶跃做跨层印证，区分闭环 TA 下发调整 vs 转角切径。"
+  ambr:
+    status: VERIFIED
+    dtype: int64
+    physical_role: IDENTITY
+    data_level: ue
+    never_drop: true
+    zh_name: 用户 AMBR 标识（对比测试中跨 CRNTI / 跨组拉齐同一用户的主键）
+    unit: id
+    aliases: [AMBR, 用户AMBR, ueAmbr, dlAmbr]
+    sentinels: []
+    notes: "默认实验室或外场对比测试中同一用户的 ambr 保持不变；单次测试内一个 ambr 可能对应多个 crnti。"
+  tti:
+    status: VERIFIED
+    dtype: int64
+    physical_role: TIME_COORD
+    data_level: record
+    never_drop: true
+    zh_name: L2 537 调度 TTI 序号
+    unit: tti
+    sentinels: []
+    notes: "按 tti 升序还原单用户调度时序。"
+  uwDate:
+    status: VERIFIED
+    dtype: string
+    physical_role: TIME_COORD
+    data_level: record
+    zh_name: 墙钟日期
+    unit: date
+    sentinels: []
+  uwTime:
+    status: VERIFIED
+    dtype: string
+    physical_role: TIME_COORD
+    data_level: record
+    zh_name: 墙钟时间 (HH:MM:SS)
+    unit: time
+    sentinels: []
+  schErrCode:
+    status: VERIFIED
+    dtype: string
+    physical_role: FEATURE_FLAG
+    data_level: record
+    zh_name: 调度错误码
+    unit: code
+    sentinels: []
+    notes: "0x0（或 0）表示调度正常；L2 537 联合分析默认筛选 schErrCode == 0x0。"
+  schType:
+    status: VERIFIED
+    dtype: string
+    physical_role: FEATURE_FLAG
+    data_level: record
+    zh_name: 调度业务类型（DRB / SRB 等）
+    unit: enum
+    sentinels: []
+    notes: "L2 537 联合分析默认筛选 schType == DRB。"
+  tb0TbByteLength:
+    status: VERIFIED
+    dtype: int64
+    physical_role: FREQ_RESOURCE
+    data_level: ue
+    zh_name: TB0 传输块字节长度
+    unit: Byte
+    aliases: [TB字节数, 传输块长度]
+    sentinels: []
+    notes: "谱效分子：谱效 = SUM(tb0TbByteLength) / SUM(allocRbNum)。"
+  allocRbNum:
+    status: VERIFIED
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: ue
+    zh_name: 分配 RB 数
+    unit: rb
+    aliases: [分配RB, 调度RB数]
+    sentinels: []
+    notes: "谱效分母：谱效 = SUM(tb0TbByteLength) / SUM(allocRbNum)。"
+  weightTypeDlsch:
+    status: VERIFIED
+    dtype: string
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 下行 PDSCH 权值类型（SRS / PMI / OPENLOOP）
+    unit: enum
+    aliases: [权值类型, 权值占比, SRS权占比, PMI权占比, 开环权占比]
+    sentinels: []
+    notes: "用于计算 SRS权占比、PMI权占比与开环权占比（均以有效非空 weightTypeDlsch 行数为分母）。"
+  suOrMuFlag:
+    status: VERIFIED
+    dtype: string
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: SU / MU 调度标志
+    unit: enum
+    aliases: [SU占比, MU占比, SU和MU占比]
+    sentinels: []
+    notes: "用于计算 SU占比 = CNT(suOrMuFlag==SU)/CNT(suOrMuFlag) 与 MU占比。"
+  suRank:
+    status: VERIFIED
+    dtype: int8
+    physical_role: LAYER_COUNT
+    data_level: ue
+    zh_name: SU 评估/推荐流数 Rank
+    unit: count
+    sentinels: []
+  schRank:
+    status: VERIFIED
+    dtype: int8
+    physical_role: LAYER_COUNT
+    data_level: ue
+    zh_name: 实际调度流数 Rank
+    unit: count
+    sentinels: []
+  cw0SuMcs:
+    status: VERIFIED
+    dtype: int8
+    physical_role: SINR
+    data_level: ue
+    zh_name: CW0 SU 评估 MCS
+    unit: index
+    sentinels: []
+  tb0SchMcs:
+    status: VERIFIED
+    dtype: int8
+    physical_role: SINR
+    data_level: ue
+    zh_name: TB0 实际调度 MCS
+    unit: index
+    sentinels: []
 array_families: {}

@@ -242,6 +242,11 @@ function pad2(n) { return String(n).padStart(2, "0"); }
 function pad3(n) { return String(n).padStart(3, "0"); }
 
 function formatSlotTime(slotVal, spec, verbose) {
+  if (spec.x_unit === "epoch_ms") {
+    const d = new Date(Math.round(slotVal));
+    const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+    return verbose ? `${hms}.${pad3(d.getUTCMilliseconds())}` : hms;
+  }
   const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
   const spf = 10 * sps;
   const slotMs = 1.0 / sps;
@@ -773,6 +778,7 @@ function renderChartFromSpec(spec) {
   if (spec.chart_type === "scatter") {
     const xBounds = spec.shared_x_frame_bounds || null;
     const allXIdx = cells.map((_, i) => i);
+    const hasFlagOverlay = (spec.series || []).some(s => s.channel_role === "flag_overlay");
     opt.axisPointer = { link: [{ xAxisIndex: "all" }] };
     opt.toolbox = {
       show: !isNarrow,
@@ -804,18 +810,19 @@ function renderChartFromSpec(spec) {
           const rawSent = val.length >= 3 ? val[2] : val[1];
           return `${p.seriesName}<br/>时间: ${tStr}<br/>列级哨兵原始值: <b>${rawSent}</b><br/><span style="opacity:0.75">点击回查原始 CSV 行</span>`;
         }
-        return `${p.seriesName}<br/>时间: ${tStr}<br/>数值: <b>${val[1]}</b><br/><span style="opacity:0.75">点击回查原始 CSV 行</span>`;
+        return `${p.seriesName}<br/>时间: ${tStr}<br/>数值: <b>${val[1]}</b>`;
       }
     };
     opt.grid = cells.map((_, i) => ({
       left: leftPx,
-      right: rightPx,
+      right: hasFlagOverlay ? Math.max(rightPx, 54) : rightPx,
       top: topPx + i * (eachHPx + gapPx),
       height: eachHPx
     }));
     opt.xAxis = cells.map((_, i) => ({
       type: "value",
       gridIndex: i,
+      scale: spec.x_unit === "epoch_ms",
       min: xBounds ? xBounds[0] : undefined,
       max: xBounds ? xBounds[1] : undefined,
       splitNumber: isNarrow ? 3 : 5,
@@ -833,7 +840,7 @@ function renderChartFromSpec(spec) {
         showMaxLabel: false
       }
     }));
-    opt.yAxis = cells.map((ck, i) => ({
+    const yAxesOpt = cells.map((ck, i) => ({
       type: "value",
       gridIndex: i,
       scale: true,
@@ -844,6 +851,25 @@ function renderChartFromSpec(spec) {
       nameTextStyle: { fontSize: 11.5, color: axisAccent, fontWeight: 600, align: "left" },
       axisLabel: { fontSize: 10.5, color: subColor }
     }));
+    if (hasFlagOverlay) {
+      const flagColor = light ? "#6d28d9" : "#a78bfa";
+      cells.forEach((_, i) => {
+        yAxesOpt.push({
+          type: "value",
+          gridIndex: i,
+          position: "right",
+          min: 0,
+          max: 1.25,
+          interval: 1,
+          splitLine: { show: false },
+          name: "标志位",
+          nameGap: 8,
+          nameTextStyle: { fontSize: 10, color: flagColor },
+          axisLabel: { fontSize: 9.5, color: flagColor, formatter: v => (v === 0 || v === 1 ? String(v) : "") }
+        });
+      });
+    }
+    opt.yAxis = yAxesOpt;
     opt.dataZoom = [
       { type: "inside", xAxisIndex: allXIdx },
       {
@@ -861,7 +887,7 @@ function renderChartFromSpec(spec) {
 
     const cellYMax = {}, cellYMin = {};
     spec.series.forEach(s => {
-      if (s.channel_role === "sentinel_top") return;
+      if (s.channel_role === "sentinel_top" || s.channel_role === "flag_overlay") return;
       const gi = s.grid_index || 0;
       (s.data || []).forEach(pt => {
         const y = pt[1];
@@ -876,6 +902,8 @@ function renderChartFromSpec(spec) {
     opt.series = spec.series.map(s => {
       const gi = s.grid_index || 0;
       const isSent = s.channel_role === "sentinel_top";
+      const isLine = s.channel_role === "line_metric";
+      const isFlag = s.channel_role === "flag_overlay";
       let data = s.data || [];
       if (isSent) {
         const hi = cellYMax[gi] != null ? cellYMax[gi] : 1;
@@ -883,7 +911,28 @@ function renderChartFromSpec(spec) {
         const yTop = hi + Math.max(1, (hi - lo) * 0.15);
         data = data.map(p => [p[0], Number(yTop.toFixed(3)), p[2]]);
       }
-      const sObj = {
+      const flagColor = light ? "#6d28d9" : "#a78bfa";
+      const sObj = isFlag ? {
+        name: s.name,
+        type: "line",
+        step: "end",
+        xAxisIndex: gi,
+        yAxisIndex: nCells + gi,
+        showSymbol: false,
+        lineStyle: { width: 1.4, type: "dotted", color: flagColor },
+        itemStyle: { color: flagColor },
+        areaStyle: { color: light ? "rgba(109,40,217,0.06)" : "rgba(167,139,250,0.08)" },
+        data: data
+      } : (isLine ? {
+        name: s.name,
+        type: "line",
+        xAxisIndex: gi,
+        yAxisIndex: gi,
+        showSymbol: data.length <= 60,
+        symbolSize: 5,
+        lineStyle: { width: 1.8 },
+        data: data
+      } : {
         name: s.name,
         type: "scatter",
         xAxisIndex: gi,
@@ -893,8 +942,8 @@ function renderChartFromSpec(spec) {
         symbolSize: s.channel_role === "normal" ? 6 : 10,
         itemStyle: isSent ? { color: "#e54865" } : (s.channel_role === "extreme" ? { color: "#f59e0b" } : undefined),
         data: data
-      };
-      if (!isSent && !mlAttached[gi] && spec.mark_lines && spec.mark_lines.length) {
+      });
+      if (!isSent && !isFlag && !mlAttached[gi] && spec.mark_lines && spec.mark_lines.length) {
         const gridMls = spec.mark_lines.filter(ml => (ml.grid_index || 0) === gi);
         if (gridMls.length) {
           mlAttached[gi] = true;

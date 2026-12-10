@@ -5915,17 +5915,17 @@ array_families:
     code_ref: null
     dtype: unknown
   cheReliaRho:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
     length: 4
     storage: main_flat
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
-    scale: null
-    code_ref: null
-    dtype: unknown
+    physical_role: CHANNEL_DISPERSION
+    data_level: stream
+    zh_name: 信道估计可靠性相关系数 ρ（除以 32767 归一化至 [0, 1]）
+    unit: ratio
+    scale: 3.051850947599719e-05
+    dtype: float32
+    notes: "原始定点值除以 32767 得归一化信道可靠性相关系数 cheReliaRho[i]/32767，联合分析常关注 [0] 与 [1]。"
   suEigenValue:
     status: UNMAPPED_FIELD
     tlv_segment: tlv1

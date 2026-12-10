@@ -9,11 +9,13 @@ from typing import Iterable
 
 from ..agent.graph import SRSOrchestrator
 from ..config import load_settings
+from ..data.etl_l2_537 import attach_l2_537_to_dataset
 from ..data.etl_srs import ingest_dataset
 from ..knowledge.validator import validate_knowledge_assets
 from ..schemas import ChartType, ComputeStatsOp, DrillLevel, SessionDatasetMount, safe_json_dumps
 from ..tools.compute_stats import run_compute_stats
 from ..tools.drilldown_and_sql import run_explain_result
+from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
 from ..tools.render_chart import run_render_chart
 
@@ -28,6 +30,16 @@ def main(argv: Iterable[str] | None = None) -> None:
     p_ing.add_argument("--name", default=None, help="数据集展示名称")
     p_ing.add_argument("--scs-khz", type=int, default=30, choices=[15, 30, 60, 120])
     p_ing.add_argument("--workers", type=int, default=1)
+
+    p_l2 = sub.add_parser("attach-l2", help="挂载并入库 L2 537 调度跟踪 CSV 至既有数据集")
+    p_l2.add_argument("--dataset", required=True, help="目标 dataset_id")
+    p_l2.add_argument("inputs", nargs="+", help="L2 537 CSV 文件或目录")
+    p_l2.add_argument("--scs-khz", type=int, default=30, choices=[15, 30, 60, 120])
+
+    p_ja = sub.add_parser("joint-analyze", help="执行固化 5 步 L2 537 + L1 SRS 基于 AMBR 的联合对照分析")
+    p_ja.add_argument("--dataset", required=True, nargs="+", help="1 份（步骤1~4）或 2 份（A/B 步骤1~5拉齐对比）dataset_id")
+    p_ja.add_argument("--feature-flag", default="codeUsrSpfFlag", help="特性生效标志位列名（默认 codeUsrSpfFlag）")
+    p_ja.add_argument("--ambr", nargs="*", default=None, help="可选：指定聚焦分析的 AMBR 列表")
 
     p_st = sub.add_parser("stats", help="零 LLM 确定性统计计算")
     p_st.add_argument("--dataset", required=True, nargs="+", help="一个或多个 dataset_id")
@@ -90,6 +102,49 @@ def main(argv: Iterable[str] | None = None) -> None:
                     "status": ds.status,
                     "files": len(res),
                     "valid_rows": sum(r.valid_flow_rows for r in res),
+                },
+                indent=2,
+            )
+        )
+    elif args.cmd == "attach-l2":
+        res = attach_l2_537_to_dataset(
+            args.inputs,
+            settings=settings,
+            db=rt.db,
+            dataset_id=args.dataset,
+            scs_khz=args.scs_khz,
+        )
+        print(
+            safe_json_dumps(
+                {
+                    "dataset_id": args.dataset,
+                    "l2_files_attached": len(res),
+                    "total_l2_rows": sum(int(r.get("total_rows") or 0) for r in res),
+                },
+                indent=2,
+            )
+        )
+    elif args.cmd == "joint-analyze":
+        summary_art, chart_arts = run_joint_ambr_analysis(
+            rt,
+            dataset_ids=args.dataset,
+            feature_flag_field=args.feature_flag,
+            target_ambrs=args.ambr or None,
+        )
+        print(
+            safe_json_dumps(
+                {
+                    "summary_artifact_id": summary_art.artifact_id,
+                    "highlights": summary_art.brief_highlights,
+                    "summary": summary_art.summary_dict,
+                    "charts": [
+                        {
+                            "artifact_id": c.artifact_id,
+                            "title": c.summary_dict.get("title"),
+                            "chart_html": c.chart_html_path,
+                        }
+                        for c in chart_arts
+                    ],
                 },
                 indent=2,
             )

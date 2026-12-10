@@ -35,6 +35,7 @@ from ..tools.analyze_series import run_analyze_series
 from ..tools.compute_stats import run_compute_stats
 from ..tools.drilldown_and_sql import run_explain_result, run_safe_sql_tool
 from ..tools.inspect_schema import run_inspect_schema
+from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
 from ..tools.render_chart import run_render_chart
 from ..tools.search_knowledge import run_search_knowledge
@@ -470,9 +471,18 @@ class SRSOrchestrator:
             for ev in g.required_evidence_types:
                 step_no += 1
                 bind_log_context(node_name="analyze_loop", step_no=step_no)
-                art = self._dispatch_evidence_step(
-                    ctx, ev, target_ds_ids, metrics, changepoint_markers=detected_changepoints
-                )
+                extra_arts: list[ToolArtifact] = []
+                if ev == EvidenceType.JOINT_L1_L2_ANALYSIS:
+                    art, extra_arts = run_joint_ambr_analysis(
+                        self.rt,
+                        dataset_ids=target_ds_ids,
+                        mounts=ctx.mounts,
+                        scope=ctx.scope,
+                    )
+                else:
+                    art = self._dispatch_evidence_step(
+                        ctx, ev, target_ds_ids, metrics, changepoint_markers=detected_changepoints
+                    )
                 if ev == EvidenceType.CHANGEPOINT_SCAN:
                     detected_changepoints = list(
                         (art.summary_dict.get("changepoint_scan") or {}).get("changepoints") or []
@@ -491,6 +501,9 @@ class SRSOrchestrator:
                 artifacts.append(art)
                 g.status = "VERIFIED"
                 g.supporting_artifact_ids.append(art.artifact_id)
+                for ca in extra_arts:
+                    artifacts.append(ca)
+                    g.supporting_artifact_ids.append(ca.artifact_id)
                 messages.append({"role": "assistant", "tool_calls": [{"id": f"tc_{step_no}", "name": art.tool_name}]})
                 messages.append(
                     {
@@ -692,13 +705,18 @@ class SRSOrchestrator:
         boundaries: list[str] = []
         c_idx = 0
 
-        # 优先收集 metric_coupling / changepoint_scan / activation_ratio 核心产物断言，再收集其他产物
+        # 优先收集 joint_l1_l2_analysis / metric_coupling / changepoint_scan / activation_ratio 核心产物断言
         ordered_arts = sorted(
             artifacts,
             key=lambda a: (
                 0
                 if a.evidence_type
-                in (EvidenceType.METRIC_COUPLING, EvidenceType.CHANGEPOINT_SCAN, EvidenceType.ACTIVATION_RATIO)
+                in (
+                    EvidenceType.JOINT_L1_L2_ANALYSIS,
+                    EvidenceType.METRIC_COUPLING,
+                    EvidenceType.CHANGEPOINT_SCAN,
+                    EvidenceType.ACTIVATION_RATIO,
+                )
                 else 1
             ),
         )
@@ -724,9 +742,9 @@ class SRSOrchestrator:
                     )
                 )
                 claim_index[(a.artifact_id, mp)] = cid
-                if len(claims) >= 80:
+                if len(claims) >= 140:
                     break
-            if len(claims) >= 80:
+            if len(claims) >= 140:
                 break
 
         # 提取任意产物携带的数据集实际覆盖时间范围，用于时间过滤 0 命中或未识别时间告警时提供参照
@@ -769,6 +787,7 @@ class SRSOrchestrator:
             unparsed_warn_prefix = f"【时间未识别提示：{full_warn}】"
 
         # 针对变点/突变诊断构建“何时（墙钟时间+SFN+slot）+ 哪小区 + 怎么变（前值→后值）+ 同帧对照小区 + 跨小区同帧分歧”的结构化回答
+        joint_art = next((a for a in artifacts if a.evidence_type == EvidenceType.JOINT_L1_L2_ANALYSIS), None)
         coup_art = next((a for a in artifacts if a.evidence_type == EvidenceType.METRIC_COUPLING), None)
         cp_art = next((a for a in artifacts if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN), None)
         cp_data = (cp_art.summary_dict.get("changepoint_scan") or {}) if cp_art else {}
@@ -798,7 +817,111 @@ class SRSOrchestrator:
 
         act_art = next((a for a in artifacts if a.evidence_type == EvidenceType.ACTIVATION_RATIO), None)
 
-        if coup_art is not None and ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING:
+        if joint_art is not None:
+            jd = joint_art.summary_dict or {}
+            n_charts = len(jd.get("generated_chart_artifact_ids") or [])
+
+            def _jc(mp: str) -> str | None:
+                cid = claim_index.get((joint_art.artifact_id, mp))
+                return f"{{{{claim:{cid}}}}}" if cid else None
+
+            if not jd.get("available"):
+                tpl = f"{unparsed_warn_prefix}{prefix}当前会话缺少 L2 537 跟踪数据，请先挂载 537 CSV 后执行联合分析。"
+            elif jd.get("mode") == "ab_aligned" and jd.get("ab_comparison"):
+                ab = jd["ab_comparison"]
+                common = ab.get("common_ambrs") or []
+                la, lb = ab.get("label_a") or "Arm A", ab.get("label_b") or "Arm B"
+                ambr_clauses: list[str] = []
+                for ak in common[:5]:
+                    c_se_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.a")
+                    c_se_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.b")
+                    c_se_rel = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.rel_pct")
+                    c_srs_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.srs_weight_ratio_pct.a")
+                    c_srs_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.srs_weight_ratio_pct.b")
+                    c_su_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.su_ratio_pct.a")
+                    c_su_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.su_ratio_pct.b")
+                    c_rk_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.mean_schRank.a")
+                    c_rk_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.mean_schRank.b")
+                    c_mcs_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.mean_tb0SchMcs.a")
+                    c_mcs_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.mean_tb0SchMcs.b")
+                    c_act_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.feature_activation_ratio_pct.a")
+                    c_act_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.feature_activation_ratio_pct.b")
+                    c_rsrp_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_usrRsrp.a")
+                    c_rsrp_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_usrRsrp.b")
+                    c_sinr_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_preSinr.a")
+                    c_sinr_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_preSinr.b")
+                    c_bf_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_instBfSinrGain_0.a")
+                    c_bf_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_instBfSinrGain_0.b")
+                    c_rho_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_cheReliaRho_0_norm.a")
+                    c_rho_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_cheReliaRho_0_norm.b")
+
+                    segs: list[str] = []
+                    if c_se_a and c_se_b:
+                        r_txt = f"（相对变化 {c_se_rel}）" if c_se_rel else ""
+                        segs.append(f"谱效 {c_se_a} → {c_se_b}{r_txt}")
+                    if c_srs_a and c_srs_b:
+                        segs.append(f"SRS权占比 {c_srs_a}% → {c_srs_b}%")
+                    if c_su_a and c_su_b:
+                        segs.append(f"SU占比 {c_su_a}% → {c_su_b}%")
+                    if c_rk_a and c_rk_b:
+                        segs.append(f"均值 schRank {c_rk_a} → {c_rk_b}")
+                    if c_mcs_a and c_mcs_b:
+                        segs.append(f"均值 tb0SchMcs {c_mcs_a} → {c_mcs_b}")
+                    if c_act_a and c_act_b:
+                        segs.append(f"特性生效比例 {c_act_a}% → {c_act_b}%")
+                    if c_rsrp_a and c_rsrp_b:
+                        segs.append(f"均值 usrRsrp {c_rsrp_a} → {c_rsrp_b} dBm")
+                    if c_sinr_a and c_sinr_b:
+                        segs.append(f"均值 preSinr {c_sinr_a} → {c_sinr_b} dB")
+                    if c_bf_a and c_bf_b:
+                        segs.append(f"均值 instBfSinrGain[0] {c_bf_a} → {c_bf_b} dB")
+                    if c_rho_a and c_rho_b:
+                        segs.append(f"均值 cheReliaRho[0]/32767 {c_rho_a} → {c_rho_b}")
+                    ambr_clauses.append(f"AMBR={ak}（{la} vs {lb}）：" + "；".join(segs))
+
+                if ambr_clauses:
+                    tpl = (
+                        f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 5 步联合对照分析（按 schErrCode=0x0 & DRB 筛选，共拉齐 {len(common)} 个AMBR，产出 {n_charts} 张拉齐对比图，含 bwpId 切换与 bwpReConfigFlag=1 竖虚线）："
+                        + "；".join(ambr_clauses)
+                        + "。"
+                    )
+                else:
+                    tpl = f"{unparsed_warn_prefix}{prefix}两组数据间未匹配到相同 AMBR，严禁跨不同用户强行拉齐，请核对两份 537 跟踪的用户 AMBR 配置。"
+            else:
+                ds_dict = jd.get("datasets") or {}
+                ds_clauses_j: list[str] = []
+                for did, dobj in ds_dict.items():
+                    d_lbl = dobj.get("label") or did
+                    ambrs = sorted((dobj.get("l2_kpis") or {}).keys())
+                    for ak in ambrs[:5]:
+                        c_se = _jc(f"$.datasets.{did}.l2_kpis.{ak}.spectral_efficiency")
+                        c_srs = _jc(f"$.datasets.{did}.l2_kpis.{ak}.srs_weight_ratio_pct")
+                        c_pmi = _jc(f"$.datasets.{did}.l2_kpis.{ak}.pmi_weight_ratio_pct")
+                        c_ol = _jc(f"$.datasets.{did}.l2_kpis.{ak}.openloop_weight_ratio_pct")
+                        c_su = _jc(f"$.datasets.{did}.l2_kpis.{ak}.su_ratio_pct")
+                        c_act = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_activation_ratio_pct")
+                        c_rsrp = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_usrRsrp")
+                        c_sinr = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_preSinr")
+                        c_ni = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_srsUeNiDb")
+                        crnti_cnt = len(((dobj.get("ambr_mapping") or {}).get("ambrs") or {}).get(ak, {}).get("crnti_list") or [])
+                        segs = [f"关联 {crnti_cnt} 个 crnti"]
+                        if c_se:
+                            segs.append(f"谱效 {c_se}")
+                        if c_srs and c_pmi and c_ol:
+                            segs.append(f"权值占比 SRS={c_srs} / PMI={c_pmi} / OPENLOOP={c_ol}")
+                        if c_su:
+                            segs.append(f"SU占比 {c_su}")
+                        if c_act:
+                            segs.append(f"特性生效比例 {c_act}")
+                        if c_rsrp and c_sinr and c_ni:
+                            segs.append(f"L1 均值 usrRsrp={c_rsrp}、preSinr={c_sinr}、srsUeNiDb={c_ni}")
+                        ds_clauses_j.append(f"「{d_lbl}」AMBR={ak}：" + "，".join(segs))
+                tpl = (
+                    f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 联合分析（步骤 1~4，筛选 schErrCode=0x0 & DRB，产出 {n_charts} 张标准时序图，含 bwpId 切换与 bwpReConfigFlag=1 竖虚线）："
+                    + "；".join(ds_clauses_j)
+                    + "。"
+                )
+        elif coup_art is not None and ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING:
             coup_data = coup_art.summary_dict.get("coupling") or {}
 
             def _cc(mp: str) -> str | None:

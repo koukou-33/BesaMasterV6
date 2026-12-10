@@ -33,9 +33,10 @@
 | **V-23** | 2026-12-09 | 跨小区同帧分歧与对端核查截断丢失 | `peer_cells_same_frame` 基于截断集合核查且 `cross_cell_divergences` 被前段尖峰占满 Top-3/claim 截断；改为全量未截断双轨对齐计算、按分钟分桶保留与优先配额注册 | `b7ccb4b` | 已修复并回归通过 |
 | **V-24** | 2026-12-09 | Post-LLM 护栏缺口与同类截断/缓存排查 | 追问“01:34之后有几次突变…”被 LLM 改判 `MICRO_DRILLDOWN` 跳过继承护栏致输出空；全套后置硬护栏移至 LLM 之后并同步修复 `drilldown/safe_sql` 缺 scope 缓存键及散点图 `LIMIT` 尾部截断 | `b7ccb4b` | 已修复并回归通过 |
 | **V-25** | 2026-12-09 | 全意图 Post-LLM 双向护栏与 SPF 环形图字段绑定 | DeepSeek V4 将“这份数据中的spf生效情况”从 `FEATURE_AUDIT` 误改判为 `METRIC_OBSERVE` 导致画出 `usrRsrp` 时序散点图；建立覆盖全部 10 类意图的 Post-LLM 双向护栏与日志审计字段，并修复 `FEATURE_AUDIT` 环形图未传 `category_field="codeUsrSpfFlag"` 的同源缺陷 | `9934507` | 已修复并回归通过 |
-| **V-26** | 2026-12-10 | SPF 未生效原因固化拆解、饼图占比显示与追问继承修复 | 轮 1 SPF 饼图仅显示数值无占比，轮 2 追问“未生效原因和占比”因词表缺口+继承阻断+反向护栏误打回返回空结果；固化 `features/spf.md` 5 条件 OFF 多因拆解与横向条形图、饼图/条形图同步显示数值与百分比，并打通 `FEATURE_AUDIT` 多轮继承与反向护栏豁免 | 当前提交 | 已修复并回归通过 |
-| **V-27** | 2026-12-10 | 1-to-N 全表伴随指标联动扫描执行体与耦合词表升级 | 轮 4 追问“18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的”被打回 `ANOMALY_DIAGNOSE` 且耦合轨道仅支持固定 2 指标；扩展跟随/成因词表与护栏优先级，新增 `scan_co_moving_metrics` 1-to-N 事件窗口全表扫描与专属报告合成 | 当前提交 | 已修复并回归通过 |
-| **V-28** | 2026-12-10 | 历史事件指代解析与跨轮 `wall_time_range` 继承（消除答案回转） | 轮 3 细化 `01:34` 窗口后，轮 4 含事件指代“18突变到74这个时间点”因无事件解析且时间窗未跨轮继承导致回转成轮 2 全时段逐字答复；建立 `known_events` 历史事件库、数值跳变/SFN/回指解析器与 `wall_time_range` 跨轮继承通道 | 当前提交 | 已修复并回归通过 |
+| **V-26** | 2026-12-10 | SPF 未生效原因固化拆解、饼图占比显示与追问继承修复 | 轮 1 SPF 饼图仅显示数值无占比，轮 2 追问“未生效原因和占比”因词表缺口+继承阻断+反向护栏误打回返回空结果；固化 `features/spf.md` 5 条件 OFF 多因拆解与横向条形图、饼图/条形图同步显示数值与百分比，并打通 `FEATURE_AUDIT` 多轮继承与反向护栏豁免 | `e05b2ee` | 已修复并回归通过 |
+| **V-27** | 2026-12-10 | 1-to-N 全表伴随指标联动扫描执行体与耦合词表升级 | 轮 4 追问“18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的”被打回 `ANOMALY_DIAGNOSE` 且耦合轨道仅支持固定 2 指标；扩展跟随/成因词表与护栏优先级，新增 `scan_co_moving_metrics` 1-to-N 事件窗口全表扫描与专属报告合成 | `e05b2ee` | 已修复并回归通过 |
+| **V-28** | 2026-12-10 | 历史事件指代解析与跨轮 `wall_time_range` 继承（消除答案回转） | 轮 3 细化 `01:34` 窗口后，轮 4 含事件指代“18突变到74这个时间点”因无事件解析且时间窗未跨轮继承导致回转成轮 2 全时段逐字答复；建立 `known_events` 历史事件库、数值跳变/SFN/回指解析器与 `wall_time_range` 跨轮继承通道 | `e05b2ee` | 已修复并回归通过 |
+| **V-29** | 2026-12-10 | 固化 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析流程与工具 | 按无线外场/实验室专家联合排障 SOP 固化 5 步分析内核（AMBR↔多CRNTI 映射、537 谱效/权值/SU·MU 占比、537 Rank/MCS 双时序图、SRS 统计与带 BWP 切换/重配竖虚线及特性标志位叠加的 3 组时序图、A/B 相同 AMBR 拉齐对照），补全知识资产、原子工具、Playbook、图表引擎、API 与 CLI | 当前提交 | 已实现并回归通过 |
 
 ---
 
@@ -326,6 +327,29 @@
      - 建立 `wall_time_range` 跨轮继承通道（聚焦追问自动沿用上一轮时间窗，显式说“全时段/全局”时重置），同时扩展 `_TIME_AT_RE` 直接匹配 `01:34这个时间内`；
   3. **耦合意图词表与 Post-LLM 护栏优先级修复（`agent/intent_router.py`）**：扩展 `_COUPLING_RE` 覆盖跟随/一起变化/伴随/什么引起类措辞，强化 LLM 提示词，并确保有耦合伴随信号时 `METRIC_COUPLING` 优先于 `ANOMALY_DIAGNOSE`（不被打回变点扫描）。
 - **回归用例**：`tests/test_real_data_e2e.py::test_four_turn_event_reference_comoving_coupling_and_no_rollback`。
+
+---
+
+### V-29：固化 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析流程与工具
+- **业务背景与前提**：实验室或外场特性对比测试中，同一测试用户的 `ambr` 在两组测试间保持不变，但单次测试过程中由于重接入/切换，一个 `ambr` 可能先后对应多个 `crnti`。此前 `l2_537/v1.yaml` 仅包含基础关联列，且 `cross_layer_l1_l2.yaml` 仅定义了按 `crnti` 的通用关联，尚未将无线专家日常的 5 步 L2 537 + L1 SRS 联合分析 SOP 固化为开箱即用的工具与标准化图表流。
+- **固化实现方案**：
+  1. **知识资产补全与 Playbook 固化**：
+     - `knowledge_assets/field_catalog/l2_537/v1.yaml` 补全 `ambr / tti / uwDate / uwTime / schErrCode / schType / tb0TbByteLength / allocRbNum / weightTypeDlsch / suOrMuFlag / suRank / schRank / cw0SuMcs / tb0SchMcs` 全部 `VERIFIED` 字段定义；
+     - `knowledge_assets/field_catalog/l1_srs/v1.yaml` 将 `cheReliaRho` 升级为 `VERIFIED`（`CHANNEL_DISPERSION`、`scale: 1/32767`）；
+     - `knowledge_assets/playbooks/cross_layer_l1_l2.yaml` 固化为 5 步 `JOINT_L1_L2_ANALYSIS` 剧本，并新增操作手册 `docs/07_JOINT_L2_537_L1_SRS_WORKFLOW.md`。
+  2. **5 步核心计算内核（`src/srs_agent/data/joint_l1_l2.py` + `src/srs_agent/data/etl_l2_537.py`）**：
+     - **步骤 1（`extract_ambr_crnti_mapping`）**：从 L2 537 提取 `ambr ↔ 多 crnti` 映射、各 `crnti` 起止时间段，并检测跨 AMBR 复用同一 `crnti` 的潜在冲突以启用时间窗消歧；
+     - **步骤 2（`compute_l2_537_user_kpis`）**：严格按 `schErrCode == 0x0 AND schType == DRB` 过滤，精确计算 `谱效 = SUM(tb0TbByteLength)/SUM(allocRbNum)`、`SRS/PMI/开环权占比`、`SU/MU 占比` 及均值 Rank/MCS；
+     - **步骤 3（`extract_l2_537_user_series`）**：按 `tti` 升序提取每个 AMBR 的 `suRank / schRank` 与 `cw0SuMcs / tb0SchMcs` 墙钟（`HH:MM:SS`）时序序列；
+     - **步骤 4（`compute_l1_srs_user_summary_and_series`）**：按 AMBR 关联其全部 `crnti`（必要时叠加时间窗）统计特性生效比例、均值 `usrRsrp / preSinr / srsUeNiDb`，抽取 `cheReliaRho[0..1]/32767`、`instBfSinrGain[0..1]`、`portFreqRsrpUser[0..3]` 与特性标志位序列，并自动扫描 `bwpId` 切换点及 `bwpReConfigFlag == 1` 生成竖虚线标注；
+     - **步骤 5（`compare_joint_ambr_ab`）**：双组 A/B 模式下自动取共有 `ambr` 交集拉齐，计算全量 L2/L1 绝对差值与相对变化率、输出底噪/RSRP 环境一致性核验及 L1→L2 增益归因链。
+  3. **标准化 5 图可视化、原子工具、编排、API 与 CLI**：
+     - `schemas.py` + `reporting/chart_spec.py` + `reporting/chart_html.py` + `app/static/index.html` 支持 `x_unit="epoch_ms"`（`HH:MM:SS` 墙钟轴）、连续指标折线 `line_metric`、右侧独立 `[0, 1.25]` 阶梯轴 `flag_overlay` 及 `bwp_switch / bwp_reconfig` 竖虚线；
+     - 新增原子工具 `src/srs_agent/tools/joint_analysis.py::run_joint_ambr_analysis()`（单组输出 5 张单面板图，A/B 双组输出 5 张上下拉齐分面对比图，全量注册 `ClaimableMetric`）；
+     - `agent/intent_router.py` + `agent/graph.py` + `verifier.py` 打通自然语言触发 `cross_layer_l1_l2_v1` 并合成零幻觉 `CONCLUSIVE` 联合对照报告；
+     - `app/api_server.py` 新增 `POST /api/datasets/{dataset_id}/attach-l2` 与 `POST /api/joint-analysis`；`app/cli.py` 新增 `srs-agent attach-l2` 与 `srs-agent joint-analyze`。
+- **回归用例**：`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow`。
+
 
 
 

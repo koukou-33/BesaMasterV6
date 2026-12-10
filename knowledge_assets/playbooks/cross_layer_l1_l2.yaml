@@ -1,23 +1,26 @@
 playbook_id: cross_layer_l1_l2_v1
-title: L1 SRS 与 L2 537 跨层联合诊断（ASOF JOIN 零重构扩展）
+title: L2 537 与 L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析工艺
 default_grain: segment
-trigger_hints: [L1和L2联合排查, 为什么只调度2流, MCS下降, TA Command印证]
+trigger_hints: [L1和L2联合排查, 537联合分析, AMBR对比, 谱效, 权值占比, SRS权占比, SU和MU占比, 为什么只调度2流, MCS下降, TA Command印证]
 required_steps:
   - evidence_type: schema_overview
     recommended_tool: inspect_schema
-    description: 确认当前会话同时具备 l1_srs 与 l2_537 双源数据及 v_segment_window ASOF JOIN 视图可用
-  - evidence_type: sql_exploration
-    recommended_tool: drilldown_and_sql
-    description: 基于 v_segment_window（l1_srs__* 与 l2_537__* 带源前缀）统计终端能力流数(l1_srs__ueLayerNum)与实际调度流数(l2_537__schedRank)差值及前序 SRS preSinr/NI 背景
-  - evidence_type: scatter_chart
-    recommended_tool: render_chart
-    recommended_chart_type: scatter
-    description: 绘制同 radio_slot 轴的 L1 SRS 信道指标与 L2 调度指标对照散点图
+    description: 确认当前会话同时具备 l1_srs 与 l2_537 双源数据及 v_l2_537_valid / v_l1_srs_valid 视图可用
+  - evidence_type: joint_l1_l2_analysis
+    recommended_tool: joint_analysis
+    description: >
+      执行固化 5 步联合工艺（前提：对比测试期间用户 ambr 不变）：
+      (1) 由 537 提取 ambr <-> 多 crnti 映射与活跃时间段；
+      (2) 筛选 schErrCode==0x0 & schType==DRB 计算每 AMBR 谱效 SUM(tb0TbByteLength)/SUM(allocRbNum)、SRS/PMI/OPENLOOP 权值占比与 SU/MU 占比；
+      (3) 按 tti 升序绘制每 AMBR 的 L2 双图（suRank/schRank 与 cw0SuMcs/tb0SchMcs，横轴 HH:MM:SS）；
+      (4) 按 AMBR 关联其全部 crnti 的 L1 SRS 统计特性生效比例与均值 usrRsrp/preSinr/srsUeNiDb，并绘制 3 组时序图（cheReliaRho[0..1]/32767、instBfSinrGain[0..1]、portFreqRsrpUser[0..3] + 特性标志位），均在 bwpId 切换或 bwpReConfigFlag==1 处标注竖虚线；
+      (5) 双数据集时按相同 AMBR 拉齐 A/B 两组指标表与 5 组并列对比图做细化收益归因。
 conditional_steps:
   - when: "ta_step_detected == true"
     evidence_type: evidence_drilldown
     recommended_tool: drilldown_and_sql
     description: 回查 L1 taValue 阶跃前后最近 L2 MAC CE taCmd 下发记录以区分闭环调整与切径
 boundary_conditions:
-  - "当前数据集仅含单源 l1_srs、未挂载 l2_537 数据"
+  - "当前数据集仅含单源 l1_srs、未挂载 l2_537 数据时无法执行 537 步骤 1~3，需先挂载 L2 537 跟踪"
+  - "若对比两组数据间不存在相同 ambr，披露单侧独有 ambr 列表，严禁跨不同用户强行拉齐"
 fallback_output_mode_on_boundary: FACT_ONLY_NEED_EXPERT

@@ -1,0 +1,852 @@
+"""固化 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析引擎。
+
+前提条件：默认实验室或外场对比测试中，同一用户的 AMBR 保持不变；单次测试内一个 AMBR 可能对应多个 C-RNTI。
+标准 5 步工艺：
+  1. 根据 537 跟踪确认 ambr <-> 多 crnti 对应关系与活跃时间段；
+  2. 筛选 schErrCode==0x0 & schType==DRB 计算每用户谱效、SRS/PMI/OPENLOOP 权值占比与 SU/MU 占比；
+  3. 按 tti 升序筛选有效 DRB 提取每 AMBR 的 L2 双图序列（suRank/schRank、cw0SuMcs/tb0SchMcs，横轴 HH:MM:SS）；
+  4. 按 AMBR 关联其全部 crnti 的 L1 SRS 数据，统计特性生效比例与均值 usrRsrp/preSinr/srsUeNiDb，并提取 3 组时序序列
+     （cheReliaRho[0..1]/32767、instBfSinrGain[0..1]、portFreqRsrpUser[0..3] + 特性标志位），
+     并在所有 bwpId 切换点或 bwpReConfigFlag==1 处生成竖虚线标注；
+  5. 双数据集对比时按相同 AMBR 拉齐 A/B 两组数据与图表进行细化对比与 L1→L2 收益归因。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from typing import Any
+
+import duckdb
+
+from .header_norm import sql_ident
+
+_EPOCH_BASE_MS = 0  # 1970-01-01T00:00:00Z
+
+
+def _ci_col(cols: set[str], *candidates: str) -> str | None:
+    """大小写不敏感匹配列名（优先精确命中，再按忽略大小写匹配）。"""
+    for cand in candidates:
+        if cand in cols:
+            return cand
+    ci_map = {c.lower(): c for c in cols}
+    for cand in candidates:
+        hit = ci_map.get(cand.lower())
+        if hit:
+            return hit
+    return None
+
+
+def _resolve_array_col(cols: set[str], base: str, idx: int) -> str | None:
+    """兼容 flat 数组列命名：base[idx]、base_idx 或忽略大小写。"""
+    return _ci_col(cols, f"{base}[{idx}]", f"{base}_{idx}", f"{base}{idx}")
+
+
+def _parse_time_to_epoch_ms(date_val: Any, time_val: Any, fallback_tti: Any = None, scs_khz: int = 30) -> tuple[int, str]:
+    """将日期/时间字符串解析为 UTC epoch ms 与 HH:MM:SS 文本；无墙钟时退化为相对时间。"""
+    t_str = str(time_val).strip() if time_val is not None else ""
+    d_str = str(date_val).strip() if date_val is not None else ""
+    if t_str and t_str.lower() not in ("none", "null", "nan"):
+        # 若 time_val 本身含日期（如 "2026-10-11 01:32:05.123"）
+        if " " in t_str and (not d_str or d_str.lower() in ("none", "null", "nan")):
+            parts = t_str.split(None, 1)
+            d_str, t_str = parts[0], parts[1]
+        if not d_str or d_str.lower() in ("none", "null", "nan"):
+            d_str = "1970-01-01"
+        t_clean = t_str.replace("：", ":")
+        for fmt in (
+            "%Y/%m/%d %H:%M:%S.%f",
+            "%Y/%m/%d %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S.%f",
+            "%Y-%m-%d %H:%M:%S",
+        ):
+            try:
+                parsed = dt.datetime.strptime(f"{d_str} {t_clean}", fmt).replace(tzinfo=dt.timezone.utc)
+                ms = int(round(parsed.timestamp() * 1000))
+                return ms, parsed.strftime("%H:%M:%S")
+            except ValueError:
+                continue
+        # 单纯 HH:MM:SS(.mmm) 兜底
+        hms_core = t_clean.split(".")[0]
+        parts = hms_core.split(":")
+        if len(parts) == 3:
+            try:
+                hh, mm, ss = int(parts[0]), int(parts[1]), int(parts[2])
+                frac_ms = 0
+                if "." in t_clean:
+                    frac_s = t_clean.split(".", 1)[1][:3].ljust(3, "0")
+                    frac_ms = int(frac_s) if frac_s.isdigit() else 0
+                ms = ((hh * 3600 + mm * 60 + ss) * 1000) + frac_ms
+                return ms, f"{hh:02d}:{mm:02d}:{ss:02d}"
+            except ValueError:
+                pass
+
+    # 无墙钟列：按 TTI (30kHz=0.5ms/slot) 生成相对 HH:MM:SS
+    tti_num = 0
+    if fallback_tti is not None:
+        try:
+            tti_num = int(float(fallback_tti))
+        except (ValueError, TypeError):
+            tti_num = 0
+    slot_ms = 1.0 / max(1, scs_khz // 15)  # 30kHz -> 0.5ms
+    rel_ms = int(round(tti_num * slot_ms))
+    sec_tot = max(0, rel_ms // 1000)
+    hh, rem = divmod(sec_tot % 86400, 3600)
+    mm, ss = divmod(rem, 60)
+    return rel_ms, f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def _drb_valid_where_sql(l2_cols: set[str]) -> str:
+    """步骤 2 & 3 严格筛选条件：schErrCode == 0x0 且 schType == DRB。"""
+    conds: list[str] = []
+    err_c = _ci_col(l2_cols, "schErrCode")
+    if err_c:
+        eq = sql_ident(err_c)
+        conds.append(f"LOWER(TRIM(CAST({eq} AS VARCHAR))) IN ('0', '0x0', '0x00', '0x0000', '0.0')")
+    typ_c = _ci_col(l2_cols, "schType")
+    if typ_c:
+        tq = sql_ident(typ_c)
+        conds.append(f"UPPER(TRIM(CAST({tq} AS VARCHAR))) = 'DRB'")
+    return " AND ".join(conds) if conds else "TRUE"
+
+
+def _stride_downsample(points: list[list[Any]], max_points: int) -> list[list[Any]]:
+    if len(points) <= max_points or max_points <= 0:
+        return points
+    step = len(points) / float(max_points)
+    out = [points[int(i * step)] for i in range(max_points - 1)]
+    out.append(points[-1])
+    return out
+
+
+def extract_ambr_crnti_mapping(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    l2_cols: set[str],
+    *,
+    scs_khz: int = 30,
+) -> dict[str, Any]:
+    """步骤 1：根据 537 跟踪确认 ambr 与 crnti 的对应关系和活跃时间段（一个 ambr 可包含多个 crnti）。"""
+    ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
+    crnti_c = _ci_col(l2_cols, "crnti")
+    if not ambr_c or not crnti_c:
+        missing = [k for k, v in (("ambr", ambr_c), ("crnti", crnti_c)) if not v]
+        return {"available": False, "reason": f"537 跟踪缺少关键标识列: {', '.join(missing)}", "ambrs": {}}
+
+    tti_c = _ci_col(l2_cols, "tti", "uwTtiCnt1", "radio_slot")
+    date_c = _ci_col(l2_cols, "uwDate", "date")
+    time_c = _ci_col(l2_cols, "uwTime", "time", "timestamp")
+    ds_lit = dataset_id.replace("'", "''")
+    drb_cond = _drb_valid_where_sql(l2_cols)
+
+    aq = sql_ident(ambr_c)
+    cq = sql_ident(crnti_c)
+    tti_expr = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)" if tti_c else "file_row_id"
+    date_expr = f"CAST({sql_ident(date_c)} AS VARCHAR)" if date_c else "NULL"
+    time_expr = f"CAST({sql_ident(time_c)} AS VARCHAR)" if time_c else "NULL"
+
+    rows = con.execute(
+        f"""
+        SELECT
+            TRIM(CAST({aq} AS VARCHAR)) AS ambr_key,
+            TRIM(CAST({cq} AS VARCHAR)) AS crnti_key,
+            MIN({tti_expr}) AS start_tti,
+            MAX({tti_expr}) AS end_tti,
+            ARG_MIN({date_expr}, {tti_expr}) AS start_date,
+            ARG_MIN({time_expr}, {tti_expr}) AS start_time_raw,
+            ARG_MAX({date_expr}, {tti_expr}) AS end_date,
+            ARG_MAX({time_expr}, {tti_expr}) AS end_time_raw,
+            COUNT(*) AS total_rows,
+            SUM(CASE WHEN ({drb_cond}) THEN 1 ELSE 0 END) AS valid_drb_rows
+        FROM v_l2_537_valid
+        WHERE dataset_id = '{ds_lit}'
+          AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
+          AND {cq} IS NOT NULL AND TRIM(CAST({cq} AS VARCHAR)) != ''
+        GROUP BY ambr_key, crnti_key
+        ORDER BY ambr_key, start_tti, crnti_key
+        """
+    ).fetchall()
+
+    ambr_map: dict[str, dict[str, Any]] = {}
+    crnti_owners: dict[str, set[str]] = {}
+    for r in rows:
+        ak = str(r[0])
+        ck = str(r[1])
+        st_tti = int(r[2]) if r[2] is not None else 0
+        ed_tti = int(r[3]) if r[3] is not None else 0
+        st_ms, st_hms = _parse_time_to_epoch_ms(r[4], r[5], fallback_tti=st_tti, scs_khz=scs_khz)
+        ed_ms, ed_hms = _parse_time_to_epoch_ms(r[6], r[7], fallback_tti=ed_tti, scs_khz=scs_khz)
+        tot_r = int(r[8] or 0)
+        val_r = int(r[9] or 0)
+
+        crnti_owners.setdefault(ck, set()).add(ak)
+        entry = ambr_map.setdefault(
+            ak,
+            {
+                "ambr": ak,
+                "crntis": [],
+                "crnti_list": [],
+                "total_rows": 0,
+                "valid_drb_rows": 0,
+                "start_tti": st_tti,
+                "end_tti": ed_tti,
+                "start_epoch_ms": st_ms,
+                "end_epoch_ms": ed_ms,
+                "start_time": st_hms,
+                "end_time": ed_hms,
+            },
+        )
+        entry["crntis"].append(
+            {
+                "crnti": ck,
+                "start_tti": st_tti,
+                "end_tti": ed_tti,
+                "start_time": st_hms,
+                "end_time": ed_hms,
+                "start_epoch_ms": st_ms,
+                "end_epoch_ms": ed_ms,
+                "total_rows": tot_r,
+                "valid_drb_rows": val_r,
+            }
+        )
+        if ck not in entry["crnti_list"]:
+            entry["crnti_list"].append(ck)
+        entry["total_rows"] += tot_r
+        entry["valid_drb_rows"] += val_r
+        if st_tti < entry["start_tti"]:
+            entry["start_tti"] = st_tti
+        if ed_tti > entry["end_tti"]:
+            entry["end_tti"] = ed_tti
+        if st_ms < entry["start_epoch_ms"]:
+            entry["start_epoch_ms"] = st_ms
+            entry["start_time"] = st_hms
+        if ed_ms > entry["end_epoch_ms"]:
+            entry["end_epoch_ms"] = ed_ms
+            entry["end_time"] = ed_hms
+
+    shared_crntis = sorted(ck for ck, owners in crnti_owners.items() if len(owners) > 1)
+    return {
+        "available": True,
+        "ambr_count": len(ambr_map),
+        "shared_crntis_across_ambrs": shared_crntis,
+        "ambrs": ambr_map,
+    }
+
+
+def compute_l2_537_user_kpis(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    l2_cols: set[str],
+) -> dict[str, Any]:
+    """步骤 2：根据 537 跟踪计算每 AMBR 用户的谱效、SRS/PMI/OPENLOOP 权值占比与 SU/MU 占比（筛选 schErrCode==0x0 & schType==DRB）。"""
+    ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
+    if not ambr_c:
+        return {"available": False, "reason": "537 跟踪缺少 ambr 列", "per_ambr": {}}
+
+    tb_c = _ci_col(l2_cols, "tb0TbByteLength")
+    rb_c = _ci_col(l2_cols, "allocRbNum", "rbNum")
+    wt_c = _ci_col(l2_cols, "weightTypeDlsch")
+    sm_c = _ci_col(l2_cols, "suOrMuFlag")
+    sur_c = _ci_col(l2_cols, "suRank")
+    shr_c = _ci_col(l2_cols, "schRank", "schedRank")
+    sum_c = _ci_col(l2_cols, "cw0SuMcs")
+    shm_c = _ci_col(l2_cols, "tb0SchMcs", "dlMcs")
+
+    ds_lit = dataset_id.replace("'", "''")
+    drb_cond = _drb_valid_where_sql(l2_cols)
+    aq = sql_ident(ambr_c)
+
+    tb_sum = f"SUM(TRY_CAST({sql_ident(tb_c)} AS DOUBLE))" if tb_c else "NULL"
+    rb_sum = f"SUM(TRY_CAST({sql_ident(rb_c)} AS DOUBLE))" if rb_c else "NULL"
+
+    if wt_c:
+        wq = sql_ident(wt_c)
+        wt_norm = f"UPPER(TRIM(CAST({wq} AS VARCHAR)))"
+        wt_tot = f"SUM(CASE WHEN {wq} IS NOT NULL AND TRIM(CAST({wq} AS VARCHAR)) != '' THEN 1 ELSE 0 END)"
+        wt_srs = f"SUM(CASE WHEN {wt_norm} = 'SRS' THEN 1 ELSE 0 END)"
+        wt_pmi = f"SUM(CASE WHEN {wt_norm} = 'PMI' THEN 1 ELSE 0 END)"
+        wt_ol = f"SUM(CASE WHEN {wt_norm} IN ('OPENLOOP', 'OPEN_LOOP', 'OL') THEN 1 ELSE 0 END)"
+    else:
+        wt_tot = wt_srs = wt_pmi = wt_ol = "0"
+
+    if sm_c:
+        sq = sql_ident(sm_c)
+        sm_norm = f"UPPER(TRIM(CAST({sq} AS VARCHAR)))"
+        sm_tot = f"SUM(CASE WHEN {sq} IS NOT NULL AND TRIM(CAST({sq} AS VARCHAR)) != '' THEN 1 ELSE 0 END)"
+        sm_su = f"SUM(CASE WHEN {sm_norm} = 'SU' THEN 1 ELSE 0 END)"
+        sm_mu = f"SUM(CASE WHEN {sm_norm} = 'MU' THEN 1 ELSE 0 END)"
+    else:
+        sm_tot = sm_su = sm_mu = "0"
+
+    avg_sur = f"AVG(TRY_CAST({sql_ident(sur_c)} AS DOUBLE))" if sur_c else "NULL"
+    avg_shr = f"AVG(TRY_CAST({sql_ident(shr_c)} AS DOUBLE))" if shr_c else "NULL"
+    avg_sum = f"AVG(TRY_CAST({sql_ident(sum_c)} AS DOUBLE))" if sum_c else "NULL"
+    avg_shm = f"AVG(TRY_CAST({sql_ident(shm_c)} AS DOUBLE))" if shm_c else "NULL"
+
+    rows = con.execute(
+        f"""
+        SELECT
+            TRIM(CAST({aq} AS VARCHAR)) AS ambr_key,
+            COUNT(*) AS valid_drb_rows,
+            {tb_sum} AS sum_tb_bytes,
+            {rb_sum} AS sum_alloc_rb,
+            {wt_tot} AS wt_total,
+            {wt_srs} AS wt_srs,
+            {wt_pmi} AS wt_pmi,
+            {wt_ol} AS wt_openloop,
+            {sm_tot} AS sm_total,
+            {sm_su} AS sm_su,
+            {sm_mu} AS sm_mu,
+            {avg_sur} AS mean_su_rank,
+            {avg_shr} AS mean_sch_rank,
+            {avg_sum} AS mean_cw0_su_mcs,
+            {avg_shm} AS mean_tb0_sch_mcs
+        FROM v_l2_537_valid
+        WHERE dataset_id = '{ds_lit}'
+          AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
+          AND ({drb_cond})
+        GROUP BY ambr_key
+        ORDER BY ambr_key
+        """
+    ).fetchall()
+
+    per_ambr: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        ak = str(r[0])
+        v_rows = int(r[1] or 0)
+        tb_b = float(r[2]) if r[2] is not None else None
+        rb_n = float(r[3]) if r[3] is not None else None
+        se = round(tb_b / rb_n, 4) if (tb_b is not None and rb_n is not None and rb_n > 0) else None
+
+        wt_t = int(r[4] or 0)
+        wt_s = int(r[5] or 0)
+        wt_p = int(r[6] or 0)
+        wt_o = int(r[7] or 0)
+
+        sm_t = int(r[8] or 0)
+        sm_s = int(r[9] or 0)
+        sm_m = int(r[10] or 0)
+
+        per_ambr[ak] = {
+            "ambr": ak,
+            "valid_drb_rows": v_rows,
+            "total_tb_bytes": round(tb_b, 2) if tb_b is not None else None,
+            "total_alloc_rb": round(rb_n, 2) if rb_n is not None else None,
+            "spectral_efficiency": se,
+            "weight_total_cnt": wt_t,
+            "srs_weight_cnt": wt_s,
+            "pmi_weight_cnt": wt_p,
+            "openloop_weight_cnt": wt_o,
+            "srs_weight_ratio_pct": round(wt_s / wt_t * 100.0, 2) if wt_t > 0 else None,
+            "pmi_weight_ratio_pct": round(wt_p / wt_t * 100.0, 2) if wt_t > 0 else None,
+            "openloop_weight_ratio_pct": round(wt_o / wt_t * 100.0, 2) if wt_t > 0 else None,
+            "su_mu_total_cnt": sm_t,
+            "su_cnt": sm_s,
+            "mu_cnt": sm_m,
+            "su_ratio_pct": round(sm_s / sm_t * 100.0, 2) if sm_t > 0 else None,
+            "mu_ratio_pct": round(sm_m / sm_t * 100.0, 2) if sm_t > 0 else None,
+            "mean_suRank": round(float(r[11]), 4) if r[11] is not None else None,
+            "mean_schRank": round(float(r[12]), 4) if r[12] is not None else None,
+            "mean_cw0SuMcs": round(float(r[13]), 4) if r[13] is not None else None,
+            "mean_tb0SchMcs": round(float(r[14]), 4) if r[14] is not None else None,
+        }
+
+    return {"available": True, "filter": "schErrCode==0x0 AND schType==DRB", "per_ambr": per_ambr}
+
+
+def extract_l2_537_user_series(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    ambr: str,
+    l2_cols: set[str],
+    *,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+) -> dict[str, Any]:
+    """步骤 3：按 tti 升序提取指定 AMBR 的有效 DRB 时序数据（图1: suRank/schRank；图2: cw0SuMcs/tb0SchMcs）。"""
+    ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
+    if not ambr_c:
+        return {"available": False, "rank_series": {}, "mcs_series": {}}
+
+    tti_c = _ci_col(l2_cols, "tti", "uwTtiCnt1", "radio_slot")
+    date_c = _ci_col(l2_cols, "uwDate", "date")
+    time_c = _ci_col(l2_cols, "uwTime", "time", "timestamp")
+    sur_c = _ci_col(l2_cols, "suRank")
+    shr_c = _ci_col(l2_cols, "schRank", "schedRank")
+    sum_c = _ci_col(l2_cols, "cw0SuMcs")
+    shm_c = _ci_col(l2_cols, "tb0SchMcs", "dlMcs")
+
+    ds_lit = dataset_id.replace("'", "''")
+    ambr_lit = str(ambr).replace("'", "''")
+    drb_cond = _drb_valid_where_sql(l2_cols)
+    aq = sql_ident(ambr_c)
+
+    tti_expr = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)" if tti_c else "file_row_id"
+    date_expr = f"CAST({sql_ident(date_c)} AS VARCHAR)" if date_c else "NULL"
+    time_expr = f"CAST({sql_ident(time_c)} AS VARCHAR)" if time_c else "NULL"
+    sur_expr = f"TRY_CAST({sql_ident(sur_c)} AS DOUBLE)" if sur_c else "NULL"
+    shr_expr = f"TRY_CAST({sql_ident(shr_c)} AS DOUBLE)" if shr_c else "NULL"
+    sum_expr = f"TRY_CAST({sql_ident(sum_c)} AS DOUBLE)" if sum_c else "NULL"
+    shm_expr = f"TRY_CAST({sql_ident(shm_c)} AS DOUBLE)" if shm_c else "NULL"
+
+    rows = con.execute(
+        f"""
+        SELECT
+            {tti_expr} AS tti_ord,
+            {date_expr} AS dt_v,
+            {time_expr} AS tm_v,
+            {sur_expr} AS su_rank,
+            {shr_expr} AS sch_rank,
+            {sum_expr} AS cw0_su_mcs,
+            {shm_expr} AS tb0_sch_mcs
+        FROM v_l2_537_valid
+        WHERE dataset_id = '{ds_lit}'
+          AND TRIM(CAST({aq} AS VARCHAR)) = '{ambr_lit}'
+          AND ({drb_cond})
+        ORDER BY tti_ord ASC, file_row_id ASC
+        """
+    ).fetchall()
+
+    su_rank_pts: list[list[Any]] = []
+    sch_rank_pts: list[list[Any]] = []
+    su_mcs_pts: list[list[Any]] = []
+    sch_mcs_pts: list[list[Any]] = []
+    time_bounds: list[str] = []
+
+    for r in rows:
+        x_ms, hms = _parse_time_to_epoch_ms(r[1], r[2], fallback_tti=r[0], scs_khz=scs_khz)
+        if not time_bounds:
+            time_bounds = [hms, hms]
+        else:
+            time_bounds[1] = hms
+        if r[3] is not None:
+            su_rank_pts.append([x_ms, round(float(r[3]), 4)])
+        if r[4] is not None:
+            sch_rank_pts.append([x_ms, round(float(r[4]), 4)])
+        if r[5] is not None:
+            su_mcs_pts.append([x_ms, round(float(r[5]), 4)])
+        if r[6] is not None:
+            sch_mcs_pts.append([x_ms, round(float(r[6]), 4)])
+
+    return {
+        "available": True,
+        "sample_count": len(rows),
+        "time_bounds": time_bounds,
+        "rank_series": {
+            "suRank": _stride_downsample(su_rank_pts, max_points),
+            "schRank": _stride_downsample(sch_rank_pts, max_points),
+        },
+        "mcs_series": {
+            "cw0SuMcs": _stride_downsample(su_mcs_pts, max_points),
+            "tb0SchMcs": _stride_downsample(sch_mcs_pts, max_points),
+        },
+    }
+
+
+def compute_l1_srs_user_summary_and_series(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    ambr_entry: dict[str, Any],
+    l1_cols: set[str],
+    *,
+    feature_flag_field: str = "codeUsrSpfFlag",
+    shared_crntis: set[str] | None = None,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+) -> dict[str, Any]:
+    """步骤 4：根据 AMBR 对应的全部 CRNTI（及时间段）统计 L1 SRS 汇总指标与 3 组时序图数据，
+    并自动在所有 bwpId 切换点或 bwpReConfigFlag==1 处生成竖虚线标记。
+    """
+    crnti_c = _ci_col(l1_cols, "crnti")
+    if not crnti_c:
+        return {"available": False, "reason": "L1 SRS 缺少 crnti 列", "summary": {}, "series": {}, "bwp_mark_lines": []}
+
+    crnti_entries = ambr_entry.get("crntis") or []
+    crnti_list = [str(c["crnti"]) for c in crnti_entries]
+    if not crnti_list:
+        return {"available": False, "reason": "AMBR 未关联到任何 crnti", "summary": {}, "series": {}, "bwp_mark_lines": []}
+
+    ds_lit = dataset_id.replace("'", "''")
+    cq = sql_ident(crnti_c)
+    crnti_in_sql = ", ".join("'" + c.replace("'", "''") + "'" for c in crnti_list)
+
+    # 识别全部需要的 L1 SRS 字段
+    date_c = _ci_col(l1_cols, "uwDate")
+    time_c = _ci_col(l1_cols, "uwTime")
+    rsrp_c = _ci_col(l1_cols, "usrRsrp")
+    sinr_c = _ci_col(l1_cols, "preSinr")
+    ni_c = _ci_col(l1_cols, "srsUeNiDb")
+    bwp_c = _ci_col(l1_cols, "bwpId")
+    bwp_re_c = _ci_col(l1_cols, "bwpReConfigFlag")
+    dtx_c = _ci_col(l1_cols, "resourceDtxStatus")
+    flag_c = _ci_col(l1_cols, feature_flag_field) if feature_flag_field else None
+
+    rho0_c = _resolve_array_col(l1_cols, "cheReliaRho", 0)
+    rho1_c = _resolve_array_col(l1_cols, "cheReliaRho", 1)
+    bf0_c = _resolve_array_col(l1_cols, "instBfSinrGain", 0)
+    bf1_c = _resolve_array_col(l1_cols, "instBfSinrGain", 1)
+    port_cs = [_resolve_array_col(l1_cols, "portFreqRsrpUser", i) for i in range(4)]
+
+    def _num(c: str | None) -> str:
+        return f"TRY_CAST({sql_ident(c)} AS DOUBLE)" if c else "NULL"
+
+    def _str(c: str | None) -> str:
+        return f"CAST({sql_ident(c)} AS VARCHAR)" if c else "NULL"
+
+    rows = con.execute(
+        f"""
+        SELECT
+            TRIM(CAST({cq} AS VARCHAR)) AS crnti_v,
+            radio_slot,
+            {_str(date_c)} AS dt_v,
+            {_str(time_c)} AS tm_v,
+            {_num(bwp_c)} AS bwp_id,
+            {_num(bwp_re_c)} AS bwp_reconfig,
+            {_num(dtx_c)} AS dtx_v,
+            {_num(flag_c)} AS feat_flag,
+            {_num(rsrp_c)} AS usr_rsrp,
+            {_num(sinr_c)} AS pre_sinr,
+            {_num(ni_c)} AS srs_ni,
+            {_num(rho0_c)} AS rho0,
+            {_num(rho1_c)} AS rho1,
+            {_num(bf0_c)} AS bf0,
+            {_num(bf1_c)} AS bf1,
+            {_num(port_cs[0])} AS port0,
+            {_num(port_cs[1])} AS port1,
+            {_num(port_cs[2])} AS port2,
+            {_num(port_cs[3])} AS port3
+        FROM v_l1_srs_valid
+        WHERE dataset_id = '{ds_lit}'
+          AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})
+        ORDER BY radio_slot ASC, file_row_id ASC
+        """
+    ).fetchall()
+
+    # 若某些 crnti 在不同 AMBR 之间存在复用，按该 AMBR 对应 crnti 的 [start_epoch_ms - 2000, end_epoch_ms + 2000] 过滤防串户
+    shared_set = shared_crntis or set()
+    crnti_windows: dict[str, list[tuple[int, int]]] = {}
+    for ce in crnti_entries:
+        crnti_windows.setdefault(str(ce["crnti"]), []).append(
+            (int(ce["start_epoch_ms"]) - 2000, int(ce["end_epoch_ms"]) + 2000)
+        )
+
+    # 检查数据集流控审计行数决定 coverage_status
+    try:
+        aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{ds_lit}'").fetchone()[0])
+    except Exception:
+        aud_cnt = 0
+    cov_status = "partial" if aud_cnt > 0 else "complete"
+
+    # 聚合指标容器
+    rsrp_vals: list[float] = []
+    sinr_vals: list[float] = []
+    ni_vals: list[float] = []
+    rho0_vals: list[float] = []
+    rho1_vals: list[float] = []
+    bf0_vals: list[float] = []
+    bf1_vals: list[float] = []
+    port_vals: list[list[float]] = [[], [], [], []]
+
+    flag_on = 0
+    flag_off = 0
+    flag_null = 0
+    dtx_excl = 0
+
+    # 时序点容器
+    rho0_pts: list[list[Any]] = []
+    rho1_pts: list[list[Any]] = []
+    bf0_pts: list[list[Any]] = []
+    bf1_pts: list[list[Any]] = []
+    port_pts: list[list[list[Any]]] = [[], [], [], []]
+    flag_pts: list[list[Any]] = []
+
+    bwp_mark_lines: list[dict[str, Any]] = []
+    seen_bwp_marks: set[tuple[int, str]] = set()
+    prev_bwp_by_crnti: dict[str, int] = {}
+    bwp_seen_vals: set[int] = set()
+    bwp_switch_cnt = 0
+    bwp_reconfig_cnt = 0
+    matched_rows = 0
+
+    for r in rows:
+        ck = str(r[0])
+        x_ms, hms = _parse_time_to_epoch_ms(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
+        if ck in shared_set and ck in crnti_windows:
+            if not any(lo <= x_ms <= hi for lo, hi in crnti_windows[ck]):
+                continue
+        matched_rows += 1
+
+        # 1) 检测 bwpId 切换与 bwpReConfigFlag==1 竖虚线
+        bwp_v = int(round(float(r[4]))) if r[4] is not None else None
+        if bwp_v is not None:
+            bwp_seen_vals.add(bwp_v)
+            if ck in prev_bwp_by_crnti and prev_bwp_by_crnti[ck] != bwp_v:
+                bwp_switch_cnt += 1
+                mk = (x_ms, "bwp_switch")
+                if mk not in seen_bwp_marks:
+                    seen_bwp_marks.add(mk)
+                    bwp_mark_lines.append(
+                        {
+                            "x_ms": x_ms,
+                            "wall_time": hms,
+                            "kind": "bwp_switch",
+                            "label": f"BWP {prev_bwp_by_crnti[ck]}→{bwp_v}",
+                        }
+                    )
+            prev_bwp_by_crnti[ck] = bwp_v
+
+        if r[5] is not None and int(round(float(r[5]))) == 1:
+            bwp_reconfig_cnt += 1
+            mk = (x_ms, "bwp_reconfig")
+            if mk not in seen_bwp_marks:
+                seen_bwp_marks.add(mk)
+                bwp_mark_lines.append(
+                    {
+                        "x_ms": x_ms,
+                        "wall_time": hms,
+                        "kind": "bwp_reconfig",
+                        "label": "bwpReConfig=1",
+                    }
+                )
+
+        # 2) 特性标志位统计（遵循 DTX 排除规范）
+        is_dtx = r[6] is not None and float(r[6]) != 0.0
+        if is_dtx:
+            dtx_excl += 1
+        else:
+            if flag_c:
+                if r[7] is None:
+                    flag_null += 1
+                elif float(r[7]) == 1.0:
+                    flag_on += 1
+                elif float(r[7]) == 0.0:
+                    flag_off += 1
+            else:
+                flag_null += 1
+
+        if flag_c and r[7] is not None:
+            flag_pts.append([x_ms, round(float(r[7]), 3)])
+
+        # 3) 4.1 核心均值统计（usrRsrp, preSinr, srsUeNiDb）
+        if r[8] is not None:
+            rsrp_vals.append(float(r[8]))
+        if r[9] is not None:
+            sinr_vals.append(float(r[9]))
+        if r[10] is not None:
+            ni_vals.append(float(r[10]))
+
+        # 4) 4.2 cheReliaRho[0]/32767, cheReliaRho[1]/32767
+        if r[11] is not None:
+            v0 = round(float(r[11]) / 32767.0, 5)
+            rho0_vals.append(v0)
+            rho0_pts.append([x_ms, v0])
+        if r[12] is not None:
+            v1 = round(float(r[12]) / 32767.0, 5)
+            rho1_vals.append(v1)
+            rho1_pts.append([x_ms, v1])
+
+        # 5) 4.3 instBfSinrGain[0], instBfSinrGain[1]
+        if r[13] is not None:
+            g0 = round(float(r[13]), 4)
+            bf0_vals.append(g0)
+            bf0_pts.append([x_ms, g0])
+        if r[14] is not None:
+            g1 = round(float(r[14]), 4)
+            bf1_vals.append(g1)
+            bf1_pts.append([x_ms, g1])
+
+        # 6) 4.4 portFreqRsrpUser[0..3]
+        for p_idx in range(4):
+            pv = r[15 + p_idx]
+            if pv is not None:
+                fp = round(float(pv), 4)
+                port_vals[p_idx].append(fp)
+                port_pts[p_idx].append([x_ms, fp])
+
+    def _mean(arr: list[float]) -> float | None:
+        return round(sum(arr) / len(arr), 4) if arr else None
+
+    def _lin_mean_db(arr: list[float]) -> float | None:
+        if not arr:
+            return None
+        lin = sum(10.0 ** (v / 10.0) for v in arr) / len(arr)
+        return round(10.0 * math.log10(max(lin, 1e-18)), 4)
+
+    eval_rows = flag_on + flag_off + flag_null
+    act_pct = round(flag_on / eval_rows * 100.0, 2) if (flag_c and eval_rows > 0) else None
+
+    summary = {
+        "matched_srs_rows": matched_rows,
+        "coverage_status": cov_status,
+        "feature_flag_field": flag_c or feature_flag_field,
+        "feature_flag_available": bool(flag_c),
+        "feature_on_cnt": flag_on,
+        "feature_off_cnt": flag_off,
+        "feature_null_cnt": flag_null,
+        "dtx_excluded_cnt": dtx_excl,
+        "feature_evaluated_rows": eval_rows,
+        "feature_activation_ratio_pct": act_pct,
+        "mean_usrRsrp": _mean(rsrp_vals),
+        "linear_mean_usrRsrp": _lin_mean_db(rsrp_vals),
+        "mean_preSinr": _mean(sinr_vals),
+        "mean_srsUeNiDb": _mean(ni_vals),
+        "linear_mean_srsUeNiDb": _lin_mean_db(ni_vals),
+        "mean_cheReliaRho_0_norm": _mean(rho0_vals),
+        "mean_cheReliaRho_1_norm": _mean(rho1_vals),
+        "mean_instBfSinrGain_0": _mean(bf0_vals),
+        "mean_instBfSinrGain_1": _mean(bf1_vals),
+        "mean_portFreqRsrpUser_0": _mean(port_vals[0]),
+        "mean_portFreqRsrpUser_1": _mean(port_vals[1]),
+        "mean_portFreqRsrpUser_2": _mean(port_vals[2]),
+        "mean_portFreqRsrpUser_3": _mean(port_vals[3]),
+        "bwp_switch_count": bwp_switch_cnt,
+        "bwp_reconfig_count": bwp_reconfig_cnt,
+        "bwp_values": sorted(bwp_seen_vals),
+    }
+
+    flag_ds = _stride_downsample(flag_pts, max_points) if flag_pts else []
+
+    return {
+        "available": True,
+        "summary": summary,
+        "bwp_mark_lines": bwp_mark_lines[:40],
+        "series": {
+            "cheReliaRho_norm": {
+                "cheReliaRho[0]/32767": _stride_downsample(rho0_pts, max_points),
+                "cheReliaRho[1]/32767": _stride_downsample(rho1_pts, max_points),
+                "feature_flag": flag_ds,
+            },
+            "instBfSinrGain": {
+                "instBfSinrGain[0]": _stride_downsample(bf0_pts, max_points),
+                "instBfSinrGain[1]": _stride_downsample(bf1_pts, max_points),
+                "feature_flag": flag_ds,
+            },
+            "portFreqRsrpUser": {
+                "portFreqRsrpUser[0]": _stride_downsample(port_pts[0], max_points),
+                "portFreqRsrpUser[1]": _stride_downsample(port_pts[1], max_points),
+                "portFreqRsrpUser[2]": _stride_downsample(port_pts[2], max_points),
+                "portFreqRsrpUser[3]": _stride_downsample(port_pts[3], max_points),
+                "feature_flag": flag_ds,
+            },
+        },
+    }
+
+
+def compare_joint_ambr_ab(
+    ds_a: dict[str, Any],
+    ds_b: dict[str, Any],
+    *,
+    label_a: str = "Arm A",
+    label_b: str = "Arm B",
+) -> dict[str, Any]:
+    """步骤 5：拉齐相同 AMBR 用户在 A/B 两组数据中的 L2 537 + L1 SRS 全维度指标并生成细化对比洞察。"""
+    ambrs_a = set((ds_a.get("ambr_mapping") or {}).get("ambrs", {}).keys())
+    ambrs_b = set((ds_b.get("ambr_mapping") or {}).get("ambrs", {}).keys())
+    common = sorted(ambrs_a & ambrs_b)
+    only_a = sorted(ambrs_a - ambrs_b)
+    only_b = sorted(ambrs_b - ambrs_a)
+
+    l2_a = (ds_a.get("l2_kpis") or {}).get("per_ambr") or {}
+    l2_b = (ds_b.get("l2_kpis") or {}).get("per_ambr") or {}
+    l1_a = ds_a.get("l1_per_ambr") or {}
+    l1_b = ds_b.get("l1_per_ambr") or {}
+
+    def _diff(va: float | None, vb: float | None) -> dict[str, Any]:
+        if va is None or vb is None:
+            return {"a": va, "b": vb, "delta": None, "rel_pct": None}
+        d = round(vb - va, 4)
+        rel = round((vb - va) / abs(va) * 100.0, 2) if abs(va) > 1e-9 else None
+        return {"a": va, "b": vb, "delta": d, "rel_pct": rel}
+
+    l2_metric_keys = [
+        ("spectral_efficiency", "谱效 (Byte/RB)"),
+        ("srs_weight_ratio_pct", "SRS权占比 (%)"),
+        ("pmi_weight_ratio_pct", "PMI权占比 (%)"),
+        ("openloop_weight_ratio_pct", "开环权占比 (%)"),
+        ("su_ratio_pct", "SU占比 (%)"),
+        ("mu_ratio_pct", "MU占比 (%)"),
+        ("mean_suRank", "均值 suRank"),
+        ("mean_schRank", "均值 schRank"),
+        ("mean_cw0SuMcs", "均值 cw0SuMcs"),
+        ("mean_tb0SchMcs", "均值 tb0SchMcs"),
+    ]
+    l1_metric_keys = [
+        ("feature_activation_ratio_pct", "特性生效比例 (%)"),
+        ("mean_usrRsrp", "均值 usrRsrp (dBm)"),
+        ("mean_preSinr", "均值 preSinr (dB)"),
+        ("mean_srsUeNiDb", "均值 srsUeNiDb (dBm)"),
+        ("mean_cheReliaRho_0_norm", "均值 cheReliaRho[0]/32767"),
+        ("mean_cheReliaRho_1_norm", "均值 cheReliaRho[1]/32767"),
+        ("mean_instBfSinrGain_0", "均值 instBfSinrGain[0] (dB)"),
+        ("mean_instBfSinrGain_1", "均值 instBfSinrGain[1] (dB)"),
+        ("mean_portFreqRsrpUser_0", "均值 portFreqRsrpUser[0] (dBm)"),
+        ("mean_portFreqRsrpUser_1", "均值 portFreqRsrpUser[1] (dBm)"),
+        ("mean_portFreqRsrpUser_2", "均值 portFreqRsrpUser[2] (dBm)"),
+        ("mean_portFreqRsrpUser_3", "均值 portFreqRsrpUser[3] (dBm)"),
+    ]
+
+    per_ambr_cmp: dict[str, Any] = {}
+    for ambr in common:
+        ka = l2_a.get(ambr) or {}
+        kb = l2_b.get(ambr) or {}
+        sa = (l1_a.get(ambr) or {}).get("summary") or {}
+        sb = (l1_b.get(ambr) or {}).get("summary") or {}
+
+        l2_diffs = {k: {"label": lbl, **_diff(ka.get(k), kb.get(k))} for k, lbl in l2_metric_keys}
+        l1_diffs = {k: {"label": lbl, **_diff(sa.get(k), sb.get(k))} for k, lbl in l1_metric_keys}
+
+        # 环境拉齐核查（RSRP / SINR / NI 混杂提示）与 L1->L2 收益链路归因
+        env_notes: list[str] = []
+        d_rsrp = l1_diffs["mean_usrRsrp"]["delta"]
+        d_sinr = l1_diffs["mean_preSinr"]["delta"]
+        d_ni = l1_diffs["mean_srsUeNiDb"]["delta"]
+        if d_rsrp is not None and abs(d_rsrp) >= 2.0:
+            env_notes.append(f"两组平均 usrRsrp 存在 {d_rsrp:+.2f} dB 差异，解读增益时需考虑路损/覆盖差异")
+        if d_ni is not None and abs(d_ni) >= 2.0:
+            env_notes.append(f"两组平均底噪 srsUeNiDb 存在 {d_ni:+.2f} dB 差异，存在背景干扰漂移")
+        if d_sinr is not None and abs(d_sinr) >= 2.0:
+            env_notes.append(f"两组平均 preSinr 存在 {d_sinr:+.2f} dB 差异")
+        if not env_notes:
+            env_notes.append("两组无线覆盖/底噪背景基本拉齐（|Δ usrRsrp| / |Δ srsUeNiDb| / |Δ preSinr| < 2 dB），具备良好可比性")
+
+        gain_notes: list[str] = []
+        d_se = l2_diffs["spectral_efficiency"]["delta"]
+        r_se = l2_diffs["spectral_efficiency"]["rel_pct"]
+        d_bf0 = l1_diffs["mean_instBfSinrGain_0"]["delta"]
+        d_rho0 = l1_diffs["mean_cheReliaRho_0_norm"]["delta"]
+        d_srs_w = l2_diffs["srs_weight_ratio_pct"]["delta"]
+        d_mcs = l2_diffs["mean_tb0SchMcs"]["delta"]
+        d_rank = l2_diffs["mean_schRank"]["delta"]
+
+        if d_se is not None:
+            rel_txt = f" ({r_se:+.2f}%)" if r_se is not None else ""
+            gain_notes.append(f"谱效变化 {d_se:+.4f} Byte/RB{rel_txt}")
+        if d_srs_w is not None and abs(d_srs_w) >= 1.0:
+            gain_notes.append(f"SRS 权占比变化 {d_srs_w:+.2f} pp")
+        if d_rank is not None and abs(d_rank) >= 0.05:
+            gain_notes.append(f"实际调度流数 schRank 变化 {d_rank:+.3f}")
+        if d_mcs is not None and abs(d_mcs) >= 0.2:
+            gain_notes.append(f"实际调度 MCS tb0SchMcs 变化 {d_mcs:+.2f}")
+        if d_bf0 is not None and abs(d_bf0) >= 0.2:
+            gain_notes.append(f"L1 第一流赋形增益 instBfSinrGain[0] 变化 {d_bf0:+.2f} dB")
+        if d_rho0 is not None and abs(d_rho0) >= 0.01:
+            gain_notes.append(f"L1 信道可靠性 cheReliaRho[0]/32767 变化 {d_rho0:+.4f}")
+
+        per_ambr_cmp[ambr] = {
+            "ambr": ambr,
+            "crntis_a": ((ds_a.get("ambr_mapping") or {}).get("ambrs", {}).get(ambr) or {}).get("crnti_list", []),
+            "crntis_b": ((ds_b.get("ambr_mapping") or {}).get("ambrs", {}).get(ambr) or {}).get("crnti_list", []),
+            "l2_diffs": l2_diffs,
+            "l1_diffs": l1_diffs,
+            "env_alignment_notes": env_notes,
+            "gain_chain_notes": gain_notes,
+        }
+
+    return {
+        "label_a": label_a,
+        "label_b": label_b,
+        "common_ambrs": common,
+        "only_in_a": only_a,
+        "only_in_b": only_b,
+        "per_ambr": per_ambr_cmp,
+    }

@@ -1206,6 +1206,202 @@ def test_four_turn_event_reference_comoving_coupling_and_no_rollback(tmp_path: P
     assert r5["intent"]["detected_time_range"] == ("01:34:41", "01:35:06")
 
 
+def test_joint_l2_537_l1_srs_5step_ambr_ab_workflow(tmp_path: Path) -> None:
+    """V-29 端到端回归：验证固化 5 步 L2 537 + L1 SRS 基于 AMBR 拉齐的联合对照分析全链路。
+    覆盖：
+    1. 步骤 1：单个 AMBR(1000) 在 A 组映射多个 CRNTI(1001, 1002) 及时间段；B 组映射新 CRNTI(2001)；A 组另含未匹配 AMBR(9999)；
+    2. 步骤 2：严格过滤 schErrCode==0x0 & schType==DRB（排除 0x1 与 SRB 干扰行），精确核验谱效 / SRS·PMI·开环权占比 / SU·MU 占比；
+    3. 步骤 3：按 tti 升序输出 suRank/schRank 与 cw0SuMcs/tb0SchMcs 两张 HH:MM:SS 时序对比图；
+    4. 步骤 4：L1 SRS 按 AMBR→CRNTI 关联统计 4.1 汇总（特性生效比例、平均 usrRsrp/preSinr/srsUeNiDb），并产出 4.2(cheReliaRho[0..1]/32767)、4.3(instBfSinrGain[0..1])、4.4(portFreqRsrpUser[0..3]) 3 组叠特性标志位且在 bwpId 切换与 bwpReConfigFlag==1 处标注竖虚线的时序图；
+    5. 步骤 5：A/B 相同 AMBR 拉齐细化对比、自然语言 Orchestrator 路由 + 零幻觉 CONCLUSIVE 核验、以及 FastAPI attach-l2 与 joint-analysis 接口。
+    """
+    import pytest
+    from fastapi.testclient import TestClient
+
+    from srs_agent.app.api_server import create_app
+    from srs_agent.data.etl_l2_537 import attach_l2_537_to_dataset
+    from srs_agent.reporting.chart_html import render_chart_html
+    from srs_agent.tools.joint_analysis import run_joint_ambr_analysis
+
+    # 构造 A 组（基线：SPF 关闭，AMBR=1000 含 2 个 CRNTI=1001/1002，另含未匹配 AMBR=9999）
+    l2_a_lines = [
+        "uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs",
+        # AMBR=1000, CRNTI=1001 (有效 DRB + 0x0 共 2 条)
+        "2026/05/26,10:00:01,100,5,101,1000,1001,0x0,DRB,1000,50,SRS,SU,2,2,18,17",
+        "2026/05/26,10:00:02,120,6,101,1000,1001,0x0,DRB,1200,50,PMI,SU,2,1,19,18",
+        # 干扰行：schErrCode != 0x0 与 schType != DRB（必须被严格过滤掉！）
+        "2026/05/26,10:00:02,125,6,101,1000,1001,0x1,DRB,99999,1,SRS,SU,4,4,28,28",
+        "2026/05/26,10:00:03,130,6,101,1000,1001,0x0,SRB,88888,1,OPENLOOP,MU,1,1,5,5",
+        # AMBR=1000, 重接入换为 CRNTI=1002 (有效 DRB + 0x0 共 2 条)
+        "2026/05/26,10:00:05,200,10,101,1000,1002,0x0,DRB,800,50,SRS,MU,2,2,16,16",
+        "2026/05/26,10:00:06,220,11,101,1000,1002,0x0,DRB,1000,50,OPENLOOP,SU,1,1,15,15",
+        # 仅在 A 组出现的 AMBR=9999（检验拉齐时不跨用户错配）
+        "2026/05/26,10:00:07,240,12,101,9999,1999,0x0,DRB,500,50,PMI,SU,1,1,10,10",
+    ]
+    # 手算 A 组 AMBR=1000 预期值：
+    # 有效 4 条：SUM(tb0TbByteLength)=4000, SUM(allocRbNum)=200 -> spectral_efficiency = 20.0
+    # weightTypeDlsch: SRS=2(50%), PMI=1(25%), OPENLOOP=1(25%)
+    # suOrMuFlag: SU=3(75%), MU=1(25%)
+
+    l1_a_lines = [
+        "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb,cheReliaRho[0],cheReliaRho[1],instBfSinrGain[0],instBfSinrGain[1],portFreqRsrpUser[0],portFreqRsrpUser[1],portFreqRsrpUser[2],portFreqRsrpUser[3]",
+        "2026/05/26,10:00:01,5,0,101,1001,0,0,0,0,-95.0,10.0,-115.0,19660,16383,2.0,1.5,-96.0,-95.5,-97.0,-98.0",
+        # bwpId 0 -> 1 切换
+        "2026/05/26,10:00:02,6,0,101,1001,1,0,0,0,-94.0,11.0,-115.0,22937,19660,2.5,1.8,-95.0,-94.5,-96.0,-97.0",
+        # CRNTI=1002，bwpReConfigFlag == 1 重配
+        "2026/05/26,10:00:05,10,0,101,1002,1,1,0,1,-93.0,12.0,-114.0,26214,22937,3.0,2.2,-94.0,-93.5,-95.0,-96.0",
+        "2026/05/26,10:00:06,11,0,101,1002,1,0,0,0,-94.0,11.0,-116.0,22937,19660,2.5,2.0,-95.0,-94.5,-96.0,-97.0",
+    ]
+    # 手算 A 组 AMBR=1000 L1 预期：feature_activation_ratio_pct=25.0%, mean_usrRsrp=-94.0, mean_preSinr=11.0, mean_srsUeNiDb=-115.0
+
+    # 构造 B 组（实验组：SPF 开启，AMBR=1000 映射 CRNTI=2001，谱效、SRS权占比、赋形增益与生效比例均提升）
+    l2_b_lines = [
+        "uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs",
+        "2026/05/26,10:05:01,100,5,101,1000,2001,0x0,DRB,1400,50,SRS,SU,3,3,22,21",
+        "2026/05/26,10:05:02,120,6,101,1000,2001,0x0,DRB,1600,50,SRS,SU,4,3,23,22",
+        "2026/05/26,10:05:03,140,7,101,1000,2001,0x0,DRB,1500,50,SRS,SU,3,3,22,22",
+        "2026/05/26,10:05:04,160,8,101,1000,2001,0x0,DRB,1500,50,PMI,MU,3,2,21,20",
+    ]
+    # 手算 B 组 AMBR=1000 预期值：
+    # SUM(tb0TbByteLength)=6000, SUM(allocRbNum)=200 -> spectral_efficiency = 30.0 (相对 A 组 +50.0%)
+    # weightTypeDlsch: SRS=3(75%), PMI=1(25%), OPENLOOP=0(0%)
+    # suOrMuFlag: SU=3(75%), MU=1(25%)
+
+    l1_b_lines = [
+        "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb,cheReliaRho[0],cheReliaRho[1],instBfSinrGain[0],instBfSinrGain[1],portFreqRsrpUser[0],portFreqRsrpUser[1],portFreqRsrpUser[2],portFreqRsrpUser[3]",
+        "2026/05/26,10:05:01,5,0,101,2001,0,0,0,1,-94.5,11.5,-115.0,26214,22937,5.0,4.0,-95.0,-94.0,-95.5,-96.0",
+        "2026/05/26,10:05:02,6,0,101,2001,1,0,0,1,-93.5,12.5,-115.0,29490,26214,5.5,4.5,-94.0,-93.5,-94.5,-95.0",
+        "2026/05/26,10:05:03,7,0,101,2001,1,1,0,1,-93.5,12.0,-115.0,29490,26214,6.0,4.8,-94.0,-93.0,-94.5,-95.0",
+        "2026/05/26,10:05:04,8,0,101,2001,1,0,0,0,-94.5,11.0,-115.0,26214,22937,4.5,3.5,-95.0,-94.0,-95.5,-96.0",
+    ]
+    # 手算 B 组 AMBR=1000 L1 预期：feature_activation_ratio_pct=75.0%, mean_usrRsrp=-94.0, mean_preSinr=11.75
+
+    l1_a_csv = tmp_path / "l1_arm_a.csv"
+    l2_a_csv = tmp_path / "l2_537_arm_a.csv"
+    l1_b_csv = tmp_path / "l1_arm_b.csv"
+    l2_b_csv = tmp_path / "l2_537_arm_b.csv"
+    l1_a_csv.write_text("\n".join(l1_a_lines), encoding="utf-8")
+    l2_a_csv.write_text("\n".join(l2_a_lines), encoding="utf-8")
+    l1_b_csv.write_text("\n".join(l1_b_lines), encoding="utf-8")
+    l2_b_csv.write_text("\n".join(l2_b_lines), encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws_joint")
+    rt = ToolRuntime(settings)
+    ds_a, _ = ingest_dataset([str(l1_a_csv)], settings=settings, db=rt.db, dataset_id="ds_arm_a", display_name="基线组A")
+    ds_b, _ = ingest_dataset([str(l1_b_csv)], settings=settings, db=rt.db, dataset_id="ds_arm_b", display_name="特性组B")
+    attach_l2_537_to_dataset([str(l2_a_csv)], settings=settings, db=rt.db, dataset_id=ds_a.dataset_id)
+    attach_l2_537_to_dataset([str(l2_b_csv)], settings=settings, db=rt.db, dataset_id=ds_b.dataset_id)
+
+    # 1. 直接验证原子工具 run_joint_ambr_analysis 的 5 步精确口径与 5 张对比图
+    summary_art, chart_arts = run_joint_ambr_analysis(
+        rt,
+        dataset_ids=[ds_a.dataset_id, ds_b.dataset_id],
+        feature_flag_field="codeUsrSpfFlag",
+    )
+    sd = summary_art.summary_dict
+    assert sd["available"] is True
+    assert sd["mode"] == "ab_aligned"
+
+    # 步骤 1：AMBR=1000 在 A 组映射 ['1001', '1002'] 且附带各段起止时间与 TTI
+    map_a = sd["datasets"][ds_a.dataset_id]["ambr_mapping"]["ambrs"]
+    assert [c["crnti"] for c in map_a["1000"]["crntis"]] == ["1001", "1002"]
+    assert len(map_a["1000"]["crntis"]) == 2
+    assert map_a["1000"]["crntis"][0]["start_time"] == "10:00:01"
+    assert map_a["1000"]["crntis"][1]["start_time"] == "10:00:05"
+
+    # 步骤 2：精确核验公式（排除 0x1 与 SRB 干扰行）
+    kpi_a = sd["datasets"][ds_a.dataset_id]["l2_kpis"]["1000"]
+    kpi_b = sd["datasets"][ds_b.dataset_id]["l2_kpis"]["1000"]
+    assert kpi_a["valid_drb_rows"] == 4
+    assert kpi_a["spectral_efficiency"] == pytest.approx(20.0, abs=1e-4)
+    assert kpi_a["srs_weight_ratio_pct"] == pytest.approx(50.0, abs=1e-4)
+    assert kpi_a["pmi_weight_ratio_pct"] == pytest.approx(25.0, abs=1e-4)
+    assert kpi_a["openloop_weight_ratio_pct"] == pytest.approx(25.0, abs=1e-4)
+    assert kpi_a["su_ratio_pct"] == pytest.approx(75.0, abs=1e-4)
+    assert kpi_a["mu_ratio_pct"] == pytest.approx(25.0, abs=1e-4)
+    assert kpi_b["spectral_efficiency"] == pytest.approx(30.0, abs=1e-4)
+    assert kpi_b["srs_weight_ratio_pct"] == pytest.approx(75.0, abs=1e-4)
+
+    # 步骤 4.1：L1 汇总与 cheReliaRho/32767 归一化
+    l1_sum_a = sd["datasets"][ds_a.dataset_id]["l1_summary"]["1000"]
+    l1_sum_b = sd["datasets"][ds_b.dataset_id]["l1_summary"]["1000"]
+    assert l1_sum_a["feature_activation_ratio_pct"] == pytest.approx(25.0, abs=1e-4)
+    assert l1_sum_b["feature_activation_ratio_pct"] == pytest.approx(75.0, abs=1e-4)
+    assert l1_sum_a["mean_usrRsrp"] == pytest.approx(-94.0, abs=1e-4)
+    assert l1_sum_a["mean_preSinr"] == pytest.approx(11.0, abs=1e-4)
+    assert l1_sum_a["mean_srsUeNiDb"] == pytest.approx(-115.0, abs=1e-4)
+    assert 0.65 < l1_sum_a["mean_cheReliaRho_0_norm"] < 0.75
+    assert 0.80 < l1_sum_b["mean_cheReliaRho_0_norm"] < 0.90
+
+    # 步骤 3 & 4.2~4.4：全部 5 张对比图（均含 A/B 2 个分面 + epoch_ms 墙钟横轴；3 张 L1 图含 bwp_switch & bwp_reconfig 竖虚线 + flag_overlay）
+    assert len(chart_arts) == 5
+    tags = [c.summary_dict["chart_tag"] for c in chart_arts]
+    assert tags == ["l2_rank_ab", "l2_mcs_ab", "l1_rho_ab", "l1_bfgain_ab", "l1_port_rsrp_ab"]
+    from srs_agent.schemas import ChartSpec
+    for c in chart_arts:
+        raw_spec = rt.load_chart_spec(c.artifact_id)
+        assert raw_spec is not None
+        spec = ChartSpec.model_validate(raw_spec)
+        assert spec.x_unit == "epoch_ms"
+        assert len(spec.facet_cells) == 2
+        html = render_chart_html(spec)
+        assert "epoch_ms" in html
+        if c.summary_dict["chart_tag"].startswith("l1_"):
+            ml_kinds = {ml.kind for ml in spec.mark_lines}
+            assert "bwp_switch" in ml_kinds
+            assert "bwp_reconfig" in ml_kinds
+            roles = {s.channel_role for s in spec.series}
+            assert "line_metric" in roles
+            assert "flag_overlay" in roles
+
+    # 步骤 5：A/B 相同 AMBR 拉齐验证
+    ab = sd["ab_comparison"]
+    assert ab["common_ambrs"] == ["1000"]
+    assert ab["only_in_a"] == ["9999"]
+    assert ab["only_in_b"] == []
+    assert ab["per_ambr"]["1000"]["l2_diffs"]["spectral_efficiency"]["rel_pct"] == pytest.approx(50.0, abs=1e-2)
+    assert ab["per_ambr"]["1000"]["l1_diffs"]["mean_instBfSinrGain_0"]["delta"] > 2.0
+
+    # 2. 自然语言 Orchestrator 端到端路由 + 零幻觉 CONCLUSIVE 核验
+    sess = rt.db.create_session("5步联合对照测试")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds_a.dataset_id, role_arm="A", display_label="基线组A"))
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds_b.dataset_id, role_arm="B", display_label="特性组B"))
+    orch = SRSOrchestrator(rt, llm_client=None)
+    turn_res = orch.run_turn(
+        session_id=sess.session_id,
+        question="拉齐相同AMBR对比两组数据的537谱效、权值占比和SRS联合分析",
+    )
+    assert turn_res["status"] == "COMPLETED", turn_res
+    assert turn_res["intent"]["matched_playbook_id"] == "cross_layer_l1_l2_v1"
+    assert turn_res["report"]["output_mode"] == "CONCLUSIVE", turn_res["report"]
+    ans = turn_res["report"]["direct_answer"]
+    assert "AMBR=1000" in ans
+    assert "20.0" in ans and "30.0" in ans
+    assert len(turn_res["artifacts"]) >= 6  # 1 主汇总产物 + 5 张联合对比图
+
+    # 3. FastAPI /api/datasets/{id}/attach-l2 与 /api/joint-analysis 接口验证
+    app = create_app(settings)
+    client = TestClient(app)
+    ds_api, _ = ingest_dataset([str(l1_a_csv)], settings=settings, db=rt.db, dataset_id="ds_api_joint", display_name="API单组")
+    resp_attach = client.post(
+        f"/api/datasets/{ds_api.dataset_id}/attach-l2",
+        json={"input_paths": [str(l2_a_csv)], "scs_khz": 30},
+    )
+    assert resp_attach.status_code == 200, resp_attach.text
+    assert resp_attach.json()["l2_files_attached"] == 1
+
+    resp_joint = client.post(
+        "/api/joint-analysis",
+        json={"dataset_ids": [ds_api.dataset_id], "feature_flag_field": "codeUsrSpfFlag"},
+    )
+    assert resp_joint.status_code == 200, resp_joint.text
+    body = resp_joint.json()
+    assert body["summary"]["mode"] == "single_dataset"
+    assert len(body["charts"]) == 7  # AMBR=1000(5张: 2 L2 + 3 L1) + AMBR=9999(2张 L2)
+    assert len([c for c in body["charts"] if c["ambr"] == "1000"]) == 5
+
+
+
 
 
 

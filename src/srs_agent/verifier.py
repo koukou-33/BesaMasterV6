@@ -21,10 +21,12 @@ _CLAIM_TAG_RE = re.compile(r"\{\{\s*claim:([A-Za-z0-9_\-]+)\s*\}\}")
 _EXEMPT_CONTEXT_PATTERNS = [
     re.compile(r"\b\d{1,2}T\d{1,2}R\b|\b[1248]R\b", re.IGNORECASE),      # 1T4R, 2T4R, 64T64R, 4R
     re.compile(r"\b[234]D\b", re.IGNORECASE),                           # 3D, 4D 模型
-    re.compile(r"\b5G\b|\bL[123]\b|\bTLV\s*\d+\b", re.IGNORECASE),      # 5G, L1/L2/L3, TLV1
-    re.compile(r"\b[cC][1-9]\b|\b5\s*条件"),                            # c1..c5 / 5 条件规格代号
+    re.compile(r"\b5G\b|\bL[123]\b|\bTLV\s*\d+\b|\b537\b|\b0x[0-9a-fA-F]+\b", re.IGNORECASE),  # 5G, L1/L2/L3, TLV1, 537, 0x0
+    re.compile(r"\b[cC][1-9]\b|\b5\s*[条件步]|\b1\s*[~～\-]\s*[45]\b"),    # c1..c5 / 5 条件 / 5 步 / 1~4 / 1~5
+    re.compile(r"\[\d+(?:\.\.\d+)?\]"),                                  # 数组下标 [0], [1], [0..3]
+    re.compile(r"/\s*32767\b"),                                          # cheReliaRho/32767 归一化常量
     re.compile(
-        r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum)\s*(?:=|!=|≠|==)\s*\d+",
+        r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum|bwpReConfigFlag|schErrCode)\s*(?:=|!=|≠|==)\s*(?:0x[0-9a-fA-F]+|\d+)",
         re.IGNORECASE,
     ),
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b"),              # 01:32 或 10:05:12.500 时间戳
@@ -38,11 +40,11 @@ _EXEMPT_CONTEXT_PATTERNS = [
     re.compile(r"\bTop[\-\s]?\d+\b", re.IGNORECASE),                    # Top-1 / Top-3 排名标识
     re.compile(r"(?<![A-Za-z0-9_])\d+_\d+(?![A-Za-z0-9_])"),            # cell_key 如 1_101 / 2_302
     re.compile(
-        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|record_id|slot|SFN|RB|流|层|条件|步|份|突变|变点|次|处|art_|ds_|ana_)"
+        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|AMBR|record_id|slot|SFN|RB|流|层|条件|步|份|突变|变点|次|处|art_|ds_|ana_)"
         r"\s*[=:：#\[~～\-]*\s*\d+(?:\s*[~～:\-]\s*\d+)?",
         re.IGNORECASE,
     ),
-    re.compile(r"\d+\s*(?:处|次|条|个小区|个变点|个突变|个[^\s，。；（）]{0,8}指标|项条件)"),
+    re.compile(r"\d+\s*(?:处|次|条|张|个小区|个变点|个突变|个AMBR|个用户|个[^\s，。；（）]{0,8}指标|项条件)"),
 ]
 
 _KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0, 255.0}

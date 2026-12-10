@@ -644,10 +644,37 @@ def parse_intent_two_stage(
     if primary == PrimaryIntent.AB_COMPARISON and re.search(r"SPF|生效|占比", q, re.IGNORECASE):
         secondary.append(PrimaryIntent.FEATURE_AUDIT)
 
-    spec = playbooks.get_intent_spec(primary)
-    depth = spec.get("default_depth", "OBSERVE")
-    pb_id = spec.get("playbook_id")
-    card = spec.get("required_cardinality", "SINGLE")
+    # L2 537 + L1 SRS 基于 AMBR 的联合分析路由（当启用数据集中包含 l2_537 且命中联合分析/537/AMBR/谱效/权值占比信号时）
+    has_l2_mounted = any(
+        "l2_537" in (ds_map[did].source_types or [])
+        for did in enabled_ids
+        if did in ds_map
+    )
+    is_joint_l1_l2_query = bool(
+        re.search(
+            r"(537|ambr|联合分析|跨层|谱效|权值占比|SRS权占比|PMI权占比|开环权占比|SU占比|MU占比|SU和MU"
+            r"|suRank|schRank|cw0SuMcs|tb0SchMcs|cheReliaRho|portFreqRsrpUser|bwpReConfigFlag|拉齐)",
+            q,
+            re.IGNORECASE,
+        )
+    )
+    if has_l2_mounted and is_joint_l1_l2_query and primary not in (
+        PrimaryIntent.SESSION_CONTROL,
+        PrimaryIntent.MICRO_DRILLDOWN,
+        PrimaryIntent.EXPLORATORY_OR_OOS,
+    ):
+        if len(enabled_ids) >= 2 and re.search(r"对比|对照|拉齐|两组|A/B|优化前后|开关前后", q, re.IGNORECASE):
+            primary = PrimaryIntent.AB_COMPARISON
+            secondary = []
+        spec = playbooks.get_intent_spec(primary)
+        depth = spec.get("default_depth", "DIAGNOSE")
+        pb_id = "cross_layer_l1_l2_v1"
+        card = "PAIR_AB" if primary == PrimaryIntent.AB_COMPARISON else "SINGLE"
+    else:
+        spec = playbooks.get_intent_spec(primary)
+        depth = spec.get("default_depth", "OBSERVE")
+        pb_id = spec.get("playbook_id")
+        card = spec.get("required_cardinality", "SINGLE")
 
     # 起点粒度推断
     start_grain = DrillLevel.CELL

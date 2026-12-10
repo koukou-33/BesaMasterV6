@@ -470,3 +470,86 @@ def build_pie_or_bar_chart_spec(
             )
         ],
     )
+
+
+def build_joint_timeseries_chart_spec(
+    *,
+    artifact_id: str,
+    title: str,
+    subtitle: str,
+    x_axis_name: str = "时间 (HH:MM:SS)",
+    facets: list[dict[str, Any]],
+    dataset_labels: dict[str, str],
+    drill_level: DrillLevel = DrillLevel.SEGMENT,
+    coverage_status: str = "complete",
+) -> ChartSpec:
+    """构建 L2 537 / L1 SRS 联合分析多曲线时序图（横轴 HH:MM:SS epoch_ms，支持特性标志位右轴阶梯叠加、
+    bwpId 切换 / bwpReConfigFlag=1 竖虚线，以及 A/B 两组并列子图拉齐对比）。
+
+    每个 facet 格式：
+      {
+        "facet_label": "AMBR 1000 · Arm A",
+        "y_axis_name": "Rank (Arm A)",
+        "series": [
+          {"name": "suRank", "data": [[x_ms, y], ...], "role": "line_metric"},
+          {"name": "codeUsrSpfFlag", "data": [[x_ms, 0/1], ...], "role": "flag_overlay"},
+        ],
+        "mark_lines": [{"x_ms": ..., "kind": "bwp_switch"|"bwp_reconfig", "label": "BWP 0→1"}],
+      }
+    """
+    facet_cells: list[str] = []
+    y_axes: list[dict[str, Any]] = []
+    all_series: list[ChartSeriesSpec] = []
+    all_mark_lines: list[ChartMarkLine] = []
+
+    for g_idx, fc in enumerate(facets):
+        f_lbl = str(fc.get("facet_label") or f"panel_{g_idx}")
+        facet_cells.append(f_lbl)
+        y_axes.append(
+            {
+                "name": str(fc.get("y_axis_name") or f_lbl),
+                "grid_index": g_idx,
+                "cell_key": f_lbl,
+            }
+        )
+        for s_idx, s_cfg in enumerate(fc.get("series") or []):
+            pts = s_cfg.get("data") or []
+            if not pts:
+                continue
+            role = str(s_cfg.get("role") or "line_metric")
+            all_series.append(
+                ChartSeriesSpec(
+                    series_id=f"joint_g{g_idx}_s{s_idx}_{s_cfg.get('name', 'metric')}",
+                    name=str(s_cfg.get("name") or f"series_{s_idx}"),
+                    grid_index=g_idx,
+                    channel_role=role,  # type: ignore[arg-type]
+                    symbol="none" if len(pts) > 80 else "circle",
+                    large=False,
+                    data=pts,
+                )
+            )
+        for ml in fc.get("mark_lines") or []:
+            all_mark_lines.append(
+                ChartMarkLine(
+                    x_slot=float(ml["x_ms"]),
+                    kind=str(ml.get("kind") or "bwp_switch"),  # type: ignore[arg-type]
+                    label=str(ml.get("label") or "BWP"),
+                    grid_index=g_idx,
+                )
+            )
+
+    return ChartSpec(
+        artifact_id=artifact_id,
+        chart_type=ChartType.SCATTER,
+        title=title,
+        subtitle=subtitle,
+        drill_level=drill_level,
+        coverage_status=coverage_status,  # type: ignore[arg-type]
+        x_unit="epoch_ms",
+        dataset_labels=dataset_labels,
+        x_axis_name=x_axis_name,
+        y_axes=y_axes,
+        facet_cells=facet_cells or ["default"],
+        mark_lines=all_mark_lines,
+        series=all_series,
+    )

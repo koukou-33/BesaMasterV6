@@ -88,6 +88,7 @@ class EvidenceType(str, Enum):
     EVIDENCE_DRILLDOWN = "evidence_drilldown"
     SQL_EXPLORATION = "sql_exploration"
     KNOWLEDGE_RETRIEVAL = "knowledge_retrieval"
+    JOINT_L1_L2_ANALYSIS = "joint_l1_l2_analysis"
 
 
 class ComputeStatsOp(str, Enum):
@@ -381,21 +382,31 @@ class ToolArtifact(ArtifactRef):
 
 
 class ChartMarkLine(BaseModel):
-    """图表参考线（如 bwpId 切换、freqUserRbNum 带宽跳变、特性开关翻转时刻）。"""
+    """图表参考线（如 bwpId 切换、bwpReConfigFlag=1、freqUserRbNum 带宽跳变、特性开关翻转时刻）。"""
 
     x_slot: float
-    kind: Literal["bwp_switch", "rb_num_change", "feature_toggle", "changepoint"]
+    kind: Literal["bwp_switch", "bwp_reconfig", "rb_num_change", "feature_toggle", "changepoint"]
     label: str
     grid_index: int = 0
 
 
 class ChartSeriesSpec(BaseModel):
-    """ECharts 5 单序列规约：适配 large:true 限制，将 normal / extreme / sentinel 拆分为独立 series。"""
+    """ECharts 5 单序列规约：适配 large:true 限制，将 normal / extreme / sentinel / line_metric / flag_overlay 拆分为独立 series。"""
 
     series_id: str
     name: str
     grid_index: int = 0
-    channel_role: Literal["normal", "extreme", "sentinel_top", "cdf_curve", "heatmap_grid", "pie_ring", "bar_rank"] = "normal"
+    channel_role: Literal[
+        "normal",
+        "extreme",
+        "sentinel_top",
+        "line_metric",
+        "flag_overlay",
+        "cdf_curve",
+        "heatmap_grid",
+        "pie_ring",
+        "bar_rank",
+    ] = "normal"
     symbol: Literal["circle", "diamond", "path_cross", "none", "rect"] = "circle"
     large: bool = True
     data: list[Any] = Field(default_factory=list)
@@ -418,6 +429,7 @@ class ChartSpec(BaseModel):
     drill_level: DrillLevel
     coverage_status: Literal["complete", "partial", "assumed_complete", "unknown"] = "complete"
     scs_khz: int = 30
+    x_unit: Literal["slot", "epoch_ms"] = "slot"
     use_sub_slot_sym_offset: bool = True
     dataset_labels: dict[str, str] = Field(default_factory=dict)
     file_map: dict[int, str] = Field(default_factory=dict)

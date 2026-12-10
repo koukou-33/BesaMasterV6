@@ -30,46 +30,75 @@ def ingest_l2_537_file(
     enc, raw_headers = detect_encoding_and_header(csv_path)
     norm_headers, _ = normalize_headers_dynamic(raw_headers)
     cols_set = set(norm_headers)
+    col_ci = {c.lower(): c for c in norm_headers}
 
     slots_per_subframe = max(1, scs_khz // 15)
     slots_per_frame = 10 * slots_per_subframe
 
-    csv_sql = str(csv_path).replace("\\", "/").replace("'", "''")
+    # 若源文件为 GBK/GB18030，先安全转码为临时 UTF-8 避免 DuckDB 读取乱码/报错
+    tmp_utf8: Path | None = None
+    src_path = csv_path
+    if enc.lower().startswith("gb"):
+        tmp_utf8 = out_dir / f".tmp_{file_id}_utf8.csv"
+        with csv_path.open("r", encoding=enc, errors="replace") as fin, tmp_utf8.open("w", encoding="utf-8", newline="") as fout:
+            for chunk in iter(lambda: fin.read(1024 * 1024), ""):
+                fout.write(chunk)
+        src_path = tmp_utf8
+
+    csv_sql = str(src_path).replace("\\", "/").replace("'", "''")
     pq_sql = str(out_parquet).replace("\\", "/").replace("'", "''")
     ds_lit = dataset_id.replace("'", "''")
     fid_lit = file_id.replace("'", "''")
 
-    slot_calc = (
-        f"CAST(frmNum AS BIGINT) * {slots_per_frame} + CAST(slotNo AS BIGINT)"
-        if ("frmNum" in cols_set and "slotNo" in cols_set)
-        else (
-            f"CAST(frmNum AS BIGINT) * {slots_per_frame} + CAST(subFrmNum AS BIGINT) * {slots_per_subframe} + CAST(slotId AS BIGINT)"
-            if all(c in cols_set for c in ("frmNum", "subFrmNum", "slotId"))
-            else "NULL"
-        )
-    )
-    inst_expr = "COALESCE(CAST(l2PhyCellInst AS VARCHAR), '0')" if "l2PhyCellInst" in cols_set else "'0'"
-    cell_key_expr = f"CAST(logicCellId AS VARCHAR) || '_' || {inst_expr}" if "logicCellId" in cols_set else "'0_0'"
+    frm_c = col_ci.get("frmnum")
+    slot_no_c = col_ci.get("slotno")
+    subfrm_c = col_ci.get("subfrmnum")
+    slot_id_c = col_ci.get("slotid")
+    tti_c = col_ci.get("tti") or col_ci.get("uwtticnt1")
+    inst_c = col_ci.get("l2phycellinst")
+    cell_c = col_ci.get("logiccellid")
+    crnti_c = col_ci.get("crnti")
 
-    with duckdb.connect(":memory:") as con:
-        con.execute(
-            f"""
-            COPY (
-                SELECT
-                    (CAST({int(file_seq)} AS BIGINT) * 10000000 + ROW_NUMBER() OVER ()) AS record_id,
-                    '{ds_lit}' AS dataset_id,
-                    '{fid_lit}' AS file_id,
-                    ROW_NUMBER() OVER () AS file_row_id,
-                    '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
-                    {slot_calc} AS radio_slot,
-                    {cell_key_expr} AS cell_key,
-                    '{ds_lit}_' || ({cell_key_expr}) || '_u' || COALESCE(CAST(crnti AS VARCHAR), '0') || '_s1' AS segment_id,
-                    src.*
-                FROM read_csv('{csv_sql}', header=true, delim=',', quote='', auto_detect=true, null_padding=true) AS src
-            ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);
-            """
+    if frm_c and slot_no_c:
+        slot_calc = f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} + TRY_CAST({sql_ident(slot_no_c)} AS BIGINT)"
+    elif frm_c and subfrm_c and slot_id_c:
+        slot_calc = (
+            f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} "
+            f"+ TRY_CAST({sql_ident(subfrm_c)} AS BIGINT) * {slots_per_subframe} "
+            f"+ TRY_CAST({sql_ident(slot_id_c)} AS BIGINT)"
         )
-        total_rows = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_sql}')").fetchone()[0])
+    elif tti_c:
+        slot_calc = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)"
+    else:
+        slot_calc = "ROW_NUMBER() OVER ()"
+
+    inst_expr = f"COALESCE(CAST({sql_ident(inst_c)} AS VARCHAR), '0')" if inst_c else "'0'"
+    cell_key_expr = f"CAST({sql_ident(cell_c)} AS VARCHAR) || '_' || {inst_expr}" if cell_c else "'0_0'"
+    crnti_expr = f"COALESCE(CAST({sql_ident(crnti_c)} AS VARCHAR), '0')" if crnti_c else "'0'"
+
+    try:
+        with duckdb.connect(":memory:") as con:
+            con.execute(
+                f"""
+                COPY (
+                    SELECT
+                        (CAST({int(file_seq)} AS BIGINT) * 10000000 + ROW_NUMBER() OVER ()) AS record_id,
+                        '{ds_lit}' AS dataset_id,
+                        '{fid_lit}' AS file_id,
+                        ROW_NUMBER() OVER () AS file_row_id,
+                        '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
+                        {slot_calc} AS radio_slot,
+                        {cell_key_expr} AS cell_key,
+                        '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id,
+                        src.*
+                    FROM read_csv('{csv_sql}', header=true, delim=',', quote='', auto_detect=true, null_padding=true, ignore_errors=true) AS src
+                ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);
+                """
+            )
+            total_rows = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_sql}')").fetchone()[0])
+    finally:
+        if tmp_utf8 is not None and tmp_utf8.exists():
+            tmp_utf8.unlink(missing_ok=True)
 
     return {
         "file_id": file_id,

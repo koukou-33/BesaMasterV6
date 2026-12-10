@@ -38,6 +38,11 @@ function pad2(n) {{ return String(n).padStart(2, "0"); }}
 function pad3(n) {{ return String(n).padStart(3, "0"); }}
 
 function formatSlotTime(slotVal, spec, verbose) {{
+  if (spec.x_unit === "epoch_ms") {{
+    const d = new Date(Math.round(slotVal));
+    const hms = `${{pad2(d.getUTCHours())}}:${{pad2(d.getUTCMinutes())}}:${{pad2(d.getUTCSeconds())}}`;
+    return verbose ? `${{hms}}.${{pad3(d.getUTCMilliseconds())}}` : hms;
+  }}
   const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
   const spf = 10 * sps;
   const slotMs = 1.0 / sps;
@@ -77,6 +82,7 @@ function buildEChartsOption(spec) {{
   if (spec.chart_type === "scatter") {{
     const xBounds = spec.shared_x_frame_bounds || null;
     const allXIdx = cells.map((_, i) => i);
+    const hasFlagOverlay = (spec.series || []).some(s => s.channel_role === "flag_overlay");
     option.axisPointer = {{ link: [{{ xAxisIndex: "all" }}] }};
     option.toolbox = {{
       right: 16, top: 8,
@@ -106,13 +112,14 @@ function buildEChartsOption(spec) {{
       }}
     }};
     option.grid = cells.map((_, i) => ({{
-      left: 78, right: 28,
+      left: 78, right: hasFlagOverlay ? 58 : 28,
       top: `${{topStartPct + i * (eachH + gapPct)}}%`,
       height: `${{eachH}}%`
     }}));
     option.xAxis = cells.map((_, i) => ({{
       type: "value",
       gridIndex: i,
+      scale: spec.x_unit === "epoch_ms",
       min: xBounds ? xBounds[0] : undefined,
       max: xBounds ? xBounds[1] : undefined,
       name: i === nCells - 1 ? spec.x_axis_name : "",
@@ -120,13 +127,30 @@ function buildEChartsOption(spec) {{
       nameGap: 26,
       axisLabel: {{ formatter: v => formatSlotTime(v, spec, false), fontSize: 10 }}
     }}));
-    option.yAxis = cells.map((ck, i) => ({{
+    const yAxesOpt = cells.map((ck, i) => ({{
       type: "value",
       gridIndex: i,
       scale: true,
       name: spec.y_axes[i]?.name || `小区 ${{ck}}`,
       nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }}
     }}));
+    if (hasFlagOverlay) {{
+      cells.forEach((_, i) => {{
+        yAxesOpt.push({{
+          type: "value",
+          gridIndex: i,
+          position: "right",
+          min: 0,
+          max: 1.25,
+          interval: 1,
+          splitLine: {{ show: false }},
+          name: "标志位",
+          nameTextStyle: {{ fontSize: 10, color: "#a78bfa" }},
+          axisLabel: {{ fontSize: 9, color: "#a78bfa", formatter: v => (v === 0 || v === 1 ? String(v) : "") }}
+        }});
+      }});
+    }}
+    option.yAxis = yAxesOpt;
     option.dataZoom = [
       {{ type: "inside", xAxisIndex: allXIdx }},
       {{ type: "slider", xAxisIndex: allXIdx, bottom: 8, height: 18, labelFormatter: v => formatSlotTime(v, spec, false) }}
@@ -136,7 +160,7 @@ function buildEChartsOption(spec) {{
     const cellYMax = {{}};
     const cellYMin = {{}};
     spec.series.forEach(s => {{
-      if (s.channel_role === "sentinel_top") return;
+      if (s.channel_role === "sentinel_top" || s.channel_role === "flag_overlay") return;
       const gi = s.grid_index || 0;
       (s.data || []).forEach(pt => {{
         const y = pt[1];
@@ -151,6 +175,8 @@ function buildEChartsOption(spec) {{
     option.series = spec.series.map((s) => {{
       const gi = s.grid_index || 0;
       const isSent = s.channel_role === "sentinel_top";
+      const isLine = s.channel_role === "line_metric";
+      const isFlag = s.channel_role === "flag_overlay";
       let data = s.data || [];
       if (isSent) {{
         const hi = cellYMax[gi] != null ? cellYMax[gi] : 1;
@@ -158,7 +184,27 @@ function buildEChartsOption(spec) {{
         const yTop = hi + Math.max(1, (hi - lo) * 0.15);
         data = data.map(p => [p[0], Number(yTop.toFixed(3)), p[2]]);
       }}
-      const sObj = {{
+      const sObj = isFlag ? {{
+        name: s.name,
+        type: "line",
+        step: "end",
+        xAxisIndex: gi,
+        yAxisIndex: nCells + gi,
+        showSymbol: false,
+        lineStyle: {{ width: 1.4, type: "dotted", color: "#a78bfa" }},
+        itemStyle: {{ color: "#a78bfa" }},
+        areaStyle: {{ color: "rgba(167,139,250,0.08)" }},
+        data: data
+      }} : (isLine ? {{
+        name: s.name,
+        type: "line",
+        xAxisIndex: gi,
+        yAxisIndex: gi,
+        showSymbol: data.length <= 60,
+        symbolSize: 5,
+        lineStyle: {{ width: 1.8 }},
+        data: data
+      }} : {{
         name: s.name,
         type: "scatter",
         xAxisIndex: gi,
@@ -168,15 +214,15 @@ function buildEChartsOption(spec) {{
         symbolSize: s.channel_role === "normal" ? 6 : 10,
         itemStyle: isSent ? {{ color: "#f43f5e" }} : (s.channel_role === "extreme" ? {{ color: "#f59e0b" }} : undefined),
         data: data
-      }};
-      if (!isSent && !mlAttached[gi] && spec.mark_lines && spec.mark_lines.length) {{
+      }});
+      if (!isSent && !isFlag && !mlAttached[gi] && spec.mark_lines && spec.mark_lines.length) {{
         const gridMls = spec.mark_lines.filter(ml => (ml.grid_index || 0) === gi);
         if (gridMls.length) {{
           mlAttached[gi] = true;
           sObj.markLine = {{
             symbol: "none",
             silent: true,
-            lineStyle: {{ type: "dashed", color: "#fbbf24", width: 1 }},
+            lineStyle: {{ type: "dashed", color: "#fbbf24", width: 1.2 }},
             label: {{ formatter: p => p.data.name, fontSize: 9, color: "#fbbf24" }},
             data: gridMls.map(ml => ({{ xAxis: ml.x_slot, name: ml.label }}))
           }};
