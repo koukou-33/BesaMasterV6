@@ -686,6 +686,24 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="图表规约不存在")
         return JSONResponse(content=spec)
 
+    @app.get("/api/artifacts/{artifact_id}/summary")
+    def get_artifact_summary(artifact_id: str) -> JSONResponse:
+        """返回任意冻结产物（如 joint_l1_l2_analysis）的结构化 summary_dict 供工作台前端直接渲染。"""
+        art = rt.load_artifact(artifact_id)
+        if art is None:
+            raise HTTPException(status_code=404, detail="产物不存在")
+        return JSONResponse(
+            content={
+                "artifact_id": art.artifact_id,
+                "tool_name": art.tool_name,
+                "evidence_type": art.evidence_type.value,
+                "coverage_status": art.coverage_status,
+                "brief_highlights": art.brief_highlights,
+                "limitations": art.limitations,
+                "summary": art.summary_dict,
+            }
+        )
+
     @app.get("/api/artifacts/{artifact_id}/export-html", response_class=HTMLResponse)
     def export_artifact_html(artifact_id: str) -> str:
         html_path = cfg.artifacts_dir / artifact_id / "chart.html"
@@ -753,6 +771,50 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     db=rt.db,
                     dataset_id=dataset_id,
                     scs_khz=req.scs_khz,
+                )
+            )
+            ds = rt.db.get_dataset(dataset_id)
+            return {
+                "dataset": ds.model_dump() if ds else {"dataset_id": dataset_id},
+                "l2_files_attached": len(res),
+                "total_l2_rows": sum(int(r.get("total_rows") or 0) for r in res),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/datasets/{dataset_id}/attach-l2-upload")
+    async def attach_l2_dataset_upload(
+        dataset_id: str,
+        files: list[UploadFile] = File(...),
+        scs_khz: int = Form(30),
+    ) -> dict[str, Any]:
+        """从工作台浏览器直接上传本地 L2 537 调度跟踪 CSV 并挂载至目标数据集。"""
+        if rt.db.get_dataset(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="目标数据集不存在")
+        if not files:
+            raise HTTPException(status_code=400, detail="请至少选择一个 L2 537 CSV 文件")
+        batch_dir = cfg.workspace_dir / "uploads" / f"l2_{uuid.uuid4().hex[:10]}"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        saved_paths: list[str] = []
+        try:
+            for f in files:
+                safe_name = Path(f.filename or f"l2_537_{len(saved_paths)}.csv").name
+                dst = batch_dir / safe_name
+                with dst.open("wb") as out:
+                    while True:
+                        buf = await f.read(4 * 1024 * 1024)
+                        if not buf:
+                            break
+                        await run_in_threadpool(out.write, buf)
+                await f.close()
+                saved_paths.append(str(dst))
+            res = await run_in_threadpool(
+                lambda: attach_l2_537_to_dataset(
+                    saved_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    dataset_id=dataset_id,
+                    scs_khz=scs_khz,
                 )
             )
             ds = rt.db.get_dataset(dataset_id)

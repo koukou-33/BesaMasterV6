@@ -1400,6 +1400,24 @@ def test_joint_l2_537_l1_srs_5step_ambr_ab_workflow(tmp_path: Path) -> None:
     assert len(body["charts"]) == 7  # AMBR=1000(5张: 2 L2 + 3 L1) + AMBR=9999(2张 L2)
     assert len([c for c in body["charts"] if c["ambr"] == "1000"]) == 5
 
+    # V-30: 验证 GET /api/artifacts/{id}/summary、POST /api/datasets/{id}/attach-l2-upload 与结构化分点结论
+    assert "\n- **L2 537 调度**" in ans and "\n- **L1 SRS 测量**" in ans
+    resp_sum = client.get(f"/api/artifacts/{body['summary_artifact_id']}/summary")
+    assert resp_sum.status_code == 200, resp_sum.text
+    assert resp_sum.json()["evidence_type"] == "joint_l1_l2_analysis"
+    assert resp_sum.json()["summary"]["available"] is True
+
+    ds_up, _ = ingest_dataset([str(l1_b_csv)], settings=settings, db=rt.db, dataset_id="ds_api_upload_l2", display_name="API上传537")
+    with l2_b_csv.open("rb") as fh:
+        resp_up_l2 = client.post(
+            f"/api/datasets/{ds_up.dataset_id}/attach-l2-upload",
+            files={"files": ("l2_537_arm_b.csv", fh, "text/csv")},
+            data={"scs_khz": "30"},
+        )
+    assert resp_up_l2.status_code == 200, resp_up_l2.text
+    assert resp_up_l2.json()["l2_files_attached"] == 1
+    assert "l2_537" in resp_up_l2.json()["dataset"]["source_types"]
+
 
 
 

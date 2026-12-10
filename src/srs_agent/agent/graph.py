@@ -812,8 +812,8 @@ class SRSOrchestrator:
             if not div_clauses:
                 return ""
             if len(div_clauses) == 1:
-                return f"；跨小区同帧最大差距出现在 {div_clauses[0]}"
-            return "；跨小区同帧最大差距与代表分歧：" + "；".join(div_clauses)
+                return f"\n\n**跨小区同帧分歧**\n- 最大差距出现在 {div_clauses[0]}"
+            return "\n\n**跨小区同帧最大差距与代表分歧**\n" + "\n".join(f"- {c}" for c in div_clauses)
 
         act_art = next((a for a in artifacts if a.evidence_type == EvidenceType.ACTIVATION_RATIO), None)
 
@@ -831,7 +831,7 @@ class SRSOrchestrator:
                 ab = jd["ab_comparison"]
                 common = ab.get("common_ambrs") or []
                 la, lb = ab.get("label_a") or "Arm A", ab.get("label_b") or "Arm B"
-                ambr_clauses: list[str] = []
+                ambr_blocks: list[str] = []
                 for ak in common[:5]:
                     c_se_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.a")
                     c_se_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.b")
@@ -855,41 +855,49 @@ class SRSOrchestrator:
                     c_rho_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_cheReliaRho_0_norm.a")
                     c_rho_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.mean_cheReliaRho_0_norm.b")
 
-                    segs: list[str] = []
+                    l2_segs: list[str] = []
                     if c_se_a and c_se_b:
                         r_txt = f"（相对变化 {c_se_rel}）" if c_se_rel else ""
-                        segs.append(f"谱效 {c_se_a} → {c_se_b}{r_txt}")
+                        l2_segs.append(f"谱效 {c_se_a} → {c_se_b}{r_txt}")
                     if c_srs_a and c_srs_b:
-                        segs.append(f"SRS权占比 {c_srs_a}% → {c_srs_b}%")
+                        l2_segs.append(f"SRS权占比 {c_srs_a}% → {c_srs_b}%")
                     if c_su_a and c_su_b:
-                        segs.append(f"SU占比 {c_su_a}% → {c_su_b}%")
+                        l2_segs.append(f"SU占比 {c_su_a}% → {c_su_b}%")
                     if c_rk_a and c_rk_b:
-                        segs.append(f"均值 schRank {c_rk_a} → {c_rk_b}")
+                        l2_segs.append(f"均值 schRank {c_rk_a} → {c_rk_b}")
                     if c_mcs_a and c_mcs_b:
-                        segs.append(f"均值 tb0SchMcs {c_mcs_a} → {c_mcs_b}")
-                    if c_act_a and c_act_b:
-                        segs.append(f"特性生效比例 {c_act_a}% → {c_act_b}%")
-                    if c_rsrp_a and c_rsrp_b:
-                        segs.append(f"均值 usrRsrp {c_rsrp_a} → {c_rsrp_b} dBm")
-                    if c_sinr_a and c_sinr_b:
-                        segs.append(f"均值 preSinr {c_sinr_a} → {c_sinr_b} dB")
-                    if c_bf_a and c_bf_b:
-                        segs.append(f"均值 instBfSinrGain[0] {c_bf_a} → {c_bf_b} dB")
-                    if c_rho_a and c_rho_b:
-                        segs.append(f"均值 cheReliaRho[0]/32767 {c_rho_a} → {c_rho_b}")
-                    ambr_clauses.append(f"AMBR={ak}（{la} vs {lb}）：" + "；".join(segs))
+                        l2_segs.append(f"均值 tb0SchMcs {c_mcs_a} → {c_mcs_b}")
 
-                if ambr_clauses:
+                    l1_segs: list[str] = []
+                    if c_act_a and c_act_b:
+                        l1_segs.append(f"特性生效比例 {c_act_a}% → {c_act_b}%")
+                    if c_rsrp_a and c_rsrp_b:
+                        l1_segs.append(f"均值 usrRsrp {c_rsrp_a} → {c_rsrp_b} dBm")
+                    if c_sinr_a and c_sinr_b:
+                        l1_segs.append(f"均值 preSinr {c_sinr_a} → {c_sinr_b} dB")
+                    if c_bf_a and c_bf_b:
+                        l1_segs.append(f"均值 instBfSinrGain[0] {c_bf_a} → {c_bf_b} dB")
+                    if c_rho_a and c_rho_b:
+                        l1_segs.append(f"均值 cheReliaRho[0]/32767 {c_rho_a} → {c_rho_b}")
+
+                    lines_a = [f"**AMBR={ak}（{la} vs {lb}）**"]
+                    if l2_segs:
+                        lines_a.append("- **L2 537 调度**：" + "；".join(l2_segs))
+                    if l1_segs:
+                        lines_a.append("- **L1 SRS 测量**：" + "；".join(l1_segs))
+                    ambr_blocks.append("\n".join(lines_a))
+
+                if ambr_blocks:
                     tpl = (
-                        f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 5 步联合对照分析（按 schErrCode=0x0 & DRB 筛选，共拉齐 {len(common)} 个AMBR，产出 {n_charts} 张拉齐对比图，含 bwpId 切换与 bwpReConfigFlag=1 竖虚线）："
-                        + "；".join(ambr_clauses)
-                        + "。"
+                        f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 5 步联合对照分析"
+                        f"（按 `schErrCode=0x0` & `DRB` 筛选，共拉齐 {len(common)} 个AMBR，产出 {n_charts} 张拉齐对比图，含 `bwpId` 切换与 `bwpReConfigFlag=1` 竖虚线）：\n\n"
+                        + "\n\n".join(ambr_blocks)
                     )
                 else:
                     tpl = f"{unparsed_warn_prefix}{prefix}两组数据间未匹配到相同 AMBR，严禁跨不同用户强行拉齐，请核对两份 537 跟踪的用户 AMBR 配置。"
             else:
                 ds_dict = jd.get("datasets") or {}
-                ds_clauses_j: list[str] = []
+                ds_blocks_j: list[str] = []
                 for did, dobj in ds_dict.items():
                     d_lbl = dobj.get("label") or did
                     ambrs = sorted((dobj.get("l2_kpis") or {}).keys())
@@ -904,22 +912,26 @@ class SRSOrchestrator:
                         c_sinr = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_preSinr")
                         c_ni = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_srsUeNiDb")
                         crnti_cnt = len(((dobj.get("ambr_mapping") or {}).get("ambrs") or {}).get(ak, {}).get("crnti_list") or [])
-                        segs = [f"关联 {crnti_cnt} 个 crnti"]
+                        l2_s = [f"关联 {crnti_cnt} 个 crnti"]
                         if c_se:
-                            segs.append(f"谱效 {c_se}")
+                            l2_s.append(f"谱效 {c_se}")
                         if c_srs and c_pmi and c_ol:
-                            segs.append(f"权值占比 SRS={c_srs} / PMI={c_pmi} / OPENLOOP={c_ol}")
+                            l2_s.append(f"权值占比 SRS={c_srs} / PMI={c_pmi} / OPENLOOP={c_ol}")
                         if c_su:
-                            segs.append(f"SU占比 {c_su}")
+                            l2_s.append(f"SU占比 {c_su}")
+                        l1_s: list[str] = []
                         if c_act:
-                            segs.append(f"特性生效比例 {c_act}")
+                            l1_s.append(f"特性生效比例 {c_act}")
                         if c_rsrp and c_sinr and c_ni:
-                            segs.append(f"L1 均值 usrRsrp={c_rsrp}、preSinr={c_sinr}、srsUeNiDb={c_ni}")
-                        ds_clauses_j.append(f"「{d_lbl}」AMBR={ak}：" + "，".join(segs))
+                            l1_s.append(f"均值 usrRsrp={c_rsrp}、preSinr={c_sinr}、srsUeNiDb={c_ni}")
+                        b_lines = [f"**「{d_lbl}」AMBR={ak}**", "- **L2 537 调度**：" + "；".join(l2_s)]
+                        if l1_s:
+                            b_lines.append("- **L1 SRS 测量**：" + "；".join(l1_s))
+                        ds_blocks_j.append("\n".join(b_lines))
                 tpl = (
-                    f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 联合分析（步骤 1~4，筛选 schErrCode=0x0 & DRB，产出 {n_charts} 张标准时序图，含 bwpId 切换与 bwpReConfigFlag=1 竖虚线）："
-                    + "；".join(ds_clauses_j)
-                    + "。"
+                    f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 联合分析"
+                    f"（步骤 1~4，筛选 `schErrCode=0x0` & `DRB`，产出 {n_charts} 张标准时序图，含 `bwpId` 切换与 `bwpReConfigFlag=1` 竖虚线）：\n\n"
+                    + "\n\n".join(ds_blocks_j)
                 )
         elif coup_art is not None and ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING:
             coup_data = coup_art.summary_dict.get("coupling") or {}
@@ -945,18 +957,18 @@ class SRSOrchestrator:
                 if ev_a.get("sfn") is not None:
                     ev_hdr_parts.append(f"SFN {ev_a['sfn']}")
                 ev_hdr = f"（{' · '.join(ev_hdr_parts)}）" if ev_hdr_parts else ""
-                anchor_jump = f"，锚点 {anchor_m} 呈现 {c_ab} → {c_aa}" if (c_ab and c_aa) else ""
+                anchor_jump = f"，锚点 `{anchor_m}` 呈现 {c_ab} → {c_aa}" if (c_ab and c_aa) else ""
 
                 co_list = coup_data.get("co_moving_metrics") or []
                 st_list = coup_data.get("stable_reference_metrics") or []
                 clues = coup_data.get("hypothesis_clues") or []
 
-                body_parts: list[str] = [
-                    f"以 {anchor_m} 为锚点{ev_hdr}在局部窗口（{n_pts} 条样本）全表扫描 {n_scan} 个数值观测指标{anchor_jump}"
+                sections: list[str] = [
+                    f"{unparsed_warn_prefix}{prefix}以 `{anchor_m}` 为锚点{ev_hdr}在局部窗口（{n_pts} 条样本）全表扫描 {n_scan} 个数值观测指标{anchor_jump}："
                 ]
 
                 if co_list:
-                    co_clauses: list[str] = []
+                    co_lines: list[str] = [f"**显著跟随变化指标（检出 {len(co_list)} 个）**"]
                     for i, item in enumerate(co_list[:6]):
                         m_name = item["metric"]
                         cb = _cc(f"$.coupling.co_moving_metrics[{i}].val_before")
@@ -969,27 +981,29 @@ class SRSOrchestrator:
                             segs.append(f"{cb} → {ca}{d_txt}")
                         if cr:
                             segs.append(f"Spearman ρ={cr}")
-                        co_clauses.append(f"{m_name}（{'，'.join(segs)}）" if segs else m_name)
-                    body_parts.append(f"检出 {len(co_list)} 个显著跟随变化指标：" + "；".join(co_clauses))
+                        co_lines.append(f"- `{m_name}`：{'，'.join(segs)}" if segs else f"- `{m_name}`")
+                    sections.append("\n".join(co_lines))
                 else:
-                    body_parts.append("在事件窗口内未检出与锚点显著同步跳变的伴随指标")
+                    sections.append("- 在事件窗口内未检出与锚点显著同步跳变的伴随指标。")
 
                 if st_list:
-                    st_clauses: list[str] = []
+                    st_lines: list[str] = ["**未跟随变化的关键平稳指标（排除参考）**"]
                     for i, item in enumerate(st_list[:4]):
                         m_name = item["metric"]
                         cb = _cc(f"$.coupling.stable_reference_metrics[{i}].val_before")
                         ca = _cc(f"$.coupling.stable_reference_metrics[{i}].val_after")
                         if cb and ca:
-                            st_clauses.append(f"{m_name}（{cb} → {ca}，平稳）")
+                            st_lines.append(f"- `{m_name}`：{cb} → {ca}（平稳）")
                         else:
-                            st_clauses.append(m_name)
-                    body_parts.append("未跟随变化的关键平稳指标（排除参考）：" + "、".join(st_clauses))
+                            st_lines.append(f"- `{m_name}`（平稳）")
+                    sections.append("\n".join(st_lines))
 
                 if clues:
-                    body_parts.append("可能成因假设（基于当前可观测数据的物理线索，最终定因需结合基带源码核实）：" + "；".join(clues))
+                    clue_lines = ["**可能成因假设（基于当前可观测数据的物理线索，最终定因需结合基带源码核实）**"]
+                    clue_lines.extend(f"- {cl}" for cl in clues)
+                    sections.append("\n".join(clue_lines))
 
-                tpl = f"{unparsed_warn_prefix}{prefix}" + "；".join(body_parts) + "。"
+                tpl = "\n\n".join(sections)
             else:
                 mx = coup_data.get("metric_x") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标X")
                 my = coup_data.get("metric_y") or (ctx.intent.target_metrics[1] if len(ctx.intent.target_metrics) > 1 else "指标Y")
@@ -998,55 +1012,54 @@ class SRSOrchestrator:
                 strength = coup_data.get("coupling_strength") or "unknown"
                 direction = coup_data.get("direction") or "flat"
                 rho_txt = f"Spearman 秩相关系数为 {c_rho}（强度={strength}，方向={direction}）" if c_rho else "有效配对样本不足，无法计算相关系数"
-                tpl = f"{unparsed_warn_prefix}{prefix}{mx} 与 {my} 联动相关性分析（配对 {n_pts} 条样本）：{rho_txt}。"
+                tpl = f"{unparsed_warn_prefix}{prefix}`{mx}` 与 `{my}` 联动相关性分析（配对 {n_pts} 条样本）：\n- {rho_txt}。"
         elif cp_art is not None:
             metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
             div_note = _build_div_note()
             total_det = int(cp_data.get("total_detected_changepoints") or len(cps))
             bucket_map = cp_data.get("time_bucket_summary") or {}
             if cps:
-                ev_clauses: list[str] = []
+                ev_lines: list[str] = []
                 for i, ev in enumerate(cps[:12]):
                     cid_b = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_before"))
                     cid_a = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_after"))
                     cid_d = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].step_delta"))
                     if cid_b and cid_a and cid_d:
                         osc_note = "，随后短时快速震荡回落" if ev.get("post_oscillation") else ""
-                        ev_clauses.append(
-                            f"小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}, slot={ev['radio_slot']}) "
+                        ev_lines.append(
+                            f"- 小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}, slot={ev['radio_slot']}) "
                             f"发生{ev['pattern']}（{{{{claim:{cid_b}}}}} → {{{{claim:{cid_a}}}}}，跳变 {{{{claim:{cid_d}}}}}{osc_note}）"
                         )
-                asym_note = ""
+                asym_block = ""
                 if cp_data.get("has_same_frame_asymmetric_changepoint"):
                     stable_cells = [c["cell_key"] for c in (cp_data.get("cell_summaries") or []) if c.get("stable")]
                     if stable_cells:
-                        asym_note = f"；同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变"
-                header_cnt = f"{metric_name} 共检出 {total_det} 处显著突变"
+                        asym_block = f"\n\n**跨小区同帧对照**\n- 同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变。"
+                header_cnt = f"`{metric_name}` 共检出 {total_det} 处显著突变"
                 if total_det > len(cps):
                     b_txt = "、".join(f"{k} 段 {v} 次" for k, v in bucket_map.items())
                     header_cnt += f"（按时间分段与平台显著性精选展示 {len(cps)} 处代表事件；分时段分布：{b_txt}）"
                 tpl = (
-                    f"{unparsed_warn_prefix}{prefix}{header_cnt}："
-                    + "；".join(ev_clauses)
-                    + asym_note
+                    f"{unparsed_warn_prefix}{prefix}{header_cnt}：\n"
+                    + "\n".join(ev_lines)
+                    + asym_block
                     + div_note
-                    + "。"
                 )
             elif int(cp_data.get("total_samples") or 0) == 0:
                 atr = cp_data.get("actual_time_range") or actual_time_range
                 atr_txt = f"，当前数据集实际覆盖时间范围为 {atr[0]} ~ {atr[1]}" if atr else ""
-                tpl = f"{unparsed_warn_prefix}{prefix}{metric_name} 在指定时间/过滤范围内命中 0 条样本{atr_txt}，请核对时间点后重试。"
+                tpl = f"{unparsed_warn_prefix}{prefix}`{metric_name}` 在指定时间/过滤范围内命中 0 条样本{atr_txt}，请核对时间点后重试。"
             else:
                 n_obs = int(cp_data.get("total_samples") or 0)
                 otr = cp_data.get("observed_time_range")
                 otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {n_obs} 条样本）" if otr else f"（共 {n_obs} 条样本）"
-                tpl = f"{unparsed_warn_prefix}{prefix}{metric_name} 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳{div_note}。"
+                tpl = f"{unparsed_warn_prefix}{prefix}`{metric_name}` 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳。{div_note}"
         elif act_art is not None:
             act_map = act_art.summary_dict.get("activation") or {}
             ds_labels = act_art.summary_dict.get("dataset_labels") or {}
             flag_col = act_art.summary_dict.get("flag_field") or "codeUsrSpfFlag"
             asks_off_reason = bool(re.search(r"(未生效|不生效|OFF|原因|为什么)", ctx.question, re.IGNORECASE))
-            ds_clauses: list[str] = []
+            ds_blocks: list[str] = []
             for did, ar in act_map.items():
                 d_label = ds_labels.get(did) or did
 
@@ -1068,26 +1081,26 @@ class SRSOrchestrator:
                 c_off_pct = _c(f"$.activation.{did}.funnel.observed_off_pct")
                 c_null_pct = _c(f"$.activation.{did}.funnel.observed_null_pct")
 
-                seg_parts: list[str] = []
+                seg_bullets: list[str] = []
                 if c_raw and c_drop and c_valid:
                     dtx_txt = f"，DTX 剔除 {c_dtx}，实际纳入统计 {c_eval}" if (int(fn.get("dtx_excluded_rows") or 0) > 0 and c_dtx and c_eval) else ""
-                    seg_parts.append(
-                        f"数据漏斗：原始总数据 {c_raw}，流控/异常过滤 {c_drop}，流控处理后有效数据 {c_valid}{dtx_txt}"
+                    seg_bullets.append(
+                        f"- **数据漏斗**：原始总数据 {c_raw}，流控/异常过滤 {c_drop}，流控处理后有效数据 {c_valid}{dtx_txt}"
                     )
 
                 if not ar.get("available"):
                     null_txt = f"（等效标志位为空（NULL）{c_null}，无生效记录）" if c_null else ""
-                    seg_parts.append(f"生效标志位（{flag_col}）在当前数据集中缺失或全为空{null_txt}")
+                    seg_bullets.append(f"- **生效标志位（`{flag_col}`）**：在当前数据集中缺失或全为空{null_txt}")
                     sw = ar.get("switch_summary") or {}
                     if sw:
                         c_sw_on = _c(f"$.activation.{did}.switch_summary.switch_on_cnt")
                         c_sw_off = _c(f"$.activation.{did}.switch_summary.switch_off_cnt")
                         c_sw_null = _c(f"$.activation.{did}.switch_summary.switch_null_cnt")
                         if c_sw_on and c_sw_off and c_sw_null:
-                            seg_parts.append(
-                                f"特性开关（srsSpfSwitch）状态：开启 {c_sw_on}、关闭 {c_sw_off}、为空 {c_sw_null}"
+                            seg_bullets.append(
+                                f"- **特性开关（`srsSpfSwitch`）**：开启 {c_sw_on}、关闭 {c_sw_off}、为空 {c_sw_null}"
                             )
-                    ds_clauses.append(f"数据集「{d_label}」的 SPF（{flag_col}）生效情况——" + "；".join(seg_parts))
+                    ds_blocks.append(f"**数据集「{d_label}」SPF（`{flag_col}`）生效情况**\n" + "\n".join(seg_bullets))
                     continue
 
                 c_rnd_on = _c(f"$.activation.{did}.sounding_round.on_cnt")
@@ -1105,13 +1118,13 @@ class SRSOrchestrator:
                     off_p = f"（占 {c_off_pct}）" if c_off_pct else ""
                     null_p = f"（占 {c_null_pct}）" if c_null_pct else ""
                     ratio_txt = f"（条目级生效占比 {c_rec_ratio}）" if c_rec_ratio else ""
-                    seg_parts.append(
-                        f"生效标志位（{flag_col}）分布{obs_scope}：生效（ON）{c_on}{on_p}、未生效（OFF）{c_off}{off_p}、标志位为空（NULL）{c_null}{null_p}{other_txt}{ratio_txt}"
+                    seg_bullets.append(
+                        f"- **生效标志位（`{flag_col}`）分布{obs_scope}**：生效（ON）{c_on}{on_p}、未生效（OFF）{c_off}{off_p}、标志位为空（NULL）{c_null}{null_p}{other_txt}{ratio_txt}"
                     )
 
                 # 固化 SPF 未生效（OFF）5 条件非互斥原因拆解（直接回答“未生效原因都是什么，占比多少”）
                 ob = ar.get("off_breakdown") or {}
-                off_part = ""
+                off_bullet = ""
                 if ob and int(ob.get("off_total") or 0) > 0:
                     r_clauses: list[str] = []
                     for r_idx, r_item in enumerate(ob.get("reasons") or []):
@@ -1150,21 +1163,21 @@ class SRSOrchestrator:
 
                     miss_cols = ob.get("missing_condition_columns") or []
                     miss_txt = f"（当前数据缺少条件列：{', '.join(miss_cols)}）" if miss_cols else ""
-                    l2_txt = f"；Layer-2 辅助共现核查：{'、'.join(l2_parts)}" if l2_parts else ""
+                    l2_line = f"\n- **Layer-2 辅助共现核查**：{'、'.join(l2_parts)}" if l2_parts else ""
                     if r_clauses:
-                        off_part = (
-                            "未生效（OFF）非互斥多因拆解（占已观测 OFF 切片内部比例，因多条件可重叠，各项之和可超过百分百）："
-                            + "；".join(r_clauses)
-                            + l2_txt
-                            + miss_txt
+                        off_bullet = (
+                            "- **未生效（OFF）非互斥多因拆解**（占已观测 OFF 切片内部比例，多条件可重叠）：\n"
+                            + "\n".join(f"  - {rc}" for rc in r_clauses)
+                            + (f"\n  - {miss_txt.strip('（）')}" if miss_txt else "")
+                            + l2_line
                         )
                     elif miss_cols:
-                        off_part = f"未生效（OFF）原因待补充条件列（当前缺少：{', '.join(miss_cols)}）"
+                        off_bullet = f"- **未生效（OFF）原因**：待补充条件列（当前缺少：{', '.join(miss_cols)}）"
 
-                if off_part and asks_off_reason:
-                    seg_parts.insert(0, off_part)
-                elif off_part:
-                    seg_parts.append(off_part)
+                if off_bullet and asks_off_reason:
+                    seg_bullets.insert(0, off_bullet)
+                elif off_bullet:
+                    seg_bullets.append(off_bullet)
 
                 sw = ar.get("switch_summary") or {}
                 if sw:
@@ -1172,31 +1185,34 @@ class SRSOrchestrator:
                     c_sw_off = _c(f"$.activation.{did}.switch_summary.switch_off_cnt")
                     c_sw_null = _c(f"$.activation.{did}.switch_summary.switch_null_cnt")
                     if c_sw_on and c_sw_off and c_sw_null:
-                        seg_parts.append(
-                            f"特性开关（srsSpfSwitch）状态：开启 {c_sw_on}、关闭 {c_sw_off}、为空 {c_sw_null}"
+                        seg_bullets.append(
+                            f"- **特性开关（`srsSpfSwitch`）**：开启 {c_sw_on}、关闭 {c_sw_off}、为空 {c_sw_null}"
                         )
 
                 if c_rnd_on and c_rnd_tot and c_seg_on and c_seg_tot:
                     rnd_detail = f"（未生效 {c_rnd_off}、空/混态 {c_rnd_unk}）" if (c_rnd_off and c_rnd_unk) else ""
                     rnd_r_txt = f"（轮发级生效占比 {c_rnd_ratio}）" if c_rnd_ratio else ""
-                    seg_parts.append(
-                        f"去重口径：轮发级（sounding_round）生效 {c_rnd_on} / 共 {c_rnd_tot}{rnd_detail}{rnd_r_txt}，连接段级（segment）全程生效 {c_seg_on} / 共 {c_seg_tot}"
+                    seg_bullets.append(
+                        f"- **去重口径**：轮发级（sounding_round）生效 {c_rnd_on} / 共 {c_rnd_tot}{rnd_detail}{rnd_r_txt}；连接段级（segment）全程生效 {c_seg_on} / 共 {c_seg_tot}"
                     )
 
                 if ar.get("coverage_status") == "partial":
-                    seg_parts.append("由于存在流控丢弃（coverage=partial），按防误导规范不输出全量精确生效占比，上述占比仅为已观测有效/OFF 切片内部构成，请结合完整漏斗计数判读")
+                    seg_bullets.append("- **覆盖度提示**：存在流控丢弃（`coverage=partial`），按防误导规范不输出全量精确生效占比，上述占比仅为已观测有效/OFF 切片内部构成。")
 
-                ds_clauses.append(f"数据集「{d_label}」的 SPF（{flag_col}）生效情况——" + "；".join(seg_parts))
+                ds_blocks.append(f"**数据集「{d_label}」SPF（`{flag_col}`）生效情况**\n" + "\n".join(seg_bullets))
 
-            tpl = f"{unparsed_warn_prefix}{prefix}" + "。".join(ds_clauses) + "。"
+            tpl = f"{unparsed_warn_prefix}{prefix}" + "\n\n".join(ds_blocks)
         elif claims:
-            parts = [f"{c.claim_text}为 {{{{claim:{c.claim_id}}}}}" for c in claims[:4]]
-            tpl = f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成 {ctx.intent.primary_intent.value} 核验：" + "；".join(parts) + "。"
+            bullet_parts = [f"- **{c.claim_text}**：{{{{claim:{c.claim_id}}}}}" for c in claims[:6]]
+            tpl = (
+                f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成 `{ctx.intent.primary_intent.value}` 核验：\n"
+                + "\n".join(bullet_parts)
+            )
         elif ctx.scope.wall_time_range is not None and all(a.row_count == 0 for a in artifacts):
             atr_txt = f"，当前数据集实际覆盖时间范围为 {actual_time_range[0]} ~ {actual_time_range[1]}" if actual_time_range else ""
             tpl = f"{unparsed_warn_prefix}{prefix}在指定时间过滤范围内命中 0 条有效样本{atr_txt}，请核对时间点后重试。"
         else:
-            tpl = f"{unparsed_warn_prefix}{prefix}已完成 {ctx.intent.primary_intent.value} 盘点，详见下方证据产物与局限性说明。"
+            tpl = f"{unparsed_warn_prefix}{prefix}已完成 `{ctx.intent.primary_intent.value}` 盘点，详见下方证据产物与局限性说明。"
 
         claim_errs = verify_claims_against_artifacts(claims, art_map)
         rendered_ans, ans_errs = render_and_verify_direct_answer(tpl, claims)

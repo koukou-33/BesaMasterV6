@@ -36,7 +36,8 @@
 | **V-26** | 2026-12-10 | SPF 未生效原因固化拆解、饼图占比显示与追问继承修复 | 轮 1 SPF 饼图仅显示数值无占比，轮 2 追问“未生效原因和占比”因词表缺口+继承阻断+反向护栏误打回返回空结果；固化 `features/spf.md` 5 条件 OFF 多因拆解与横向条形图、饼图/条形图同步显示数值与百分比，并打通 `FEATURE_AUDIT` 多轮继承与反向护栏豁免 | `e05b2ee` | 已修复并回归通过 |
 | **V-27** | 2026-12-10 | 1-to-N 全表伴随指标联动扫描执行体与耦合词表升级 | 轮 4 追问“18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的”被打回 `ANOMALY_DIAGNOSE` 且耦合轨道仅支持固定 2 指标；扩展跟随/成因词表与护栏优先级，新增 `scan_co_moving_metrics` 1-to-N 事件窗口全表扫描与专属报告合成 | `e05b2ee` | 已修复并回归通过 |
 | **V-28** | 2026-12-10 | 历史事件指代解析与跨轮 `wall_time_range` 继承（消除答案回转） | 轮 3 细化 `01:34` 窗口后，轮 4 含事件指代“18突变到74这个时间点”因无事件解析且时间窗未跨轮继承导致回转成轮 2 全时段逐字答复；建立 `known_events` 历史事件库、数值跳变/SFN/回指解析器与 `wall_time_range` 跨轮继承通道 | `e05b2ee` | 已修复并回归通过 |
-| **V-29** | 2026-12-10 | 固化 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析流程与工具 | 按无线外场/实验室专家联合排障 SOP 固化 5 步分析内核（AMBR↔多CRNTI 映射、537 谱效/权值/SU·MU 占比、537 Rank/MCS 双时序图、SRS 统计与带 BWP 切换/重配竖虚线及特性标志位叠加的 3 组时序图、A/B 相同 AMBR 拉齐对照），补全知识资产、原子工具、Playbook、图表引擎、API 与 CLI | 当前提交 | 已实现并回归通过 |
+| **V-29** | 2026-12-10 | 固化 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析流程与工具 | 按无线外场/实验室专家联合排障 SOP 固化 5 步分析内核（AMBR↔多CRNTI 映射、537 谱效/权值/SU·MU 占比、537 Rank/MCS 双时序图、SRS 统计与带 BWP 切换/重配竖虚线及特性标志位叠加的 3 组时序图、A/B 相同 AMBR 拉齐对照），补全知识资产、原子工具、Playbook、图表引擎、API 与 CLI | `aeebfa3` / `8d87792` | 已实现并回归通过 |
+| **V-30** | 2026-12-10 | 真实工作台接入 V-29 联合看板 + `gemini-frontend-design` 文本排版重构 + Pie/Bar 渲染修复 | 消除真实工作台与示例看板差距：前端新增 `+537` 浏览/上传挂载、快捷 5 步入口与 AMBR 联动联合看板；全面改造结论文本为分段分点 Markdown，重构中间对话流（问题块+折叠展开）与右侧阅读视图（核心结论引导块+可折叠证据链）；浏览器实测顺带发现并根治了工作台 `pie/bar` 图表未定义 `textColor` 空白回归缺陷 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -349,6 +350,26 @@
      - `agent/intent_router.py` + `agent/graph.py` + `verifier.py` 打通自然语言触发 `cross_layer_l1_l2_v1` 并合成零幻觉 `CONCLUSIVE` 联合对照报告；
      - `app/api_server.py` 新增 `POST /api/datasets/{dataset_id}/attach-l2` 与 `POST /api/joint-analysis`；`app/cli.py` 新增 `srs-agent attach-l2` 与 `srs-agent joint-analyze`。
 - **回归用例**：`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow`。
+
+---
+
+### V-30：真实工作台接入 V-29 联合看板、`gemini-frontend-design` 排版重构与 Pie/Bar 渲染根治
+- **复现问题**：
+  1. 真实工作台前端此前仅支持通用 Markdown 与平铺图表按钮，未集成 V-29 联合分析的 AMBR 切换、KPI 对比网格、步骤 1 多 CRNTI 分段与 22 项 L2+L1 筛选表，且缺少前端挂载 L2 537 的入口；
+  2. 结论文本为分号拼接的单一大段，缺少段落与分点；中间对话流与右侧报告区排布拥挤、200+ 条原始断言表直接铺展影响核心结论阅读；
+  3. 浏览器实测验收阶段顺带定位到一个自 V-26 潜伏的前端缺陷：`renderChartFromSpec()` 在 `pie` 与 `bar` 分支中引用了未定义变量 `textColor`（正确变量名为 `titleColor`），导致工作台点击 SPF 审计轮次时饼图与条形图区域呈现空白。
+- **修复与优化方案（遵循 `gemini-frontend-design` 规范）**：
+  1. **结论文本全面段落化与分点化（`src/srs_agent/agent/graph.py`）**：重构 `joint_art`、`coup_art`、`cp_art`、`act_art` 与通用 `claims` 全部合成模板，拆分为总述段、加粗小节头与多级 `- ` 列表，同时严格维持 `verifier.py` 零幻觉核验 `CONCLUSIVE`；
+  2. **真实工作台接入 V-29 完整交互（`api_server.py` + `index.html` + `styles.css`）**：
+     - 后端新增 `GET /api/artifacts/{artifact_id}/summary` 与 `POST /api/datasets/{dataset_id}/attach-l2-upload`；
+     - 左侧数据集列表显示 `SRS+537` 状态并提供 `+537` 按钮，复用统一弹窗支持服务器浏览与本地直传挂载 537 CSV；检测到 L2 537 挂载时在输入框上方展示“执行 5 步联合分析”快捷条；
+     - 当轮次包含 `joint_l1_l2_analysis` 产物时，右侧自动激活 `联合看板` 视图与 AMBR 联动选择器：顶部 ECharts 区仅展示当前 AMBR 对应的 5 张标准图（`图1 · L2 Rank` ~ `图5 · L1 Port RSRP`），下方呈现对称 3×2 细线 KPI 差值网格、步骤 1 多 CRNTI 分段、步骤 2/4.1/5 筛选对比表、无线环境拉齐核查与 L1→L2 收益归因链；
+  3. **中间对话流与右侧报告排版升级（`index.html` + `styles.css`）**：
+     - 升级 `renderMarkdownSafe()` 支持嵌套子列表、`核心结论` 2.5px 左侧色条引导块（`.report-conclusion-block`）与超 10 条证据链断言表的默认折叠 `<details class="claims-accordion">`；
+     - 中间对话流改用清晰问题块（`.turn-q-block`）+ 结构化 Markdown 结论（长结论自动渐变收起并提供“展开完整结论 / 收起”切换）+ 点分隔元信息底栏；
+  4. **浏览器双轮实测修复**：根治 `index.html` `pie/bar` 图表 `textColor` → `titleColor` 空白缺陷，水平条形图增加 `containLabel: true` 左留白，修复单行输入框占位符裁切并补充内联 SVG favicon 消除 404。
+- **验证与回归**：桌面深/浅色（`1440×900`）与移动端（`390×844`）浏览器双轮实测零控制台报错、零水平溢出；`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 补齐 `summary` 与 `attach-l2-upload` 断言，全量 26/26 回归通过。
+
 
 
 
