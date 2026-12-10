@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -31,6 +31,13 @@ class DatasetIngestRequest(BaseModel):
     description: str = ""
     tags: list[str] = Field(default_factory=list)
     scs_khz: int = 30
+
+
+class UploadSessionCreateRequest(BaseModel):
+    display_name: str | None = None
+    description: str = ""
+    scs_khz: int = 30
+    file_count: int = 0
 
 
 class DatasetPatchRequest(BaseModel):
@@ -201,17 +208,65 @@ class _ImportJobStore:
         return c
 
 
+class _UploadBatchStore:
+    """线程安全的分片直写上传会话仓库：避免单次 GB 级 multipart 请求触发 Windows WinError 64 与双倍磁盘拷贝。"""
+
+    def __init__(self, uploads_root: Path) -> None:
+        self._lock = threading.Lock()
+        self._uploads_root = uploads_root
+        self._batches: dict[str, dict[str, Any]] = {}
+
+    def create(self, *, display_name: str | None, description: str, scs_khz: int, file_count: int) -> dict[str, Any]:
+        batch_id = f"up_{uuid.uuid4().hex[:10]}"
+        batch_dir = self._uploads_root / batch_id
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        rec: dict[str, Any] = {
+            "batch_id": batch_id,
+            "batch_dir": str(batch_dir),
+            "display_name": (display_name or "").strip() or None,
+            "description": description.strip(),
+            "scs_khz": int(scs_khz) or 30,
+            "expected_file_count": int(file_count),
+            "files": {},  # file_index -> {"name": ..., "path": ..., "bytes_written": ...}
+            "committed_job_id": None,
+        }
+        with self._lock:
+            self._batches[batch_id] = rec
+            return {"batch_id": batch_id, "scs_khz": rec["scs_khz"]}
+
+    def get(self, batch_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._batches.get(batch_id)
+
+    def register_chunk(self, batch_id: str, file_index: int, safe_name: str, file_path: Path, end_offset: int) -> None:
+        with self._lock:
+            rec = self._batches.get(batch_id)
+            if rec is None:
+                return
+            info = rec["files"].get(file_index) or {"name": safe_name, "path": str(file_path), "bytes_written": 0}
+            info["bytes_written"] = max(int(info.get("bytes_written") or 0), int(end_offset))
+            rec["files"][file_index] = info
+
+    def mark_committed(self, batch_id: str, job_id: str) -> None:
+        with self._lock:
+            rec = self._batches.get(batch_id)
+            if rec is not None:
+                rec["committed_job_id"] = job_id
+
+
 def create_app(settings: AppSettings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     rt = ToolRuntime(cfg)
     orchestrator = SRSOrchestrator(rt)
     import_jobs = _ImportJobStore()
+    upload_batches = _UploadBatchStore(cfg.workspace_dir / "uploads")
 
     app = FastAPI(title="5G NR SRS Agent API", version="6.1.0")
     app.state.settings = cfg
     app.state.runtime = rt
     app.state.orchestrator = orchestrator
     app.state.import_jobs = import_jobs
+    app.state.upload_batches = upload_batches
 
     static_dir = Path(__file__).parent / "static"
     if static_dir.exists():
@@ -300,6 +355,94 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             scs_khz=req.scs_khz,
         )
 
+    @app.post("/api/datasets/upload-sessions")
+    def create_upload_session(req: UploadSessionCreateRequest) -> dict[str, Any]:
+        """创建分片直写上传批次（适用于 10x200MB 等 GB 级多文件上传，彻底规避 Windows WinError 64 与双倍临时盘拷贝）。"""
+        return upload_batches.create(
+            display_name=req.display_name,
+            description=req.description,
+            scs_khz=req.scs_khz,
+            file_count=req.file_count,
+        )
+
+    @app.post("/api/datasets/upload-sessions/{batch_id}/chunks")
+    async def upload_session_chunk(
+        batch_id: str,
+        request: Request,
+        filename: str = Query(...),
+        file_index: int = Query(0, ge=0),
+        chunk_index: int = Query(0, ge=0),
+        total_chunks: int = Query(1, ge=1),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        """按偏移量幂等直写单个原始二进制分片（支持失败单片重试不重复追加字节）。"""
+        batch = upload_batches.get(batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail="上传批次不存在或已过期")
+        if batch.get("committed_job_id"):
+            raise HTTPException(status_code=409, detail="该上传批次已提交入库")
+
+        safe_name = Path(filename or f"upload_{file_index}.csv").name
+        batch_dir = Path(batch["batch_dir"])
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        # 若同批次存在同名文件，按 file_index 防冲突；首文件保留原文件名便于展示
+        dst = batch_dir / (safe_name if file_index == 0 or not (batch_dir / safe_name).exists() or chunk_index > 0 else f"{file_index}_{safe_name}")
+        existing = (batch.get("files") or {}).get(file_index)
+        if existing is not None:
+            dst = Path(existing["path"])
+
+        try:
+            body_chunks: list[bytes] = []
+            async for part in request.stream():
+                if part:
+                    body_chunks.append(part)
+            payload = b"".join(body_chunks)
+
+            def _write_at_offset(target: Path, data: bytes, pos: int, is_first: bool) -> int:
+                mode = "wb" if (is_first and pos == 0 and not target.exists()) else ("r+b" if target.exists() else "wb")
+                with target.open(mode) as fh:
+                    fh.seek(pos)
+                    fh.write(data)
+                return pos + len(data)
+
+            end_pos = await run_in_threadpool(_write_at_offset, dst, payload, offset, chunk_index == 0)
+            upload_batches.register_chunk(batch_id, file_index, safe_name, dst, end_pos)
+            return {
+                "batch_id": batch_id,
+                "file_index": file_index,
+                "chunk_index": chunk_index,
+                "total_chunks": total_chunks,
+                "bytes_received": len(payload),
+                "end_offset": end_pos,
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"分片写入失败 ({safe_name} #{chunk_index}): {exc}") from exc
+
+    @app.post("/api/datasets/upload-sessions/{batch_id}/commit")
+    def commit_upload_session(batch_id: str) -> dict[str, Any]:
+        """提交分片上传批次，毫秒级启动后台并发 ETL 并返回 job_id（幂等防重复提交）。"""
+        batch = upload_batches.get(batch_id)
+        if batch is None:
+            raise HTTPException(status_code=404, detail="上传批次不存在")
+        existing_jid = batch.get("committed_job_id")
+        if existing_jid:
+            job = import_jobs.get(existing_jid)
+            if job is not None:
+                return job
+
+        files_dict = batch.get("files") or {}
+        if not files_dict:
+            raise HTTPException(status_code=400, detail="上传批次中没有任何已写入的文件")
+        saved_paths = [files_dict[idx]["path"] for idx in sorted(files_dict.keys())]
+        job = _launch_import_job(
+            input_paths=saved_paths,
+            display_name=batch.get("display_name"),
+            description=batch.get("description") or "",
+            scs_khz=int(batch.get("scs_khz") or 30),
+        )
+        upload_batches.mark_committed(batch_id, job["job_id"])
+        return job
+
     @app.post("/api/datasets/upload-jobs")
     async def start_upload_import_job(
         files: list[UploadFile] = File(...),
@@ -307,7 +450,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         description: str = Form(""),
         scs_khz: int = Form(30),
     ) -> dict[str, Any]:
-        """非阻塞上传本地多文件并立即返回后台 ETL 任务 ID，支持实时可视化进度轮询。"""
+        """非阻塞上传本地多文件并立即返回后台 ETL 任务 ID（兼容小文件直传；大文件推荐使用 upload-sessions 分片接口）。"""
         if not files:
             raise HTTPException(status_code=400, detail="请至少选择一个 CSV/ZIP/GZ 文件")
         batch_dir = cfg.workspace_dir / "uploads" / f"up_{uuid.uuid4().hex[:10]}"
@@ -317,12 +460,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             for f in files:
                 safe_name = Path(f.filename or f"upload_{len(saved_paths)}.csv").name
                 dst = batch_dir / safe_name
-
-                def _save_one(src_file: Any, target: Path) -> None:
-                    with target.open("wb") as out:
-                        shutil.copyfileobj(src_file, out)
-
-                await run_in_threadpool(_save_one, f.file, dst)
+                with dst.open("wb") as out:
+                    while True:
+                        buf = await f.read(4 * 1024 * 1024)
+                        if not buf:
+                            break
+                        await run_in_threadpool(out.write, buf)
+                await f.close()
                 saved_paths.append(str(dst))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"文件接收失败: {exc}") from exc

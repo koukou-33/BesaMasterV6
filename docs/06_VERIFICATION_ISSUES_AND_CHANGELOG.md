@@ -27,7 +27,8 @@
 | **V-17** | 2026-12-09 | 单数据集跨小区对比误判与同帧差距扫描 | 问“有101小区突变了，但是302小区没有突变的时间吗，或者二者差距较大”误报“A/B对比至少需要2份数据集”；新增跨小区对比意图护栏与同帧最大差距（`cross_cell_divergences`）扫描 | `b0940c0` | 已修复并回归通过 |
 | **V-18** | 2026-12-09 | 时间解析鲁棒性（缺省秒补零） | 问“01:32之后”与“01:33之后”因缺少秒导致时间过滤失效并输出相同结果；升级支持 `HH:MM` 秒级可选自动补零 `:00`、全角冒号与中文时间写法 | `c8e46d5` | 已修复并回归通过 |
 | **V-19** | 2026-12-09 | 未识别时间显式告警（杜绝静默降级） | 时间限定信息未被理解时直接沉默按全量数据输出；新增 `unparsed_time_warning` 与数据集覆盖时间提示，杜绝静默忽略时间条件 | `c8e46d5` | 已修复并回归通过 |
-| **V-20** | 2026-12-09 | SPF 生效分析全链路漏斗可读性增强 | 存在流控且 `codeUsrSpfFlag` 部分为空时，问“这份数据的spf生效情况怎么样”仅报孤立生效条数；补充原始总行数、流控过滤数、有效行数、ON/OFF/NULL 空值行数、开关态与去重口径完整漏斗 | 当前提交 | 已修复并回归通过 |
+| **V-20** | 2026-12-09 | SPF 生效分析全链路漏斗可读性增强 | 存在流控且 `codeUsrSpfFlag` 部分为空时，问“这份数据的spf生效情况怎么样”仅报孤立生效条数；补充原始总行数、流控过滤数、有效行数、ON/OFF/NULL 空值行数、开关态与去重口径完整漏斗 | `6492137` | 已修复并回归通过 |
+| **V-21** | 2026-12-09 | 大文件多份上传 `WinError 64` 与前端状态同步 | Windows 在线上传 10×200MB（2GB）报 `WinError 64` 且界面不见新数据需重启才见；改为 16MB 幂等分片直写上传（3 次重试）、加固 uvicorn 与前端断线自愈自动刷新 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -225,4 +226,18 @@
   2. **全量可核验断言注册（`tools/compute_stats.py`）**：将完整漏斗计数、开关态分布与三层粒度（`record / sounding_round / segment`）总数/ON/OFF/空混态全部注册为 `ClaimableMetric`，保留 `partial` 覆盖下禁报精确比率的强约束；
   3. **专属高可读性结论合成（`agent/graph.py`）**：为 `ACTIVATION_RATIO` 构建结构化中文漏斗结论（原始总数据 → 流控/异常过滤 → 流控处理后有效数据 → `codeUsrSpfFlag` ON/OFF/NULL 空值分布 → `srsSpfSwitch` 开关状态 → 轮发级/连接段级去重口径 + `partial` 覆盖说明），全数字走 `{{claim:...}}` 零幻觉核验。
 - **回归用例**：`tests/test_real_data_e2e.py::test_spf_activation_funnel_with_flow_ctrl_and_null_flags`。
+
+---
+
+### V-21：Windows 在线上传 10×200MB（2GB）出现 `WinError 64` 且界面不见新数据（重启后可见）
+- **复现现象**：在 Windows 本地工作台一次性上传 10 份 200MB CSV（共 2GB）后，后台/连接出现 `WinError 64（指定的网络名不再可用）`，前端报错且左侧数据集列表看不到新加入的数据；重启工作台后新数据才显现。
+- **根因定位**：
+  1. **单次 2GB 大 multipart 请求与双倍磁盘拷贝**：旧上传接口将 2GB 打包进单次 `POST /api/datasets/upload-jobs`，Starlette 先写入系统 Temp `SpooledTemporaryFile`，再在 HTTP 响应前同步执行 `shutil.copyfileobj` 二次拷贝 2GB 到 `uploads/`；在长达数十秒的无响应字节拷贝窗口内，Windows `ProactorEventLoop` / 浏览器连接重置触发 `WinError 64`；
+  2. **前端断线后丢失 `job_id` 且缺少自动恢复/刷新**：后端虽已启动后台 ETL 并在几分钟后成功写入 SQLite（故重启后可见），但前端 XHR 报错退出后既未接管 `/api/datasets/import-jobs` 活跃任务，也未轮询刷新 `/api/datasets` 列表。
+- **修复方案**：
+  1. **16MB 幂等分片直写协议（`app/api_server.py`）**：新增 `_UploadBatchStore` 与 `POST /api/datasets/upload-sessions` → `POST /api/datasets/upload-sessions/{batch_id}/chunks`（直接读取 `request.stream()` 按 `offset` 幂等直写目标文件，彻底免去 Starlette 临时盘与双倍拷贝）→ `POST /api/datasets/upload-sessions/{batch_id}/commit`（幂等提交后台 ETL）；同时将旧 `/api/datasets/upload-jobs` 升级为 4MB 异步流式写盘，并在 `app/cli.py` 加固 `uvicorn.run(timeout_keep_alive=120, h11_max_incomplete_event_size=64MB)`；
+  2. **前端分片上传 + 单片重试 + 断线自愈与实时同步（`app/static/index.html`）**：
+     - `uploadFilesChunked()` 将大文件按 16MB 切片逐片上传，单片支持 3 次指数退避自动重试并实时展示逐文件、逐分片与吞吐率（MB/s）进度；
+     - 新增 `syncBackgroundImports()`、`refreshDatasetsOnly()`、`scheduleIngestingSync()` 与左侧手动 `刷新` 按钮：页面加载、轮询推进、上传波动或存在 `INGESTING` 数据集时自动接管后台任务并实时刷新数据集列表，杜绝“重启才可见”。
+- **回归用例**：`tests/test_real_data_e2e.py::test_chunked_upload_session_idempotent_retry_and_auto_sync`。
 

@@ -133,7 +133,13 @@ def main(argv: Iterable[str] | None = None) -> None:
         from .api_server import create_app
 
         app = create_app(settings)
-        uvicorn.run(app, host=args.host or settings.host, port=args.port or settings.port)
+        uvicorn.run(
+            app,
+            host=args.host or settings.host,
+            port=args.port or settings.port,
+            timeout_keep_alive=120,
+            h11_max_incomplete_event_size=64 * 1024 * 1024,
+        )
 
 
 if __name__ == "__main__":

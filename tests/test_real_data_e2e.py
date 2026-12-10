@@ -690,6 +690,94 @@ def test_spf_activation_funnel_with_flow_ctrl_and_null_flags(tmp_path: Path) -> 
     assert "原始总数据" in ans_r and "流控处理后有效数据" in ans_r and "标志位为空（NULL）" in ans_r
 
 
+def test_chunked_upload_session_idempotent_retry_and_auto_sync(tmp_path: Path) -> None:
+    """回归实测问题（V-21）：
+    模拟 Windows 在线工作台大文件多份上传（10x200MB 场景）：
+    1) 走 /api/datasets/upload-sessions -> 分片按偏移量幂等直写 /chunks -> /commit；
+    2) 故意重复重发同一分片（模拟 WinError 64 断连后自动重试），验证落盘字节完全无损无重复；
+    3) 重复调用 /commit 验证幂等返回同一 job_id；
+    4) 校验后台入库完成后 /api/datasets 立即可见 READY 新数据集且 SPA 具备自动同步与重试逻辑。
+    """
+    import time as _time
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    app = create_app(settings)
+    client = TestClient(app)
+
+    r_sess = client.post(
+        "/api/datasets/upload-sessions",
+        json={"display_name": "分片大文件回归测试集", "scs_khz": 30, "file_count": 2},
+    )
+    assert r_sess.status_code == 200, r_sess.text
+    batch_id = r_sess.json()["batch_id"]
+
+    chunk_sz = 128 * 1024  # 128 KB 分片模拟多片传输
+    for f_idx, fpath in enumerate((CSV_STD, CSV_TA)):
+        raw = fpath.read_bytes()
+        total_chunks = max(1, (len(raw) + chunk_sz - 1) // chunk_sz)
+        for c_idx in range(total_chunks):
+            off = c_idx * chunk_sz
+            piece = raw[off : off + chunk_sz]
+            params = {
+                "filename": fpath.name,
+                "file_index": f_idx,
+                "chunk_index": c_idx,
+                "total_chunks": total_chunks,
+                "offset": off,
+            }
+            r_c = client.post(
+                f"/api/datasets/upload-sessions/{batch_id}/chunks",
+                params=params,
+                content=piece,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert r_c.status_code == 200, r_c.text
+            # 模拟 WinError 64 断连重试：对第 0 份文件的第 1 片故意重传一次相同偏移
+            if f_idx == 0 and c_idx == min(1, total_chunks - 1):
+                r_retry = client.post(
+                    f"/api/datasets/upload-sessions/{batch_id}/chunks",
+                    params=params,
+                    content=piece,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                assert r_retry.status_code == 200, r_retry.text
+
+    # 验证落盘文件与原始字节 100% 一致（无重复追加、无截断）
+    batch_rec = app.state.upload_batches.get(batch_id)
+    assert Path(batch_rec["files"][0]["path"]).read_bytes() == CSV_STD.read_bytes()
+    assert Path(batch_rec["files"][1]["path"]).read_bytes() == CSV_TA.read_bytes()
+
+    # 提交入库并验证幂等 commit
+    r_cm1 = client.post(f"/api/datasets/upload-sessions/{batch_id}/commit")
+    assert r_cm1.status_code == 200, r_cm1.text
+    job_id = r_cm1.json()["job_id"]
+    r_cm2 = client.post(f"/api/datasets/upload-sessions/{batch_id}/commit")
+    assert r_cm2.status_code == 200 and r_cm2.json()["job_id"] == job_id
+
+    final_job = None
+    for _ in range(80):
+        st = client.get(f"/api/datasets/import-jobs/{job_id}").json()
+        if st["status"] in ("COMPLETED", "FAILED"):
+            final_job = st
+            break
+        _time.sleep(0.1)
+
+    assert final_job is not None and final_job["status"] == "COMPLETED", final_job
+    assert final_job["result"]["files_ingested"] == 2
+    assert final_job["result"]["valid_flow_rows"] > 0
+
+    # 新数据集必须立即在 /api/datasets 可见且为 READY
+    ds_list = client.get("/api/datasets").json()
+    matched = [d for d in ds_list if d["display_name"] == "分片大文件回归测试集"]
+    assert len(matched) == 1 and matched[0]["status"] == "READY"
+
+    # 验证 SPA 包含分片上传与后台自动同步机制
+    html = client.get("/").text
+    for marker in ("uploadFilesChunked", "/api/datasets/upload-sessions", "syncBackgroundImports", "refreshDatasetsOnly"):
+        assert marker in html
+
+
+
 
 
 

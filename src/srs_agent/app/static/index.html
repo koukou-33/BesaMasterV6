@@ -49,7 +49,10 @@
         <section class="rail-section">
           <div class="rail-hd">
             <span>数据集</span>
-            <button class="link-action" onclick="openImportModal()" style="padding:1px 4px;">+ 导入数据</button>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button class="link-action" onclick="refreshAll()" style="padding:1px 4px;color:var(--text-secondary);" title="同步最新数据集列表">刷新</button>
+              <button class="link-action" onclick="openImportModal()" style="padding:1px 4px;">+ 导入数据</button>
+            </div>
           </div>
           <div class="bg-import-banner" id="bgImportBanner" onclick="openImportModal()" title="点击查看实时导入进度">
             <div style="display:flex;justify-content:space-between;gap:6px;">
@@ -328,6 +331,43 @@ function toggleTheme() {
 }
 
 /* ---------------- Data Loading & Compact Rail ---------------- */
+let ingestSyncTimer = null;
+
+async function refreshDatasetsOnly() {
+  try {
+    [sessions, datasets] = await Promise.all([api("/api/sessions"), api("/api/datasets")]);
+    renderSidebar();
+    scheduleIngestingSync();
+  } catch (_) {}
+}
+
+function scheduleIngestingSync() {
+  if (ingestSyncTimer) { clearTimeout(ingestSyncTimer); ingestSyncTimer = null; }
+  const hasIngesting = datasets.some(d => d.status === "INGESTING");
+  if (hasIngesting && !activeImportJobId) {
+    ingestSyncTimer = setTimeout(async () => {
+      await refreshDatasetsOnly();
+      await syncBackgroundImports();
+    }, 2500);
+  }
+}
+
+async function syncBackgroundImports() {
+  try {
+    const jobs = await api("/api/datasets/import-jobs");
+    const running = (jobs || []).find(j => j.status === "RUNNING");
+    if (running && !activeImportJobId) {
+      activeImportJobId = running.job_id;
+      const btn = document.getElementById("impSubmitBtn");
+      if (btn) { btn.disabled = true; btn.textContent = "导入中..."; }
+      renderImportProgress(running);
+      pollImportJob(running.job_id);
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 async function refreshAll() {
   [sessions, datasets] = await Promise.all([api("/api/sessions"), api("/api/datasets")]);
   const logs = await api("/api/logs/summary");
@@ -335,6 +375,8 @@ async function refreshAll() {
     `已入库 ${logs.metrics.etl_file_runs} 文件 / ${logs.metrics.total_turns} 轮诊断 / 平均 ${logs.metrics.avg_steps} 步`;
   if (!activeSessionId && sessions.length) activeSessionId = sessions[0].session_id;
   renderSidebar();
+  scheduleIngestingSync();
+  syncBackgroundImports();
   if (activeSessionId) await loadTurns();
   else {
     resetChartPanel("请先在左侧新建或选择一个诊断会话");
@@ -364,14 +406,21 @@ function renderSidebar() {
     const m = mountedMap[d.dataset_id];
     const isMounted = Boolean(m && m.enabled);
     const arm = m ? m.role_arm : "SINGLE";
+    const statusTxt = d.status === "INGESTING"
+      ? `<span style="color:var(--accent);">入库中...</span>`
+      : (d.status === "PARTIAL_READY"
+        ? `<span style="color:var(--status-warn);">部分就绪</span>`
+        : (d.status === "FAILED"
+          ? `<span style="color:var(--status-err);">入库失败</span>`
+          : `${d.scs_khz || 30} kHz`));
     return `
-      <div class="ds-row ${isMounted ? 'mounted' : ''}" title="${escapeHtml(d.display_name)} (${d.dataset_id})">
+      <div class="ds-row ${isMounted ? 'mounted' : ''}" title="${escapeHtml(d.display_name)} (${d.dataset_id}, ${d.status || 'READY'})">
         <div class="ds-top">
           <input type="checkbox" id="ds_cb_${d.dataset_id}" ${isMounted ? "checked" : ""} onchange="toggleMount('${d.dataset_id}', this.checked, '${arm}')" />
           <label class="ds-name" for="ds_cb_${d.dataset_id}">${escapeHtml(d.display_name)}</label>
         </div>
         <div class="ds-sub">
-          <span>${d.scs_khz || 30} kHz</span>
+          <span>${statusTxt}</span>
           <select class="arm-select" onchange="toggleMount('${d.dataset_id}', true, this.value)" aria-label="角色">
             ${["SINGLE", "A", "B", "BATCH"].map(v => `<option value="${v}" ${arm === v ? "selected" : ""}>${v}</option>`).join("")}
           </select>
@@ -1134,13 +1183,14 @@ function renderImportProgress(job) {
   }
 }
 
-function uploadWithProgress(url, formData, onProgress) {
+function uploadWithProgress(url, body, onProgress, contentType) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
+    if (contentType) xhr.setRequestHeader("Content-Type", contentType);
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && onProgress) {
-        onProgress(Math.round((ev.loaded / ev.total) * 100), ev.loaded, ev.total);
+        onProgress(ev.loaded, ev.total);
       }
     };
     xhr.onload = () => {
@@ -1156,10 +1206,138 @@ function uploadWithProgress(url, formData, onProgress) {
         }
       }
     };
-    xhr.onerror = () => reject(new Error("网络传输中断"));
-    xhr.send(formData);
+    xhr.onerror = () => reject(new Error("网络传输中断（如 WinError 64 连接重置）"));
+    xhr.ontimeout = () => reject(new Error("单分片传输超时"));
+    xhr.send(body);
   });
 }
+
+async function uploadFilesChunked(files, displayName, scsKhz) {
+  // 16MB 分片直写协议：彻底规避 GB 级单次 multipart 引发的 Windows WinError 64 与双倍磁盘拷贝；支持单片 3 次指数退避重试
+  // （后端同时保留 /api/datasets/upload-jobs 供小文件兼容）
+  const CHUNK_SIZE = 16 * 1024 * 1024;
+  const MAX_RETRIES = 3;
+  const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+  const logs = [`创建分片上传批次：共 ${files.length} 份文件（总计 ${formatBytes(totalBytes)}，每片 16 MB）...`];
+  const fileStates = files.map((f, idx) => ({
+    file_seq: idx + 1,
+    file_name: f.name,
+    status: "PENDING",
+    stage: "QUEUED",
+    progress: 0,
+    valid_flow_rows: 0,
+    elapsed_s: 0
+  }));
+
+  const emitUploadUi = (pct, curName, msg) => {
+    const doneCnt = fileStates.filter(x => x.status === "DONE").length;
+    renderImportProgress({
+      status: "RUNNING",
+      stage: "UPLOADING",
+      percent: pct,
+      total_files: files.length,
+      completed_files: doneCnt,
+      current_file_name: curName,
+      message: msg,
+      files: fileStates.map(x => ({ ...x })),
+      logs: logs.slice(-60)
+    });
+  };
+
+  emitUploadUi(1, files[0]?.name || "", `正在初始化 ${files.length} 份文件的分片上传会话...`);
+  const sess = await api("/api/datasets/upload-sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      display_name: displayName || null,
+      scs_khz: scsKhz,
+      file_count: files.length
+    })
+  });
+  const batchId = sess.batch_id;
+  logs.push(`上传会话已建立 (${batchId})，开始逐文件分片直写...`);
+
+  let uploadedBeforeCurrentFile = 0;
+  const tStart = Date.now();
+
+  for (let fi = 0; fi < files.length; fi++) {
+    const file = files[fi];
+    const fSize = file.size || 0;
+    const totalChunks = Math.max(1, Math.ceil(fSize / CHUNK_SIZE));
+    const fStart = Date.now();
+    fileStates[fi].status = "RUNNING";
+    fileStates[fi].stage = "UPLOADING";
+    logs.push(`[${fi + 1}/${files.length}] 开始上传 ${file.name} (${formatBytes(fSize)}, ${totalChunks} 分片)`);
+
+    for (let ci = 0; ci < totalChunks; ci++) {
+      const offset = ci * CHUNK_SIZE;
+      const end = Math.min(fSize, offset + CHUNK_SIZE);
+      const blob = file.slice(offset, end);
+      const q = new URLSearchParams({
+        filename: file.name,
+        file_index: String(fi),
+        chunk_index: String(ci),
+        total_chunks: String(totalChunks),
+        offset: String(offset)
+      });
+      const url = `/api/datasets/upload-sessions/${encodeURIComponent(batchId)}/chunks?${q.toString()}`;
+
+      let attempt = 0;
+      while (true) {
+        try {
+          await uploadWithProgress(url, blob, (loadedInChunk) => {
+            const curLoaded = uploadedBeforeCurrentFile + offset + loadedInChunk;
+            const rawPct = totalBytes > 0 ? (curLoaded / totalBytes) : 1;
+            const mappedPct = Math.max(1, Math.min(28, Math.round(rawPct * 28)));
+            const elapsedSec = Math.max(0.2, (Date.now() - tStart) / 1000);
+            const mbps = (curLoaded / (1024 * 1024)) / elapsedSec;
+            fileStates[fi].progress = fSize > 0 ? Math.min(0.99, (offset + loadedInChunk) / fSize) : 1;
+            emitUploadUi(
+              mappedPct,
+              file.name,
+              `上传 [${fi + 1}/${files.length}] ${file.name} 分片 ${ci + 1}/${totalChunks}（${formatBytes(curLoaded)} / ${formatBytes(totalBytes)}，${mbps.toFixed(1)} MB/s）`
+            );
+          }, "application/octet-stream");
+          break;
+        } catch (err) {
+          attempt++;
+          if (attempt > MAX_RETRIES) {
+            fileStates[fi].status = "FAILED";
+            fileStates[fi].error = err.message;
+            logs.push(`[失败] ${file.name} 分片 ${ci + 1}/${totalChunks} 重试 ${MAX_RETRIES} 次后仍失败：${err.message}`);
+            throw err;
+          }
+          const backoffMs = 500 * Math.pow(2, attempt - 1);
+          logs.push(`[重试 ${attempt}/${MAX_RETRIES}] ${file.name} 分片 ${ci + 1}/${totalChunks} 传输波动（${err.message}），${backoffMs}ms 后自动续传...`);
+          emitUploadUi(
+            Math.max(1, Math.min(28, Math.round(((uploadedBeforeCurrentFile + offset) / Math.max(1, totalBytes)) * 28))),
+            file.name,
+            `${file.name} 分片 ${ci + 1}/${totalChunks} 第 ${attempt} 次自动续传中...`
+          );
+          await new Promise(r => setTimeout(r, backoffMs));
+        }
+      }
+    }
+
+    uploadedBeforeCurrentFile += fSize;
+    fileStates[fi].status = "DONE";
+    fileStates[fi].progress = 1;
+    fileStates[fi].elapsed_s = (Date.now() - fStart) / 1000;
+    logs.push(`[${fi + 1}/${files.length}] 上传完成 ${file.name}（${fileStates[fi].elapsed_s.toFixed(1)}s）`);
+    emitUploadUi(
+      Math.max(2, Math.min(29, Math.round((uploadedBeforeCurrentFile / Math.max(1, totalBytes)) * 29))),
+      file.name,
+      `已完成 ${fi + 1}/${files.length} 份文件传输...`
+    );
+  }
+
+  logs.push(`全部 ${files.length} 份文件上传完毕，正在提交启动后台 Pass1/Pass2 无损 ETL...`);
+  emitUploadUi(30, "", "上传完成，正在启动后台无损 ETL...");
+  return await api(`/api/datasets/upload-sessions/${encodeURIComponent(batchId)}/commit`, { method: "POST" });
+}
+
+let pollFailStreak = 0;
+let lastKnownCompletedFiles = -1;
+let lastKnownJobDatasetId = "";
 
 async function pollImportJob(jobId) {
   if (importPollTimer) { clearTimeout(importPollTimer); importPollTimer = null; }
@@ -1167,15 +1345,26 @@ async function pollImportJob(jobId) {
   const btn = document.getElementById("impSubmitBtn");
   try {
     const job = await api(`/api/datasets/import-jobs/${encodeURIComponent(jobId)}`);
+    pollFailStreak = 0;
     renderImportProgress(job);
+
+    // 当后台刚创建 dataset_id 或有新文件完成时，轻量同步左侧数据集列表，用户无需等待重启即可实时看到新数据
+    if ((job.dataset_id && job.dataset_id !== lastKnownJobDatasetId) || (job.completed_files || 0) > lastKnownCompletedFiles) {
+      lastKnownJobDatasetId = job.dataset_id || lastKnownJobDatasetId;
+      lastKnownCompletedFiles = job.completed_files || 0;
+      refreshDatasetsOnly();
+    }
+
     if (job.status === "RUNNING") {
       stEl.style.color = "var(--accent)";
       stEl.textContent = job.message || "后台正在执行无损 ETL...";
-      importPollTimer = setTimeout(() => pollImportJob(jobId), 320);
+      importPollTimer = setTimeout(() => pollImportJob(jobId), 450);
       return;
     }
 
     activeImportJobId = null;
+    lastKnownCompletedFiles = -1;
+    lastKnownJobDatasetId = "";
     btn.disabled = false;
     btn.textContent = "开始导入";
     if (job.status === "COMPLETED" && job.result) {
@@ -1198,13 +1387,22 @@ async function pollImportJob(jobId) {
     } else {
       stEl.style.color = "var(--status-err)";
       stEl.textContent = `导入失败：${job.error || job.message || "未知错误"}`;
+      await refreshDatasetsOnly();
     }
   } catch (err) {
+    pollFailStreak++;
+    if (pollFailStreak <= 6) {
+      stEl.style.color = "var(--status-warn)";
+      stEl.textContent = `进度轮询暂时波动（第 ${pollFailStreak} 次重试），后台 ETL 仍在继续...`;
+      importPollTimer = setTimeout(() => pollImportJob(jobId), 1200);
+      return;
+    }
     activeImportJobId = null;
     btn.disabled = false;
     btn.textContent = "开始导入";
     stEl.style.color = "var(--status-err)";
-    stEl.textContent = `进度查询失败：${err.message}`;
+    stEl.textContent = `进度查询中断：${err.message}（可点击左侧“刷新”同步后台已入库数据）`;
+    await refreshDatasetsOnly();
   }
 }
 
@@ -1219,6 +1417,9 @@ async function submitImport() {
   btn.disabled = true;
   btn.textContent = "导入中...";
   stEl.style.color = "var(--accent)";
+  pollFailStreak = 0;
+  lastKnownCompletedFiles = -1;
+  lastKnownJobDatasetId = "";
   try {
     let job;
     if (importTab === "browse") {
@@ -1235,23 +1436,7 @@ async function submitImport() {
       });
     } else {
       if (!selectedUploadFiles.length) throw new Error("请先选择要上传的本地文件");
-      const fd = new FormData();
-      selectedUploadFiles.forEach(f => fd.append("files", f));
-      fd.append("display_name", displayName);
-      fd.append("scs_khz", String(scsKhz));
-      renderImportProgress({
-        status: "RUNNING", stage: "UPLOADING", percent: 1, total_files: selectedUploadFiles.length, completed_files: 0,
-        message: `正在上传 ${selectedUploadFiles.length} 份本地文件...`,
-        logs: [`开始上传 ${selectedUploadFiles.length} 份本地文件到工作区...`]
-      });
-      job = await uploadWithProgress("/api/datasets/upload-jobs", fd, (upPct, loaded, total) => {
-        const mapped = Math.max(1, Math.min(18, Math.round(upPct * 0.18)));
-        renderImportProgress({
-          status: "RUNNING", stage: "UPLOADING", percent: mapped, total_files: selectedUploadFiles.length, completed_files: 0,
-          message: `正在上传本地文件：${upPct}%（${formatBytes(loaded)} / ${formatBytes(total)}）`,
-          logs: [`正在上传 ${selectedUploadFiles.length} 份本地文件：${upPct}%（${formatBytes(loaded)} / ${formatBytes(total)}）`]
-        });
-      });
+      job = await uploadFilesChunked(selectedUploadFiles, displayName, scsKhz);
     }
 
     activeImportJobId = job.job_id;
@@ -1259,10 +1444,18 @@ async function submitImport() {
     pollImportJob(job.job_id);
   } catch (err) {
     activeImportJobId = null;
-    btn.disabled = false;
-    btn.textContent = "开始导入";
-    stEl.style.color = "var(--status-err)";
-    stEl.textContent = `导入失败：${err.message}`;
+    // 断线自愈：若后台其实已创建导入任务或新数据集，自动接管并刷新侧栏，杜绝“重启才可见”
+    const recovered = await syncBackgroundImports();
+    await refreshDatasetsOnly();
+    if (!recovered) {
+      btn.disabled = false;
+      btn.textContent = "开始导入";
+      stEl.style.color = "var(--status-err)";
+      stEl.textContent = `导入失败：${err.message}`;
+    } else {
+      stEl.style.color = "var(--accent)";
+      stEl.textContent = "检测到后台导入任务仍在运行，已自动重新接管实时进度...";
+    }
   }
 }
 
