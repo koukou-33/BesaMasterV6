@@ -421,12 +421,11 @@ def test_v36_pass2a_bulk_load_narrow_flow_and_time_align_perf(tmp_path: Path, mo
     from srs_agent.data.etl_srs import _bulk_load_temp_table_via_csv, ingest_single_srs_file
     from srs_agent.data.time_align import compute_coordinates_and_continuity_fill
 
-    # 1. Dynamic duckdb_threads default & env override
+    # 1. Safe duckdb_threads=2 default (avoids 4186-col OOM/scheduler tax at 8 threads) & env override
     monkeypatch.delenv("SRS_DUCKDB_THREADS", raising=False)
-    expected_default = max(2, min(8, os.cpu_count() or 2))
-    assert AppSettings().duckdb_threads == expected_default
-    monkeypatch.setenv("SRS_DUCKDB_THREADS", "5")
-    assert AppSettings().duckdb_threads == 5
+    assert AppSettings().duckdb_threads == 2
+    monkeypatch.setenv("SRS_DUCKDB_THREADS", "4")
+    assert AppSettings().duckdb_threads == 4
     monkeypatch.delenv("SRS_DUCKDB_THREADS", raising=False)
 
     # 2. _bulk_load_temp_table_via_csv handles empty, NULL, bool, float, commas/quotes, and leaves 0 temp files

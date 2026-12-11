@@ -482,4 +482,18 @@
   - 端到端总耗时：`94.33s` → `12.26s`（**7.7x 提速**；多核机器 + 15 万~20 万行场景预计由 3~5 分钟压至 10~20 秒级）。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_v36_pass2a_bulk_load_narrow_flow_and_time_align_perf` 及全量 `pytest -v tests/` 通过。
 
+---
+
+### V-37：8 线程超宽表调度税与内存膨胀复核（回退单连接默认 2 线程 + 消除 `nextval` 序列锁）
+- **实测反馈与复现验证**：现场实测 `duckdb_threads=8` 性能反降。使用 220 MB / 4,186 列（Pass 1 含 5,754 个聚合表达式）实测 `threads = 1 / 2 / 4 / 8` 证实：
+  - `threads=1`：Pass 1 `7.731s`，Pass 2A `5.926s`；
+  - **`threads=2`（最优甜点）**：Pass 1 **`3.796s~4.025s`**，Pass 2A `6.105s`，零溢出；
+  - `threads=4`：Pass 1 反升至 `4.058s`（多核合并与缓存抖动已抵消收益）；
+  - `threads=8`：因每线程均分配 4,186 列解析缓冲与 5,754 个线程局部聚合态，即便关闭 `preserve_insertion_order` 也直接撞穿 `3.7 GiB / 3.7 GiB` 内存上限（触发 OOM 或大内存机上的频繁临时盘落盘 + L3 缓存抖动 + 调度税）。
+- **修改方案**：
+  1. `src/srs_agent/config.py` 与 `src/srs_agent/data/etl_srs.py`：默认单连接 `duckdb_threads` 恢复为 **`2`**（多核并行通过 `etl_workers` 文件级并发承担，而非单连接拆 8 线程；仍保留 `SRS_DUCKDB_THREADS` 环境变量手动覆盖）；
+  2. `src/srs_agent/data/etl_srs.py`：`stage_raw` 行号生成由全局序列锁 `nextval('seq_srs_row_id')` 改为无锁 `ROW_NUMBER() OVER ()`（实测更稳定且微快），完整保留 `_bulk_load_temp_table_via_csv`（253x）与 6 窄列流控窗口。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v36_pass2a_bulk_load_narrow_flow_and_time_align_perf` 及 `srs-agent validate` 通过。
+
+
 

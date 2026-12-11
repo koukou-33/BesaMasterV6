@@ -12,14 +12,16 @@ def _default_repo_root() -> Path:
 
 
 def _default_duckdb_threads() -> int:
+    # 4,186 列超宽 SRS CSV 在 Pass 1（5,700+ 聚合）下每线程均需分配全列解析缓冲与聚合态；
+    # 实测 2 线程最优（3.80s），4 线程略降（4.06s），8 线程触发 3.7 GiB 内存上限/落盘抖动与调度税，
+    # 故默认单连接锁定 2 线程（多文件并行由 etl_workers 承担），仍支持 SRS_DUCKDB_THREADS 手动覆盖。
     raw = os.getenv("SRS_DUCKDB_THREADS")
     if raw:
         try:
             return max(1, int(raw))
         except ValueError:
             pass
-    cpu_cnt = os.cpu_count() or 2
-    return max(2, min(8, cpu_cnt))
+    return 2
 
 
 class AppSettings(BaseModel):

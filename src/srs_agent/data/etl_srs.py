@@ -189,17 +189,13 @@ def ingest_single_srs_file(
     file_seq: int = 1,
     scs_khz: int = 30,
     catalog_dtypes: dict[str, str] | None = None,
-    duckdb_threads: int | None = None,
+    duckdb_threads: int = 2,
     duckdb_memory_limit: str = "4GB",
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_token: CancellationToken | None = None,
 ) -> EtlFileResult:
     t0 = time.perf_counter()
-    effective_threads = (
-        max(1, int(duckdb_threads))
-        if duckdb_threads is not None
-        else max(2, min(8, os.cpu_count() or 2))
-    )
+    effective_threads = max(1, int(duckdb_threads))
     orig_path_str = str(csv_path)
     orig_name = csv_path.name
     unc_flag = is_unc_path(orig_path_str)
@@ -401,14 +397,13 @@ def ingest_single_srs_file(
 
             stage_select = ", ".join(
                 [
-                    "nextval('seq_srs_row_id') AS file_row_id",
+                    "ROW_NUMBER() OVER () AS file_row_id",
                     f"{corrupt_expr} AS __is_corrupted",
                     crnti_expr,
                     *proj_exprs,
                 ]
             )
 
-            con.execute("CREATE OR REPLACE TEMP SEQUENCE seq_srs_row_id START 1;")
             con.execute(f"CREATE TEMP TABLE stage_raw AS SELECT {stage_select} FROM {read_csv_expr} AS src;")
             _check_cancel()
 
