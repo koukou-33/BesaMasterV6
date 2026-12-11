@@ -37,7 +37,8 @@
 | **V-27** | 2026-12-10 | 1-to-N 全表伴随指标联动扫描执行体与耦合词表升级 | 轮 4 追问“18突变到74这个时间点有没有什么指标跟随一起变化，这个突变可能是什么引起的”被打回 `ANOMALY_DIAGNOSE` 且耦合轨道仅支持固定 2 指标；扩展跟随/成因词表与护栏优先级，新增 `scan_co_moving_metrics` 1-to-N 事件窗口全表扫描与专属报告合成 | `e05b2ee` | 已修复并回归通过 |
 | **V-28** | 2026-12-10 | 历史事件指代解析与跨轮 `wall_time_range` 继承（消除答案回转） | 轮 3 细化 `01:34` 窗口后，轮 4 含事件指代“18突变到74这个时间点”因无事件解析且时间窗未跨轮继承导致回转成轮 2 全时段逐字答复；建立 `known_events` 历史事件库、数值跳变/SFN/回指解析器与 `wall_time_range` 跨轮继承通道 | `e05b2ee` | 已修复并回归通过 |
 | **V-29** | 2026-12-10 | 固化 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析流程与工具 | 按无线外场/实验室专家联合排障 SOP 固化 5 步分析内核（AMBR↔多CRNTI 映射、537 谱效/权值/SU·MU 占比、537 Rank/MCS 双时序图、SRS 统计与带 BWP 切换/重配竖虚线及特性标志位叠加的 3 组时序图、A/B 相同 AMBR 拉齐对照），补全知识资产、原子工具、Playbook、图表引擎、API 与 CLI | `aeebfa3` / `8d87792` | 已实现并回归通过 |
-| **V-30** | 2026-12-10 | 真实工作台接入 V-29 联合看板 + `gemini-frontend-design` 文本排版重构 + Pie/Bar 渲染修复 | 消除真实工作台与示例看板差距：前端新增 `+537` 浏览/上传挂载、快捷 5 步入口与 AMBR 联动联合看板；全面改造结论文本为分段分点 Markdown，重构中间对话流（问题块+折叠展开）与右侧阅读视图（核心结论引导块+可折叠证据链）；浏览器实测顺带发现并根治了工作台 `pie/bar` 图表未定义 `textColor` 空白回归缺陷 | 当前提交 | 已修复并回归通过 |
+| **V-30** | 2026-12-10 | 真实工作台接入 V-29 联合看板 + `gemini-frontend-design` 文本排版重构 + Pie/Bar 渲染修复 | 消除真实工作台与示例看板差距：前端新增 `+537` 浏览/上传挂载、快捷 5 步入口与 AMBR 联动联合看板；全面改造结论文本为分段分点 Markdown，重构中间对话流（问题块+折叠展开）与右侧阅读视图（核心结论引导块+可折叠证据链）；浏览器实测顺带发现并根治了工作台 `pie/bar` 图表未定义 `textColor` 空白回归缺陷 | `2756665` | 已修复并回归通过 |
+| **V-31** | 2026-12-10 | 537 数据读取卡住根治：表头自动分流 + 零窗口流式入库 + `+537` 非阻塞分片进度条 | 实测读取 L2 537 CSV 卡住，定位出两层根因：① `+ 导入数据` 默认一律走重型 L1 SRS Pass1/流控/时间对齐流程；② `etl_l2_537` 存在 `ROW_NUMBER() OVER ()` 全表窗口物化、`auto_detect=true` 宽表嗅探与前端同步阻塞上传。全面改为 `<1ms` 表头自动识别分流、`CREATE TEMP SEQUENCE` 单趟流式入库（10 万行仅 ~0.37s），并将 `+537` 升级为后台异步任务 + 16MB 分片上传 + 实时进度条 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -369,6 +370,31 @@
      - 中间对话流改用清晰问题块（`.turn-q-block`）+ 结构化 Markdown 结论（长结论自动渐变收起并提供“展开完整结论 / 收起”切换）+ 点分隔元信息底栏；
   4. **浏览器双轮实测修复**：根治 `index.html` `pie/bar` 图表 `textColor` → `titleColor` 空白缺陷，水平条形图增加 `containLabel: true` 左留白，修复单行输入框占位符裁切并补充内联 SVG favicon 消除 404。
 - **验证与回归**：桌面深/浅色（`1440×900`）与移动端（`390×844`）浏览器双轮实测零控制台报错、零水平溢出；`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 补齐 `summary` 与 `attach-l2-upload` 断言，全量 26/26 回归通过。
+
+---
+
+### V-31：537 数据读取卡住根治（表头自动分流 + 零窗口单趟流式入库 + `+537` 非阻塞分片进度条）
+- **复现现象**：实测导入或挂载 L2 537 调度跟踪 CSV 时界面长时间卡住无响应，无法感知处理进展。
+- **两层根因定位**：
+  1. **主入口默认误走重型 L1 SRS 流程**：用户点击工作台 `+ 导入数据` 或批量导入同时含 SRS/537 的目录时，`etl_srs.py::ingest_dataset()` 无条件走 L1 SRS 管道（`fast_prescan` 逐行预扫描 + 800 表达式 Pass 1 列活跃度与类型推断 + 流控/时间连续性补齐 + 阵列 Parquet 拆分），面对 200+ 列大体积 L2 537 CSV 不仅严重耗时卡顿，还会错误登记为 `source_types=["l1_srs"]` 导致无法触发 537 联合视图；
+  2. **L2 537 入库器自身存在全表物化与同步阻塞瓶颈**：
+     - 旧版 `etl_l2_537.py` SQL 中两处使用 `ROW_NUMBER() OVER ()`，在 DuckDB 中触发全表窗口物化与内存膨胀，且未显式限制 `threads / memory_limit / temp_directory`；
+     - 旧版使用 `read_csv(..., auto_detect=true)` 对宽表反复嗅探且丢弃 `normalize_headers_dynamic` 产生的重名/TLV 规范列名，遇 GBK 或带双引号/尾随空列 CSV 易卡死或报错；
+     - 前端 `+537` 挂载走同步阻塞 `POST /api/datasets/{id}/attach-l2` 与单请求 `FormData` `attach-l2-upload`，大文件极易触发浏览器超时或 Windows `WinError 64`，且全程无后台任务进度条与逐文件日志。
+- **修复方案**：
+  1. **毫秒级表头自动识别与分流（`data/header_norm.py` + `data/input_resolver.py` + `data/etl_srs.py`）**：
+     - 新增 `detect_csv_source_type(norm_headers, file_name)`，依据 L2 537 特征列（`schErrCode / schType / tb0TbByteLength / allocRbNum / weightTypeDlsch / suOrMuFlag / ambr / suRank / schRank / cw0SuMcs / tb0SchMcs` 等）与 L1 SRS 特征列在 `<1ms/文件` 精准判别来源类型；
+     - `resolve_input_files(source_type="auto")` 自动发现目录下 SRS 与 537 CSV；
+     - `ingest_dataset()` 对每个文件先做表头判别，自动登记真实 `source_types`（纯 537 / 纯 SRS / 混合 `["l1_srs", "l2_537"]`），凡识别为 `l2_537` 的文件直接旁路至 `ingest_l2_537_file()`，彻底绕过 SRS Pass 1/流控/时间对齐！
+  2. **重构 L2 537 零窗口单趟流式入库引擎（`data/etl_l2_537.py`）**：
+     - 用 DuckDB `CREATE TEMP SEQUENCE __l2_rid START 1` + `nextval('__l2_rid')` 彻底替代 `ROW_NUMBER() OVER ()`（实测 10 万行 CSV 流式转 ZSTD Parquet 仅需 `~0.37s`）；
+     - 显式传入规范化全列字典 `columns={col: 'VARCHAR', ...}` 并关闭 `auto_detect=false`，流式 `TRY_CAST` 已知数值列并剔除尾随 `unnamed_col_*` 空列，自动探测引号字符并支持无引号回退，配齐 `threads / memory_limit / temp_directory / preserve_insertion_order=false / ROW_GROUP_SIZE 100000`；
+     - `attach_l2_537_to_dataset()` 接入 `progress_callback` 与线程池多文件并发入库。
+  3. **`+537` 全链路升级为非阻塞异步任务 + 16MB 分片直写上传（`app/api_server.py` + `app/static/index.html`）**：
+     - 后端新增 `POST /api/datasets/{dataset_id}/attach-l2-jobs` 非阻塞挂载端点，并扩展 `POST /api/datasets/upload-sessions` 支持可选 `target_dataset_id`，使本地上传 537 大文件同样走 16MB 幂等分片直写（3 次自动续传重试）与后台异步入库；
+     - 前端 `STAGE_LABEL_MAP` 新增 `TRANSCODE` 与 `L2_537_STREAM_ETL` 阶段提示，侧栏区分显示 `L2 537` 与 `SRS+537` 徽章，`+537` 浏览与上传均接入统一实时进度条、逐文件耗时与日志流。
+- **回归用例**：`tests/test_real_data_e2e.py::test_l2_537_auto_detect_streaming_and_async_attach_jobs`。
+
 
 
 

@@ -52,6 +52,7 @@ class UploadSessionCreateRequest(BaseModel):
     description: str = ""
     scs_khz: int = 30
     file_count: int = 0
+    target_dataset_id: str | None = None
 
 
 class DatasetPatchRequest(BaseModel):
@@ -183,11 +184,20 @@ class _ImportJobStore:
             job["stage"] = "COMPLETED"
             job["percent"] = 100
             job["result"] = result
-            ds_name = (result.get("dataset") or {}).get("display_name") or job.get("display_name") or ""
-            job["message"] = (
-                f"入库成功：{ds_name}（{result.get('files_ingested', 0)} 份文件，"
-                f"有效流控行 {result.get('valid_flow_rows', 0)}）"
-            )
+            ds_obj = result.get("dataset") or {}
+            ds_name = ds_obj.get("display_name") or job.get("display_name") or ""
+            if result.get("l2_files_attached") is not None:
+                job["message"] = (
+                    f"L2 537 挂载成功：{ds_name}（{result.get('l2_files_attached', 0)} 份文件，"
+                    f"共 {result.get('total_l2_rows', 0)} 行）"
+                )
+            else:
+                stypes = ds_obj.get("source_types") or []
+                row_label = "有效行" if stypes == ["l2_537"] else "有效流控行"
+                job["message"] = (
+                    f"入库成功：{ds_name}（{result.get('files_ingested', 0)} 份文件，"
+                    f"{row_label} {result.get('valid_flow_rows', 0)}）"
+                )
             job["logs"].append(f"[{now}] {job['message']}")
             job["updated_at"] = now
 
@@ -230,7 +240,15 @@ class _UploadBatchStore:
         self._uploads_root = uploads_root
         self._batches: dict[str, dict[str, Any]] = {}
 
-    def create(self, *, display_name: str | None, description: str, scs_khz: int, file_count: int) -> dict[str, Any]:
+    def create(
+        self,
+        *,
+        display_name: str | None,
+        description: str,
+        scs_khz: int,
+        file_count: int,
+        target_dataset_id: str | None = None,
+    ) -> dict[str, Any]:
         batch_id = f"up_{uuid.uuid4().hex[:10]}"
         batch_dir = self._uploads_root / batch_id
         batch_dir.mkdir(parents=True, exist_ok=True)
@@ -241,12 +259,13 @@ class _UploadBatchStore:
             "description": description.strip(),
             "scs_khz": int(scs_khz) or 30,
             "expected_file_count": int(file_count),
+            "target_dataset_id": (target_dataset_id or "").strip() or None,
             "files": {},  # file_index -> {"name": ..., "path": ..., "bytes_written": ...}
             "committed_job_id": None,
         }
         with self._lock:
             self._batches[batch_id] = rec
-            return {"batch_id": batch_id, "scs_khz": rec["scs_khz"]}
+            return {"batch_id": batch_id, "scs_khz": rec["scs_khz"], "target_dataset_id": rec["target_dataset_id"]}
 
     def get(self, batch_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -331,6 +350,57 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         t.start()
         return job
 
+    def _launch_attach_l2_job(
+        *,
+        dataset_id: str,
+        input_paths: list[str],
+        scs_khz: int = 30,
+    ) -> dict[str, Any]:
+        target_ds = rt.db.get_dataset(dataset_id)
+        if target_ds is None:
+            raise HTTPException(status_code=404, detail="目标数据集不存在")
+        job = import_jobs.create(display_name=target_ds.display_name, input_count=len(input_paths))
+        job_id = job["job_id"]
+        import_jobs.update(
+            job_id,
+            {
+                "dataset_id": dataset_id,
+                "display_name": target_ds.display_name,
+                "stage": "QUEUED",
+                "percent": 2,
+                "message": f"已创建 L2 537 挂载任务（{len(input_paths)} 项输入 -> {target_ds.display_name}）...",
+            },
+        )
+
+        def _worker() -> None:
+            try:
+                res = attach_l2_537_to_dataset(
+                    input_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    dataset_id=dataset_id,
+                    scs_khz=scs_khz,
+                    progress_callback=lambda ev: import_jobs.update(job_id, ev),
+                )
+                ds_after = rt.db.get_dataset(dataset_id)
+                total_rows = sum(int(r.get("total_rows") or 0) for r in res)
+                import_jobs.complete(
+                    job_id,
+                    {
+                        "dataset": ds_after.model_dump() if ds_after else target_ds.model_dump(),
+                        "l2_files_attached": len(res),
+                        "total_l2_rows": total_rows,
+                        "files_ingested": len(res),
+                        "valid_flow_rows": total_rows,
+                    },
+                )
+            except Exception as exc:
+                import_jobs.fail(job_id, str(exc))
+
+        t = threading.Thread(target=_worker, name=f"l2-attach-{job_id}", daemon=True)
+        t.start()
+        return import_jobs.get(job_id) or job
+
     # ---------------- Datasets ----------------
     @app.get("/api/datasets")
     def list_datasets() -> list[dict[str, Any]]:
@@ -372,11 +442,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     @app.post("/api/datasets/upload-sessions")
     def create_upload_session(req: UploadSessionCreateRequest) -> dict[str, Any]:
         """创建分片直写上传批次（适用于 10x200MB 等 GB 级多文件上传，彻底规避 Windows WinError 64 与双倍临时盘拷贝）。"""
+        if req.target_dataset_id and rt.db.get_dataset(req.target_dataset_id) is None:
+            raise HTTPException(status_code=404, detail="目标数据集不存在")
         return upload_batches.create(
             display_name=req.display_name,
             description=req.description,
             scs_khz=req.scs_khz,
             file_count=req.file_count,
+            target_dataset_id=req.target_dataset_id,
         )
 
     @app.post("/api/datasets/upload-sessions/{batch_id}/chunks")
@@ -448,12 +521,20 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if not files_dict:
             raise HTTPException(status_code=400, detail="上传批次中没有任何已写入的文件")
         saved_paths = [files_dict[idx]["path"] for idx in sorted(files_dict.keys())]
-        job = _launch_import_job(
-            input_paths=saved_paths,
-            display_name=batch.get("display_name"),
-            description=batch.get("description") or "",
-            scs_khz=int(batch.get("scs_khz") or 30),
-        )
+        target_ds_id = batch.get("target_dataset_id")
+        if target_ds_id:
+            job = _launch_attach_l2_job(
+                dataset_id=target_ds_id,
+                input_paths=saved_paths,
+                scs_khz=int(batch.get("scs_khz") or 30),
+            )
+        else:
+            job = _launch_import_job(
+                input_paths=saved_paths,
+                display_name=batch.get("display_name"),
+                description=batch.get("description") or "",
+                scs_khz=int(batch.get("scs_khz") or 30),
+            )
         upload_batches.mark_committed(batch_id, job["job_id"])
         return job
 
@@ -757,6 +838,17 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     events.append(rec)
         events.sort(key=lambda e: e.get("timestamp", ""))
         return {"turn_id": turn_id, "events": events}
+
+    @app.post("/api/datasets/{dataset_id}/attach-l2-jobs")
+    def start_attach_l2_job(dataset_id: str, req: AttachL2Request) -> dict[str, Any]:
+        """非阻塞启动 L2 537 调度跟踪后台流式入库挂载任务，配合 GET /api/datasets/import-jobs/{job_id} 实时展示进度。"""
+        if not req.input_paths:
+            raise HTTPException(status_code=400, detail="请至少选择一个 L2 537 CSV 文件或目录")
+        return _launch_attach_l2_job(
+            dataset_id=dataset_id,
+            input_paths=req.input_paths,
+            scs_khz=req.scs_khz,
+        )
 
     @app.post("/api/datasets/{dataset_id}/attach-l2")
     async def attach_l2_dataset(dataset_id: str, req: AttachL2Request) -> dict[str, Any]:

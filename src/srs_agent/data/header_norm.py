@@ -137,6 +137,69 @@ def normalize_headers_dynamic(raw_headers: list[str]) -> tuple[list[str], int]:
     return normalized, tlv_idx + 1
 
 
+L2_537_SIGNATURE_COLS: frozenset[str] = frozenset(
+    {
+        "scherrcode",
+        "schtype",
+        "tb0tbbytelength",
+        "allocrbnum",
+        "weighttypedlsch",
+        "suormuflag",
+        "surank",
+        "schrank",
+        "cw0sumcs",
+        "tb0schmcs",
+        "ambr",
+        "ueambr",
+        "dlambr",
+        "schedrank",
+        "dlmcs",
+        "bler",
+    }
+)
+
+L1_SRS_SIGNATURE_COLS: frozenset[str] = frozenset(
+    {
+        "usrrsrp",
+        "srsuenidb",
+        "presinr",
+        "codeusrspfflag",
+        "tavalue",
+        "srsmaxtmdelay",
+        "chereliarho",
+        "instbfsinrgain",
+        "portfreqrsrpuser",
+        "srsspfswitch",
+        "resourcedtxstatus",
+        "symidx",
+    }
+)
+
+
+def detect_csv_source_type(norm_headers: Iterable[str], file_name: str = "") -> str:
+    """基于首行规范化表头在 <1ms 内区分 L2 537 调度跟踪与 L1 SRS 测量跟踪，杜绝 537 误走重型 SRS 流程。"""
+    base_names: set[str] = set()
+    for col in norm_headers:
+        c_low = str(col).strip().lower()
+        if not c_low:
+            continue
+        base_names.add(c_low)
+        m = ARRAY_COL_RE.match(c_low)
+        if m:
+            base_names.add(m.group(1))
+
+    l2_hits = len(base_names & L2_537_SIGNATURE_COLS)
+    l1_hits = len(base_names & L1_SRS_SIGNATURE_COLS)
+
+    if l2_hits >= 2 and l1_hits == 0:
+        return "l2_537"
+    if l2_hits >= 3 and l2_hits > l1_hits:
+        return "l2_537"
+    if "537" in str(file_name).lower() and l1_hits == 0 and (l2_hits >= 1 or "tti" in base_names or "crnti" in base_names):
+        return "l2_537"
+    return "l1_srs"
+
+
 def fast_prescan_row_structure(
     csv_path: Path, expected_cols: int
 ) -> tuple[int, int, list[int], list[int]]:

@@ -21,6 +21,7 @@ from ..schemas import DatasetAsset
 from .header_norm import (
     ARRAY_COL_RE,
     CORE_WHITELIST,
+    detect_csv_source_type,
     detect_encoding_and_header,
     fast_prescan_row_structure,
     normalize_headers_dynamic,
@@ -68,6 +69,7 @@ class EtlFileResult:
     t_total_s: float
     main_parquet: str
     arrays_parquet: str
+    source_type: str = "l1_srs"
     error_code: str | None = None
     error: str | None = None
 
@@ -640,9 +642,23 @@ def ingest_dataset(
                 pass
 
     _emit_job({"stage": "RESOLVING", "percent": 2, "message": f"正在解析输入路径（{len(inputs)} 项）..."})
-    files = resolve_input_files(inputs, source_type="l1_srs", recursive=recursive)
+    files = resolve_input_files(inputs, source_type="auto", recursive=recursive)
     if not files:
-        raise FileNotFoundError(f"未在输入路径中找到匹配的 L1 SRS CSV 文件: {inputs}")
+        raise FileNotFoundError(f"未在输入路径中找到匹配的 CSV 文件: {inputs}")
+
+    # <1ms/文件按首行表头自动识别数据源类型（l2_537 vs l1_srs），彻底杜绝 537 文件误走重型 SRS Pass1/流控/连续补齐流程
+    file_source_types: dict[int, str] = {}
+    for idx, f in enumerate(files, start=1):
+        try:
+            _, raw_hd = detect_encoding_and_header(f, sample_scan_bytes=65536)
+            norm_hd, _ = normalize_headers_dynamic(raw_hd)
+            file_source_types[idx] = detect_csv_source_type(norm_hd, file_name=f.name)
+        except Exception:
+            file_source_types[idx] = "l2_537" if "537" in f.name.lower() else "l1_srs"
+
+    detected_stypes = sorted(set(file_source_types.values())) or ["l1_srs"]
+    l2_cnt = sum(1 for v in file_source_types.values() if v == "l2_537")
+    l1_cnt = sum(1 for v in file_source_types.values() if v == "l1_srs")
 
     ds_id = dataset_id or f"ds_{uuid.uuid4().hex[:8]}"
     disp = display_name or files[0].stem
@@ -655,7 +671,7 @@ def ingest_dataset(
         description=description,
         tags=tags or [],
         input_paths=[str(p) for p in inputs],
-        source_types=["l1_srs"],
+        source_types=detected_stypes,
         scs_khz=scs_khz,  # type: ignore[arg-type]
         status="INGESTING",
     )
@@ -666,6 +682,7 @@ def ingest_dataset(
         idx: {
             "file_seq": idx,
             "file_name": f.name,
+            "source_type": file_source_types[idx],
             "status": "PENDING",
             "stage": "QUEUED",
             "progress": 0.0,
@@ -702,7 +719,16 @@ def ingest_dataset(
             "files": [dict(file_states[i]) for i in range(1, total_files + 1)],
         }
 
-    _emit_job(_snapshot("PREPARING", f"已解析 {total_files} 份 CSV 文件，准备执行 Pass1/Pass2 无损 ETL"))
+    src_summary = (
+        f"自动识别 {l2_cnt} 份 L2 537（极速流式通道）+ {l1_cnt} 份 L1 SRS（无损流控通道）"
+        if (l2_cnt and l1_cnt)
+        else (
+            f"自动识别 {l2_cnt} 份 L2 537 调度跟踪文件，切换极速单趟流式 537 通道"
+            if l2_cnt
+            else f"已解析 {total_files} 份 L1 SRS CSV 文件，准备执行 Pass1/Pass2 无损 ETL"
+        )
+    )
+    _emit_job(_snapshot("PREPARING", src_summary))
 
     def _on_file_progress(ev: dict[str, Any]) -> None:
         idx = int(ev.get("file_seq") or 1)
@@ -734,55 +760,121 @@ def ingest_dataset(
 
     catalog_path = settings.knowledge_dir / "field_catalog" / "l1_srs" / "v1.yaml"
     cat_dtypes = load_catalog_dtypes(catalog_path)
-    out_dir = settings.parquet_dir / ds_id / "l1_srs"
+    out_dir_l1 = settings.parquet_dir / ds_id / "l1_srs"
+    out_dir_l2 = settings.parquet_dir / ds_id / "l2_537"
     w_cnt = max(1, min(workers if workers is not None else settings.etl_workers, total_files, 4))
+    per_worker_threads = max(1, settings.duckdb_threads // w_cnt)
+
+    def _run_one(idx: int, fpath: Path, threads_for_file: int) -> tuple[int, EtlFileResult]:
+        st = file_source_types[idx]
+        t_dir = settings.tmp_dir / f"t_{ds_id}_{idx}"
+        try:
+            if st == "l2_537":
+                from .etl_l2_537 import ingest_l2_537_file
+
+                try:
+                    l2r = ingest_l2_537_file(
+                        fpath,
+                        out_dir_l2,
+                        dataset_id=ds_id,
+                        file_seq=1000 + idx,
+                        scs_khz=scs_khz,
+                        temp_dir=t_dir,
+                        duckdb_threads=threads_for_file,
+                        duckdb_memory_limit=settings.duckdb_memory_limit,
+                        progress_callback=lambda ev: _on_file_progress({**ev, "file_seq": idx}),
+                    )
+                    return idx, EtlFileResult(
+                        dataset_id=ds_id,
+                        display_name=disp,
+                        scs_khz=scs_khz,
+                        file_id=l2r["file_id"],
+                        file_path=l2r["file_path"],
+                        fingerprint=l2r["fingerprint"],
+                        encoding=l2r["encoding"],
+                        file_size_mb=l2r["file_size_mb"],
+                        total_columns=int(l2r.get("total_columns") or 0),
+                        tlv_count=int(l2r.get("tlv_count") or 1),
+                        total_rows=int(l2r["total_rows"]),
+                        empty_lines_skipped=0,
+                        short_rows=0,
+                        extra_rows=0,
+                        rejected_rows=0,
+                        valid_flow_rows=int(l2r["total_rows"]),
+                        dropped_flow_rows=0,
+                        cell_count=1,
+                        domain_count=1,
+                        segment_count=1,
+                        continuity_filled_cells={},
+                        active_main_cols=int(l2r.get("active_main_cols") or 0),
+                        auto_inferred_numeric_cols=0,
+                        dropped_all_null_cols=0,
+                        long_array_families=[],
+                        t_total_s=float(l2r.get("t_total_s") or 0.0),
+                        main_parquet=l2r["main_parquet"],
+                        arrays_parquet="",
+                        source_type="l2_537",
+                    )
+                except Exception as exc:
+                    return idx, EtlFileResult(
+                        dataset_id=ds_id,
+                        display_name=disp,
+                        scs_khz=scs_khz,
+                        file_id=compute_file_id(str(fpath)),
+                        file_path=str(fpath),
+                        fingerprint="",
+                        encoding="unknown",
+                        file_size_mb=round(fpath.stat().st_size / (1024 * 1024), 3) if fpath.exists() else 0.0,
+                        total_columns=0,
+                        tlv_count=0,
+                        total_rows=0,
+                        empty_lines_skipped=0,
+                        short_rows=0,
+                        extra_rows=0,
+                        rejected_rows=0,
+                        valid_flow_rows=0,
+                        dropped_flow_rows=0,
+                        cell_count=0,
+                        domain_count=0,
+                        segment_count=0,
+                        continuity_filled_cells={},
+                        active_main_cols=0,
+                        auto_inferred_numeric_cols=0,
+                        dropped_all_null_cols=0,
+                        long_array_families=[],
+                        t_total_s=0.0,
+                        main_parquet="",
+                        arrays_parquet="",
+                        source_type="l2_537",
+                        error_code="L2_537_ETL_FAILED",
+                        error=str(exc),
+                    )
+            res = ingest_single_srs_file(
+                fpath,
+                out_dir_l1,
+                t_dir,
+                dataset_id=ds_id,
+                display_name=disp,
+                file_seq=idx,
+                scs_khz=scs_khz,
+                catalog_dtypes=cat_dtypes,
+                duckdb_threads=threads_for_file,
+                duckdb_memory_limit=settings.duckdb_memory_limit,
+                progress_callback=_on_file_progress,
+            )
+            return idx, res
+        finally:
+            shutil.rmtree(t_dir, ignore_errors=True)
 
     results_by_idx: dict[int, EtlFileResult] = {}
     if w_cnt <= 1 or total_files == 1:
         for idx, f in enumerate(files, start=1):
-            t_dir = settings.tmp_dir / f"t_{ds_id}_{idx}"
-            try:
-                results_by_idx[idx] = ingest_single_srs_file(
-                    f,
-                    out_dir,
-                    t_dir,
-                    dataset_id=ds_id,
-                    display_name=disp,
-                    file_seq=idx,
-                    scs_khz=scs_khz,
-                    catalog_dtypes=cat_dtypes,
-                    duckdb_threads=settings.duckdb_threads,
-                    duckdb_memory_limit=settings.duckdb_memory_limit,
-                    progress_callback=_on_file_progress,
-                )
-            finally:
-                shutil.rmtree(t_dir, ignore_errors=True)
+            _, res = _run_one(idx, f, settings.duckdb_threads)
+            results_by_idx[idx] = res
     else:
         # 使用 ThreadPoolExecutor（DuckDB C++ 内核释放 GIL）避免在 FastAPI/uvicorn 中 ProcessPoolExecutor fork 死锁，同时实现零延迟实时进度上报
-        per_worker_threads = max(1, settings.duckdb_threads // w_cnt)
-
-        def _run_one(idx: int, fpath: Path) -> tuple[int, EtlFileResult]:
-            t_dir = settings.tmp_dir / f"t_{ds_id}_{idx}"
-            try:
-                res = ingest_single_srs_file(
-                    fpath,
-                    out_dir,
-                    t_dir,
-                    dataset_id=ds_id,
-                    display_name=disp,
-                    file_seq=idx,
-                    scs_khz=scs_khz,
-                    catalog_dtypes=cat_dtypes,
-                    duckdb_threads=per_worker_threads,
-                    duckdb_memory_limit=settings.duckdb_memory_limit,
-                    progress_callback=_on_file_progress,
-                )
-                return idx, res
-            finally:
-                shutil.rmtree(t_dir, ignore_errors=True)
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
-            futs = [pool.submit(_run_one, idx, f) for idx, f in enumerate(files, start=1)]
+            futs = [pool.submit(_run_one, idx, f, per_worker_threads) for idx, f in enumerate(files, start=1)]
             for fut in concurrent.futures.as_completed(futs):
                 idx, res = fut.result()
                 results_by_idx[idx] = res
@@ -799,7 +891,7 @@ def ingest_dataset(
         db.record_source_file(
             dataset_id=ds_id,
             file_id=r.file_id,
-            source_type="l1_srs",
+            source_type=r.source_type,
             original_uri=r.file_path,
             fingerprint=r.fingerprint,
             encoding=r.encoding,
@@ -825,7 +917,7 @@ def ingest_dataset(
     _emit_job(
         _snapshot(
             "COMPLETED",
-            f"入库完成：{disp}（成功 {ok_cnt}/{len(results)} 份，有效流控行 {sum(r.valid_flow_rows for r in results)}）",
+            f"入库完成：{disp}（成功 {ok_cnt}/{len(results)} 份，总有效行 {sum(r.valid_flow_rows for r in results)}）",
         )
     )
     return ds, results

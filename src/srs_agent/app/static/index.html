@@ -536,14 +536,16 @@ function renderSidebar() {
     const m = mountedMap[d.dataset_id];
     const isMounted = Boolean(m && m.enabled);
     const arm = m ? m.role_arm : "SINGLE";
-    const hasL2 = (d.source_types || []).includes("l2_537");
+    const stypes = d.source_types || ["l1_srs"];
+    const hasL2 = stypes.includes("l2_537");
+    const hasL1 = stypes.includes("l1_srs");
     const statusTxt = d.status === "INGESTING"
       ? `<span style="color:var(--accent);">入库中...</span>`
       : (d.status === "PARTIAL_READY"
         ? `<span style="color:var(--status-warn);">部分就绪</span>`
         : (d.status === "FAILED"
           ? `<span style="color:var(--status-err);">入库失败</span>`
-          : (hasL2 ? `<span class="ds-src-ok">SRS+537</span>` : `${d.scs_khz || 30} kHz`)));
+          : (hasL2 ? `<span class="ds-src-ok">${hasL1 ? "SRS+537" : "L2 537"}</span>` : `${d.scs_khz || 30} kHz`)));
     const safeName = (d.display_name || d.dataset_id).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     return `
       <div class="ds-row ${isMounted ? 'mounted' : ''}" title="${escapeHtml(d.display_name)} (${d.dataset_id}, ${(d.source_types || ['l1_srs']).join('+')})">
@@ -1630,6 +1632,8 @@ const STAGE_LABEL_MAP = {
   PREPARING: "准备 ETL 管道",
   STAGING: "暂存远程文件",
   HEADER_DETECT: "编码与表头探测",
+  TRANSCODE: "流式编码转码 (GBK→UTF-8)",
+  L2_537_STREAM_ETL: "L2 537 极速单趟流式入库",
   PRESCAN: "行结构预扫描",
   PASS1: "Pass 1 列活跃度与类型推断",
   PASS2_MAIN: "Pass 2A 流控与主表转码",
@@ -1645,16 +1649,16 @@ function _configureModalForMode() {
   const isL2 = Boolean(attachL2TargetDatasetId);
   document.getElementById("importModalTitle").textContent = isL2
     ? `挂载 L2 537 调度跟踪至「${attachL2TargetName}」`
-    : "导入 5G NR SRS 数据集";
+    : "导入 5G NR 数据集（自动识别 SRS / 537）";
   document.getElementById("impDisplayName").style.display = isL2 ? "none" : "block";
   document.getElementById("impMetaRow").style.gridTemplateColumns = isL2 ? "160px" : "1fr 140px";
   document.getElementById("impAutoMountWrap").style.display = isL2 ? "none" : "flex";
   document.getElementById("uploadZoneTitle").textContent = isL2
-    ? "点击选择本地 L2 537 .csv 文件（支持多选）"
-    : "点击选择本地 .csv / .zip / .gz 文件（支持多选）";
+    ? "点击选择本地 L2 537 .csv 文件（支持多选，16MB 分片直写）"
+    : "点击选择本地 .csv / .zip / .gz 文件（支持 SRS 与 537 混合多选）";
   document.getElementById("uploadZoneSub").textContent = isL2
-    ? "挂载完成后即可与该数据集的 L1 SRS 执行 5 步 AMBR 拉齐联合对照"
-    : "直传工作区并自动执行 Pass1 / Pass2 无损 ETL 入库";
+    ? "自动走 L2 537 极速单趟流式入库通道，支持实时进度条与断线续传"
+    : "按表头毫秒级自动区分 L1 SRS 与 L2 537，各自走专用高性能入库管道";
   if (!activeImportJobId) {
     document.getElementById("impSubmitBtn").textContent = isL2 ? "挂载 537 数据" : "开始导入";
   }
@@ -1835,7 +1839,7 @@ function uploadWithProgress(url, body, onProgress, contentType) {
   });
 }
 
-async function uploadFilesChunked(files, displayName, scsKhz) {
+async function uploadFilesChunked(files, displayName, scsKhz, targetDatasetId = null) {
   // 16MB 分片直写协议：彻底规避 GB 级单次 multipart 引发的 Windows WinError 64 与双倍磁盘拷贝；支持单片 3 次指数退避重试
   // （后端同时保留 /api/datasets/upload-jobs 供小文件兼容）
   const CHUNK_SIZE = 16 * 1024 * 1024;
@@ -1873,7 +1877,8 @@ async function uploadFilesChunked(files, displayName, scsKhz) {
     body: JSON.stringify({
       display_name: displayName || null,
       scs_khz: scsKhz,
-      file_count: files.length
+      file_count: files.length,
+      target_dataset_id: targetDatasetId || null
     })
   });
   const batchId = sess.batch_id;
@@ -1953,8 +1958,11 @@ async function uploadFilesChunked(files, displayName, scsKhz) {
     );
   }
 
-  logs.push(`全部 ${files.length} 份文件上传完毕，正在提交启动后台 Pass1/Pass2 无损 ETL...`);
-  emitUploadUi(30, "", "上传完成，正在启动后台无损 ETL...");
+  const commitMsg = targetDatasetId
+    ? `全部 ${files.length} 份 L2 537 文件上传完毕，正在启动后台单趟流式入库挂载...`
+    : `全部 ${files.length} 份文件上传完毕，正在提交启动后台无损 ETL...`;
+  logs.push(commitMsg);
+  emitUploadUi(30, "", commitMsg);
   return await api(`/api/datasets/upload-sessions/${encodeURIComponent(batchId)}/commit`, { method: "POST" });
 }
 
@@ -1989,11 +1997,12 @@ async function pollImportJob(jobId) {
     lastKnownCompletedFiles = -1;
     lastKnownJobDatasetId = "";
     btn.disabled = false;
-    btn.textContent = "开始导入";
+    btn.textContent = attachL2TargetDatasetId ? "挂载 537 数据" : "开始导入";
     if (job.status === "COMPLETED" && job.result) {
       const res = job.result;
       const ds = res.dataset;
-      if (pendingAutoMount && activeSessionId && ds?.dataset_id) {
+      const isL2Attach = res.l2_files_attached !== undefined && res.l2_files_attached !== null;
+      if (!isL2Attach && pendingAutoMount && activeSessionId && ds?.dataset_id) {
         await api(`/api/sessions/${activeSessionId}/datasets`, {
           method: "PUT",
           body: JSON.stringify({ dataset_id: ds.dataset_id, role_arm: "SINGLE", enabled: true })
@@ -2003,9 +2012,17 @@ async function pollImportJob(jobId) {
       selectedUploadFiles = [];
       renderSelectedPills();
       document.getElementById("uploadPills").innerHTML = "";
-      document.getElementById("impDisplayName").value = "";
+      if (!isL2Attach) document.getElementById("impDisplayName").value = "";
       stEl.style.color = "var(--status-ok)";
-      stEl.textContent = `入库成功：${ds.display_name}（${res.files_ingested} 份文件，有效流控行 ${res.valid_flow_rows}）`;
+      if (isL2Attach) {
+        stEl.textContent = `L2 537 挂载成功：${ds?.display_name || ""}（共 ${res.l2_files_attached} 份文件，${res.total_l2_rows} 行，现可执行 5 步联合分析）`;
+      } else {
+        const stypes = ds?.source_types || [];
+        const isPureL2 = stypes.length === 1 && stypes[0] === "l2_537";
+        stEl.textContent = isPureL2
+          ? `入库成功：${ds.display_name}（L2 537，${res.files_ingested} 份文件，有效行 ${res.valid_flow_rows}）`
+          : `入库成功：${ds.display_name}（${res.files_ingested} 份文件，有效流控行 ${res.valid_flow_rows}）`;
+      }
       await refreshAll();
     } else {
       stEl.style.color = "var(--status-err)";
@@ -2022,7 +2039,7 @@ async function pollImportJob(jobId) {
     }
     activeImportJobId = null;
     btn.disabled = false;
-    btn.textContent = "开始导入";
+    btn.textContent = attachL2TargetDatasetId ? "挂载 537 数据" : "开始导入";
     stEl.style.color = "var(--status-err)";
     stEl.textContent = `进度查询中断：${err.message}（可点击左侧“刷新”同步后台已入库数据）`;
     await refreshDatasetsOnly();
@@ -2037,49 +2054,50 @@ async function submitImport() {
   const scsKhz = parseInt(document.getElementById("impScsKhz").value, 10) || 30;
   pendingAutoMount = document.getElementById("impAutoMount").checked;
 
-  // 挂载 L2 537 分支（支持服务器浏览 + 本地直传）
+  // 挂载 L2 537 分支（非阻塞后台流式入库 + 16MB 分片上传 + 实时进度条）
   if (attachL2TargetDatasetId) {
     const targetId = attachL2TargetDatasetId;
     btn.disabled = true;
     btn.textContent = "挂载中...";
     stEl.style.color = "var(--accent)";
-    stEl.textContent = "正在解析并挂载 L2 537 调度跟踪数据...";
+    pollFailStreak = 0;
+    lastKnownCompletedFiles = -1;
+    lastKnownJobDatasetId = targetId;
     try {
-      let res;
+      let job;
       if (importTab === "browse") {
         const paths = Array.from(selectedServerPaths);
         if (!paths.length) throw new Error("请至少勾选一个 L2 537 CSV 文件");
-        res = await api(`/api/datasets/${encodeURIComponent(targetId)}/attach-l2`, {
+        renderImportProgress({
+          status: "RUNNING", stage: "QUEUED", percent: 2, total_files: paths.length, completed_files: 0,
+          message: `正在提交 ${paths.length} 份 L2 537 服务器文件进入后台单趟流式入库...`,
+          logs: [`已提交 ${paths.length} 份 L2 537 路径，正在启动后台单趟流式挂载...`]
+        });
+        job = await api(`/api/datasets/${encodeURIComponent(targetId)}/attach-l2-jobs`, {
           method: "POST",
           body: JSON.stringify({ input_paths: paths, scs_khz: scsKhz })
         });
       } else {
         if (!selectedUploadFiles.length) throw new Error("请先选择本地 L2 537 CSV 文件");
-        const fd = new FormData();
-        selectedUploadFiles.forEach(f => fd.append("files", f));
-        fd.append("scs_khz", String(scsKhz));
-        res = await uploadWithProgress(
-          `/api/datasets/${encodeURIComponent(targetId)}/attach-l2-upload`,
-          fd,
-          (loaded, total) => {
-            const pct = total > 0 ? Math.round((loaded / total) * 100) : 100;
-            stEl.textContent = `正在上传并解析 L2 537 文件 (${pct}%)...`;
-          }
-        );
+        job = await uploadFilesChunked(selectedUploadFiles, "", scsKhz, targetId);
       }
-      selectedServerPaths.clear();
-      selectedUploadFiles = [];
-      renderSelectedPills();
-      document.getElementById("uploadPills").innerHTML = "";
-      stEl.style.color = "var(--status-ok)";
-      stEl.textContent = `L2 537 挂载成功：共 ${res.l2_files_attached} 份文件，${res.total_l2_rows} 行，现可执行 5 步联合分析。`;
-      await refreshAll();
+
+      activeImportJobId = job.job_id;
+      renderImportProgress(job);
+      pollImportJob(job.job_id);
     } catch (err) {
-      stEl.style.color = "var(--status-err)";
-      stEl.textContent = `L2 537 挂载失败：${err.message}`;
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "挂载 537 数据";
+      activeImportJobId = null;
+      const recovered = await syncBackgroundImports();
+      await refreshDatasetsOnly();
+      if (!recovered) {
+        btn.disabled = false;
+        btn.textContent = "挂载 537 数据";
+        stEl.style.color = "var(--status-err)";
+        stEl.textContent = `L2 537 挂载失败：${err.message}`;
+      } else {
+        stEl.style.color = "var(--accent)";
+        stEl.textContent = "检测到后台 L2 537 挂载任务仍在运行，已自动重新接管实时进度...";
+      }
     }
     return;
   }

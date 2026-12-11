@@ -1419,6 +1419,148 @@ def test_joint_l2_537_l1_srs_5step_ambr_ab_workflow(tmp_path: Path) -> None:
     assert "l2_537" in resp_up_l2.json()["dataset"]["source_types"]
 
 
+def test_l2_537_auto_detect_streaming_and_async_attach_jobs(tmp_path: Path):
+    """V-31 回归：验证 537 CSV 从主入口自动分流（不误走 SRS Pass1）、GBK/重名列/引号流式入库、混导即联合分析、异步 attach-l2-jobs 与分片挂载。"""
+    import time as _time
+    import pytest
+    from fastapi.testclient import TestClient
+
+    from srs_agent.app.api_server import create_app
+    from srs_agent.data.duckdb_session import open_session_duckdb
+    from srs_agent.data.header_norm import detect_csv_source_type, normalize_headers_dynamic
+    from srs_agent.tools.joint_analysis import run_joint_ambr_analysis
+
+    # 1. 表头识别器单元测试
+    assert detect_csv_source_type(["uwDate", "uwTime", "tti", "ambr", "crnti", "schErrCode", "schType"]) == "l2_537"
+    assert detect_csv_source_type(["uwDate", "uwTime", "frmNum", "slotNum", "usrRsrp", "taValue", "codeUsrSpfFlag"]) == "l1_srs"
+    dup_hd, tlv_cnt = normalize_headers_dynamic(["Tag", "Len", "uwDate", "uwTime", "Tag", "Len", "crnti", "ambr", "schErrCode", "schType", "", ""])
+    assert tlv_cnt >= 2
+    assert detect_csv_source_type(dup_hd) == "l2_537"
+
+    # 2. 构造含 GBK 中文注释列、重复 Tag/Len、引号及尾随空列的真实风格 L2 537 CSV
+    l2_gbk_csv = tmp_path / "NR_L2_537_trace_gbk.csv"
+    l2_gbk_lines = [
+        "Tag,Len,uwDate,uwTime,tti,frmNum,logicCellId,Tag,Len,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs,remark,,",
+        '1,16,2026/05/26,11:00:01,200,10,101,2,32,2000,3001,0x0,DRB,1500,50,SRS,SU,3,3,20,19,"基站537调度正常",,',
+        '1,16,2026/05/26,11:00:02,220,11,101,2,32,2000,3001,0x0,DRB,1500,50,PMI,MU,2,2,18,18,"基站537切PMI",,',
+        '1,16,2026/05/26,11:00:03,240,12,101,2,32,2000,3001,0x1,DRB,9999,1,SRS,SU,4,4,28,28,"异常错误码行",,',
+    ]
+    l2_gbk_csv.write_bytes("\n".join(l2_gbk_lines).encode("gbk"))
+
+    l1_csv = tmp_path / "NR_SRS_pair.csv"
+    l1_lines = [
+        "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb,cheReliaRho[0],cheReliaRho[1],instBfSinrGain[0],instBfSinrGain[1],portFreqRsrpUser[0],portFreqRsrpUser[1],portFreqRsrpUser[2],portFreqRsrpUser[3]",
+        "2026/05/26,11:00:01,10,0,101,3001,0,0,0,1,-92.0,13.0,-114.0,26214,22937,4.0,3.0,-93.0,-92.0,-94.0,-95.0",
+        "2026/05/26,11:00:02,11,0,101,3001,1,1,0,1,-91.0,14.0,-114.0,29490,26214,4.5,3.5,-92.0,-91.0,-93.0,-94.0",
+    ]
+    l1_csv.write_text("\n".join(l1_lines), encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws_v31")
+    rt = ToolRuntime(settings)
+
+    # 2a. 纯 537 从主入口 ingest_dataset 导入：自动识别为 ["l2_537"]，绝不进入 L1 SRS Pass1
+    stages_seen: list[str] = []
+    ds_pure_l2, res_pure = ingest_dataset(
+        [str(l2_gbk_csv)],
+        settings=settings,
+        db=rt.db,
+        dataset_id="ds_pure_537",
+        display_name="纯537直导",
+        progress_callback=lambda ev: stages_seen.append(str(ev.get("stage") or "")),
+    )
+    assert ds_pure_l2.status == "READY"
+    assert ds_pure_l2.source_types == ["l2_537"]
+    assert len(res_pure) == 1 and res_pure[0].source_type == "l2_537" and res_pure[0].total_rows == 3
+    assert "L2_537_STREAM_ETL" in stages_seen
+    assert "PASS1" not in stages_seen and "PRESCAN" not in stages_seen
+    with open_session_duckdb(rt.db, dataset_ids=[ds_pure_l2.dataset_id]) as (con, info):
+        assert info["has_l2"] is True
+        assert info["has_l1"] is False
+        row_cnt = con.execute("SELECT COUNT(*) FROM v_l2_537_valid").fetchone()[0]
+        assert row_cnt == 3
+        cols = [r[0] for r in con.execute("DESCRIBE v_l2_537_valid").fetchall()]
+        assert not any(c.startswith("unnamed_col_") for c in cols)
+        assert "tb0TbByteLength" in cols and "allocRbNum" in cols
+
+    # 2b. 混合传入 SRS + 537 到主入口 ingest_dataset：自动分流为 ["l1_srs", "l2_537"] 并直接可执行联合分析
+    ds_mixed, res_mixed = ingest_dataset(
+        [str(l1_csv), str(l2_gbk_csv)],
+        settings=settings,
+        db=rt.db,
+        dataset_id="ds_mixed_537_srs",
+        display_name="SRS与537混导",
+    )
+    assert ds_mixed.status == "READY"
+    assert sorted(ds_mixed.source_types) == ["l1_srs", "l2_537"]
+    assert {r.source_type for r in res_mixed} == {"l1_srs", "l2_537"}
+    joint_sum, joint_charts = run_joint_ambr_analysis(rt, dataset_ids=[ds_mixed.dataset_id])
+    assert joint_sum.summary_dict["available"] is True
+    assert joint_sum.summary_dict["datasets"][ds_mixed.dataset_id]["l2_kpis"]["2000"]["spectral_efficiency"] == pytest.approx(30.0, abs=1e-4)
+    assert len(joint_charts) == 5
+
+    # 3. FastAPI 非阻塞 POST /api/datasets/{id}/attach-l2-jobs + 轮询完成
+    app = create_app(settings)
+    client = TestClient(app)
+    ds_t1, _ = ingest_dataset([str(l1_csv)], settings=settings, db=rt.db, dataset_id="ds_async_l2_1", display_name="异步挂载目标1")
+    r_job = client.post(
+        f"/api/datasets/{ds_t1.dataset_id}/attach-l2-jobs",
+        json={"input_paths": [str(l2_gbk_csv)], "scs_khz": 30},
+    )
+    assert r_job.status_code == 200, r_job.text
+    job_id = r_job.json()["job_id"]
+    final_job = None
+    for _ in range(80):
+        st = client.get(f"/api/datasets/import-jobs/{job_id}").json()
+        if st["status"] in ("COMPLETED", "FAILED"):
+            final_job = st
+            break
+        _time.sleep(0.05)
+    assert final_job is not None and final_job["status"] == "COMPLETED", final_job
+    assert final_job["result"]["l2_files_attached"] == 1
+    assert final_job["result"]["total_l2_rows"] == 3
+    assert "l2_537" in final_job["result"]["dataset"]["source_types"]
+
+    # 4. FastAPI 分片直写 upload-sessions 带 target_dataset_id 异步挂载 L2 537
+    ds_t2, _ = ingest_dataset([str(l1_csv)], settings=settings, db=rt.db, dataset_id="ds_chunk_l2_2", display_name="分片挂载目标2")
+    raw_bytes = l2_gbk_csv.read_bytes()
+    r_sess = client.post(
+        "/api/datasets/upload-sessions",
+        json={"scs_khz": 30, "file_count": 1, "target_dataset_id": ds_t2.dataset_id},
+    )
+    assert r_sess.status_code == 200, r_sess.text
+    batch_id = r_sess.json()["batch_id"]
+    half = len(raw_bytes) // 2
+    r_c0 = client.post(
+        f"/api/datasets/upload-sessions/{batch_id}/chunks",
+        params={"filename": "chunk_537.csv", "file_index": 0, "chunk_index": 0, "total_chunks": 2, "offset": 0},
+        content=raw_bytes[:half],
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert r_c0.status_code == 200, r_c0.text
+    r_c1 = client.post(
+        f"/api/datasets/upload-sessions/{batch_id}/chunks",
+        params={"filename": "chunk_537.csv", "file_index": 0, "chunk_index": 1, "total_chunks": 2, "offset": half},
+        content=raw_bytes[half:],
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert r_c1.status_code == 200, r_c1.text
+    r_commit = client.post(f"/api/datasets/upload-sessions/{batch_id}/commit")
+    assert r_commit.status_code == 200, r_commit.text
+    c_jid = r_commit.json()["job_id"]
+    c_final = None
+    for _ in range(80):
+        st = client.get(f"/api/datasets/import-jobs/{c_jid}").json()
+        if st["status"] in ("COMPLETED", "FAILED"):
+            c_final = st
+            break
+        _time.sleep(0.05)
+    assert c_final is not None and c_final["status"] == "COMPLETED", c_final
+    assert c_final["result"]["l2_files_attached"] == 1
+    assert c_final["result"]["total_l2_rows"] == 3
+    assert "l2_537" in c_final["result"]["dataset"]["source_types"]
+
+
+
 
 
 

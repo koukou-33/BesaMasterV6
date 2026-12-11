@@ -1,18 +1,95 @@
-"""Stage 5 多源零重构扩展：L2 537 调度跟踪极速 ETL（复用 8 大系统坐标列与 DuckDB ASOF JOIN）。"""
+"""Stage 5 多源零重构扩展：L2 537 调度跟踪极速流式 ETL（零窗口物化、显式列定义、多线程并行写 Parquet + 实时进度上报）。
+
+V-31 核心重构要点：
+1. 彻底消除原 `ROW_NUMBER() OVER ()` 全表窗口物化与 `auto_detect=true` 嗅探阻塞，改用 DuckDB 原生流式 `CREATE TEMP SEQUENCE`
+   + 显式 `columns={...}` + `auto_detect=false` + `SET preserve_insertion_order=false`，实现多线程平内存单趟直写 ZSTD Parquet；
+2. 正确消费 `normalize_headers_dynamic()` 消歧后的表头，兼容重名列、TLV 前缀、空尾列与 GBK 编码；
+3. 对 537 核心数值列执行流式 `TRY_CAST`（`BIGINT`/`DOUBLE`），保留 `schErrCode(0x0)`、`schType(DRB)` 等字符串字段原值；
+4. 支持 `progress_callback` 实时进度回调与多文件 `ThreadPoolExecutor` 并发入库，杜绝大文件读取卡死与无反馈。
+"""
 
 from __future__ import annotations
 
-import uuid
+import concurrent.futures
+import os
+import shutil
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import duckdb
 
 from ..config import AppSettings
 from ..schemas import DatasetAsset
-from .header_norm import detect_encoding_and_header, normalize_headers_dynamic, sql_ident
-from .input_resolver import compute_file_fingerprint, compute_file_id, resolve_input_files
+from .header_norm import (
+    detect_encoding_and_header,
+    normalize_headers_dynamic,
+    sql_ident,
+    transcode_to_utf8_if_needed,
+)
+from .input_resolver import compute_file_fingerprint, compute_file_id, is_unc_path, resolve_input_files
 from .metadata_db import MetadataDB
+
+# L2 537 已知数值列类型映射（流式 TRY_CAST，其余列保留 VARCHAR 由 ZSTD 高压缩存储，无需 Pass1 全表正则扫描）
+_L2_537_BIGINT_COLS: frozenset[str] = frozenset(
+    {
+        "tti",
+        "uwtticnt1",
+        "frmnum",
+        "slotno",
+        "subfrmnum",
+        "slotid",
+        "logiccellid",
+        "l2phycellinst",
+        "crnti",
+        "ambr",
+        "ueambr",
+        "dlambr",
+        "tb0tbbytelength",
+        "allocrbnum",
+        "rbnum",
+        "surank",
+        "schrank",
+        "schedrank",
+        "cw0sumcs",
+        "tb0schmcs",
+        "dlmcs",
+    }
+)
+
+_L2_537_DOUBLE_COLS: frozenset[str] = frozenset({"bler"})
+
+_SYSTEM_COORD_COLS_LOWER: frozenset[str] = frozenset(
+    {
+        "record_id",
+        "dataset_id",
+        "file_id",
+        "file_row_id",
+        "domain_id",
+        "radio_slot",
+        "cell_key",
+        "segment_id",
+    }
+)
+
+
+def _detect_csv_quote_char(csv_path: Path) -> str:
+    """抽样首 32KB 判断 CSV 是否使用标准双引号包裹字段（无未闭合引号时启用 quote='\"'，否则回退 quote='' 防错列）。"""
+    try:
+        with csv_path.open("rb") as f:
+            sample = f.read(32768)
+        lines = [ln for ln in sample.splitlines()[1:25] if ln.strip()]
+        has_quoted_field = False
+        for ln in lines:
+            q_cnt = ln.count(b'"')
+            if q_cnt % 2 != 0:
+                return ""
+            if q_cnt >= 2 and (b',"' in ln or b'",' in ln or ln.startswith(b'"')):
+                has_quoted_field = True
+        return '"' if has_quoted_field else ""
+    except OSError:
+        return ""
 
 
 def ingest_l2_537_file(
@@ -22,92 +99,228 @@ def ingest_l2_537_file(
     dataset_id: str,
     file_seq: int = 1,
     scs_khz: int = 30,
+    temp_dir: Path | None = None,
+    duckdb_threads: int = 2,
+    duckdb_memory_limit: str = "4GB",
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """将 L2 537 调度跟踪 CSV 标准化为携带统一 8 大系统坐标列的 Parquet。"""
+    """将 L2 537 调度跟踪 CSV 单趟流式转为携带统一 8 大系统坐标列的 ZSTD Parquet（零窗口物化）。"""
+    t0 = time.perf_counter()
+    orig_path_str = str(csv_path)
+    orig_name = csv_path.name
+    unc_flag = is_unc_path(orig_path_str)
+    file_id = compute_file_id(orig_path_str)
     out_dir.mkdir(parents=True, exist_ok=True)
-    file_id = compute_file_id(str(csv_path))
+    work_tmp = temp_dir or (out_dir / f".tmp_{file_id}")
+    work_tmp.mkdir(parents=True, exist_ok=True)
     out_parquet = out_dir / f"{file_id}_{csv_path.stem}_l2_537.parquet"
-    enc, raw_headers = detect_encoding_and_header(csv_path)
-    norm_headers, _ = normalize_headers_dynamic(raw_headers)
-    cols_set = set(norm_headers)
-    col_ci = {c.lower(): c for c in norm_headers}
 
-    slots_per_subframe = max(1, scs_khz // 15)
-    slots_per_frame = 10 * slots_per_subframe
+    staged_local: Path | None = None
+    transcoded_tmp: Path | None = None
 
-    # 若源文件为 GBK/GB18030，先安全转码为临时 UTF-8 避免 DuckDB 读取乱码/报错
-    tmp_utf8: Path | None = None
-    src_path = csv_path
-    if enc.lower().startswith("gb"):
-        tmp_utf8 = out_dir / f".tmp_{file_id}_utf8.csv"
-        with csv_path.open("r", encoding=enc, errors="replace") as fin, tmp_utf8.open("w", encoding="utf-8", newline="") as fout:
-            for chunk in iter(lambda: fin.read(1024 * 1024), ""):
-                fout.write(chunk)
-        src_path = tmp_utf8
-
-    csv_sql = str(src_path).replace("\\", "/").replace("'", "''")
-    pq_sql = str(out_parquet).replace("\\", "/").replace("'", "''")
-    ds_lit = dataset_id.replace("'", "''")
-    fid_lit = file_id.replace("'", "''")
-
-    frm_c = col_ci.get("frmnum")
-    slot_no_c = col_ci.get("slotno")
-    subfrm_c = col_ci.get("subfrmnum")
-    slot_id_c = col_ci.get("slotid")
-    tti_c = col_ci.get("tti") or col_ci.get("uwtticnt1")
-    inst_c = col_ci.get("l2phycellinst")
-    cell_c = col_ci.get("logiccellid")
-    crnti_c = col_ci.get("crnti")
-
-    if frm_c and slot_no_c:
-        slot_calc = f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} + TRY_CAST({sql_ident(slot_no_c)} AS BIGINT)"
-    elif frm_c and subfrm_c and slot_id_c:
-        slot_calc = (
-            f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} "
-            f"+ TRY_CAST({sql_ident(subfrm_c)} AS BIGINT) * {slots_per_subframe} "
-            f"+ TRY_CAST({sql_ident(slot_id_c)} AS BIGINT)"
-        )
-    elif tti_c:
-        slot_calc = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)"
-    else:
-        slot_calc = "ROW_NUMBER() OVER ()"
-
-    inst_expr = f"COALESCE(CAST({sql_ident(inst_c)} AS VARCHAR), '0')" if inst_c else "'0'"
-    cell_key_expr = f"CAST({sql_ident(cell_c)} AS VARCHAR) || '_' || {inst_expr}" if cell_c else "'0_0'"
-    crnti_expr = f"COALESCE(CAST({sql_ident(crnti_c)} AS VARCHAR), '0')" if crnti_c else "'0'"
+    def _emit(stage: str, file_progress: float, msg: str, **extra: Any) -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback(
+                {
+                    "file_seq": file_seq,
+                    "file_name": orig_name,
+                    "stage": stage,
+                    "file_progress": round(max(0.0, min(1.0, file_progress)), 3),
+                    "message": msg,
+                    **extra,
+                }
+            )
+        except Exception:
+            pass
 
     try:
-        with duckdb.connect(":memory:") as con:
-            con.execute(
-                f"""
-                COPY (
-                    SELECT
-                        (CAST({int(file_seq)} AS BIGINT) * 10000000 + ROW_NUMBER() OVER ()) AS record_id,
-                        '{ds_lit}' AS dataset_id,
-                        '{fid_lit}' AS file_id,
-                        ROW_NUMBER() OVER () AS file_row_id,
-                        '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
-                        {slot_calc} AS radio_slot,
-                        {cell_key_expr} AS cell_key,
-                        '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id,
-                        src.*
-                    FROM read_csv('{csv_sql}', header=true, delim=',', quote='', auto_detect=true, null_padding=true, ignore_errors=true) AS src
-                ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);
-                """
-            )
-            total_rows = int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_sql}')").fetchone()[0])
-    finally:
-        if tmp_utf8 is not None and tmp_utf8.exists():
-            tmp_utf8.unlink(missing_ok=True)
+        if unc_flag:
+            _emit("STAGING", 0.05, f"[L2 537] 正在暂存远程文件 {orig_name} ...")
+            stage_dir = work_tmp / "unc_stage"
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            staged_local = stage_dir / f"{os.getpid()}_{file_id}_{orig_name}"
+            shutil.copyfile(csv_path, staged_local)
+            csv_path = staged_local
 
-    return {
-        "file_id": file_id,
-        "encoding": enc,
-        "fingerprint": compute_file_fingerprint(csv_path),
-        "file_size_mb": round(csv_path.stat().st_size / (1024 * 1024), 3),
-        "total_rows": total_rows,
-        "main_parquet": str(out_parquet),
-    }
+        file_size_mb = csv_path.stat().st_size / (1024 * 1024)
+        _emit(
+            "HEADER_DETECT",
+            0.10,
+            f"[L2 537] 探测编码与表头：{orig_name}（{file_size_mb:.2f} MB）",
+            file_size_mb=round(file_size_mb, 3),
+        )
+        fingerprint = compute_file_fingerprint(csv_path, is_unc=unc_flag)
+
+        enc, raw_headers = detect_encoding_and_header(csv_path)
+        norm_headers, tlv_count = normalize_headers_dynamic(raw_headers)
+        total_cols = len(norm_headers)
+
+        if enc not in ("utf-8", "utf-8-sig"):
+            _emit("TRANSCODE", 0.22, f"[L2 537] 流式转码 {enc} -> UTF-8：{orig_name}")
+        src_path, transcoded_tmp = transcode_to_utf8_if_needed(csv_path, enc, work_tmp / "utf8_stage")
+
+        col_ci = {c.lower(): c for c in norm_headers}
+        slots_per_subframe = max(1, scs_khz // 15)
+        slots_per_frame = 10 * slots_per_subframe
+
+        frm_c = col_ci.get("frmnum")
+        slot_no_c = col_ci.get("slotno")
+        subfrm_c = col_ci.get("subfrmnum")
+        slot_id_c = col_ci.get("slotid")
+        tti_c = col_ci.get("tti") or col_ci.get("uwtticnt1")
+        inst_c = col_ci.get("l2phycellinst")
+        cell_c = col_ci.get("logiccellid")
+        crnti_c = col_ci.get("crnti")
+
+        if frm_c and slot_no_c:
+            slot_calc = f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} + TRY_CAST({sql_ident(slot_no_c)} AS BIGINT)"
+        elif frm_c and subfrm_c and slot_id_c:
+            slot_calc = (
+                f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} "
+                f"+ TRY_CAST({sql_ident(subfrm_c)} AS BIGINT) * {slots_per_subframe} "
+                f"+ TRY_CAST({sql_ident(slot_id_c)} AS BIGINT)"
+            )
+        elif tti_c:
+            slot_calc = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)"
+        else:
+            slot_calc = "_rid"
+
+        inst_expr = f"COALESCE(TRIM(CAST({sql_ident(inst_c)} AS VARCHAR)), '0')" if inst_c else "'0'"
+        cell_key_expr = f"COALESCE(TRIM(CAST({sql_ident(cell_c)} AS VARCHAR)), '0') || '_' || {inst_expr}" if cell_c else "'0_0'"
+        crnti_expr = f"COALESCE(TRIM(CAST({sql_ident(crnti_c)} AS VARCHAR)), '0')" if crnti_c else "'0'"
+
+        # 显式构建全部规范化列声明（VARCHAR），禁用 auto_detect 杜绝 200+ 列嗅探卡顿
+        columns_spec = (
+            "{"
+            + ", ".join(f"'{c.replace(chr(39), chr(39) * 2)}': 'VARCHAR'" for c in norm_headers)
+            + "}"
+        )
+
+        # 跳过尾随空白 unnamed_col_* 与与系统坐标列重名的原列，对其余列按已知数值类型流式 TRY_CAST
+        proj_exprs: list[str] = []
+        kept_cols = 0
+        for col in norm_headers:
+            c_low = col.lower()
+            if c_low.startswith("unnamed_col_") or c_low in _SYSTEM_COORD_COLS_LOWER:
+                continue
+            q = sql_ident(col)
+            if c_low in _L2_537_BIGINT_COLS:
+                proj_exprs.append(f"TRY_CAST(TRIM({q}) AS BIGINT) AS {q}")
+            elif c_low in _L2_537_DOUBLE_COLS:
+                proj_exprs.append(f"TRY_CAST(TRIM({q}) AS DOUBLE) AS {q}")
+            else:
+                proj_exprs.append(f"NULLIF(TRIM({q}), '') AS {q}")
+            kept_cols += 1
+
+        proj_sql = (",\n                        " + ",\n                        ".join(proj_exprs)) if proj_exprs else ""
+
+        csv_sql = str(src_path).replace("\\", "/").replace("'", "''")
+        pq_sql = str(out_parquet).replace("\\", "/").replace("'", "''")
+        ds_lit = dataset_id.replace("'", "''")
+        fid_lit = file_id.replace("'", "''")
+        short_tmp = str(work_tmp).replace("\\", "/").replace("'", "''")
+        quote_char = _detect_csv_quote_char(src_path)
+
+        _emit(
+            "L2_537_STREAM_ETL",
+            0.40,
+            f"[L2 537] 单趟流式解析入库（{total_cols} 列 -> 保留 {kept_cols} 列，零窗口物化）：{orig_name}",
+        )
+
+        def _execute_stream_copy(q_char: str) -> int:
+            q_sql = "''" if q_char == "" else "'\"'"
+            with duckdb.connect(":memory:") as con:
+                con.execute(f"SET threads={max(1, int(duckdb_threads))};")
+                con.execute(f"SET memory_limit='{duckdb_memory_limit}';")
+                con.execute("SET preserve_insertion_order=false;")
+                con.execute(f"SET temp_directory='{short_tmp}';")
+                con.execute("CREATE TEMP SEQUENCE __l2_rid START 1;")
+                con.execute(
+                    f"""
+                    COPY (
+                        WITH base AS (
+                            SELECT nextval('__l2_rid') AS _rid, *
+                            FROM read_csv(
+                                '{csv_sql}',
+                                header=true,
+                                delim=',',
+                                quote={q_sql},
+                                columns={columns_spec},
+                                auto_detect=false,
+                                nullstr='',
+                                null_padding=true,
+                                strict_mode=false,
+                                ignore_errors=true,
+                                parallel=true
+                            )
+                        )
+                        SELECT
+                            (CAST({int(file_seq)} AS BIGINT) * 100000000 + _rid) AS record_id,
+                            '{ds_lit}' AS dataset_id,
+                            '{fid_lit}' AS file_id,
+                            _rid AS file_row_id,
+                            '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
+                            {slot_calc} AS radio_slot,
+                            {cell_key_expr} AS cell_key,
+                            '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id{proj_sql}
+                        FROM base
+                    ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
+                    """
+                )
+                return int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_sql}')").fetchone()[0])
+
+        try:
+            total_rows = _execute_stream_copy(quote_char)
+        except Exception:
+            if quote_char != "":
+                total_rows = _execute_stream_copy("")
+            else:
+                raise
+
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        _emit(
+            "FILE_DONE",
+            1.0,
+            f"[L2 537] 入库完成：{orig_name}（{total_rows} 行，{elapsed_s:.2f}s）",
+            total_rows=total_rows,
+            valid_flow_rows=total_rows,
+            elapsed_s=elapsed_s,
+        )
+        return {
+            "file_id": file_id,
+            "file_path": orig_path_str,
+            "source_type": "l2_537",
+            "encoding": enc,
+            "fingerprint": fingerprint,
+            "file_size_mb": round(file_size_mb, 3),
+            "total_columns": total_cols,
+            "tlv_count": tlv_count,
+            "active_main_cols": kept_cols,
+            "total_rows": total_rows,
+            "valid_flow_rows": total_rows,
+            "t_total_s": elapsed_s,
+            "main_parquet": str(out_parquet),
+            "error": None,
+        }
+    except Exception as exc:
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        _emit(
+            "FILE_FAILED",
+            1.0,
+            f"[L2 537] 入库失败：{orig_name}（{exc}）",
+            error=str(exc),
+            elapsed_s=elapsed_s,
+        )
+        raise
+    finally:
+        if transcoded_tmp is not None and transcoded_tmp.exists():
+            transcoded_tmp.unlink(missing_ok=True)
+        if staged_local is not None and staged_local.exists():
+            staged_local.unlink(missing_ok=True)
+        if temp_dir is None:
+            shutil.rmtree(work_tmp, ignore_errors=True)
 
 
 def attach_l2_537_to_dataset(
@@ -117,8 +330,23 @@ def attach_l2_537_to_dataset(
     db: MetadataDB,
     dataset_id: str,
     scs_khz: int = 30,
+    workers: int | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """将 L2 537 CSV 文件挂载并入库至既有数据集，零重构启用 L1×L2 ASOF JOIN 视图。"""
+    """将 L2 537 CSV 文件并发流式挂载并入库至既有数据集，支持实时进度回调，零重构启用 L1×L2 联合分析。"""
+    settings.ensure_dirs()
+    cb_lock = threading.Lock()
+
+    def _emit_job(payload: dict[str, Any]) -> None:
+        if progress_callback is None:
+            return
+        with cb_lock:
+            try:
+                progress_callback(payload)
+            except Exception:
+                pass
+
+    _emit_job({"stage": "RESOLVING", "percent": 2, "message": f"[L2 537] 正在解析输入路径（{len(inputs)} 项）..."})
     files = resolve_input_files(inputs, source_type="l2_537", recursive=True)
     if not files:
         raise FileNotFoundError(f"未找到 L2 537 CSV 文件: {inputs}")
@@ -131,20 +359,120 @@ def attach_l2_537_to_dataset(
             source_types=["l2_537"],
             scs_khz=scs_khz,  # type: ignore[arg-type]
         )
-    else:
-        stypes = sorted(set(ds.source_types) | {"l2_537"})
-        ds = ds.model_copy(update={"source_types": stypes})
-    db.upsert_dataset(ds)
+        db.upsert_dataset(ds)
+
+    total_files = len(files)
+    file_states: dict[int, dict[str, Any]] = {
+        idx: {
+            "file_seq": idx,
+            "file_name": f.name,
+            "status": "PENDING",
+            "stage": "QUEUED",
+            "progress": 0.0,
+            "total_rows": 0,
+            "valid_flow_rows": 0,
+            "elapsed_s": 0.0,
+            "error": "",
+        }
+        for idx, f in enumerate(files, start=1)
+    }
+
+    def _snapshot(stage: str, message: str, current_idx: int = 0, current_name: str = "") -> dict[str, Any]:
+        avg_fp = sum(fs["progress"] for fs in file_states.values()) / max(1, total_files)
+        completed_cnt = sum(1 for fs in file_states.values() if fs["status"] in ("DONE", "FAILED"))
+        total_rows = sum(int(fs.get("total_rows") or 0) for fs in file_states.values())
+        pct = min(94, max(5, int(round(5 + avg_fp * 89))))
+        if stage == "COMMITTING":
+            pct = 96
+        elif stage == "COMPLETED":
+            pct = 100
+        return {
+            "dataset_id": dataset_id,
+            "display_name": ds.display_name,
+            "stage": stage,
+            "percent": pct,
+            "total_files": total_files,
+            "completed_files": completed_cnt,
+            "current_file_index": current_idx,
+            "current_file_name": current_name,
+            "rows_scanned": total_rows,
+            "valid_flow_rows": total_rows,
+            "message": message,
+            "files": [dict(file_states[i]) for i in range(1, total_files + 1)],
+        }
+
+    _emit_job(_snapshot("PREPARING", f"[L2 537] 已解析 {total_files} 份 537 CSV，启动极速流式入库"))
+
+    def _on_file_progress(ev: dict[str, Any]) -> None:
+        idx = int(ev.get("file_seq") or 1)
+        st = str(ev.get("stage") or "L2_537_STREAM_ETL")
+        with cb_lock:
+            fs = file_states.get(idx)
+            if fs is not None:
+                fs["stage"] = st
+                fs["progress"] = float(ev.get("file_progress") or 0.0)
+                if "total_rows" in ev:
+                    fs["total_rows"] = int(ev["total_rows"])
+                if "valid_flow_rows" in ev:
+                    fs["valid_flow_rows"] = int(ev["valid_flow_rows"])
+                if "elapsed_s" in ev:
+                    fs["elapsed_s"] = float(ev["elapsed_s"])
+                if st == "FILE_DONE":
+                    fs["status"] = "DONE"
+                elif st == "FILE_FAILED":
+                    fs["status"] = "FAILED"
+                    fs["error"] = str(ev.get("error") or "")
+                else:
+                    fs["status"] = "RUNNING"
+            snap = _snapshot(st, str(ev.get("message") or ""), current_idx=idx, current_name=str(ev.get("file_name") or ""))
+        if progress_callback is not None:
+            try:
+                progress_callback(snap)
+            except Exception:
+                pass
 
     out_dir = settings.parquet_dir / dataset_id / "l2_537"
-    out: list[dict[str, Any]] = []
-    for idx, f in enumerate(files, start=1):
-        res = ingest_l2_537_file(f, out_dir, dataset_id=dataset_id, file_seq=1000 + idx, scs_khz=scs_khz)
+    w_cnt = max(1, min(workers if workers is not None else settings.etl_workers, total_files, 4))
+    per_worker_threads = max(1, settings.duckdb_threads // w_cnt)
+    results_by_idx: dict[int, dict[str, Any]] = {}
+
+    def _run_one(idx: int, fpath: Path) -> tuple[int, dict[str, Any]]:
+        t_dir = settings.tmp_dir / f"l2_{dataset_id}_{idx}"
+        try:
+            res = ingest_l2_537_file(
+                fpath,
+                out_dir,
+                dataset_id=dataset_id,
+                file_seq=1000 + idx,
+                scs_khz=scs_khz,
+                temp_dir=t_dir,
+                duckdb_threads=per_worker_threads,
+                duckdb_memory_limit=settings.duckdb_memory_limit,
+                progress_callback=lambda ev: _on_file_progress({**ev, "file_seq": idx}),
+            )
+            return idx, res
+        finally:
+            shutil.rmtree(t_dir, ignore_errors=True)
+
+    if w_cnt <= 1 or total_files == 1:
+        for idx, f in enumerate(files, start=1):
+            _, res = _run_one(idx, f)
+            results_by_idx[idx] = res
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
+            futs = [pool.submit(_run_one, idx, f) for idx, f in enumerate(files, start=1)]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, res = fut.result()
+                results_by_idx[idx] = res
+
+    out = [results_by_idx[i] for i in range(1, total_files + 1)]
+    _emit_job(_snapshot("COMMITTING", f"[L2 537] 正在写入 SQLite 元数据（共 {len(out)} 份文件）..."))
+    for res in out:
         db.record_source_file(
             dataset_id=dataset_id,
             file_id=res["file_id"],
             source_type="l2_537",
-            original_uri=str(f),
+            original_uri=res["file_path"],
             fingerprint=res["fingerprint"],
             encoding=res["encoding"],
             file_size_mb=res["file_size_mb"],
@@ -159,5 +487,14 @@ def attach_l2_537_to_dataset(
             arrays_parquet="",
             status="READY",
         )
-        out.append(res)
+    stypes = sorted(set(ds.source_types) | {"l2_537"})
+    ds = ds.model_copy(update={"source_types": stypes})
+    db.upsert_dataset(ds)
+
+    _emit_job(
+        _snapshot(
+            "COMPLETED",
+            f"[L2 537] 挂载完成：{ds.display_name}（{len(out)} 份文件，共 {sum(int(r['total_rows']) for r in out)} 行）",
+        )
+    )
     return out

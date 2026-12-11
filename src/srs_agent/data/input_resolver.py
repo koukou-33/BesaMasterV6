@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 
 DEFAULT_SRS_FILE_RE = re.compile(r"^NR_SRS(?:\(\d+\))?.*\.csv$", re.IGNORECASE)
-DEFAULT_L2_537_FILE_RE = re.compile(r"^(?:L2_537|NR_L2_537|537).*\.csv$", re.IGNORECASE)
+DEFAULT_L2_537_FILE_RE = re.compile(r"^(?:.*[^0-9])?537(?:[^0-9].*)?\.csv$", re.IGNORECASE)
 
 
 def compute_file_id(orig_path: str) -> str:
@@ -73,6 +73,9 @@ def _scan_dir(root_dir: Path, recursive: bool, pattern: re.Pattern[str]) -> list
     return sorted(found)
 
 
+DEFAULT_AUTO_FILE_RE = re.compile(r"^(?:NR_SRS(?:\(\d+\))?.*|(?:.*[^0-9])?537(?:[^0-9].*)?)\.csv$", re.IGNORECASE)
+
+
 def resolve_input_files(
     inputs: list[str],
     *,
@@ -80,7 +83,13 @@ def resolve_input_files(
     recursive: bool = True,
 ) -> list[Path]:
     """同时支持本地单/多文件、文件夹及 UNC/SMB 共享路径混合输入。"""
-    pat = DEFAULT_L2_537_FILE_RE if source_type.lower() == "l2_537" else DEFAULT_SRS_FILE_RE
+    st_low = source_type.lower()
+    if st_low == "l2_537":
+        pat = DEFAULT_L2_537_FILE_RE
+    elif st_low == "auto":
+        pat = DEFAULT_AUTO_FILE_RE
+    else:
+        pat = DEFAULT_SRS_FILE_RE
     resolved: list[Path] = []
     seen: set[str] = set()
     for raw in inputs:
