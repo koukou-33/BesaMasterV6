@@ -412,3 +412,98 @@ def test_mount_config_hash_and_chart_spec_separated_series() -> None:
         ],
     )
     assert len(spec.series) == 3
+
+
+def test_v36_pass2a_bulk_load_narrow_flow_and_time_align_perf(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import duckdb
+    from srs_agent.config import AppSettings
+    from srs_agent.data.etl_srs import _bulk_load_temp_table_via_csv, ingest_single_srs_file
+    from srs_agent.data.time_align import compute_coordinates_and_continuity_fill
+
+    # 1. Dynamic duckdb_threads default & env override
+    monkeypatch.delenv("SRS_DUCKDB_THREADS", raising=False)
+    expected_default = max(2, min(8, os.cpu_count() or 2))
+    assert AppSettings().duckdb_threads == expected_default
+    monkeypatch.setenv("SRS_DUCKDB_THREADS", "5")
+    assert AppSettings().duckdb_threads == 5
+    monkeypatch.delenv("SRS_DUCKDB_THREADS", raising=False)
+
+    # 2. _bulk_load_temp_table_via_csv handles empty, NULL, bool, float, commas/quotes, and leaves 0 temp files
+    con = duckdb.connect(":memory:")
+    schema = (("id", "BIGINT"), ("label", "VARCHAR"), ("flag", "BOOLEAN"), ("val", "DOUBLE"))
+    _bulk_load_temp_table_via_csv(con, "t_empty", schema, [], tmp_path)
+    assert con.execute("SELECT COUNT(*) FROM t_empty").fetchone()[0] == 0
+
+    rows = [
+        (1, "normal_a", True, 1.5),
+        (2, None, False, None),
+        (3, 'has,comma,"quote"', True, -12.25),
+    ]
+    _bulk_load_temp_table_via_csv(con, "t_bulk", schema, rows, tmp_path)
+    got = con.execute("SELECT id, label, flag, val FROM t_bulk ORDER BY id").fetchall()
+    assert got == rows
+    assert list(tmp_path.glob("bulk_*.csv")) == []
+    con.close()
+
+    # 3. time_align: slash dates + same-slot agreement/conflict + BRACKET_EQUAL continuity fill
+    meta_rows = [
+        # (file_row_id, flow_status, logicCellId, l2PhyCellInst, frm, subf, slot, uwDate, uwTime, crnti, compFlag, sw, thd, thd34)
+        (1, "VALID_FLOW", 101, 0, 10, 0, 0, "2026/10/11", "10:11:21", 1001, 0, 1, -5.0, -3.0),
+        (2, "VALID_FLOW", 101, 0, 10, 0, 0, "2026/10/11", "10:11:21", 1002, 0, None, None, None),
+        (3, "VALID_FLOW", 101, 0, 10, 1, 0, "2026/10/11", "10:11:21", 1001, 0, None, None, None),
+        (4, "VALID_FLOW", 101, 0, 10, 2, 0, "2026/10/11", "10:11:21", 1001, 0, 1, -5.0, -3.0),
+    ]
+    coords, cell_cnt, dom_cnt, seg_cnt, filled = compute_coordinates_and_continuity_fill(
+        meta_rows, dataset_id="ds_t", file_id="f_t", file_seq=1, scs_khz=30
+    )
+    assert cell_cnt == 1 and dom_cnt == 1 and seg_cnt == 2
+    assert filled == {"srsSpfSwitch": 2, "spfPreSinrThd": 2, "spfPreSinr3D4DThd": 2}
+    assert coords[1][6] == 1 and coords[1][7] is True  # same-slot filled
+    assert coords[2][6] == 1 and coords[2][7] is True  # bracket-equal filled
+
+    # 4. End-to-end Pass 2A narrow-key flow control + Pass 2B TEMP SEQUENCE long arrays
+    csv_f = tmp_path / "NR_SRS_v36_perf_test.csv"
+    arr_hdrs = [f"portFreqRsrpUser[{i}]" for i in range(6)]
+    hdr = ["uwTtiCnt1", "logicCellId", "l2PhyCellInst", "symIdx", "frmNum", "subFrmNum", "slotId", "uwDate", "uwTime", "crnti", "usrRsrp", *arr_hdrs]
+    lines = [
+        ",".join(hdr),
+        # Block 1: 3 valid rows then 1 empty crnti -> conservative first_bad_idx - 1 keeps rows 1..2 VALID_FLOW, row 3..4 INVALID_FLOW_CTRL
+        "100,101,0,12,10,0,0,2026/10/11,10:11:21,1001,-90," + ",".join(["-90"] * 6),
+        "100,101,0,12,10,0,0,2026/10/11,10:11:21,1002,-91," + ",".join(["-91"] * 6),
+        "100,101,0,12,10,0,0,2026/10/11,10:11:21,1003,-92," + ",".join(["-92"] * 6),
+        "100,101,0,12,10,0,0,2026/10/11,10:11:21,,-93," + ",".join(["-93"] * 6),
+        # Block 2: clean block (all VALID_FLOW)
+        "101,101,0,12,10,1,0,2026/10/11,10:11:21,1001,-89," + ",".join(["-89"] * 6),
+    ]
+    csv_f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    res = ingest_single_srs_file(
+        csv_f,
+        tmp_path / "out",
+        tmp_path / "etl_tmp",
+        dataset_id="ds_v36",
+        display_name="v36",
+        file_seq=1,
+        scs_khz=30,
+    )
+    assert res.error is None
+    assert res.total_rows == 5
+    assert res.valid_flow_rows == 3  # rows 1, 2, 5
+    assert res.dropped_flow_rows == 2  # rows 3, 4
+    assert res.long_array_families == ["portFreqRsrpUser"]
+    assert res.arrays_parquet and Path(res.arrays_parquet).exists()
+
+    con2 = duckdb.connect(":memory:")
+    flow_st = con2.execute(f"SELECT file_row_id, flow_status FROM read_parquet('{res.main_parquet}') ORDER BY file_row_id").fetchall()
+    assert flow_st == [
+        (1, "VALID_FLOW"),
+        (2, "VALID_FLOW"),
+        (3, "INVALID_FLOW_CTRL"),
+        (4, "INVALID_FLOW_CTRL"),
+        (5, "VALID_FLOW"),
+    ]
+    arr_rows = con2.execute(f"SELECT file_row_id, record_id, len(portFreqRsrpUser) FROM read_parquet('{res.arrays_parquet}') ORDER BY file_row_id").fetchall()
+    assert arr_rows == [(i, 10_000_000 + i, 6) for i in range(1, 6)]
+    con2.close()
+

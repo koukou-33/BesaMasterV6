@@ -11,6 +11,17 @@ def _default_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _default_duckdb_threads() -> int:
+    raw = os.getenv("SRS_DUCKDB_THREADS")
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    cpu_cnt = os.cpu_count() or 2
+    return max(2, min(8, cpu_cnt))
+
+
 class AppSettings(BaseModel):
     llm_base_url: str = Field(default_factory=lambda: os.getenv("SRS_LLM_BASE_URL", ""))
     llm_api_key: str = Field(default_factory=lambda: os.getenv("SRS_LLM_API_KEY", ""))
@@ -25,7 +36,7 @@ class AppSettings(BaseModel):
     )
 
     etl_workers: int = Field(default_factory=lambda: int(os.getenv("SRS_ETL_WORKERS", "2")))
-    duckdb_threads: int = Field(default_factory=lambda: int(os.getenv("SRS_DUCKDB_THREADS", "2")))
+    duckdb_threads: int = Field(default_factory=_default_duckdb_threads)
     duckdb_memory_limit: str = Field(default_factory=lambda: os.getenv("SRS_DUCKDB_MEMORY_LIMIT", "4GB"))
     sql_timeout_s: float = Field(default_factory=lambda: float(os.getenv("SRS_SQL_TIMEOUT_S", "15")))
 

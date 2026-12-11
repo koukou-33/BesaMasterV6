@@ -464,3 +464,22 @@
      - 构建 5 节零幻觉确定性 Markdown 因果诊断报告，并新增 `_try_controlled_llm_causal_synthesis()`：仅投喂冻结 `ClaimableMetric` 表与假设结论、严禁裸数字并经 `verifier.py` 双重核验，未配置 LLM 或检出任意违规时自动无缝回退确定性报告。
 - **回归用例**：`tests/test_causal_deep_dive.py`（6/6 全通过）及全量 `tests/` + 30/30 Golden Set 回归通过。
 
+---
+
+### V-36：L1 SRS Pass 2A 大文件（220 MB）解析极速优化（Pass 2A 提速 13.2x，全流程提速 7.7x+）
+- **实测问题**：现场验证 ~220 MB CSV 文件解析耗时 3~5 分钟，主要卡在 Pass 2A。基于真实样本（4,186 列）构造 219.96 MB（52,671 行）仿真数据逐子步剖析发现：
+  1. **头号瓶颈（占 Pass 2A 90.9%）**：`etl_srs.py` 中 `con.executemany("INSERT INTO tmp_coords ...", coords_rows)` 逐行绑定插入吞吐仅 ~648 行/秒（5.2 万行耗时 `81.31s`，15 万~20 万行需 3~5 分钟）；`tmp_row_struct` 存在同款隐患；
+  2. **次要瓶颈 A**：Pass 2A `stage_flow` 将全部 111~300+ 宽表列带入 5 级 `LAG`/`SUM`/`ROW_NUMBER`/`MIN` 窗口算子，且 `ROW_NUMBER() OVER ()` 强制单线程顺序扫描；
+  3. **次要瓶颈 B**：`time_align.py::_parse_wall_epoch()` 未兼容斜杠日期（`2026/10/11`）导致每行先抛 `ValueError` 再回退 `strptime` 且无缓存（耗时 `2.27s`），且同 slot 锚点检查存在 `range(pos, len(anchors))` 隐藏 $O(N^2)$ 循环；
+  4. **次要瓶颈 C**：`config.py` 默认 `duckdb_threads=2`，多核机器无法跑满 CPU。
+- **修改方案（零新增第三方依赖）**：
+  1. `src/srs_agent/data/etl_srs.py`：新增 `_bulk_load_temp_table_via_csv()` 零依赖流式临时 CSV + DuckDB `read_csv` 向量化导入，全面替换 `tmp_coords` 与 `tmp_row_struct` 的 `con.executemany`（附每 2 万行取消点检查及 `finally` 即时清理）；将 Pass 2A 拆分为 `TEMP SEQUENCE` 并行转码 `stage_raw` + 仅 6 窄列流控窗口 `stage_flow_meta`，Pass 2B 同样改用 `TEMP SEQUENCE` 消除双次 `ROW_NUMBER() OVER ()`；
+  2. `src/srs_agent/data/time_align.py`：`_parse_wall_epoch` 优先 `'/' -> '-'` 走零异常 `fromisoformat`，引入 `(uwDate, uwTime)` 局部缓存、紧凑并行列表替代 15 万+ 临时字典分配，并将同 slot 锚点扫描改为 `while` 提前截断消除 $O(N^2)$ 隐患；
+  3. `src/srs_agent/config.py`：`AppSettings.duckdb_threads` 在未显式设置 `SRS_DUCKDB_THREADS` 时按 `max(2, min(8, os.cpu_count()))` 自动适配多核。
+- **实测效果（同份 219.96 MB / 52,671 行 × 4,186 列，2 vCPU）**：
+  - `tmp_coords` 写回：`81.31s` → `0.32s`（**253x 提速**）；
+  - Pass 2A 合计：`89.44s` → `6.78s`（**13.2x 提速**）；
+  - 端到端总耗时：`94.33s` → `12.26s`（**7.7x 提速**；多核机器 + 15 万~20 万行场景预计由 3~5 分钟压至 10~20 秒级）。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v36_pass2a_bulk_load_narrow_flow_and_time_align_perf` 及全量 `pytest -v tests/` 通过。
+
+

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import csv
 import os
 import shutil
 import threading
@@ -11,7 +12,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import duckdb
 
@@ -112,6 +113,72 @@ def load_catalog_dtypes(catalog_path: Path | None) -> dict[str, str]:
     return dtype_map
 
 
+def _bulk_load_temp_table_via_csv(
+    con: duckdb.DuckDBPyConnection,
+    table_name: str,
+    schema: Sequence[tuple[str, str]],
+    rows: Sequence[Sequence[Any]],
+    temp_dir: Path,
+    *,
+    cancel_token: CancellationToken | None = None,
+) -> None:
+    """零第三方依赖向量化批量写入 DuckDB 临时表（替代极慢的逐行 executemany）。"""
+    col_ddl = ", ".join(f"{sql_ident(name)} {dtype}" for name, dtype in schema)
+    if not rows:
+        con.execute(f"CREATE OR REPLACE TEMP TABLE {sql_ident(table_name)}({col_ddl});")
+        return
+
+    tmp_csv = temp_dir / f"bulk_{table_name}_{os.getpid()}_{uuid.uuid4().hex[:8]}.csv"
+    try:
+        with tmp_csv.open("w", encoding="utf-8", newline="") as fout:
+            writer = csv.writer(fout)
+            buf: list[list[Any]] = []
+            for idx, r in enumerate(rows, start=1):
+                buf.append(
+                    [
+                        ""
+                        if v is None
+                        else ("true" if v else "false")
+                        if isinstance(v, bool)
+                        else v
+                        for v in r
+                    ]
+                )
+                if idx % 20000 == 0:
+                    writer.writerows(buf)
+                    buf.clear()
+                    if cancel_token is not None:
+                        cancel_token.check()
+            if buf:
+                writer.writerows(buf)
+
+        if cancel_token is not None:
+            cancel_token.check()
+
+        cols_spec = "{" + ", ".join(f"'{name}': '{dtype}'" for name, dtype in schema) + "}"
+        csv_sql = str(tmp_csv).replace("\\", "/").replace("'", "''")
+        con.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE {sql_ident(table_name)} AS
+            SELECT * FROM read_csv(
+                '{csv_sql}',
+                header=false,
+                delim=',',
+                quote='"',
+                escape='"',
+                nullstr='',
+                columns={cols_spec},
+                auto_detect=false
+            );
+            """
+        )
+    finally:
+        try:
+            tmp_csv.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def ingest_single_srs_file(
     csv_path: Path,
     out_dir: Path,
@@ -122,12 +189,17 @@ def ingest_single_srs_file(
     file_seq: int = 1,
     scs_khz: int = 30,
     catalog_dtypes: dict[str, str] | None = None,
-    duckdb_threads: int = 2,
+    duckdb_threads: int | None = None,
     duckdb_memory_limit: str = "4GB",
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_token: CancellationToken | None = None,
 ) -> EtlFileResult:
     t0 = time.perf_counter()
+    effective_threads = (
+        max(1, int(duckdb_threads))
+        if duckdb_threads is not None
+        else max(2, min(8, os.cpu_count() or 2))
+    )
     orig_path_str = str(csv_path)
     orig_name = csv_path.name
     unc_flag = is_unc_path(orig_path_str)
@@ -220,7 +292,7 @@ def ingest_single_srs_file(
             con = _stack.enter_context(duckdb.connect(":memory:"))
             if cancel_token is not None:
                 _stack.enter_context(cancel_token.bind_duckdb(con))
-            con.execute(f"SET threads={duckdb_threads};")
+            con.execute(f"SET threads={effective_threads};")
             con.execute(f"SET memory_limit='{duckdb_memory_limit}';")
             con.execute("SET preserve_insertion_order=true;")
             short_tmp = str(temp_dir).replace("\\", "/").replace("'", "''")
@@ -284,15 +356,20 @@ def ingest_single_srs_file(
                 f"Pass 2A 流控断块、时间坐标对齐与主表转码：{orig_name}（主表 {len(main_cols)} 列 / 长数组 {len(long_array_families)} 族）",
             )
 
-            con.execute("CREATE TEMP TABLE tmp_row_struct(file_row_id BIGINT, csv_structure_status VARCHAR);")
             struct_rows: list[tuple[int, str]] = [
                 *((rid, "SHORT_ROW_PADDED") for rid in short_row_ids),
                 *((rid, "EXTRA_COLS_TRUNCATED") for rid in extra_row_ids),
             ]
-            if struct_rows:
-                con.executemany("INSERT INTO tmp_row_struct VALUES (?, ?);", struct_rows)
+            _bulk_load_temp_table_via_csv(
+                con,
+                "tmp_row_struct",
+                (("file_row_id", "BIGINT"), ("csv_structure_status", "VARCHAR")),
+                struct_rows,
+                temp_dir,
+                cancel_token=cancel_token,
+            )
 
-            # Pass 2A 主表：类型转换 + 原位损坏断块 + 保守 first_bad_idx - 1 流控
+            # Pass 2A 主表：TEMP SEQUENCE 并行转码 + 仅 6 窄列流控断块（避免宽表列穿过 5 级窗口算子）
             proj_exprs: list[str] = []
             for c in main_cols:
                 q = sql_ident(c)
@@ -324,36 +401,45 @@ def ingest_single_srs_file(
 
             stage_select = ", ".join(
                 [
-                    "ROW_NUMBER() OVER () AS file_row_id",
+                    "nextval('seq_srs_row_id') AS file_row_id",
                     f"{corrupt_expr} AS __is_corrupted",
                     crnti_expr,
                     *proj_exprs,
                 ]
             )
 
+            con.execute("CREATE OR REPLACE TEMP SEQUENCE seq_srs_row_id START 1;")
+            con.execute(f"CREATE TEMP TABLE stage_raw AS SELECT {stage_select} FROM {read_csv_expr} AS src;")
+            _check_cancel()
+
             if has_flow_cols:
+                q_tti = sql_ident("uwTtiCnt1")
+                q_cell = sql_ident("logicCellId")
+                q_sym = sql_ident("symIdx")
                 con.execute(
                     f"""
-                    CREATE TEMP TABLE stage_flow AS
-                    WITH raw_proj AS (
-                        SELECT {stage_select} FROM {read_csv_expr} AS src
-                    ),
-                    block_marks AS (
+                    CREATE TEMP TABLE stage_flow_meta AS
+                    WITH block_marks AS (
                         SELECT
-                            m.*,
+                            m.file_row_id,
+                            m.__is_corrupted,
+                            m.__crnti_present,
+                            m.{q_tti} AS __tti,
+                            m.{q_cell} AS __cell,
+                            m.{q_sym} AS __sym,
                             CASE
                                 WHEN m.__is_corrupted THEN 'CORRUPTED_ROW'
                                 ELSE COALESCE(s.csv_structure_status, 'COMPLETE')
                             END AS csv_structure_status,
                             CASE
-                                WHEN m.uwTtiCnt1 IS NULL OR m.logicCellId IS NULL OR m.symIdx IS NULL
+                                WHEN m.{q_tti} IS NULL OR m.{q_cell} IS NULL OR m.{q_sym} IS NULL
                                   OR COALESCE(LAG(m.__is_corrupted) OVER (ORDER BY m.file_row_id), FALSE)
-                                  OR LAG(m.uwTtiCnt1) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.uwTtiCnt1
-                                  OR LAG(m.logicCellId) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.logicCellId
-                                  OR LAG(m.symIdx) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.symIdx
+                                  OR LAG(m.{q_tti}) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.{q_tti}
+                                  OR LAG(m.{q_cell}) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.{q_cell}
+                                  OR LAG(m.{q_sym}) OVER (ORDER BY m.file_row_id) IS DISTINCT FROM m.{q_sym}
                                 THEN 1 ELSE 0
                             END AS __is_new_block
-                        FROM raw_proj m
+                        FROM stage_raw m
                         LEFT JOIN tmp_row_struct s ON m.file_row_id = s.file_row_id
                     ),
                     block_ids AS (
@@ -375,52 +461,50 @@ def ingest_single_srs_file(
                         file_row_id,
                         csv_structure_status,
                         CASE
-                            WHEN __is_corrupted OR uwTtiCnt1 IS NULL OR logicCellId IS NULL OR symIdx IS NULL
+                            WHEN __is_corrupted OR __tti IS NULL OR __cell IS NULL OR __sym IS NULL
                                 THEN 'INVALID_BLOCK_KEY'
                             WHEN __first_bad_idx IS NULL THEN 'VALID_FLOW'
                             WHEN __crnti_present AND __idx_in_block < __first_bad_idx - 1 THEN 'VALID_FLOW'
                             ELSE 'INVALID_FLOW_CTRL'
-                        END AS flow_status,
-                        {", ".join(sql_ident(c) for c in main_cols)}
+                        END AS flow_status
                     FROM block_stats;
                     """
                 )
             else:
                 con.execute(
-                    f"""
-                    CREATE TEMP TABLE stage_flow AS
-                    WITH raw_proj AS (
-                        SELECT {stage_select} FROM {read_csv_expr} AS src
-                    )
+                    """
+                    CREATE TEMP TABLE stage_flow_meta AS
                     SELECT
                         m.file_row_id,
                         CASE
                             WHEN m.__is_corrupted THEN 'CORRUPTED_ROW'
                             ELSE COALESCE(s.csv_structure_status, 'COMPLETE')
                         END AS csv_structure_status,
-                        CASE WHEN m.__is_corrupted THEN 'INVALID_BLOCK_KEY' ELSE 'VALID_FLOW' END AS flow_status,
-                        {", ".join("m." + sql_ident(c) for c in main_cols)}
-                    FROM raw_proj m
+                        CASE WHEN m.__is_corrupted THEN 'INVALID_BLOCK_KEY' ELSE 'VALID_FLOW' END AS flow_status
+                    FROM stage_raw m
                     LEFT JOIN tmp_row_struct s ON m.file_row_id = s.file_row_id;
                     """
                 )
+            _check_cancel()
 
             def _opt_col(cname: str) -> str:
-                return sql_ident(cname) if cname in main_cols else "NULL"
+                return f"f.{sql_ident(cname)}" if cname in main_cols else "NULL"
 
             meta_rows = con.execute(
                 f"""
                 SELECT
-                    file_row_id, flow_status,
+                    f.file_row_id, fl.flow_status,
                     {_opt_col("logicCellId")}, {_opt_col("l2PhyCellInst")},
                     {_opt_col("frmNum")}, {_opt_col("subFrmNum")}, {_opt_col("slotId")},
                     {_opt_col("uwDate")}, {_opt_col("uwTime")}, {_opt_col("crnti")},
                     {_opt_col("compFlag")}, {_opt_col("srsSpfSwitch")},
                     {_opt_col("spfPreSinrThd")}, {_opt_col("spfPreSinr3D4DThd")}
-                FROM stage_flow
-                ORDER BY file_row_id
+                FROM stage_raw f
+                JOIN stage_flow_meta fl ON f.file_row_id = fl.file_row_id
+                ORDER BY f.file_row_id
                 """
             ).fetchall()
+            _check_cancel()
 
             coords_rows, cell_cnt, dom_cnt, seg_cnt, filled_counts = compute_coordinates_and_continuity_fill(
                 meta_rows,
@@ -429,23 +513,30 @@ def ingest_single_srs_file(
                 file_seq=file_seq,
                 scs_khz=scs_khz,
             )
+            _check_cancel()
 
-            con.execute(
-                """
-                CREATE TEMP TABLE tmp_coords(
-                    file_row_id BIGINT, record_id BIGINT, domain_id VARCHAR,
-                    radio_slot BIGINT, cell_key VARCHAR, segment_id VARCHAR,
-                    __sw_filled_val BIGINT, srsSpfSwitch_is_filled BOOLEAN,
-                    __thd_filled_val DOUBLE, spfPreSinrThd_is_filled BOOLEAN,
-                    __thd34_filled_val DOUBLE, spfPreSinr3D4DThd_is_filled BOOLEAN
-                );
-                """
+            _bulk_load_temp_table_via_csv(
+                con,
+                "tmp_coords",
+                (
+                    ("file_row_id", "BIGINT"),
+                    ("record_id", "BIGINT"),
+                    ("domain_id", "VARCHAR"),
+                    ("radio_slot", "BIGINT"),
+                    ("cell_key", "VARCHAR"),
+                    ("segment_id", "VARCHAR"),
+                    ("__sw_filled_val", "BIGINT"),
+                    ("srsSpfSwitch_is_filled", "BOOLEAN"),
+                    ("__thd_filled_val", "DOUBLE"),
+                    ("spfPreSinrThd_is_filled", "BOOLEAN"),
+                    ("__thd34_filled_val", "DOUBLE"),
+                    ("spfPreSinr3D4DThd_is_filled", "BOOLEAN"),
+                ),
+                coords_rows,
+                temp_dir,
+                cancel_token=cancel_token,
             )
-            if coords_rows:
-                con.executemany(
-                    "INSERT INTO tmp_coords VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                    coords_rows,
-                )
+            _check_cancel()
 
             slots_per_subframe = max(1, scs_khz // 15)
             slot_expr = (
@@ -487,11 +578,12 @@ def ingest_single_srs_file(
                         c.cell_key,
                         c.segment_id,
                         {int(scs_khz)} AS scs_khz,
-                        f.csv_structure_status,
-                        f.flow_status,
+                        fl.csv_structure_status,
+                        fl.flow_status,
                         {slot_expr} AS slot_in_frame,
                         {", ".join(final_col_selects)}
-                    FROM stage_flow f
+                    FROM stage_raw f
+                    JOIN stage_flow_meta fl ON f.file_row_id = fl.file_row_id
                     JOIN tmp_coords c ON f.file_row_id = c.file_row_id
                     ORDER BY COALESCE(c.radio_slot, 9223372036854775807), f.file_row_id
                 ) TO '{main_parquet_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);
@@ -504,7 +596,7 @@ def ingest_single_srs_file(
                     COUNT(*),
                     SUM(CASE WHEN flow_status = 'VALID_FLOW' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN csv_structure_status = 'CORRUPTED_ROW' THEN 1 ELSE 0 END)
-                FROM stage_flow
+                FROM stage_flow_meta
                 """
             ).fetchone()
             assert audit_counts is not None
@@ -513,8 +605,10 @@ def ingest_single_srs_file(
             rejected_rows = int(audit_counts[2] or 0)
             dropped_flow_rows = parquet_total - valid_flow_rows
 
-            con.execute("DROP TABLE stage_flow;")
+            con.execute("DROP TABLE stage_raw;")
+            con.execute("DROP TABLE stage_flow_meta;")
             con.execute("DROP TABLE tmp_coords;")
+            con.execute("DROP TABLE tmp_row_struct;")
 
             arrays_parquet_str = ""
             if long_array_families:
@@ -532,16 +626,23 @@ def ingest_single_srs_file(
                     )
                     arr_exprs.append(f"list_value({cast_items}) AS {sql_ident(family)}")
                 arrays_parquet_sql = str(arrays_parquet).replace("\\", "/").replace("'", "''")
+                con.execute("CREATE OR REPLACE TEMP SEQUENCE seq_srs_arr_row_id START 1;")
                 con.execute(
                     f"""
                     COPY (
+                        WITH numbered AS (
+                            SELECT
+                                nextval('seq_srs_arr_row_id') AS file_row_id,
+                                {", ".join(arr_exprs)}
+                            FROM {read_csv_expr} AS src
+                        )
                         SELECT
-                            (CAST({int(file_seq)} AS BIGINT) * 10000000 + ROW_NUMBER() OVER ()) AS record_id,
+                            (CAST({int(file_seq)} AS BIGINT) * 10000000 + file_row_id) AS record_id,
                             '{ds_lit}' AS dataset_id,
                             '{fid_lit}' AS file_id,
-                            ROW_NUMBER() OVER () AS file_row_id,
-                            {", ".join(arr_exprs)}
-                        FROM {read_csv_expr} AS src
+                            file_row_id,
+                            {", ".join(sql_ident(family) for family in long_array_families.keys())}
+                        FROM numbered
                     ) TO '{arrays_parquet_sql}' (FORMAT PARQUET, COMPRESSION ZSTD);
                     """
                 )
