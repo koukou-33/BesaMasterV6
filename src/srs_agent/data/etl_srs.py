@@ -690,10 +690,16 @@ def ingest_dataset(
     if not files:
         raise FileNotFoundError(f"未在输入路径中找到匹配的 CSV 文件: {inputs}")
 
-    # <1ms/文件按首行表头自动识别数据源类型（l2_537 vs l1_srs），彻底杜绝 537 文件误走重型 SRS Pass1/流控/连续补齐流程
+    # 优先按文件名前缀确定性分流（NR_SRS* -> l1_srs，Dest_T537* -> l2_537），未命中明确前缀时再用 <1ms 表头特征兜底
+    from .header_norm import classify_source_type_by_filename
+
     file_source_types: dict[int, str] = {}
     for idx, f in enumerate(files, start=1):
         _check_cancel()
+        by_name = classify_source_type_by_filename(f.name)
+        if by_name is not None:
+            file_source_types[idx] = by_name
+            continue
         try:
             _, raw_hd = detect_encoding_and_header(f, sample_scan_bytes=65536)
             norm_hd, _ = normalize_headers_dynamic(raw_hd)
@@ -706,7 +712,15 @@ def ingest_dataset(
     l1_cnt = sum(1 for v in file_source_types.values() if v == "l1_srs")
 
     ds_id = dataset_id or f"ds_{uuid.uuid4().hex[:8]}"
-    disp = display_name or files[0].stem
+    default_disp = files[0].stem
+    if len(inputs) == 1:
+        try:
+            in_p = Path(inputs[0]).expanduser()
+            if in_p.is_dir() and in_p.name:
+                default_disp = in_p.name
+        except Exception:
+            pass
+    disp = display_name or default_disp
     trace_id = uuid.uuid4().hex[:12]
     bind_log_context(trace_id=trace_id, dataset_ids=[ds_id], node_name="etl_srs")
 

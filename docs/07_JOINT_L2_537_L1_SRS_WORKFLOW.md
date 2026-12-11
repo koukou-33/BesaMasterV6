@@ -53,8 +53,8 @@
 - A/B 对照：`拉齐相同 AMBR 对比两组数据的 537 谱效、权值占比和 SRS 特性收益`
 
 ### 2. HTTP API
-- 直接导入（支持单独 537 或 SRS+537 混合目录，自动按表头分流）：`POST /api/datasets/import-jobs`
-- 非阻塞挂载 L2 537（推荐，支持实时进度轮询）：`POST /api/datasets/{dataset_id}/attach-l2-jobs` `{"input_paths": ["/path/to/537.csv"], "scs_khz": 30}`（兼容同步 `POST /api/datasets/{dataset_id}/attach-l2` 及 16MB 分片直写 `POST /api/datasets/upload-sessions` 传 `target_dataset_id`）
+- 直接导入（支持配置单个或多个**文件夹路径**递归扫描；按文件名前缀确定性分流：`NR_SRS*` 走 L1 SRS 管道，`Dest_T537*` 走 L2 537 流式管道，未命中明确前缀时回退表头探测）：`POST /api/datasets/import-jobs`
+- 非阻塞挂载 L2 537（推荐，支持实时进度轮询与一键取消）：`POST /api/datasets/{dataset_id}/attach-l2-jobs` `{"input_paths": ["/path/to/Dest_T537_dir"], "scs_khz": 30}`（兼容同步 `POST /api/datasets/{dataset_id}/attach-l2` 及 16MB 分片直写 `POST /api/datasets/upload-sessions` 传 `target_dataset_id`）
 - 执行 5 步联合分析：`POST /api/joint-analysis` `{"dataset_ids": ["ds_a", "ds_b"], "feature_flag_field": "codeUsrSpfFlag"}`
 
 ### 3. CLI 命令

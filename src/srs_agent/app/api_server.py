@@ -748,10 +748,12 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @app.get("/api/fs/browse")
     def browse_filesystem(path: str = Query("")) -> dict[str, Any]:
-        """可视化文件浏览接口：按目录浏览本地/服务器上的 .csv / .zip / .gz 数据文件。"""
-        base = Path(path).expanduser() if path.strip() else Path.cwd()
+        """可视化文件与文件夹浏览接口：支持本地目录与 Windows UNC/SMB 共享路径，按文件名前缀标注 NR_SRS / Dest_T537 分流类型。"""
+        from ..data.header_norm import classify_source_type_by_filename
+        from ..data.input_resolver import normalize_input_path
+
         try:
-            target = base.resolve()
+            target = normalize_input_path(path) if path.strip() else Path.cwd().resolve()
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"无效路径: {exc}") from exc
         if not target.exists() or not target.is_dir():
@@ -759,18 +761,35 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
         allowed_exts = {".csv", ".zip", ".gz", ".tsv", ".txt"}
         entries: list[dict[str, Any]] = []
+        l1_cnt = 0
+        l2_cnt = 0
         try:
             for item in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
                 if item.name.startswith("."):
                     continue
                 if item.is_dir():
-                    entries.append({"name": item.name, "path": str(item), "is_dir": True, "size_bytes": 0})
+                    entries.append(
+                        {"name": item.name, "path": str(item), "is_dir": True, "size_bytes": 0, "detected_source": ""}
+                    )
                 elif item.is_file() and item.suffix.lower() in allowed_exts:
                     try:
                         sz = item.stat().st_size
                     except OSError:
                         sz = 0
-                    entries.append({"name": item.name, "path": str(item), "is_dir": False, "size_bytes": sz})
+                    det = classify_source_type_by_filename(item.name) or ""
+                    if det == "l1_srs":
+                        l1_cnt += 1
+                    elif det == "l2_537":
+                        l2_cnt += 1
+                    entries.append(
+                        {
+                            "name": item.name,
+                            "path": str(item),
+                            "is_dir": False,
+                            "size_bytes": sz,
+                            "detected_source": det,
+                        }
+                    )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=f"无目录读取权限: {exc}") from exc
 
@@ -779,6 +798,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             "current_path": str(target),
             "parent_path": parent,
             "entries": entries,
+            "dir_match_counts": {"l1_srs": l1_cnt, "l2_537": l2_cnt},
         }
 
     @app.post("/api/datasets/upload")

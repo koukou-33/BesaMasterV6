@@ -1717,3 +1717,107 @@ def test_v32_import_upload_turn_cancellation_and_cleanup(tmp_path: Path):
     r_del_s = client.delete(f"/api/sessions/{sid}")
     assert r_del_s.status_code == 200 and r_del_s.json()["deleted"] is True
     assert app.state.runtime.db.get_session(sid) is None
+
+
+def test_v33_folder_import_and_filename_prefix_routing(tmp_path: Path):
+    """V-33 回归：验证文件夹路径递归导入配置，以及按文件名明确前缀分流（NR_SRS* -> l1_srs，Dest_T537* -> l2_537）。"""
+    import time as _time
+    import pytest
+    from fastapi.testclient import TestClient
+
+    from srs_agent.app.api_server import create_app
+    from srs_agent.data.header_norm import classify_source_type_by_filename, detect_csv_source_type
+    from srs_agent.data.input_resolver import resolve_input_files
+    from srs_agent.tools.joint_analysis import run_joint_ambr_analysis
+
+    # 1. 文件名前缀确定性分流（优先于表头内容）
+    assert classify_source_type_by_filename("NR_SRS_05-26_17-22-05.csv") == "l1_srs"
+    assert classify_source_type_by_filename("nr_srs_custom.CSV") == "l1_srs"
+    assert classify_source_type_by_filename("Dest_T537_05-26_17-22-05.csv") == "l2_537"
+    assert classify_source_type_by_filename("dest_t537_cell101.CSV") == "l2_537"
+    assert classify_source_type_by_filename("other_random.csv") is None
+    # 即使 Dest_T537 文件仅含极简列（无标准 537 特征头），仍按文件名前缀严格走 l2_537
+    assert detect_csv_source_type(["colA", "colB", "colC"], file_name="Dest_T537_minimal.csv") == "l2_537"
+    # 即使 NR_SRS 文件含部分通用列，仍按文件名前缀严格走 l1_srs
+    assert detect_csv_source_type(["ambr", "crnti", "tti"], file_name="NR_SRS_forced.csv") == "l1_srs"
+
+    # 2. 构造嵌套子目录结构（同时含 NR_SRS*、Dest_T537* 以及应被忽略的无关 CSV）
+    run_dir = tmp_path / "FieldRun_CaseA"
+    (run_dir / "srs_sub").mkdir(parents=True)
+    (run_dir / "l2_sub").mkdir(parents=True)
+
+    (run_dir / "srs_sub" / "NR_SRS_05-26_run1.csv").write_text(
+        "\n".join(
+            [
+                "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb,cheReliaRho[0],cheReliaRho[1],instBfSinrGain[0],instBfSinrGain[1],portFreqRsrpUser[0],portFreqRsrpUser[1],portFreqRsrpUser[2],portFreqRsrpUser[3]",
+                "2026/05/26,14:00:01,10,0,101,5001,0,0,0,1,-90.0,15.0,-115.0,26214,22937,5.0,4.0,-91.0,-90.5,-92.0,-93.0",
+                "2026/05/26,14:00:02,11,0,101,5001,1,1,0,1,-89.0,16.0,-115.0,29490,26214,5.5,4.2,-90.0,-89.5,-91.0,-92.0",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "l2_sub" / "Dest_T537_05-26_run1.csv").write_text(
+        "\n".join(
+            [
+                "uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs",
+                "2026/05/26,14:00:01,200,10,101,5000,5001,0x0,DRB,2000,50,SRS,SU,4,4,24,23",
+                "2026/05/26,14:00:02,220,11,101,5000,5001,0x0,DRB,2000,50,SRS,SU,4,3,23,22",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    # 干扰文件：既非 NR_SRS 也非 Dest_T537/537，目录扫描必须忽略
+    (run_dir / "other_unrelated.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    (run_dir / "Dest_T538_other.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+
+    # 验证目录递归扫描精准命中 2 份目标文件
+    discovered = resolve_input_files([str(run_dir)], source_type="auto", recursive=True)
+    assert [p.name for p in discovered] == ["Dest_T537_05-26_run1.csv", "NR_SRS_05-26_run1.csv"]
+
+    # 3. 直接传文件夹路径调用 ingest_dataset：默认显示名取文件夹名，自动分流为 ["l1_srs", "l2_537"] 并可直接 5 步联合分析
+    settings = load_settings(workspace_dir=tmp_path / "ws_v33")
+    rt = ToolRuntime(settings)
+    ds_dir, res_dir = ingest_dataset([str(run_dir)], settings=settings, db=rt.db)
+    assert ds_dir.display_name == "FieldRun_CaseA"
+    assert ds_dir.status == "READY"
+    assert sorted(ds_dir.source_types) == ["l1_srs", "l2_537"]
+    by_name_type = {Path(r.file_path).name: r.source_type for r in res_dir}
+    assert by_name_type == {
+        "NR_SRS_05-26_run1.csv": "l1_srs",
+        "Dest_T537_05-26_run1.csv": "l2_537",
+    }
+
+    joint_sum, joint_charts = run_joint_ambr_analysis(rt, dataset_ids=[ds_dir.dataset_id])
+    assert joint_sum.summary_dict["available"] is True
+    assert joint_sum.summary_dict["datasets"][ds_dir.dataset_id]["l2_kpis"]["5000"]["spectral_efficiency"] == pytest.approx(40.0, abs=1e-4)
+    assert len(joint_charts) == 5
+
+    # 4. FastAPI /api/fs/browse 文件路由标注 + /api/datasets/import-jobs 整文件夹路径异步入库
+    app = create_app(settings)
+    client = TestClient(app)
+
+    r_br_l2 = client.get("/api/fs/browse", params={"path": str(run_dir / "l2_sub")})
+    assert r_br_l2.status_code == 200
+    body_l2 = r_br_l2.json()
+    assert body_l2["dir_match_counts"] == {"l1_srs": 0, "l2_537": 1}
+    assert body_l2["entries"][0]["detected_source"] == "l2_537"
+
+    r_job = client.post("/api/datasets/import-jobs", json={"input_paths": [str(run_dir)], "scs_khz": 30})
+    assert r_job.status_code == 200, r_job.text
+    jid = r_job.json()["job_id"]
+    final = None
+    for _ in range(80):
+        st = client.get(f"/api/datasets/import-jobs/{jid}").json()
+        if st["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+            final = st
+            break
+        _time.sleep(0.05)
+    assert final is not None and final["status"] == "COMPLETED", final
+    assert final["result"]["files_ingested"] == 2
+    assert sorted(final["result"]["dataset"]["source_types"]) == ["l1_srs", "l2_537"]
+    assert final["result"]["dataset"]["display_name"] == "FieldRun_CaseA"
+
+    # 验证前端含文件夹添加与分流提示元素
+    html = client.get("/").text
+    for marker in ("addFolderPathToSelection", "onLocalFolderChanged", "Dest_T537", "NR_SRS"):
+        assert marker in html

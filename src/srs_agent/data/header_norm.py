@@ -186,8 +186,28 @@ L1_SRS_SIGNATURE_COLS: frozenset[str] = frozenset(
 )
 
 
+SRS_FILENAME_PREFIX_RE = re.compile(r"^NR_SRS", re.IGNORECASE)
+L2_537_FILENAME_PREFIX_RE = re.compile(r"^Dest_T537", re.IGNORECASE)
+
+
+def classify_source_type_by_filename(file_name: str) -> str | None:
+    """按文件名前缀确定性分流：以 NR_SRS 开头走 l1_srs，以 Dest_T537 开头走 l2_537；未命中返回 None 交由表头探测兜底。"""
+    base = Path(str(file_name or "")).name.strip()
+    if not base:
+        return None
+    if SRS_FILENAME_PREFIX_RE.match(base):
+        return "l1_srs"
+    if L2_537_FILENAME_PREFIX_RE.match(base):
+        return "l2_537"
+    return None
+
+
 def detect_csv_source_type(norm_headers: Iterable[str], file_name: str = "") -> str:
-    """基于首行规范化表头在 <1ms 内区分 L2 537 调度跟踪与 L1 SRS 测量跟踪，杜绝 537 误走重型 SRS 流程。"""
+    """优先按文件名前缀（NR_SRS* -> l1_srs，Dest_T537* -> l2_537）分流；未命中明确前缀时基于首行规范化表头在 <1ms 内兜底判别。"""
+    by_name = classify_source_type_by_filename(file_name)
+    if by_name is not None:
+        return by_name
+
     base_names: set[str] = set()
     for col in norm_headers:
         c_low = str(col).strip().lower()

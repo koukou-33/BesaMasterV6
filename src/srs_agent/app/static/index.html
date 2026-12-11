@@ -178,22 +178,30 @@
         </div>
 
         <div id="paneBrowse" style="display:flex;flex-direction:column;gap:8px;">
-          <div style="display:flex;gap:8px;">
-            <button class="subtle-btn" onclick="browseUp()" id="btnParentDir">↑ 上级目录</button>
-            <input id="fsPathInput" style="flex:1;" placeholder="目录路径..." onkeydown="if(event.key==='Enter') browseDir(this.value);" />
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="subtle-btn" onclick="browseUp()" id="btnParentDir">↑ 上级</button>
+            <input id="fsPathInput" style="flex:1;min-width:180px;" placeholder="输入或粘贴文件夹路径（支持本地目录或 \\服务器\共享路径）..." onkeydown="if(event.key==='Enter') browseDir(this.value);" />
             <button class="subtle-btn" onclick="browseDir(document.getElementById('fsPathInput').value)">打开</button>
+            <button class="subtle-btn" style="color:var(--accent);border-color:color-mix(in srgb, var(--accent) 45%, transparent);" onclick="addFolderPathToSelection()" title="将上方路径作为文件夹整目录加入导入列表（递归扫描 NR_SRS* 与 Dest_T537*）">+ 添加此文件夹</button>
           </div>
+          <div style="font-size:12px;color:var(--text-muted);" id="fsRouteHint">按文件名分流：<code>NR_SRS*</code> 走 L1 SRS 管道，<code>Dest_T537*</code> 走 L2 537 流式管道（可勾选子文件夹或点击“+ 添加此文件夹”整目录递归导入）。</div>
           <div class="fs-list" id="fsList"></div>
-          <div style="font-size:var(--text-sm);color:var(--text-muted);">已勾选文件（<span id="selCount">0</span>）：</div>
+          <div style="font-size:var(--text-sm);color:var(--text-muted);">已选路径（<span id="selCount">0</span>，支持文件与文件夹混合）：</div>
           <div class="selected-list" id="selectedPills"></div>
         </div>
 
         <div id="paneUpload" style="display:none;flex-direction:column;gap:8px;">
           <div class="upload-zone" onclick="document.getElementById('localFileInput').click()">
-            <div style="font-size:var(--text-body);color:var(--accent);font-weight:600;" id="uploadZoneTitle">点击选择本地 .csv / .zip / .gz 文件（支持多选）</div>
-            <div style="font-size:var(--text-sm);color:var(--text-muted);margin-top:4px;" id="uploadZoneSub">直传工作区并自动执行 Pass1 / Pass2 无损 ETL 入库</div>
+            <div style="font-size:var(--text-body);color:var(--accent);font-weight:600;" id="uploadZoneTitle">点击选择本地文件或整个文件夹（支持 NR_SRS* 与 Dest_T537* 自动分流）</div>
+            <div style="font-size:var(--text-sm);color:var(--text-muted);margin-top:4px;" id="uploadZoneSub">文件名以 NR_SRS 开头走 SRS 管道，以 Dest_T537 开头走 L2 537 流式管道</div>
+            <div class="upload-actions" onclick="event.stopPropagation()">
+              <button type="button" class="subtle-btn" onclick="document.getElementById('localFileInput').click()">选择本地文件（多选）</button>
+              <button type="button" class="subtle-btn" style="color:var(--accent);border-color:color-mix(in srgb, var(--accent) 45%, transparent);" onclick="document.getElementById('localDirInput').click()">选择本地文件夹（自动筛选）</button>
+            </div>
             <input id="localFileInput" type="file" multiple accept=".csv,.zip,.gz,.tsv,.txt" style="display:none;" onchange="onLocalFilesChanged(this.files)" />
+            <input id="localDirInput" type="file" webkitdirectory directory multiple style="display:none;" onchange="onLocalFolderChanged(this.files)" />
           </div>
+          <div id="uploadSummaryHint" style="font-size:12px;color:var(--text-muted);display:none;"></div>
           <div class="selected-list" id="uploadPills"></div>
         </div>
 
@@ -1763,9 +1771,10 @@ function openAttachL2Modal(datasetId, displayName) {
   attachL2TargetDatasetId = datasetId;
   attachL2TargetName = displayName || datasetId;
   selectedServerPaths.clear();
+  selectedServerDirs.clear();
   selectedUploadFiles = [];
   renderSelectedPills();
-  document.getElementById("uploadPills").innerHTML = "";
+  renderUploadPills("");
   document.getElementById("importProgressPanel").classList.remove("active");
   document.getElementById("importStatus").textContent = "";
   const abortBtn = document.getElementById("impAbortBtn");
@@ -1787,6 +1796,21 @@ function switchImportTab(tab) {
   document.getElementById("paneUpload").style.display = tab === "upload" ? "flex" : "none";
 }
 
+let selectedServerDirs = new Set();
+
+function classifyFilenameRoute(name) {
+  const base = String(name || "").split(/[\\/]/).pop() || "";
+  if (/^NR_SRS/i.test(base)) return "l1_srs";
+  if (/^Dest_T537/i.test(base)) return "l2_537";
+  return "";
+}
+
+function renderRouteBadge(route) {
+  if (route === "l1_srs") return '<span class="fs-route-tag srs">SRS</span>';
+  if (route === "l2_537") return '<span class="fs-route-tag l2">537</span>';
+  return "";
+}
+
 async function browseDir(path) {
   const listEl = document.getElementById("fsList");
   listEl.innerHTML = '<div class="fs-row" style="color:var(--text-muted);">加载目录中...</div>';
@@ -1796,53 +1820,137 @@ async function browseDir(path) {
     fsParentPath = data.parent_path;
     document.getElementById("fsPathInput").value = fsCurrentPath;
     document.getElementById("btnParentDir").disabled = !fsParentPath;
+    const hintEl = document.getElementById("fsRouteHint");
+    if (hintEl && data.dir_match_counts) {
+      const c1 = data.dir_match_counts.l1_srs || 0;
+      const c2 = data.dir_match_counts.l2_537 || 0;
+      hintEl.innerHTML = `分流规则：<code>NR_SRS*</code>→SRS，<code>Dest_T537*</code>→537 · 当前目录直属命中：<strong>${c1} 份 SRS</strong> / <strong>${c2} 份 537</strong>（添加文件夹将递归扫描子目录）`;
+    }
     if (!data.entries.length) {
       listEl.innerHTML = '<div class="fs-row" style="color:var(--text-muted);">当前目录下无子目录或 CSV / ZIP / GZ 文件</div>';
       return;
     }
     listEl.innerHTML = data.entries.map(e => {
       const esc = e.path.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-      if (e.is_dir) {
-        return `<div class="fs-row dir" onclick="browseDir('${esc}')"><span>📁 ${escapeHtml(e.name)}/</span><span style="color:var(--text-muted);">目录</span></div>`;
-      }
       const checked = selectedServerPaths.has(e.path) ? "checked" : "";
+      if (e.is_dir) {
+        return `
+          <div class="fs-row dir">
+            <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:0;">
+              <input type="checkbox" ${checked} style="accent-color:var(--accent);" onclick="event.stopPropagation()" onchange="toggleServerFile('${esc}', this.checked, true)" title="勾选此文件夹（递归导入目录内全部 NR_SRS* 与 Dest_T537* CSV）" />
+              <span style="cursor:pointer;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" onclick="browseDir('${esc}')" title="点击进入子目录">📁 ${escapeHtml(e.name)}/</span>
+            </div>
+            <span style="color:var(--text-muted);font-size:12px;">文件夹</span>
+          </div>
+        `;
+      }
+      const route = e.detected_source || classifyFilenameRoute(e.name);
       return `
         <div class="fs-row">
-          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;">
-            <input type="checkbox" ${checked} style="accent-color:var(--accent);" onchange="toggleServerFile('${esc}', this.checked)" />
-            <span>📄 ${escapeHtml(e.name)}</span>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;flex:1;min-width:0;">
+            <input type="checkbox" ${checked} style="accent-color:var(--accent);" onchange="toggleServerFile('${esc}', this.checked, false)" />
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ${escapeHtml(e.name)}</span>
           </label>
-          <span style="color:var(--text-muted);">${formatBytes(e.size_bytes)}</span>
+          <div style="display:flex;align-items:center;gap:6px;">
+            ${renderRouteBadge(route)}
+            <span style="color:var(--text-muted);">${formatBytes(e.size_bytes)}</span>
+          </div>
         </div>
       `;
     }).join("");
   } catch (err) {
-    listEl.innerHTML = `<div class="fs-row" style="color:var(--status-err);">浏览失败：${escapeHtml(err.message)}</div>`;
+    listEl.innerHTML = `<div class="fs-row" style="color:var(--status-err);">浏览失败：${escapeHtml(err.message)}（若为手动输入的共享路径，仍可直接点“+ 添加此文件夹”）</div>`;
   }
 }
 
 function browseUp() { if (fsParentPath) browseDir(fsParentPath); }
 
-function toggleServerFile(p, checked) {
-  if (checked) selectedServerPaths.add(p); else selectedServerPaths.delete(p);
+function toggleServerFile(p, checked, isDir = false) {
+  if (checked) {
+    selectedServerPaths.add(p);
+    if (isDir) selectedServerDirs.add(p);
+  } else {
+    selectedServerPaths.delete(p);
+    selectedServerDirs.delete(p);
+  }
   renderSelectedPills();
+}
+
+function addFolderPathToSelection() {
+  const raw = (document.getElementById("fsPathInput").value || fsCurrentPath || "").trim();
+  if (!raw) return;
+  selectedServerPaths.add(raw);
+  selectedServerDirs.add(raw);
+  renderSelectedPills();
+  const stEl = document.getElementById("importStatus");
+  if (stEl) {
+    stEl.style.color = "var(--accent)";
+    stEl.textContent = `已添加文件夹：${raw}（导入时将递归扫描 NR_SRS* 与 Dest_T537* 并自动分流）`;
+  }
 }
 
 function renderSelectedPills() {
   const arr = Array.from(selectedServerPaths);
   document.getElementById("selCount").textContent = String(arr.length);
   document.getElementById("selectedPills").innerHTML = arr.map(p => {
-    const base = p.split(/[\\/]/).pop();
+    const clean = p.replace(/[\\/]+$/, "");
+    const base = clean.split(/[\\/]/).pop() || p;
+    const isDir = selectedServerDirs.has(p);
     const esc = p.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-    return `<span class="selected-item">${escapeHtml(base)} <a style="color:var(--status-warn);cursor:pointer;" onclick="toggleServerFile('${esc}', false);browseDir(fsCurrentPath);">×</a></span>`;
+    const icon = isDir ? "📁 " : "📄 ";
+    const badge = isDir ? "" : renderRouteBadge(classifyFilenameRoute(base));
+    return `<span class="selected-item" title="${escapeHtml(p)}">${icon}${escapeHtml(base)}${isDir ? "/" : ""} ${badge}<a style="color:var(--status-warn);cursor:pointer;margin-left:3px;" onclick="toggleServerFile('${esc}', false, ${isDir});if(fsCurrentPath) browseDir(fsCurrentPath);">×</a></span>`;
+  }).join("");
+}
+
+function renderUploadPills(summaryText = "") {
+  const hint = document.getElementById("uploadSummaryHint");
+  if (hint) {
+    if (summaryText) {
+      hint.style.display = "block";
+      hint.textContent = summaryText;
+    } else {
+      hint.style.display = "none";
+      hint.textContent = "";
+    }
+  }
+  document.getElementById("uploadPills").innerHTML = selectedUploadFiles.map(f => {
+    const badge = renderRouteBadge(classifyFilenameRoute(f.name));
+    return `<span class="selected-item" title="${escapeHtml(f.webkitRelativePath || f.name)}">📄 ${escapeHtml(f.name)} (${formatBytes(f.size)}) ${badge}</span>`;
   }).join("");
 }
 
 function onLocalFilesChanged(fileList) {
   selectedUploadFiles = Array.from(fileList || []);
-  document.getElementById("uploadPills").innerHTML = selectedUploadFiles.map(f =>
-    `<span class="selected-item">📄 ${escapeHtml(f.name)} (${formatBytes(f.size)})</span>`
-  ).join("");
+  const srsCnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l1_srs").length;
+  const l2Cnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l2_537").length;
+  const msg = selectedUploadFiles.length
+    ? `已选择 ${selectedUploadFiles.length} 份文件（按文件名前缀命中：${srsCnt} 份 NR_SRS / ${l2Cnt} 份 Dest_T537）`
+    : "";
+  renderUploadPills(msg);
+}
+
+function onLocalFolderChanged(fileList) {
+  const all = Array.from(fileList || []);
+  const isL2Only = Boolean(attachL2TargetDatasetId);
+  const csvs = all.filter(f => /\.csv$/i.test(f.name) && !/^sys_info/i.test(f.name) && !/_temp\.csv$/i.test(f.name));
+  const matched = csvs.filter(f => {
+    const r = classifyFilenameRoute(f.name);
+    if (isL2Only) return r === "l2_537" || /(?:^|[^0-9])537(?:[^0-9]|$)/i.test(f.name);
+    return r === "l1_srs" || r === "l2_537" || /(?:^|[^0-9])537(?:[^0-9]|$)/i.test(f.name);
+  });
+  selectedUploadFiles = matched.length ? matched : csvs;
+  const folderName = (all[0]?.webkitRelativePath || "").split("/")[0] || "本地文件夹";
+  const dispEl = document.getElementById("impDisplayName");
+  if (!isL2Only && dispEl && !dispEl.value.trim() && folderName) {
+    dispEl.value = folderName;
+  }
+  const srsCnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l1_srs").length;
+  const l2Cnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l2_537").length;
+  const skipped = all.length - selectedUploadFiles.length;
+  renderUploadPills(
+    `已从文件夹「${folderName}」筛选 ${selectedUploadFiles.length} 份目标 CSV（${srsCnt} 份 NR_SRS + ${l2Cnt} 份 Dest_T537，已自动跳过 ${skipped} 份无关文件）`
+  );
 }
 
 let activeUploadState = { active: false, cancelled: false, xhr: null, batchId: null };
@@ -2198,9 +2306,10 @@ async function pollImportJob(jobId) {
         });
       }
       selectedServerPaths.clear();
+      selectedServerDirs.clear();
       selectedUploadFiles = [];
       renderSelectedPills();
-      document.getElementById("uploadPills").innerHTML = "";
+      renderUploadPills("");
       if (!isL2Attach) document.getElementById("impDisplayName").value = "";
       stEl.style.color = "var(--status-ok)";
       if (isL2Attach) {
@@ -2260,18 +2369,18 @@ async function submitImport() {
       let job;
       if (importTab === "browse") {
         const paths = Array.from(selectedServerPaths);
-        if (!paths.length) throw new Error("请至少勾选一个 L2 537 CSV 文件");
+        if (!paths.length) throw new Error("请至少勾选 L2 537 文件/文件夹，或点击“+ 添加此文件夹”");
         renderImportProgress({
           status: "RUNNING", stage: "QUEUED", percent: 2, total_files: paths.length, completed_files: 0,
-          message: `正在提交 ${paths.length} 份 L2 537 服务器文件进入后台单趟流式入库...`,
-          logs: [`已提交 ${paths.length} 份 L2 537 路径，正在启动后台单趟流式挂载...`]
+          message: `正在提交 ${paths.length} 项 L2 537 路径进入后台单趟流式入库...`,
+          logs: [`已提交 ${paths.length} 项 L2 537 路径，正在启动后台单趟流式挂载...`]
         });
         job = await api(`/api/datasets/${encodeURIComponent(targetId)}/attach-l2-jobs`, {
           method: "POST",
           body: JSON.stringify({ input_paths: paths, scs_khz: scsKhz })
         });
       } else {
-        if (!selectedUploadFiles.length) throw new Error("请先选择本地 L2 537 CSV 文件");
+        if (!selectedUploadFiles.length) throw new Error("请先选择本地 L2 537 CSV 文件或文件夹");
         job = await uploadFilesChunked(selectedUploadFiles, "", scsKhz, targetId);
       }
 
@@ -2313,11 +2422,11 @@ async function submitImport() {
     let job;
     if (importTab === "browse") {
       const paths = Array.from(selectedServerPaths);
-      if (!paths.length) throw new Error("请至少勾选一个 CSV/ZIP/GZ 文件");
+      if (!paths.length) throw new Error("请至少勾选文件/文件夹，或点击“+ 添加此文件夹”加入列表");
       renderImportProgress({
         status: "RUNNING", stage: "QUEUED", percent: 2, total_files: paths.length, completed_files: 0,
-        message: `正在提交 ${paths.length} 份服务器文件进入后台 ETL...`,
-        logs: [`已提交 ${paths.length} 份路径，正在启动后台无损入库...`]
+        message: `正在提交 ${paths.length} 项路径进入后台 ETL...`,
+        logs: [`已提交 ${paths.length} 项路径（自动递归识别 NR_SRS* 与 Dest_T537*）...`]
       });
       job = await api("/api/datasets/import-jobs", {
         method: "POST",

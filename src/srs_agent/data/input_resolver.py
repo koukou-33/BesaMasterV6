@@ -7,8 +7,10 @@ import os
 import re
 from pathlib import Path
 
-DEFAULT_SRS_FILE_RE = re.compile(r"^NR_SRS(?:\(\d+\))?.*\.csv$", re.IGNORECASE)
-DEFAULT_L2_537_FILE_RE = re.compile(r"^(?:.*[^0-9])?537(?:[^0-9].*)?\.csv$", re.IGNORECASE)
+DEFAULT_SRS_FILE_RE = re.compile(r"^NR_SRS.*\.csv$", re.IGNORECASE)
+DEFAULT_L2_537_FILE_RE = re.compile(
+    r"^(?:Dest_T537.*|L2_537.*|NR_L2_537.*|(?:.*[^0-9])?537(?:[^0-9].*)?)\.csv$", re.IGNORECASE
+)
 
 
 def compute_file_id(orig_path: str) -> str:
@@ -73,7 +75,9 @@ def _scan_dir(root_dir: Path, recursive: bool, pattern: re.Pattern[str]) -> list
     return sorted(found)
 
 
-DEFAULT_AUTO_FILE_RE = re.compile(r"^(?:NR_SRS(?:\(\d+\))?.*|(?:.*[^0-9])?537(?:[^0-9].*)?)\.csv$", re.IGNORECASE)
+DEFAULT_AUTO_FILE_RE = re.compile(
+    r"^(?:NR_SRS.*|Dest_T537.*|L2_537.*|NR_L2_537.*|(?:.*[^0-9])?537(?:[^0-9].*)?)\.csv$", re.IGNORECASE
+)
 
 
 def resolve_input_files(
