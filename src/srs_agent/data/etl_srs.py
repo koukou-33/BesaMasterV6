@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import duckdb
 
+from ..cancel import CancellationToken, OperationCancelledError
 from ..config import AppSettings
 from ..logging_ctx import StructuredLogger, bind_log_context
 from ..schemas import DatasetAsset
@@ -122,6 +123,7 @@ def ingest_single_srs_file(
     duckdb_threads: int = 2,
     duckdb_memory_limit: str = "4GB",
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> EtlFileResult:
     t0 = time.perf_counter()
     orig_path_str = str(csv_path)
@@ -138,6 +140,10 @@ def ingest_single_srs_file(
     detected_encoding = "unknown"
     fingerprint = ""
     catalog_dtypes = catalog_dtypes or {}
+
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.check()
 
     def _emit(stage: str, file_progress: float, msg: str, **extra: Any) -> None:
         if progress_callback is None:
@@ -157,29 +163,40 @@ def ingest_single_srs_file(
             pass
 
     try:
+        _check_cancel()
         if unc_flag:
             _emit("STAGING", 0.04, f"正在暂存远程文件 {orig_name} ...")
             stage_dir = temp_dir / "unc_stage"
             stage_dir.mkdir(parents=True, exist_ok=True)
             staged_local = stage_dir / f"{os.getpid()}_{file_id}_{csv_path.name}"
-            shutil.copyfile(csv_path, staged_local)
+            with csv_path.open("rb") as fin, staged_local.open("wb") as fout:
+                while True:
+                    _check_cancel()
+                    buf = fin.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    fout.write(buf)
             csv_path = staged_local
 
+        _check_cancel()
         file_size_mb = csv_path.stat().st_size / (1024 * 1024)
         _emit("HEADER_DETECT", 0.08, f"探测编码与表头：{orig_name}（{file_size_mb:.2f} MB）", file_size_mb=round(file_size_mb, 3))
         fingerprint = compute_file_fingerprint(csv_path, is_unc=unc_flag)
+        _check_cancel()
 
         detected_encoding, raw_headers = detect_encoding_and_header(csv_path)
         csv_path, transcoded_tmp = transcode_to_utf8_if_needed(
-            csv_path, detected_encoding, temp_dir / "utf8_stage"
+            csv_path, detected_encoding, temp_dir / "utf8_stage", cancel_token=cancel_token
         )
+        _check_cancel()
         norm_headers, tlv_count = normalize_headers_dynamic(raw_headers)
         total_cols = len(norm_headers)
 
         _emit("PRESCAN", 0.18, f"行结构预扫描：{orig_name}（{detected_encoding}, {total_cols} 列）")
         _, empty_lines_skipped, short_row_ids, extra_row_ids = fast_prescan_row_structure(
-            csv_path, total_cols
+            csv_path, total_cols, cancel_token=cancel_token
         )
+        _check_cancel()
 
         columns_spec = (
             "{"
@@ -195,7 +212,12 @@ def ingest_single_srs_file(
             f"parallel=true)"
         )
 
-        with duckdb.connect(":memory:") as con:
+        import contextlib
+
+        with contextlib.ExitStack() as _stack:
+            con = _stack.enter_context(duckdb.connect(":memory:"))
+            if cancel_token is not None:
+                _stack.enter_context(cancel_token.bind_duckdb(con))
             con.execute(f"SET threads={duckdb_threads};")
             con.execute(f"SET memory_limit='{duckdb_memory_limit}';")
             con.execute("SET preserve_insertion_order=true;")
@@ -562,7 +584,23 @@ def ingest_single_srs_file(
             main_parquet=str(main_parquet),
             arrays_parquet=arrays_parquet_str,
         )
+    except OperationCancelledError as exc:
+        main_parquet.unlink(missing_ok=True)
+        arrays_parquet.unlink(missing_ok=True)
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        _emit(
+            "FILE_CANCELLED",
+            1.0,
+            f"已取消 {orig_name}",
+            error=str(exc),
+            elapsed_s=elapsed_s,
+        )
+        raise
     except Exception as exc:
+        if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+            main_parquet.unlink(missing_ok=True)
+            arrays_parquet.unlink(missing_ok=True)
+            raise OperationCancelledError(cancel_token.reason) from exc
         err_low = str(exc).lower()
         is_oom = "out of memory" in err_low or "memory limit" in err_low
         elapsed_s = round(time.perf_counter() - t0, 3)
@@ -627,10 +665,15 @@ def ingest_dataset(
     workers: int | None = None,
     recursive: bool = True,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> tuple[DatasetAsset, list[EtlFileResult]]:
-    """端到端数据集入库：解析路径 -> 线程安全并发 ETL（避免 fork 死锁）+ 实时进度上报 -> 写入 SQLite 元数据与 logs/etl.jsonl。"""
+    """端到端数据集入库：解析路径 -> 线程安全并发 ETL（避免 fork 死锁）+ 实时进度上报与即时取消 -> 写入 SQLite 元数据与 logs/etl.jsonl。"""
     settings.ensure_dirs()
     cb_lock = threading.Lock()
+
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.check()
 
     def _emit_job(payload: dict[str, Any]) -> None:
         if progress_callback is None:
@@ -641,6 +684,7 @@ def ingest_dataset(
             except Exception:
                 pass
 
+    _check_cancel()
     _emit_job({"stage": "RESOLVING", "percent": 2, "message": f"正在解析输入路径（{len(inputs)} 项）..."})
     files = resolve_input_files(inputs, source_type="auto", recursive=recursive)
     if not files:
@@ -649,6 +693,7 @@ def ingest_dataset(
     # <1ms/文件按首行表头自动识别数据源类型（l2_537 vs l1_srs），彻底杜绝 537 文件误走重型 SRS Pass1/流控/连续补齐流程
     file_source_types: dict[int, str] = {}
     for idx, f in enumerate(files, start=1):
+        _check_cancel()
         try:
             _, raw_hd = detect_encoding_and_header(f, sample_scan_bytes=65536)
             norm_hd, _ = normalize_headers_dynamic(raw_hd)
@@ -746,6 +791,9 @@ def ingest_dataset(
                     fs["elapsed_s"] = float(ev["elapsed_s"])
                 if st == "FILE_DONE":
                     fs["status"] = "DONE"
+                elif st == "FILE_CANCELLED":
+                    fs["status"] = "CANCELLED"
+                    fs["error"] = str(ev.get("error") or "已取消")
                 elif st == "FILE_FAILED":
                     fs["status"] = "FAILED"
                     fs["error"] = str(ev.get("error") or "")
@@ -766,6 +814,7 @@ def ingest_dataset(
     per_worker_threads = max(1, settings.duckdb_threads // w_cnt)
 
     def _run_one(idx: int, fpath: Path, threads_for_file: int) -> tuple[int, EtlFileResult]:
+        _check_cancel()
         st = file_source_types[idx]
         t_dir = settings.tmp_dir / f"t_{ds_id}_{idx}"
         try:
@@ -783,6 +832,7 @@ def ingest_dataset(
                         duckdb_threads=threads_for_file,
                         duckdb_memory_limit=settings.duckdb_memory_limit,
                         progress_callback=lambda ev: _on_file_progress({**ev, "file_seq": idx}),
+                        cancel_token=cancel_token,
                     )
                     return idx, EtlFileResult(
                         dataset_id=ds_id,
@@ -815,6 +865,8 @@ def ingest_dataset(
                         arrays_parquet="",
                         source_type="l2_537",
                     )
+                except OperationCancelledError:
+                    raise
                 except Exception as exc:
                     return idx, EtlFileResult(
                         dataset_id=ds_id,
@@ -861,23 +913,36 @@ def ingest_dataset(
                 duckdb_threads=threads_for_file,
                 duckdb_memory_limit=settings.duckdb_memory_limit,
                 progress_callback=_on_file_progress,
+                cancel_token=cancel_token,
             )
             return idx, res
         finally:
             shutil.rmtree(t_dir, ignore_errors=True)
 
     results_by_idx: dict[int, EtlFileResult] = {}
-    if w_cnt <= 1 or total_files == 1:
-        for idx, f in enumerate(files, start=1):
-            _, res = _run_one(idx, f, settings.duckdb_threads)
-            results_by_idx[idx] = res
-    else:
-        # 使用 ThreadPoolExecutor（DuckDB C++ 内核释放 GIL）避免在 FastAPI/uvicorn 中 ProcessPoolExecutor fork 死锁，同时实现零延迟实时进度上报
-        with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
-            futs = [pool.submit(_run_one, idx, f, per_worker_threads) for idx, f in enumerate(files, start=1)]
-            for fut in concurrent.futures.as_completed(futs):
-                idx, res = fut.result()
+    try:
+        if w_cnt <= 1 or total_files == 1:
+            for idx, f in enumerate(files, start=1):
+                _check_cancel()
+                _, res = _run_one(idx, f, settings.duckdb_threads)
                 results_by_idx[idx] = res
+        else:
+            # 使用 ThreadPoolExecutor（DuckDB C++ 内核释放 GIL）避免在 FastAPI/uvicorn 中 ProcessPoolExecutor fork 死锁，同时实现零延迟实时进度上报
+            with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
+                futs = [pool.submit(_run_one, idx, f, per_worker_threads) for idx, f in enumerate(files, start=1)]
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        idx, res = fut.result()
+                        results_by_idx[idx] = res
+                except OperationCancelledError:
+                    for fut in futs:
+                        fut.cancel()
+                    raise
+        _check_cancel()
+    except OperationCancelledError:
+        shutil.rmtree(settings.parquet_dir / ds_id, ignore_errors=True)
+        db.delete_dataset(ds_id)
+        raise
 
     results = [results_by_idx[i] for i in range(1, total_files + 1)]
 

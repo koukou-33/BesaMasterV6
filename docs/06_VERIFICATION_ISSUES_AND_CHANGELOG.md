@@ -38,7 +38,8 @@
 | **V-28** | 2026-12-10 | 历史事件指代解析与跨轮 `wall_time_range` 继承（消除答案回转） | 轮 3 细化 `01:34` 窗口后，轮 4 含事件指代“18突变到74这个时间点”因无事件解析且时间窗未跨轮继承导致回转成轮 2 全时段逐字答复；建立 `known_events` 历史事件库、数值跳变/SFN/回指解析器与 `wall_time_range` 跨轮继承通道 | `e05b2ee` | 已修复并回归通过 |
 | **V-29** | 2026-12-10 | 固化 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析流程与工具 | 按无线外场/实验室专家联合排障 SOP 固化 5 步分析内核（AMBR↔多CRNTI 映射、537 谱效/权值/SU·MU 占比、537 Rank/MCS 双时序图、SRS 统计与带 BWP 切换/重配竖虚线及特性标志位叠加的 3 组时序图、A/B 相同 AMBR 拉齐对照），补全知识资产、原子工具、Playbook、图表引擎、API 与 CLI | `aeebfa3` / `8d87792` | 已实现并回归通过 |
 | **V-30** | 2026-12-10 | 真实工作台接入 V-29 联合看板 + `gemini-frontend-design` 文本排版重构 + Pie/Bar 渲染修复 | 消除真实工作台与示例看板差距：前端新增 `+537` 浏览/上传挂载、快捷 5 步入口与 AMBR 联动联合看板；全面改造结论文本为分段分点 Markdown，重构中间对话流（问题块+折叠展开）与右侧阅读视图（核心结论引导块+可折叠证据链）；浏览器实测顺带发现并根治了工作台 `pie/bar` 图表未定义 `textColor` 空白回归缺陷 | `2756665` | 已修复并回归通过 |
-| **V-31** | 2026-12-10 | 537 数据读取卡住根治：表头自动分流 + 零窗口流式入库 + `+537` 非阻塞分片进度条 | 实测读取 L2 537 CSV 卡住，定位出两层根因：① `+ 导入数据` 默认一律走重型 L1 SRS Pass1/流控/时间对齐流程；② `etl_l2_537` 存在 `ROW_NUMBER() OVER ()` 全表窗口物化、`auto_detect=true` 宽表嗅探与前端同步阻塞上传。全面改为 `<1ms` 表头自动识别分流、`CREATE TEMP SEQUENCE` 单趟流式入库（10 万行仅 ~0.37s），并将 `+537` 升级为后台异步任务 + 16MB 分片上传 + 实时进度条 | 当前提交 | 已修复并回归通过 |
+| **V-31** | 2026-12-10 | 537 数据读取卡住根治：表头自动分流 + 零窗口流式入库 + `+537` 非阻塞分片进度条 | 实测读取 L2 537 CSV 卡住，定位出两层根因：① `+ 导入数据` 默认一律走重型 L1 SRS Pass1/流控/时间对齐流程；② `etl_l2_537` 存在 `ROW_NUMBER() OVER ()` 全表窗口物化、`auto_detect=true` 宽表嗅探与前端同步阻塞上传。全面改为 `<1ms` 表头自动识别分流、`CREATE TEMP SEQUENCE` 单趟流式入库（10 万行仅 ~0.37s），并将 `+537` 升级为后台异步任务 + 16MB 分片上传 + 实时进度条 | `73278db` | 已修复并回归通过 |
+| **V-32** | 2026-12-10 | 全链路取消控制与同类卡滞/残留治理：导入取消、上传中止、停止分析、数据/会话清理与重启自愈 | 针对异常数据导入无法终止及同类长耗时/残留场景，新增 `CancellationToken` + DuckDB 原生 `con.interrupt()` 强中断机制，补齐后台导入/挂载取消（自动清理半成品 Parquet 与僵尸记录）、16MB 分片上传中止清理、诊断轮次“停止”中断、侧栏数据集/会话删除以及服务重启僵尸 `INGESTING` 自愈 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -395,8 +396,23 @@
      - 前端 `STAGE_LABEL_MAP` 新增 `TRANSCODE` 与 `L2_537_STREAM_ETL` 阶段提示，侧栏区分显示 `L2 537` 与 `SRS+537` 徽章，`+537` 浏览与上传均接入统一实时进度条、逐文件耗时与日志流。
 - **回归用例**：`tests/test_real_data_e2e.py::test_l2_537_auto_detect_streaming_and_async_attach_jobs`。
 
+---
 
-
-
-
-
+### V-32：全链路取消控制与同类卡滞/残留场景治理（导入取消 + 上传中止 + 停止分析 + 数据/会话删除 + 重启自愈）
+- **需求背景**：导入异常/畸形大文件或误选文件时，此前缺少取消控制导致无法主动终止任务；同时同类场景（本地大文件分片上传中途反悔、大表复杂诊断分析卡顿、入库失败/中断后侧栏遗留异常数据集、服务异常重启后僵尸 `INGESTING` 状态永久轮询）也需要系统化闭环治理。
+- **架构与实现方案**：
+  1. **统一取消令牌与 DuckDB 原生强中断（`src/srs_agent/cancel.py`）**：
+     - 新增线程安全 `CancellationToken` 与 `OperationCancelledError`，提供 `bind_duckdb(con)` 与 `contextvars` 活跃令牌 `activate()`；调用 `cancel()` 不仅置位取消标志，还会同步对所有绑定中的 DuckDB 连接触发原生 `con.interrupt()`，实现重型 SQL / CSV 流式读取毫秒级强中断；
+  2. **导入与 `+537` 挂载全阶段可取消与自动清理（`header_norm.py` + `etl_srs.py` + `etl_l2_537.py` + `api_server.py`）**：
+     - GBK→UTF-8 转码（4MB 分块）、UNC 暂存拷贝、行结构预扫描（每 16,384 行）与 DuckDB Pass1/Pass2/L2 537 流式入库全面接入 `cancel_token`；
+     - 新增 `POST /api/datasets/import-jobs/{job_id}/cancel`；取消新建数据集导入时自动删除半成品 Parquet 目录与 SQLite 僵尸记录，取消 `+537` 挂载时清理本批半成品且保持原有 L1 SRS 数据集完好无损；
+  3. **同类场景 1 —— 本地 16MB 分片上传中止与磁盘清理**：
+     - 新增 `DELETE /api/datasets/upload-sessions/{batch_id}`，前端调用 `xhr.abort()` 立即断开当前分片传输，服务端标记批次作废并删除 `uploads/{batch_id}` 磁盘残片，拦截迟到分片与提交（HTTP 409）；
+  4. **同类场景 2 —— 诊断分析轮次随时“停止”（`duckdb_session.py` + `agent/graph.py` + `api_server.py`）**：
+     - `open_session_duckdb()` 自动绑定活跃 `CancellationToken`，`SRSOrchestrator.run_turn()` 在意图解析、每步工具调用与报告合成前检查取消；
+     - 新增 `POST /api/sessions/{session_id}/cancel-turn`，前端发送按钮旁在分析中显示“停止”按钮，同步触发浏览器 `AbortController.abort()` 与服务端 DuckDB `con.interrupt()`；
+  5. **同类场景 3 & 4 —— 异常数据集/会话清理与服务重启僵尸自愈（`metadata_db.py` + `api_server.py` + `index.html`）**：
+     - 新增 `DELETE /api/datasets/{dataset_id}`（若仍在入库则先自动中断任务，同步删除 SQLite 记录与磁盘 Parquet）与 `DELETE /api/sessions/{session_id}`（先中断活跃分析轮次再清理会话与轮次）；
+     - 服务启动 `create_app()` 自动调用 `recover_stale_ingesting_datasets()`，将上次崩溃/强杀遗留的 `INGESTING` 僵尸数据集恢复为 `PARTIAL_READY` 或 `FAILED`，杜绝前端永久轮询；
+     - 工作台导入弹窗底部、左侧浮动后台导入条均提供一键 `取消导入` 按钮，侧栏会话与数据集行提供 `×` 删除入口。
+- **回归用例**：`tests/test_real_data_e2e.py::test_v32_import_upload_turn_cancellation_and_cleanup`。

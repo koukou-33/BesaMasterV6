@@ -1481,6 +1481,66 @@ button.subtle-btn {
 .imp-file-state.running { color: var(--accent); font-weight: 500; }
 .imp-file-state.done { color: var(--status-ok); }
 .imp-file-state.failed { color: var(--status-err); }
+.imp-file-state.cancelled { color: var(--status-warn); }
+
+.imp-bar-fill.cancelled {
+  background: var(--status-warn);
+}
+
+button.danger-btn {
+  border-color: color-mix(in srgb, var(--status-err) 55%, transparent);
+  color: var(--status-err);
+  background: transparent;
+}
+
+button.danger-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-err) 12%, transparent);
+  border-color: var(--status-err);
+  color: var(--status-err);
+}
+
+.bg-import-cancel {
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--status-err) 45%, transparent);
+  color: var(--status-err);
+}
+
+.bg-import-cancel:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-err) 14%, transparent);
+}
+
+.rail-del-btn {
+  padding: 0 4px;
+  min-width: 18px;
+  height: 18px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-muted);
+  border-radius: 4px;
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+
+.rail-item:hover .rail-del-btn,
+.ds-row:hover .rail-del-btn,
+.rail-del-btn:focus-visible {
+  opacity: 1;
+}
+
+.rail-del-btn:hover:not(:disabled) {
+  color: var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 12%, transparent);
+}
+
+.rail-item-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
 
 .imp-logs {
   max-height: 108px;

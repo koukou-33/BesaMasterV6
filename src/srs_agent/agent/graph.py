@@ -75,7 +75,30 @@ class SRSOrchestrator:
         question: str,
         scope_override: ScopeFilter | None = None,
         parent_analysis_id: str | None = None,
+        cancel_token: Any | None = None,
     ) -> dict[str, Any]:
+        import contextlib
+
+        with cancel_token.activate() if cancel_token is not None else contextlib.nullcontext():
+            return self._run_turn_impl(
+                session_id=session_id,
+                question=question,
+                scope_override=scope_override,
+                parent_analysis_id=parent_analysis_id,
+                cancel_token=cancel_token,
+            )
+
+    def _run_turn_impl(
+        self,
+        *,
+        session_id: str,
+        question: str,
+        scope_override: ScopeFilter | None = None,
+        parent_analysis_id: str | None = None,
+        cancel_token: Any | None = None,
+    ) -> dict[str, Any]:
+        if cancel_token is not None:
+            cancel_token.check()
         t0 = time.perf_counter()
         sess = self.rt.db.get_session(session_id)
         if sess is None:
@@ -109,6 +132,8 @@ class SRSOrchestrator:
         # 构建多轮会话上下文（以首轮问题作为核心主线、叠加用户前提假设与历史活跃指标/意图）
         inherited_ctx = self._build_inherited_context(session_id, sess.subject_assertion)
 
+        if cancel_token is not None:
+            cancel_token.check()
         # Node 1: plan_and_scope（两阶段意图路由 + 多轮上下文继承 + 控制动作执行 + 前置 HITL 门禁）
         intent = parse_intent_two_stage(
             question,
@@ -120,6 +145,8 @@ class SRSOrchestrator:
             inherited_context=inherited_ctx,
             catalog=self.rt.catalog,
         )
+        if cancel_token is not None:
+            cancel_token.check()
 
         # 若本轮包含用户声明的业务前提假设（如 "所有crnti均为一个用户在拉网过程中重新接入的结果"），持久化到会话级 subject_assertion
         eff_assertion = intent.detected_subject_assertion or sess.subject_assertion
@@ -466,9 +493,14 @@ class SRSOrchestrator:
                 "artifacts": [],
             }
 
+        from ..cancel import get_active_cancel_token
+
         step_no = 0
         for g in goals:
             for ev in g.required_evidence_types:
+                tok = get_active_cancel_token()
+                if tok is not None:
+                    tok.check()
                 step_no += 1
                 bind_log_context(node_name="analyze_loop", step_no=step_no)
                 extra_arts: list[ToolArtifact] = []

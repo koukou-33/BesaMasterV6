@@ -201,7 +201,7 @@ class DatasetAsset(BaseModel):
     input_paths: list[str] = Field(default_factory=list)
     source_types: list[str] = Field(default_factory=lambda: ["l1_srs"])
     scs_khz: Literal[15, 30, 60, 120] = 30
-    status: Literal["INGESTING", "READY", "PARTIAL_READY", "FAILED", "DELETED"] = "READY"
+    status: Literal["INGESTING", "READY", "PARTIAL_READY", "FAILED", "CANCELLED", "DELETED"] = "READY"
 
     @field_validator("source_types", mode="before")
     @classmethod

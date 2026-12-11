@@ -56,9 +56,12 @@
             </div>
           </div>
           <div class="bg-import-banner" id="bgImportBanner" onclick="openImportModal()" title="点击查看实时导入进度">
-            <div style="display:flex;justify-content:space-between;gap:6px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
               <span id="bgImportLabel">正在导入...</span>
-              <span id="bgImportPct" style="font-weight:700;font-variant-numeric:tabular-nums;">0%</span>
+              <div style="display:flex;align-items:center;gap:5px;">
+                <span id="bgImportPct" style="font-weight:700;font-variant-numeric:tabular-nums;">0%</span>
+                <button class="bg-import-cancel" id="bgImportCancelBtn" onclick="event.stopPropagation(); cancelActiveImport();" title="立即取消正在进行的导入任务">取消</button>
+              </div>
             </div>
             <div class="imp-bar-track" style="height:4px;"><div class="imp-bar-fill" id="bgImportBar"></div></div>
           </div>
@@ -86,6 +89,7 @@
           oninput="autoGrowInput(this)"
           onkeydown="if(event.key==='Enter' && !event.shiftKey){ event.preventDefault(); sendQuestion(); }"
         ></textarea>
+        <button class="danger-btn" id="stopTurnBtn" style="display:none;" onclick="cancelActiveTurn()" title="立即中断正在执行的诊断分析与 DuckDB 查询">停止</button>
         <button class="primary" id="sendBtn" onclick="sendQuestion()">发送</button>
       </div>
     </section>
@@ -209,6 +213,7 @@
         <div id="importStatus" style="font-size:var(--text-sm);color:var(--accent);"></div>
       </div>
       <div class="modal-ft">
+        <button class="danger-btn" id="impAbortBtn" style="display:none;margin-right:auto;" onclick="cancelActiveImport()">取消导入</button>
         <button id="impCancelBtn" onclick="closeImportModal()">关闭</button>
         <button class="primary" id="impSubmitBtn" onclick="submitImport()">开始导入</button>
       </div>
@@ -461,11 +466,11 @@ function scheduleIngestingSync() {
 async function syncBackgroundImports() {
   try {
     const jobs = await api("/api/datasets/import-jobs");
-    const running = (jobs || []).find(j => j.status === "RUNNING");
+    const running = (jobs || []).find(j => j.status === "RUNNING" || j.status === "CANCELING");
     if (running && !activeImportJobId) {
       activeImportJobId = running.job_id;
       const btn = document.getElementById("impSubmitBtn");
-      if (btn) { btn.disabled = true; btn.textContent = "导入中..."; }
+      if (btn) { btn.disabled = true; btn.textContent = running.status === "CANCELING" ? "取消中..." : "导入中..."; }
       renderImportProgress(running);
       pollImportJob(running.job_id);
       return true;
@@ -479,12 +484,15 @@ async function refreshAll() {
   const logs = await api("/api/logs/summary");
   document.getElementById("kpiSummary").textContent =
     `已入库 ${logs.metrics.etl_file_runs} 文件 / ${logs.metrics.total_turns} 轮诊断 / 平均 ${logs.metrics.avg_steps} 步`;
+  if (activeSessionId && !sessions.some(s => s.session_id === activeSessionId)) activeSessionId = null;
   if (!activeSessionId && sessions.length) activeSessionId = sessions[0].session_id;
   renderSidebar();
   scheduleIngestingSync();
   syncBackgroundImports();
   if (activeSessionId) await loadTurns();
   else {
+    document.getElementById("turnStream").innerHTML = "";
+    resetJointPanel();
     resetChartPanel("请先在左侧新建或选择一个诊断会话");
     setReportContent("请先在左侧新建诊断会话并导入或挂载 CSV 数据集。");
   }
@@ -493,12 +501,18 @@ async function refreshAll() {
 function renderSidebar() {
   document.getElementById("sessCount").textContent = String(sessions.length);
   const sEl = document.getElementById("sessionList");
-  sEl.innerHTML = sessions.map(s => `
-    <div class="rail-item ${s.session_id === activeSessionId ? 'active' : ''}" onclick="selectSession('${s.session_id}')" title="${escapeHtml(s.session_name)}">
-      <div class="rail-item-title">${escapeHtml(s.session_name)}</div>
-      <div class="rail-item-meta">${s.mounted_datasets.filter(m => m.enabled).length} 份挂载</div>
-    </div>
-  `).join("") || '<div style="color:var(--text-muted);font-size:var(--text-sm);padding:6px;">暂无会话</div>';
+  sEl.innerHTML = sessions.map(s => {
+    const safeSName = (s.session_name || s.session_id).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    return `
+      <div class="rail-item ${s.session_id === activeSessionId ? 'active' : ''}" onclick="selectSession('${s.session_id}')" title="${escapeHtml(s.session_name)}">
+        <div class="rail-item-hd">
+          <div class="rail-item-title">${escapeHtml(s.session_name)}</div>
+          <button class="rail-del-btn" onclick="event.stopPropagation(); deleteSessionItem('${s.session_id}', '${safeSName}');" title="删除会话" aria-label="删除会话">×</button>
+        </div>
+        <div class="rail-item-meta">${s.mounted_datasets.filter(m => m.enabled).length} 份挂载</div>
+      </div>
+    `;
+  }).join("") || '<div style="color:var(--text-muted);font-size:var(--text-sm);padding:6px;">暂无会话</div>';
 
   const cur = sessions.find(s => s.session_id === activeSessionId);
   const mountedMap = {};
@@ -543,20 +557,23 @@ function renderSidebar() {
       ? `<span style="color:var(--accent);">入库中...</span>`
       : (d.status === "PARTIAL_READY"
         ? `<span style="color:var(--status-warn);">部分就绪</span>`
-        : (d.status === "FAILED"
-          ? `<span style="color:var(--status-err);">入库失败</span>`
-          : (hasL2 ? `<span class="ds-src-ok">${hasL1 ? "SRS+537" : "L2 537"}</span>` : `${d.scs_khz || 30} kHz`)));
+        : (d.status === "CANCELLED"
+          ? `<span style="color:var(--status-warn);">已取消</span>`
+          : (d.status === "FAILED"
+            ? `<span style="color:var(--status-err);">入库失败</span>`
+            : (hasL2 ? `<span class="ds-src-ok">${hasL1 ? "SRS+537" : "L2 537"}</span>` : `${d.scs_khz || 30} kHz`))));
     const safeName = (d.display_name || d.dataset_id).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     return `
       <div class="ds-row ${isMounted ? 'mounted' : ''}" title="${escapeHtml(d.display_name)} (${d.dataset_id}, ${(d.source_types || ['l1_srs']).join('+')})">
         <div class="ds-top">
           <input type="checkbox" id="ds_cb_${d.dataset_id}" ${isMounted ? "checked" : ""} onchange="toggleMount('${d.dataset_id}', this.checked, '${arm}')" />
           <label class="ds-name" for="ds_cb_${d.dataset_id}">${escapeHtml(d.display_name)}</label>
+          <button class="rail-del-btn" onclick="event.stopPropagation(); deleteDatasetItem('${d.dataset_id}', '${safeName}');" title="删除数据集（若正在入库将同时中断）" aria-label="删除数据集">×</button>
         </div>
         <div class="ds-sub">
           <span>${statusTxt}</span>
           <div style="display:flex;align-items:center;gap:4px;">
-            <button class="ds-l2-btn" onclick="openAttachL2Modal('${d.dataset_id}', '${safeName}')" title="为此数据集挂载 L2 537 调度跟踪 CSV">${hasL2 ? "+537" : "+537"}</button>
+            <button class="ds-l2-btn" onclick="openAttachL2Modal('${d.dataset_id}', '${safeName}')" title="为此数据集挂载 L2 537 调度跟踪 CSV">+537</button>
             <select class="arm-select" onchange="toggleMount('${d.dataset_id}', true, this.value)" aria-label="角色">
               ${["SINGLE", "A", "B", "BATCH"].map(v => `<option value="${v}" ${arm === v ? "selected" : ""}>${v}</option>`).join("")}
             </select>
@@ -565,6 +582,27 @@ function renderSidebar() {
       </div>
     `;
   }).join("") || '<div style="color:var(--text-muted);font-size:var(--text-sm);padding:6px;">点击上方导入数据</div>';
+}
+
+async function deleteDatasetItem(did, name) {
+  if (!confirm(`确认删除数据集「${name}」及其入库 Parquet 文件吗？\n（若该数据集仍在后台入库，将立即中断并清理。）`)) return;
+  try {
+    await api(`/api/datasets/${encodeURIComponent(did)}`, { method: "DELETE" });
+    await refreshAll();
+  } catch (err) {
+    alert(`删除数据集失败：${err.message}`);
+  }
+}
+
+async function deleteSessionItem(sid, name) {
+  if (!confirm(`确认删除会话「${name}」及其所有历史诊断记录吗？`)) return;
+  try {
+    await api(`/api/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+    if (activeSessionId === sid) activeSessionId = null;
+    await refreshAll();
+  } catch (err) {
+    alert(`删除会话失败：${err.message}`);
+  }
 }
 
 function runQuickJointAnalysis() {
@@ -1068,36 +1106,70 @@ async function showTurnReport(idx) {
   await displayTurn(t || null, idx, mySeq);
 }
 
+let activeTurnController = null;
+let activeTurnSessionId = null;
+
+async function cancelActiveTurn() {
+  const sid = activeTurnSessionId || activeSessionId;
+  const stopBtn = document.getElementById("stopTurnBtn");
+  if (stopBtn) { stopBtn.disabled = true; stopBtn.textContent = "停止中..."; }
+  if (activeTurnController) {
+    try { activeTurnController.abort(); } catch (_) {}
+  }
+  if (sid) {
+    try {
+      await api(`/api/sessions/${encodeURIComponent(sid)}/cancel-turn`, { method: "POST" });
+    } catch (_) {}
+  }
+}
+
 async function sendQuestion(customQ, customScope) {
   if (!activeSessionId) return alert("请先创建会话");
+  if (activeTurnController) return;
   const inputEl = document.getElementById("qInput");
   const sendBtn = document.getElementById("sendBtn");
+  const stopBtn = document.getElementById("stopTurnBtn");
   const q = (customQ != null ? customQ : inputEl.value).trim();
   if (!q) return;
   if (customQ == null) { inputEl.value = ""; autoGrowInput(inputEl); }
   const payload = { question: q };
   if (customScope) payload.scope = customScope;
 
+  activeTurnController = new AbortController();
+  activeTurnSessionId = activeSessionId;
   sendBtn.disabled = true;
   sendBtn.textContent = "分析中...";
-  setReportContent(`正在分析「${q}」，请稍候...`);
+  if (stopBtn) { stopBtn.style.display = "inline-flex"; stopBtn.disabled = false; stopBtn.textContent = "停止"; }
+  setReportContent(`正在分析「${q}」，请稍候（可点击“停止”随时中断）...`);
   try {
-    await api(`/api/sessions/${activeSessionId}/turns`, {
+    const res = await api(`/api/sessions/${activeSessionId}/turns`, {
       method: "POST",
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: activeTurnController.signal
     });
-    await loadTurns();
+    if (res && res.status === "CANCELLED") {
+      setReportContent(`**已停止本次诊断分析**：${res.message || "用户主动取消"}`);
+    } else {
+      await loadTurns();
+    }
   } catch (err) {
-    setReportContent(`**请求失败**：${err.message}`);
-    const box = document.getElementById("turnStream");
-    const errDiv = document.createElement("article");
-    errDiv.className = "turn-entry error-entry";
-    errDiv.innerHTML = `<div class="turn-q">${escapeHtml(q)}</div><div class="turn-a status-err">${escapeHtml(err.message)}</div>`;
-    box.appendChild(errDiv);
-    box.scrollTop = box.scrollHeight;
+    if (err.name === "AbortError") {
+      setReportContent("**已停止本次诊断分析**：后台 DuckDB 查询与推理流程已中断。");
+    } else {
+      setReportContent(`**请求失败**：${err.message}`);
+      const box = document.getElementById("turnStream");
+      const errDiv = document.createElement("article");
+      errDiv.className = "turn-entry error-entry";
+      errDiv.innerHTML = `<div class="turn-q">${escapeHtml(q)}</div><div class="turn-a status-err">${escapeHtml(err.message)}</div>`;
+      box.appendChild(errDiv);
+      box.scrollTop = box.scrollHeight;
+    }
   } finally {
+    activeTurnController = null;
+    activeTurnSessionId = null;
     sendBtn.disabled = false;
     sendBtn.textContent = "发送";
+    if (stopBtn) { stopBtn.style.display = "none"; stopBtn.disabled = false; stopBtn.textContent = "停止"; }
   }
 }
 
@@ -1639,8 +1711,11 @@ const STAGE_LABEL_MAP = {
   PASS2_MAIN: "Pass 2A 流控与主表转码",
   PASS2_ARRAYS: "Pass 2B 长数组 Parquet 压缩",
   FILE_DONE: "单文件处理完成",
+  FILE_CANCELLED: "单文件已取消",
   FILE_FAILED: "单文件处理失败",
   COMMITTING: "写入 SQLite 元数据",
+  CANCELING: "正在中断任务",
+  CANCELLED: "已取消导入",
   COMPLETED: "入库完成",
   FAILED: "入库失败"
 };
@@ -1659,24 +1734,32 @@ function _configureModalForMode() {
   document.getElementById("uploadZoneSub").textContent = isL2
     ? "自动走 L2 537 极速单趟流式入库通道，支持实时进度条与断线续传"
     : "按表头毫秒级自动区分 L1 SRS 与 L2 537，各自走专用高性能入库管道";
-  if (!activeImportJobId) {
+  if (!activeImportJobId && !activeUploadState.active) {
     document.getElementById("impSubmitBtn").textContent = isL2 ? "挂载 537 数据" : "开始导入";
   }
 }
 
 function openImportModal() {
-  attachL2TargetDatasetId = null;
-  attachL2TargetName = "";
-  _configureModalForMode();
-  document.getElementById("importModal").classList.add("open");
-  if (!activeImportJobId) {
+  const busy = Boolean(activeImportJobId || activeUploadState.active);
+  if (!busy) {
+    attachL2TargetDatasetId = null;
+    attachL2TargetName = "";
+    _configureModalForMode();
     document.getElementById("importStatus").textContent = "";
     document.getElementById("importProgressPanel").classList.remove("active");
+    const abortBtn = document.getElementById("impAbortBtn");
+    if (abortBtn) abortBtn.style.display = "none";
   }
+  document.getElementById("importModal").classList.add("open");
   if (!fsCurrentPath) browseDir("");
 }
 
 function openAttachL2Modal(datasetId, displayName) {
+  const busy = Boolean(activeImportJobId || activeUploadState.active);
+  if (busy) {
+    document.getElementById("importModal").classList.add("open");
+    return;
+  }
   attachL2TargetDatasetId = datasetId;
   attachL2TargetName = displayName || datasetId;
   selectedServerPaths.clear();
@@ -1685,6 +1768,8 @@ function openAttachL2Modal(datasetId, displayName) {
   document.getElementById("uploadPills").innerHTML = "";
   document.getElementById("importProgressPanel").classList.remove("active");
   document.getElementById("importStatus").textContent = "";
+  const abortBtn = document.getElementById("impAbortBtn");
+  if (abortBtn) abortBtn.style.display = "none";
   _configureModalForMode();
   document.getElementById("importModal").classList.add("open");
   if (!fsCurrentPath) browseDir("");
@@ -1760,6 +1845,41 @@ function onLocalFilesChanged(fileList) {
   ).join("");
 }
 
+let activeUploadState = { active: false, cancelled: false, xhr: null, batchId: null };
+
+async function cancelActiveImport() {
+  const abortBtn = document.getElementById("impAbortBtn");
+  const bgBtn = document.getElementById("bgImportCancelBtn");
+  const stEl = document.getElementById("importStatus");
+  if (abortBtn) { abortBtn.disabled = true; abortBtn.textContent = "取消中..."; }
+  if (bgBtn) { bgBtn.disabled = true; bgBtn.textContent = "取消中"; }
+  stEl.style.color = "var(--status-warn)";
+  stEl.textContent = "正在中断当前任务并清理半成品文件...";
+
+  if (activeUploadState.active) {
+    activeUploadState.cancelled = true;
+    const xhr = activeUploadState.xhr;
+    const bid = activeUploadState.batchId;
+    if (xhr) { try { xhr.abort(); } catch (_) {} }
+    if (bid) {
+      try { await api(`/api/datasets/upload-sessions/${encodeURIComponent(bid)}`, { method: "DELETE" }); } catch (_) {}
+    }
+    return;
+  }
+
+  if (activeImportJobId) {
+    try {
+      const job = await api(`/api/datasets/import-jobs/${encodeURIComponent(activeImportJobId)}/cancel`, { method: "POST" });
+      renderImportProgress(job);
+    } catch (err) {
+      stEl.style.color = "var(--status-err)";
+      stEl.textContent = `发送取消指令失败：${err.message}`;
+      if (abortBtn) { abortBtn.disabled = false; abortBtn.textContent = "取消导入"; }
+      if (bgBtn) { bgBtn.disabled = false; bgBtn.textContent = "取消"; }
+    }
+  }
+}
+
 function renderImportProgress(job) {
   const panel = document.getElementById("importProgressPanel");
   panel.classList.add("active");
@@ -1772,6 +1892,7 @@ function renderImportProgress(job) {
   fill.style.width = `${pct}%`;
   fill.classList.toggle("ok", job.status === "COMPLETED");
   fill.classList.toggle("err", job.status === "FAILED");
+  fill.classList.toggle("cancelled", job.status === "CANCELLED" || job.status === "CANCELING");
 
   const metaParts = [];
   if (job.total_files) metaParts.push(`文件进度 ${job.completed_files || 0}/${job.total_files}`);
@@ -1784,9 +1905,13 @@ function renderImportProgress(job) {
   if (files.length) {
     fileListEl.style.display = "flex";
     fileListEl.innerHTML = files.map(f => {
-      const cls = f.status === "DONE" ? "done" : (f.status === "FAILED" ? "failed" : (f.status === "RUNNING" ? "running" : ""));
+      const cls = f.status === "DONE" ? "done"
+        : (f.status === "FAILED" ? "failed"
+          : (f.status === "CANCELLED" ? "cancelled"
+            : (f.status === "RUNNING" ? "running" : "")));
       let st = STAGE_LABEL_MAP[f.stage] || f.stage || "等待中";
       if (f.status === "DONE") st = `完成 · ${f.valid_flow_rows || 0} 行 (${Number(f.elapsed_s || 0).toFixed(1)}s)`;
+      else if (f.status === "CANCELLED") st = "已取消";
       else if (f.status === "FAILED") st = `失败: ${f.error || "ETL错误"}`;
       else if (f.status === "RUNNING") st = `${st} (${Math.round((f.progress || 0) * 100)}%)`;
       return `<div class="imp-file-row"><span class="imp-file-name" title="${escapeHtml(f.file_name)}">${escapeHtml(f.file_name)}</span><span class="imp-file-state ${cls}">${escapeHtml(st)}</span></div>`;
@@ -1799,10 +1924,25 @@ function renderImportProgress(job) {
   logBox.textContent = (job.logs || []).join("\n") || job.message || "";
   logBox.scrollTop = logBox.scrollHeight;
 
+  const isInFlight = job.status === "RUNNING" || job.status === "CANCELING";
+  const abortBtn = document.getElementById("impAbortBtn");
+  const bgBtn = document.getElementById("bgImportCancelBtn");
+  if (abortBtn) {
+    abortBtn.style.display = isInFlight ? "inline-flex" : "none";
+    abortBtn.disabled = job.status === "CANCELING";
+    abortBtn.textContent = job.status === "CANCELING" ? "取消中..." : "取消导入";
+  }
+  if (bgBtn) {
+    bgBtn.disabled = job.status === "CANCELING";
+    bgBtn.textContent = job.status === "CANCELING" ? "取消中" : "取消";
+  }
+
   const banner = document.getElementById("bgImportBanner");
-  if (job.status === "RUNNING") {
+  if (isInFlight) {
     banner.style.display = "flex";
-    document.getElementById("bgImportLabel").textContent = `导入中 (${job.completed_files || 0}/${job.total_files || 1})`;
+    document.getElementById("bgImportLabel").textContent = job.status === "CANCELING"
+      ? "正在取消导入..."
+      : `导入中 (${job.completed_files || 0}/${job.total_files || 1})`;
     document.getElementById("bgImportPct").textContent = `${pct}%`;
     document.getElementById("bgImportBar").style.width = `${pct}%`;
   } else {
@@ -1813,6 +1953,7 @@ function renderImportProgress(job) {
 function uploadWithProgress(url, body, onProgress, contentType) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    activeUploadState.xhr = xhr;
     xhr.open("POST", url);
     if (contentType) xhr.setRequestHeader("Content-Type", contentType);
     xhr.upload.onprogress = (ev) => {
@@ -1821,6 +1962,7 @@ function uploadWithProgress(url, body, onProgress, contentType) {
       }
     };
     xhr.onload = () => {
+      if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
       if (xhr.status >= 200 && xhr.status < 300) {
         try { resolve(JSON.parse(xhr.responseText)); }
         catch (e) { reject(new Error(xhr.responseText || "返回 JSON 解析失败")); }
@@ -1833,14 +1975,26 @@ function uploadWithProgress(url, body, onProgress, contentType) {
         }
       }
     };
-    xhr.onerror = () => reject(new Error("网络传输中断（如 WinError 64 连接重置）"));
-    xhr.ontimeout = () => reject(new Error("单分片传输超时"));
+    xhr.onabort = () => {
+      if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
+      const err = new Error("用户已取消本地文件上传");
+      err.name = "UploadAbortError";
+      reject(err);
+    };
+    xhr.onerror = () => {
+      if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
+      reject(new Error("网络传输中断（如 WinError 64 连接重置）"));
+    };
+    xhr.ontimeout = () => {
+      if (activeUploadState.xhr === xhr) activeUploadState.xhr = null;
+      reject(new Error("单分片传输超时"));
+    };
     xhr.send(body);
   });
 }
 
 async function uploadFilesChunked(files, displayName, scsKhz, targetDatasetId = null) {
-  // 16MB 分片直写协议：彻底规避 GB 级单次 multipart 引发的 Windows WinError 64 与双倍磁盘拷贝；支持单片 3 次指数退避重试
+  // 16MB 分片直写协议：彻底规避 GB 级单次 multipart 引发的 Windows WinError 64 与双倍磁盘拷贝；支持单片 3 次指数退避重试与随时取消清理
   // （后端同时保留 /api/datasets/upload-jobs 供小文件兼容）
   const CHUNK_SIZE = 16 * 1024 * 1024;
   const MAX_RETRIES = 3;
@@ -1856,11 +2010,13 @@ async function uploadFilesChunked(files, displayName, scsKhz, targetDatasetId = 
     elapsed_s: 0
   }));
 
-  const emitUploadUi = (pct, curName, msg) => {
+  activeUploadState = { active: true, cancelled: false, xhr: null, batchId: null };
+
+  const emitUploadUi = (pct, curName, msg, statusOverride = "RUNNING", stageOverride = "UPLOADING") => {
     const doneCnt = fileStates.filter(x => x.status === "DONE").length;
     renderImportProgress({
-      status: "RUNNING",
-      stage: "UPLOADING",
+      status: statusOverride,
+      stage: stageOverride,
       percent: pct,
       total_files: files.length,
       completed_files: doneCnt,
@@ -1871,99 +2027,132 @@ async function uploadFilesChunked(files, displayName, scsKhz, targetDatasetId = 
     });
   };
 
-  emitUploadUi(1, files[0]?.name || "", `正在初始化 ${files.length} 份文件的分片上传会话...`);
-  const sess = await api("/api/datasets/upload-sessions", {
-    method: "POST",
-    body: JSON.stringify({
-      display_name: displayName || null,
-      scs_khz: scsKhz,
-      file_count: files.length,
-      target_dataset_id: targetDatasetId || null
-    })
-  });
-  const batchId = sess.batch_id;
-  logs.push(`上传会话已建立 (${batchId})，开始逐文件分片直写...`);
+  try {
+    emitUploadUi(1, files[0]?.name || "", `正在初始化 ${files.length} 份文件的分片上传会话...`);
+    const sess = await api("/api/datasets/upload-sessions", {
+      method: "POST",
+      body: JSON.stringify({
+        display_name: displayName || null,
+        scs_khz: scsKhz,
+        file_count: files.length,
+        target_dataset_id: targetDatasetId || null
+      })
+    });
+    const batchId = sess.batch_id;
+    activeUploadState.batchId = batchId;
+    if (activeUploadState.cancelled) {
+      try { await api(`/api/datasets/upload-sessions/${encodeURIComponent(batchId)}`, { method: "DELETE" }); } catch (_) {}
+      const e = new Error("用户已取消本地文件上传");
+      e.name = "UploadAbortError";
+      throw e;
+    }
+    logs.push(`上传会话已建立 (${batchId})，开始逐文件分片直写...`);
 
-  let uploadedBeforeCurrentFile = 0;
-  const tStart = Date.now();
+    let uploadedBeforeCurrentFile = 0;
+    const tStart = Date.now();
 
-  for (let fi = 0; fi < files.length; fi++) {
-    const file = files[fi];
-    const fSize = file.size || 0;
-    const totalChunks = Math.max(1, Math.ceil(fSize / CHUNK_SIZE));
-    const fStart = Date.now();
-    fileStates[fi].status = "RUNNING";
-    fileStates[fi].stage = "UPLOADING";
-    logs.push(`[${fi + 1}/${files.length}] 开始上传 ${file.name} (${formatBytes(fSize)}, ${totalChunks} 分片)`);
+    for (let fi = 0; fi < files.length; fi++) {
+      if (activeUploadState.cancelled) {
+        const e = new Error("用户已取消本地文件上传");
+        e.name = "UploadAbortError";
+        throw e;
+      }
+      const file = files[fi];
+      const fSize = file.size || 0;
+      const totalChunks = Math.max(1, Math.ceil(fSize / CHUNK_SIZE));
+      const fStart = Date.now();
+      fileStates[fi].status = "RUNNING";
+      fileStates[fi].stage = "UPLOADING";
+      logs.push(`[${fi + 1}/${files.length}] 开始上传 ${file.name} (${formatBytes(fSize)}, ${totalChunks} 分片)`);
 
-    for (let ci = 0; ci < totalChunks; ci++) {
-      const offset = ci * CHUNK_SIZE;
-      const end = Math.min(fSize, offset + CHUNK_SIZE);
-      const blob = file.slice(offset, end);
-      const q = new URLSearchParams({
-        filename: file.name,
-        file_index: String(fi),
-        chunk_index: String(ci),
-        total_chunks: String(totalChunks),
-        offset: String(offset)
-      });
-      const url = `/api/datasets/upload-sessions/${encodeURIComponent(batchId)}/chunks?${q.toString()}`;
+      for (let ci = 0; ci < totalChunks; ci++) {
+        if (activeUploadState.cancelled) {
+          const e = new Error("用户已取消本地文件上传");
+          e.name = "UploadAbortError";
+          throw e;
+        }
+        const offset = ci * CHUNK_SIZE;
+        const end = Math.min(fSize, offset + CHUNK_SIZE);
+        const blob = file.slice(offset, end);
+        const q = new URLSearchParams({
+          filename: file.name,
+          file_index: String(fi),
+          chunk_index: String(ci),
+          total_chunks: String(totalChunks),
+          offset: String(offset)
+        });
+        const url = `/api/datasets/upload-sessions/${encodeURIComponent(batchId)}/chunks?${q.toString()}`;
 
-      let attempt = 0;
-      while (true) {
-        try {
-          await uploadWithProgress(url, blob, (loadedInChunk) => {
-            const curLoaded = uploadedBeforeCurrentFile + offset + loadedInChunk;
-            const rawPct = totalBytes > 0 ? (curLoaded / totalBytes) : 1;
-            const mappedPct = Math.max(1, Math.min(28, Math.round(rawPct * 28)));
-            const elapsedSec = Math.max(0.2, (Date.now() - tStart) / 1000);
-            const mbps = (curLoaded / (1024 * 1024)) / elapsedSec;
-            fileStates[fi].progress = fSize > 0 ? Math.min(0.99, (offset + loadedInChunk) / fSize) : 1;
+        let attempt = 0;
+        while (true) {
+          try {
+            await uploadWithProgress(url, blob, (loadedInChunk) => {
+              const curLoaded = uploadedBeforeCurrentFile + offset + loadedInChunk;
+              const rawPct = totalBytes > 0 ? (curLoaded / totalBytes) : 1;
+              const mappedPct = Math.max(1, Math.min(28, Math.round(rawPct * 28)));
+              const elapsedSec = Math.max(0.2, (Date.now() - tStart) / 1000);
+              const mbps = (curLoaded / (1024 * 1024)) / elapsedSec;
+              fileStates[fi].progress = fSize > 0 ? Math.min(0.99, (offset + loadedInChunk) / fSize) : 1;
+              emitUploadUi(
+                mappedPct,
+                file.name,
+                `上传 [${fi + 1}/${files.length}] ${file.name} 分片 ${ci + 1}/${totalChunks}（${formatBytes(curLoaded)} / ${formatBytes(totalBytes)}，${mbps.toFixed(1)} MB/s）`
+              );
+            }, "application/octet-stream");
+            break;
+          } catch (err) {
+            if (activeUploadState.cancelled || err.name === "UploadAbortError") {
+              fileStates[fi].status = "CANCELLED";
+              logs.push(`[已取消] 用户中止上传 ${file.name}，已清理远端临时分片`);
+              emitUploadUi(0, file.name, "已取消上传并清理临时分片", "CANCELLED", "CANCELLED");
+              throw err;
+            }
+            attempt++;
+            if (attempt > MAX_RETRIES) {
+              fileStates[fi].status = "FAILED";
+              fileStates[fi].error = err.message;
+              logs.push(`[失败] ${file.name} 分片 ${ci + 1}/${totalChunks} 重试 ${MAX_RETRIES} 次后仍失败：${err.message}`);
+              throw err;
+            }
+            const backoffMs = 500 * Math.pow(2, attempt - 1);
+            logs.push(`[重试 ${attempt}/${MAX_RETRIES}] ${file.name} 分片 ${ci + 1}/${totalChunks} 传输波动（${err.message}），${backoffMs}ms 后自动续传...`);
             emitUploadUi(
-              mappedPct,
+              Math.max(1, Math.min(28, Math.round(((uploadedBeforeCurrentFile + offset) / Math.max(1, totalBytes)) * 28))),
               file.name,
-              `上传 [${fi + 1}/${files.length}] ${file.name} 分片 ${ci + 1}/${totalChunks}（${formatBytes(curLoaded)} / ${formatBytes(totalBytes)}，${mbps.toFixed(1)} MB/s）`
+              `${file.name} 分片 ${ci + 1}/${totalChunks} 第 ${attempt} 次自动续传中...`
             );
-          }, "application/octet-stream");
-          break;
-        } catch (err) {
-          attempt++;
-          if (attempt > MAX_RETRIES) {
-            fileStates[fi].status = "FAILED";
-            fileStates[fi].error = err.message;
-            logs.push(`[失败] ${file.name} 分片 ${ci + 1}/${totalChunks} 重试 ${MAX_RETRIES} 次后仍失败：${err.message}`);
-            throw err;
+            await new Promise(r => setTimeout(r, backoffMs));
           }
-          const backoffMs = 500 * Math.pow(2, attempt - 1);
-          logs.push(`[重试 ${attempt}/${MAX_RETRIES}] ${file.name} 分片 ${ci + 1}/${totalChunks} 传输波动（${err.message}），${backoffMs}ms 后自动续传...`);
-          emitUploadUi(
-            Math.max(1, Math.min(28, Math.round(((uploadedBeforeCurrentFile + offset) / Math.max(1, totalBytes)) * 28))),
-            file.name,
-            `${file.name} 分片 ${ci + 1}/${totalChunks} 第 ${attempt} 次自动续传中...`
-          );
-          await new Promise(r => setTimeout(r, backoffMs));
         }
       }
+
+      uploadedBeforeCurrentFile += fSize;
+      fileStates[fi].status = "DONE";
+      fileStates[fi].progress = 1;
+      fileStates[fi].elapsed_s = (Date.now() - fStart) / 1000;
+      logs.push(`[${fi + 1}/${files.length}] 上传完成 ${file.name}（${fileStates[fi].elapsed_s.toFixed(1)}s）`);
+      emitUploadUi(
+        Math.max(2, Math.min(29, Math.round((uploadedBeforeCurrentFile / Math.max(1, totalBytes)) * 29))),
+        file.name,
+        `已完成 ${fi + 1}/${files.length} 份文件传输...`
+      );
     }
 
-    uploadedBeforeCurrentFile += fSize;
-    fileStates[fi].status = "DONE";
-    fileStates[fi].progress = 1;
-    fileStates[fi].elapsed_s = (Date.now() - fStart) / 1000;
-    logs.push(`[${fi + 1}/${files.length}] 上传完成 ${file.name}（${fileStates[fi].elapsed_s.toFixed(1)}s）`);
-    emitUploadUi(
-      Math.max(2, Math.min(29, Math.round((uploadedBeforeCurrentFile / Math.max(1, totalBytes)) * 29))),
-      file.name,
-      `已完成 ${fi + 1}/${files.length} 份文件传输...`
-    );
-  }
+    if (activeUploadState.cancelled) {
+      const e = new Error("用户已取消本地文件上传");
+      e.name = "UploadAbortError";
+      throw e;
+    }
 
-  const commitMsg = targetDatasetId
-    ? `全部 ${files.length} 份 L2 537 文件上传完毕，正在启动后台单趟流式入库挂载...`
-    : `全部 ${files.length} 份文件上传完毕，正在提交启动后台无损 ETL...`;
-  logs.push(commitMsg);
-  emitUploadUi(30, "", commitMsg);
-  return await api(`/api/datasets/upload-sessions/${encodeURIComponent(batchId)}/commit`, { method: "POST" });
+    const commitMsg = targetDatasetId
+      ? `全部 ${files.length} 份 L2 537 文件上传完毕，正在启动后台单趟流式入库挂载...`
+      : `全部 ${files.length} 份文件上传完毕，正在提交启动后台无损 ETL...`;
+    logs.push(commitMsg);
+    emitUploadUi(30, "", commitMsg);
+    return await api(`/api/datasets/upload-sessions/${encodeURIComponent(batchId)}/commit`, { method: "POST" });
+  } finally {
+    activeUploadState = { active: false, cancelled: false, xhr: null, batchId: null };
+  }
 }
 
 let pollFailStreak = 0;
@@ -1986,8 +2175,8 @@ async function pollImportJob(jobId) {
       refreshDatasetsOnly();
     }
 
-    if (job.status === "RUNNING") {
-      stEl.style.color = "var(--accent)";
+    if (job.status === "RUNNING" || job.status === "CANCELING") {
+      stEl.style.color = job.status === "CANCELING" ? "var(--status-warn)" : "var(--accent)";
       stEl.textContent = job.message || "后台正在执行无损 ETL...";
       importPollTimer = setTimeout(() => pollImportJob(jobId), 450);
       return;
@@ -2024,6 +2213,10 @@ async function pollImportJob(jobId) {
           : `入库成功：${ds.display_name}（${res.files_ingested} 份文件，有效流控行 ${res.valid_flow_rows}）`;
       }
       await refreshAll();
+    } else if (job.status === "CANCELLED") {
+      stEl.style.color = "var(--status-warn)";
+      stEl.textContent = `${job.message || "已取消导入"}（临时与半成品数据已清理）`;
+      await refreshDatasetsOnly();
     } else {
       stEl.style.color = "var(--status-err)";
       stEl.textContent = `导入失败：${job.error || job.message || "未知错误"}`;
@@ -2047,14 +2240,14 @@ async function pollImportJob(jobId) {
 }
 
 async function submitImport() {
-  if (activeImportJobId) return;
+  if (activeImportJobId || activeUploadState.active) return;
   const stEl = document.getElementById("importStatus");
   const btn = document.getElementById("impSubmitBtn");
   const displayName = document.getElementById("impDisplayName").value.trim();
   const scsKhz = parseInt(document.getElementById("impScsKhz").value, 10) || 30;
   pendingAutoMount = document.getElementById("impAutoMount").checked;
 
-  // 挂载 L2 537 分支（非阻塞后台流式入库 + 16MB 分片上传 + 实时进度条）
+  // 挂载 L2 537 分支（非阻塞后台流式入库 + 16MB 分片上传 + 实时进度条 + 即时取消）
   if (attachL2TargetDatasetId) {
     const targetId = attachL2TargetDatasetId;
     btn.disabled = true;
@@ -2087,6 +2280,14 @@ async function submitImport() {
       pollImportJob(job.job_id);
     } catch (err) {
       activeImportJobId = null;
+      if (err.name === "UploadAbortError") {
+        btn.disabled = false;
+        btn.textContent = "挂载 537 数据";
+        stEl.style.color = "var(--status-warn)";
+        stEl.textContent = "已取消 L2 537 上传（远端临时分片已清理）";
+        await refreshDatasetsOnly();
+        return;
+      }
       const recovered = await syncBackgroundImports();
       await refreshDatasetsOnly();
       if (!recovered) {
@@ -2132,6 +2333,14 @@ async function submitImport() {
     pollImportJob(job.job_id);
   } catch (err) {
     activeImportJobId = null;
+    if (err.name === "UploadAbortError") {
+      btn.disabled = false;
+      btn.textContent = "开始导入";
+      stEl.style.color = "var(--status-warn)";
+      stEl.textContent = "已取消本地文件上传（远端临时分片已清理）";
+      await refreshDatasetsOnly();
+      return;
+    }
     // 断线自愈：若后台其实已创建导入任务或新数据集，自动接管并刷新侧栏，杜绝“重启才可见”
     const recovered = await syncBackgroundImports();
     await refreshDatasetsOnly();

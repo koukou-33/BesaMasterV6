@@ -124,8 +124,17 @@ def open_session_duckdb(
                 if ap and Path(ap).exists():
                     l1_arr_paths.append(ap)
 
+    from ..cancel import get_active_cancel_token
+
+    cancel_token = get_active_cancel_token()
+    if cancel_token is not None:
+        cancel_token.check()
+
     con = duckdb.connect(":memory:")
+    bind_cm = cancel_token.bind_duckdb(con) if cancel_token is not None else None
     try:
+        if bind_cm is not None:
+            bind_cm.__enter__()
         con.execute(f"SET threads={int(threads)};")
         con.execute(f"SET memory_limit='{memory_limit}';")
 
@@ -281,5 +290,13 @@ def open_session_duckdb(
             )
 
         yield con, meta
+    except Exception as exc:
+        if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+            from ..cancel import OperationCancelledError
+
+            raise OperationCancelledError(cancel_token.reason) from exc
+        raise
     finally:
+        if bind_cm is not None:
+            bind_cm.__exit__(None, None, None)
         con.close()

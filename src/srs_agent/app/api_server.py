@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ..agent.graph import SRSOrchestrator
+from ..cancel import CancellationToken, OperationCancelledError
 from ..config import AppSettings, load_settings
 from ..data.etl_l2_537 import attach_l2_537_to_dataset
 from ..data.etl_srs import ingest_dataset
@@ -104,11 +105,13 @@ class CrystallizePatchRequest(BaseModel):
 
 
 class _ImportJobStore:
-    """线程安全的后台 ETL 导入任务状态仓库，向前端实时暴露多文件解析、Pass1/Pass2 与入库进展。"""
+    """线程安全的后台 ETL 导入任务状态仓库，支持实时进度上报、DuckDB 即时中断取消与临时目录清理。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
+        self._tokens: dict[str, CancellationToken] = {}
+        self._cleanup_dirs: dict[str, list[Path]] = {}
 
     @staticmethod
     def _now_hms() -> str:
@@ -140,13 +143,31 @@ class _ImportJobStore:
         }
         with self._lock:
             self._jobs[job_id] = job
+            self._tokens[job_id] = CancellationToken()
+            self._cleanup_dirs[job_id] = []
             return self._clone(job)
+
+    def get_token(self, job_id: str) -> CancellationToken | None:
+        with self._lock:
+            return self._tokens.get(job_id)
+
+    def register_cleanup_dir(self, job_id: str, path: Path) -> None:
+        with self._lock:
+            dirs = self._cleanup_dirs.get(job_id)
+            if dirs is not None:
+                dirs.append(path)
+
+    def _cleanup_job_dirs(self, job_id: str) -> None:
+        with self._lock:
+            dirs = list(self._cleanup_dirs.pop(job_id, []))
+        for d in dirs:
+            shutil.rmtree(d, ignore_errors=True)
 
     def update(self, job_id: str, payload: dict[str, Any]) -> None:
         now = self._now_hms()
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or job["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
                 return
             for k in (
                 "dataset_id",
@@ -162,6 +183,8 @@ class _ImportJobStore:
                 "message",
             ):
                 if k in payload and payload[k] is not None:
+                    if k == "stage" and job["status"] == "CANCELING":
+                        continue
                     job[k] = payload[k]
             if "files" in payload and isinstance(payload["files"], list):
                 job["files"] = [dict(f) for f in payload["files"]]
@@ -173,6 +196,51 @@ class _ImportJobStore:
                     if len(job["logs"]) > 80:
                         job["logs"] = job["logs"][-80:]
             job["updated_at"] = now
+
+    def request_cancel(self, job_id: str, reason: str = "用户已手动取消导入任务") -> dict[str, Any] | None:
+        now = self._now_hms()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+                return self._clone(job)
+            tok = self._tokens.get(job_id)
+            job["status"] = "CANCELING"
+            job["stage"] = "CANCELING"
+            job["message"] = "正在取消导入任务并中断后台处理..."
+            job["logs"].append(f"[{now}] 收到取消指令：{reason}，正在立即中断后台任务并清理临时文件...")
+            job["updated_at"] = now
+            snap = self._clone(job)
+        if tok is not None:
+            tok.cancel(reason)
+        return snap
+
+    def mark_cancelled(self, job_id: str, reason: str = "用户已手动取消导入任务") -> None:
+        now = self._now_hms()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            job["status"] = "CANCELLED"
+            job["stage"] = "CANCELLED"
+            job["error"] = reason
+            job["message"] = f"已取消：{reason}"
+            job["logs"].append(f"[{now}] {job['message']}（临时与半成品文件已清理）")
+            job["updated_at"] = now
+            self._tokens.pop(job_id, None)
+        self._cleanup_job_dirs(job_id)
+
+    def cancel_by_dataset_id(self, dataset_id: str, reason: str = "数据集已被删除，终止后台导入") -> list[str]:
+        with self._lock:
+            target_ids = [
+                jid
+                for jid, job in self._jobs.items()
+                if job.get("dataset_id") == dataset_id and job.get("status") in ("RUNNING", "CANCELING")
+            ]
+        for jid in target_ids:
+            self.request_cancel(jid, reason=reason)
+        return target_ids
 
     def complete(self, job_id: str, result: dict[str, Any]) -> None:
         now = self._now_hms()
@@ -200,6 +268,8 @@ class _ImportJobStore:
                 )
             job["logs"].append(f"[{now}] {job['message']}")
             job["updated_at"] = now
+            self._tokens.pop(job_id, None)
+            self._cleanup_dirs.pop(job_id, None)
 
     def fail(self, job_id: str, error: str) -> None:
         now = self._now_hms()
@@ -213,6 +283,8 @@ class _ImportJobStore:
             job["message"] = f"导入失败：{error}"
             job["logs"].append(f"[{now}] 导入失败：{error}")
             job["updated_at"] = now
+            self._tokens.pop(job_id, None)
+            self._cleanup_dirs.pop(job_id, None)
 
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -262,6 +334,7 @@ class _UploadBatchStore:
             "target_dataset_id": (target_dataset_id or "").strip() or None,
             "files": {},  # file_index -> {"name": ..., "path": ..., "bytes_written": ...}
             "committed_job_id": None,
+            "aborted": False,
         }
         with self._lock:
             self._batches[batch_id] = rec
@@ -274,7 +347,7 @@ class _UploadBatchStore:
     def register_chunk(self, batch_id: str, file_index: int, safe_name: str, file_path: Path, end_offset: int) -> None:
         with self._lock:
             rec = self._batches.get(batch_id)
-            if rec is None:
+            if rec is None or rec.get("aborted"):
                 return
             info = rec["files"].get(file_index) or {"name": safe_name, "path": str(file_path), "bytes_written": 0}
             info["bytes_written"] = max(int(info.get("bytes_written") or 0), int(end_offset))
@@ -286,13 +359,55 @@ class _UploadBatchStore:
             if rec is not None:
                 rec["committed_job_id"] = job_id
 
+    def abort(self, batch_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            rec = self._batches.get(batch_id)
+            if rec is None:
+                return None
+            rec["aborted"] = True
+            batch_dir = Path(rec["batch_dir"])
+            committed_job_id = rec.get("committed_job_id")
+        shutil.rmtree(batch_dir, ignore_errors=True)
+        return {"batch_id": batch_id, "aborted": True, "committed_job_id": committed_job_id}
+
+
+class _ActiveTurnStore:
+    """线程安全的活跃诊断轮次取消注册表：支持用户点击“停止分析”毫秒级中断运行中的 DuckDB 查询与编排循环。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_session: dict[str, list[CancellationToken]] = {}
+
+    def register(self, session_id: str) -> CancellationToken:
+        tok = CancellationToken()
+        with self._lock:
+            self._by_session.setdefault(session_id, []).append(tok)
+        return tok
+
+    def unregister(self, session_id: str, tok: CancellationToken) -> None:
+        with self._lock:
+            lst = self._by_session.get(session_id)
+            if lst and tok in lst:
+                lst.remove(tok)
+                if not lst:
+                    self._by_session.pop(session_id, None)
+
+    def cancel_session(self, session_id: str, reason: str = "用户已停止当前诊断分析") -> int:
+        with self._lock:
+            tokens = list(self._by_session.get(session_id) or [])
+        for tok in tokens:
+            tok.cancel(reason)
+        return len(tokens)
+
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     rt = ToolRuntime(cfg)
+    rt.db.recover_stale_ingesting_datasets()
     orchestrator = SRSOrchestrator(rt)
     import_jobs = _ImportJobStore()
     upload_batches = _UploadBatchStore(cfg.workspace_dir / "uploads")
+    active_turns = _ActiveTurnStore()
 
     app = FastAPI(title="5G NR SRS Agent API", version="6.1.0")
     app.state.settings = cfg
@@ -300,6 +415,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.state.orchestrator = orchestrator
     app.state.import_jobs = import_jobs
     app.state.upload_batches = upload_batches
+    app.state.active_turns = active_turns
 
     static_dir = Path(__file__).parent / "static"
     if static_dir.exists():
@@ -319,9 +435,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         description: str = "",
         tags: list[str] | None = None,
         scs_khz: int = 30,
+        cleanup_dir: Path | None = None,
     ) -> dict[str, Any]:
         job = import_jobs.create(display_name=display_name, input_count=len(input_paths))
         job_id = job["job_id"]
+        cancel_tok = import_jobs.get_token(job_id)
+        if cleanup_dir is not None:
+            import_jobs.register_cleanup_dir(job_id, cleanup_dir)
 
         def _worker() -> None:
             try:
@@ -334,6 +454,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     tags=tags or [],
                     scs_khz=scs_khz,
                     progress_callback=lambda ev: import_jobs.update(job_id, ev),
+                    cancel_token=cancel_tok,
                 )
                 import_jobs.complete(
                     job_id,
@@ -343,8 +464,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                         "valid_flow_rows": sum(r.valid_flow_rows for r in results),
                     },
                 )
+            except OperationCancelledError as exc:
+                import_jobs.mark_cancelled(job_id, exc.reason)
             except Exception as exc:
-                import_jobs.fail(job_id, str(exc))
+                if cancel_tok is not None and cancel_tok.is_cancelled():
+                    import_jobs.mark_cancelled(job_id, cancel_tok.reason)
+                else:
+                    import_jobs.fail(job_id, str(exc))
 
         t = threading.Thread(target=_worker, name=f"srs-import-{job_id}", daemon=True)
         t.start()
@@ -355,12 +481,16 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         dataset_id: str,
         input_paths: list[str],
         scs_khz: int = 30,
+        cleanup_dir: Path | None = None,
     ) -> dict[str, Any]:
         target_ds = rt.db.get_dataset(dataset_id)
         if target_ds is None:
             raise HTTPException(status_code=404, detail="目标数据集不存在")
         job = import_jobs.create(display_name=target_ds.display_name, input_count=len(input_paths))
         job_id = job["job_id"]
+        cancel_tok = import_jobs.get_token(job_id)
+        if cleanup_dir is not None:
+            import_jobs.register_cleanup_dir(job_id, cleanup_dir)
         import_jobs.update(
             job_id,
             {
@@ -381,6 +511,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     dataset_id=dataset_id,
                     scs_khz=scs_khz,
                     progress_callback=lambda ev: import_jobs.update(job_id, ev),
+                    cancel_token=cancel_tok,
                 )
                 ds_after = rt.db.get_dataset(dataset_id)
                 total_rows = sum(int(r.get("total_rows") or 0) for r in res)
@@ -394,8 +525,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                         "valid_flow_rows": total_rows,
                     },
                 )
+            except OperationCancelledError as exc:
+                import_jobs.mark_cancelled(job_id, exc.reason)
             except Exception as exc:
-                import_jobs.fail(job_id, str(exc))
+                if cancel_tok is not None and cancel_tok.is_cancelled():
+                    import_jobs.mark_cancelled(job_id, cancel_tok.reason)
+                else:
+                    import_jobs.fail(job_id, str(exc))
 
         t = threading.Thread(target=_worker, name=f"l2-attach-{job_id}", daemon=True)
         t.start()
@@ -466,6 +602,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         batch = upload_batches.get(batch_id)
         if batch is None:
             raise HTTPException(status_code=404, detail="上传批次不存在或已过期")
+        if batch.get("aborted"):
+            raise HTTPException(status_code=409, detail="该上传批次已被用户取消")
         if batch.get("committed_job_id"):
             raise HTTPException(status_code=409, detail="该上传批次已提交入库")
 
@@ -505,12 +643,24 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"分片写入失败 ({safe_name} #{chunk_index}): {exc}") from exc
 
+    @app.delete("/api/datasets/upload-sessions/{batch_id}")
+    def abort_upload_session(batch_id: str) -> dict[str, Any]:
+        """用户取消正在进行中的分片上传：标记批次作废并立即清理磁盘上已写入的半成品分片，若已提交则一并取消后台 ETL。"""
+        res = upload_batches.abort(batch_id)
+        if res is None:
+            raise HTTPException(status_code=404, detail="上传批次不存在")
+        if res.get("committed_job_id"):
+            import_jobs.request_cancel(str(res["committed_job_id"]), reason="用户取消了分片上传批次")
+        return res
+
     @app.post("/api/datasets/upload-sessions/{batch_id}/commit")
     def commit_upload_session(batch_id: str) -> dict[str, Any]:
         """提交分片上传批次，毫秒级启动后台并发 ETL 并返回 job_id（幂等防重复提交）。"""
         batch = upload_batches.get(batch_id)
         if batch is None:
             raise HTTPException(status_code=404, detail="上传批次不存在")
+        if batch.get("aborted"):
+            raise HTTPException(status_code=409, detail="该上传批次已被用户取消")
         existing_jid = batch.get("committed_job_id")
         if existing_jid:
             job = import_jobs.get(existing_jid)
@@ -521,12 +671,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if not files_dict:
             raise HTTPException(status_code=400, detail="上传批次中没有任何已写入的文件")
         saved_paths = [files_dict[idx]["path"] for idx in sorted(files_dict.keys())]
+        batch_dir = Path(batch["batch_dir"])
         target_ds_id = batch.get("target_dataset_id")
         if target_ds_id:
             job = _launch_attach_l2_job(
                 dataset_id=target_ds_id,
                 input_paths=saved_paths,
                 scs_khz=int(batch.get("scs_khz") or 30),
+                cleanup_dir=batch_dir,
             )
         else:
             job = _launch_import_job(
@@ -534,6 +686,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 display_name=batch.get("display_name"),
                 description=batch.get("description") or "",
                 scs_khz=int(batch.get("scs_khz") or 30),
+                cleanup_dir=batch_dir,
             )
         upload_batches.mark_committed(batch_id, job["job_id"])
         return job
@@ -571,6 +724,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             display_name=display_name.strip() or None,
             description=description.strip(),
             scs_khz=scs_khz,
+            cleanup_dir=batch_dir,
         )
 
     @app.get("/api/datasets/import-jobs")
@@ -580,6 +734,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     @app.get("/api/datasets/import-jobs/{job_id}")
     def get_import_job(job_id: str) -> dict[str, Any]:
         job = import_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="导入任务不存在")
+        return job
+
+    @app.post("/api/datasets/import-jobs/{job_id}/cancel")
+    def cancel_import_job(job_id: str) -> dict[str, Any]:
+        """立即中断正在进行的后台导入/挂载任务（含 DuckDB 原生 con.interrupt()）并触发半成品清理。"""
+        job = import_jobs.request_cancel(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="导入任务不存在")
         return job
@@ -673,6 +835,16 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="数据集不存在")
         return ds.model_dump()
 
+    @app.delete("/api/datasets/{dataset_id}")
+    def delete_dataset_endpoint(dataset_id: str) -> dict[str, Any]:
+        """删除数据集及其挂载关系与磁盘 Parquet 文件；若该数据集正在后台入库，先自动中断其导入任务。"""
+        cancelled_jobs = import_jobs.cancel_by_dataset_id(dataset_id)
+        existed = rt.db.delete_dataset(dataset_id)
+        if not existed and not cancelled_jobs:
+            raise HTTPException(status_code=404, detail="数据集不存在")
+        shutil.rmtree(cfg.parquet_dir / dataset_id, ignore_errors=True)
+        return {"dataset_id": dataset_id, "deleted": True, "cancelled_jobs": cancelled_jobs}
+
     # ---------------- Sessions & Mounts ----------------
     @app.get("/api/sessions")
     def list_sessions() -> list[dict[str, Any]]:
@@ -696,6 +868,14 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if s is None:
             raise HTTPException(status_code=404, detail="会话不存在")
         return s.model_dump()
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session_endpoint(session_id: str) -> dict[str, Any]:
+        """删除诊断会话及其历史轮次；若会话中有正在运行的分析任务，先立即中断。"""
+        cancelled_turns = active_turns.cancel_session(session_id, reason="会话已被删除，终止诊断分析")
+        if not rt.db.delete_session(session_id):
+            raise HTTPException(status_code=404, detail="会话不存在")
+        return {"session_id": session_id, "deleted": True, "cancelled_turns": cancelled_turns}
 
     @app.put("/api/sessions/{session_id}/datasets")
     @app.patch("/api/sessions/{session_id}/datasets")
@@ -722,17 +902,31 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/turns")
     def create_turn(session_id: str, req: TurnCreateRequest) -> dict[str, Any]:
+        tok = active_turns.register(session_id)
         try:
             return orchestrator.run_turn(
                 session_id=session_id,
                 question=req.question,
                 scope_override=req.scope,
                 parent_analysis_id=req.parent_analysis_id,
+                cancel_token=tok,
             )
+        except OperationCancelledError as exc:
+            return {"status": "CANCELLED", "session_id": session_id, "message": exc.reason}
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
+            if tok.is_cancelled():
+                return {"status": "CANCELLED", "session_id": session_id, "message": tok.reason}
             raise HTTPException(status_code=500, detail=f"诊断执行异常: {exc}") from exc
+        finally:
+            active_turns.unregister(session_id, tok)
+
+    @app.post("/api/sessions/{session_id}/cancel-turn")
+    def cancel_session_turn(session_id: str) -> dict[str, Any]:
+        """立即停止当前会话正在运行的诊断分析任务（同步触发 DuckDB 原生 con.interrupt()）。"""
+        cnt = active_turns.cancel_session(session_id)
+        return {"session_id": session_id, "cancelled_count": cnt}
 
     @app.get("/api/turns/{analysis_id}/events")
     def stream_turn_events(analysis_id: str) -> StreamingResponse:

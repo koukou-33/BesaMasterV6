@@ -1560,13 +1560,160 @@ def test_l2_537_auto_detect_streaming_and_async_attach_jobs(tmp_path: Path):
     assert "l2_537" in c_final["result"]["dataset"]["source_types"]
 
 
+def test_v32_import_upload_turn_cancellation_and_cleanup(tmp_path: Path):
+    """V-32 回归：验证导入取消（含 DuckDB 原生 con.interrupt() 与半成品清理）、分片上传中止清理、诊断轮次停止、异常数据集/会话删除与重启僵尸 INGESTING 自愈。"""
+    import threading
+    import time as _time
+    import duckdb
+    import pytest
+    from fastapi.testclient import TestClient
 
+    from srs_agent.app.api_server import create_app
+    from srs_agent.cancel import CancellationToken, OperationCancelledError
+    from srs_agent.data.etl_l2_537 import attach_l2_537_to_dataset
+    from srs_agent.schemas import DatasetAsset
 
+    # 1. DuckDB 原生 con.interrupt() 毫秒级强中断验证
+    tok = CancellationToken()
+    caught: list[BaseException] = []
+    started = threading.Event()
 
+    def _heavy_duckdb() -> None:
+        with duckdb.connect(":memory:") as con:
+            try:
+                with tok.bind_duckdb(con):
+                    started.set()
+                    con.execute("SELECT COUNT(*) FROM range(500000000) t1, range(10) t2").fetchall()
+            except BaseException as exc:
+                caught.append(exc)
 
+    th = threading.Thread(target=_heavy_duckdb, daemon=True)
+    th.start()
+    assert started.wait(timeout=3.0)
+    _time.sleep(0.05)
+    t_cancel = _time.perf_counter()
+    tok.cancel("测试强中断")
+    th.join(timeout=3.0)
+    assert not th.is_alive(), "DuckDB 查询未在 3s 内被 con.interrupt() 中断"
+    assert (_time.perf_counter() - t_cancel) < 2.5
+    assert len(caught) == 1 and isinstance(caught[0], OperationCancelledError)
 
+    # 准备测试 CSV（1 份 L1 SRS + 1 份较大 537 CSV）
+    l1_csv = tmp_path / "NR_SRS_cancel_test.csv"
+    l1_csv.write_text(
+        "\n".join(
+            [
+                "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb",
+                "2026/05/26,12:00:01,10,0,101,4001,0,0,0,1,-92.0,12.0,-115.0",
+                "2026/05/26,12:00:02,11,0,101,4001,0,0,0,1,-91.0,13.0,-115.0",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    l2_big_csv = tmp_path / "NR_L2_537_cancel_big.csv"
+    with l2_big_csv.open("w", encoding="utf-8") as fh:
+        fh.write("uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs\n")
+        for i in range(40000):
+            fh.write(f"2026/05/26,12:00:{i%60:02d},{i},{i//20},101,3000,4001,0x0,DRB,1500,50,SRS,SU,3,3,20,19\n")
 
+    settings = load_settings(workspace_dir=tmp_path / "ws_v32")
+    rt = ToolRuntime(settings)
 
+    # 2. ETL 中途取消：验证 ghost 数据集与半成品 Parquet 被彻底清理
+    tok_etl = CancellationToken()
 
+    def _cancel_on_stream(ev: dict) -> None:
+        if ev.get("stage") in ("PREPARING", "HEADER_DETECT", "L2_537_STREAM_ETL"):
+            tok_etl.cancel("用户取消异常537导入")
 
+    with pytest.raises(OperationCancelledError):
+        ingest_dataset(
+            [str(l2_big_csv)],
+            settings=settings,
+            db=rt.db,
+            dataset_id="ds_cancel_ghost",
+            display_name="应被清理的异常数据集",
+            progress_callback=_cancel_on_stream,
+            cancel_token=tok_etl,
+        )
+    assert rt.db.get_dataset("ds_cancel_ghost") is None
+    assert not (settings.parquet_dir / "ds_cancel_ghost").exists()
 
+    # 3. 挂载 L2 537 取消：不影响已有 L1 SRS 数据集且不遗留虚标 l2_537
+    ds_base, _ = ingest_dataset([str(l1_csv)], settings=settings, db=rt.db, dataset_id="ds_base_srs", display_name="基线SRS")
+    tok_l2 = CancellationToken()
+    tok_l2.cancel("提前取消537挂载")
+    with pytest.raises(OperationCancelledError):
+        attach_l2_537_to_dataset([str(l2_big_csv)], settings=settings, db=rt.db, dataset_id=ds_base.dataset_id, cancel_token=tok_l2)
+    ds_after = rt.db.get_dataset(ds_base.dataset_id)
+    assert ds_after is not None and ds_after.source_types == ["l1_srs"]
+
+    # 4. 僵尸 INGESTING 状态重启自愈验证
+    rt.db.upsert_dataset(
+        DatasetAsset(dataset_id="ds_stale_crash", display_name="崩溃遗留数据", status="INGESTING", source_types=["l1_srs"])
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+    stale_after = app.state.runtime.db.get_dataset("ds_stale_crash")
+    assert stale_after is not None and stale_after.status == "FAILED"
+
+    # 5. 分片上传中止（DELETE /api/datasets/upload-sessions/{batch_id}）：清理磁盘分片并拒绝后续写入与提交
+    r_up = client.post("/api/datasets/upload-sessions", json={"display_name": "误传大文件", "scs_khz": 30, "file_count": 1})
+    assert r_up.status_code == 200
+    bid = r_up.json()["batch_id"]
+    batch_dir = Path(app.state.upload_batches.get(bid)["batch_dir"])
+    r_ch = client.post(
+        f"/api/datasets/upload-sessions/{bid}/chunks",
+        params={"filename": "wrong.csv", "file_index": 0, "chunk_index": 0, "total_chunks": 2, "offset": 0},
+        content=b"a,b,c\n1,2,3\n",
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert r_ch.status_code == 200 and batch_dir.exists()
+    r_abort = client.delete(f"/api/datasets/upload-sessions/{bid}")
+    assert r_abort.status_code == 200 and r_abort.json()["aborted"] is True
+    assert not batch_dir.exists()
+    assert client.post(
+        f"/api/datasets/upload-sessions/{bid}/chunks",
+        params={"filename": "wrong.csv", "file_index": 0, "chunk_index": 1, "total_chunks": 2, "offset": 12},
+        content=b"4,5,6\n",
+        headers={"Content-Type": "application/octet-stream"},
+    ).status_code == 409
+    assert client.post(f"/api/datasets/upload-sessions/{bid}/commit").status_code == 409
+
+    # 6. 后台导入任务取消接口 POST /api/datasets/import-jobs/{job_id}/cancel
+    r_j = client.post("/api/datasets/import-jobs", json={"input_paths": [str(l2_big_csv)], "display_name": "测试中途取消任务"})
+    assert r_j.status_code == 200
+    jid = r_j.json()["job_id"]
+    r_c = client.post(f"/api/datasets/import-jobs/{jid}/cancel")
+    assert r_c.status_code == 200
+    assert r_c.json()["status"] in ("CANCELING", "CANCELLED", "COMPLETED")
+    final_st = None
+    for _ in range(80):
+        st = client.get(f"/api/datasets/import-jobs/{jid}").json()
+        if st["status"] in ("CANCELLED", "COMPLETED", "FAILED"):
+            final_st = st
+            break
+        _time.sleep(0.05)
+    assert final_st is not None and final_st["status"] in ("CANCELLED", "COMPLETED")
+
+    # 7. 诊断分析轮次取消：Orchestrator 预取消 + POST /api/sessions/{id}/cancel-turn 接口验证
+    sess = client.post("/api/sessions", json={"session_name": "待取消与删除会话"}).json()
+    sid = sess["session_id"]
+    client.put(f"/api/sessions/{sid}/datasets", json={"dataset_id": ds_base.dataset_id, "role_arm": "SINGLE", "enabled": True})
+    tok_turn = CancellationToken()
+    tok_turn.cancel("用户停止分析")
+    with pytest.raises(OperationCancelledError):
+        app.state.orchestrator.run_turn(session_id=sid, question="看看usrRsrp变化", cancel_token=tok_turn)
+    r_ct = client.post(f"/api/sessions/{sid}/cancel-turn")
+    assert r_ct.status_code == 200 and r_ct.json()["session_id"] == sid
+
+    # 8. 数据集删除（同时清磁盘 Parquet）与会话删除
+    assert (settings.parquet_dir / ds_base.dataset_id).exists()
+    r_del_ds = client.delete(f"/api/datasets/{ds_base.dataset_id}")
+    assert r_del_ds.status_code == 200 and r_del_ds.json()["deleted"] is True
+    assert app.state.runtime.db.get_dataset(ds_base.dataset_id) is None
+    assert not (settings.parquet_dir / ds_base.dataset_id).exists()
+
+    r_del_s = client.delete(f"/api/sessions/{sid}")
+    assert r_del_s.status_code == 200 and r_del_s.json()["deleted"] is True
+    assert app.state.runtime.db.get_session(sid) is None

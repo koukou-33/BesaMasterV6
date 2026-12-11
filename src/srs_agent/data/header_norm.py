@@ -84,17 +84,27 @@ def detect_encoding_and_header(
 
 
 def transcode_to_utf8_if_needed(
-    csv_path: Path, encoding: str, stage_dir: Path
+    csv_path: Path, encoding: str, stage_dir: Path, cancel_token: object | None = None
 ) -> tuple[Path, Path | None]:
-    """若探测到 GBK/Latin1 等非 UTF-8 编码，流式转 UTF-8 暂存供 DuckDB 读取。"""
+    """若探测到 GBK/Latin1 等非 UTF-8 编码，流式转 UTF-8 暂存供 DuckDB 读取（支持按块即时取消）。"""
     if encoding in ("utf-8", "utf-8-sig"):
         return csv_path, None
     stage_dir.mkdir(parents=True, exist_ok=True)
     out_tmp = stage_dir / f"utf8_{os.getpid()}_{csv_path.name}"
-    with csv_path.open("r", encoding=encoding, errors="replace", newline="") as fin, out_tmp.open(
-        "w", encoding="utf-8", newline=""
-    ) as fout:
-        shutil.copyfileobj(fin, fout, length=8 * 1024 * 1024)
+    try:
+        with csv_path.open("r", encoding=encoding, errors="replace", newline="") as fin, out_tmp.open(
+            "w", encoding="utf-8", newline=""
+        ) as fout:
+            while True:
+                if cancel_token is not None:
+                    cancel_token.check()  # type: ignore[attr-defined]
+                chunk = fin.read(4 * 1024 * 1024)
+                if not chunk:
+                    break
+                fout.write(chunk)
+    except BaseException:
+        out_tmp.unlink(missing_ok=True)
+        raise
     return out_tmp, out_tmp
 
 
@@ -201,7 +211,7 @@ def detect_csv_source_type(norm_headers: Iterable[str], file_name: str = "") -> 
 
 
 def fast_prescan_row_structure(
-    csv_path: Path, expected_cols: int
+    csv_path: Path, expected_cols: int, cancel_token: object | None = None
 ) -> tuple[int, int, list[int], list[int]]:
     """C 级 bytes.count(b',') 预扫：仅非空行递增 logical_row_id，与 DuckDB `quote=''` 严格 1:1 对齐。"""
     expected_commas = expected_cols - 1
@@ -212,7 +222,9 @@ def fast_prescan_row_structure(
 
     with csv_path.open("rb", buffering=8 * 1024 * 1024) as f:
         _ = f.readline()
-        for line in f:
+        for line_no, line in enumerate(f, start=1):
+            if cancel_token is not None and (line_no & 0x3FFF) == 0:
+                cancel_token.check()  # type: ignore[attr-defined]
             if not line or line.strip() == b"":
                 empty_lines_skipped += 1
                 continue

@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 import duckdb
 
+from ..cancel import CancellationToken, OperationCancelledError
 from ..config import AppSettings
 from ..schemas import DatasetAsset
 from .header_norm import (
@@ -103,8 +104,9 @@ def ingest_l2_537_file(
     duckdb_threads: int = 2,
     duckdb_memory_limit: str = "4GB",
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> dict[str, Any]:
-    """将 L2 537 调度跟踪 CSV 单趟流式转为携带统一 8 大系统坐标列的 ZSTD Parquet（零窗口物化）。"""
+    """将 L2 537 调度跟踪 CSV 单趟流式转为携带统一 8 大系统坐标列的 ZSTD Parquet（零窗口物化、支持即时取消）。"""
     t0 = time.perf_counter()
     orig_path_str = str(csv_path)
     orig_name = csv_path.name
@@ -117,6 +119,10 @@ def ingest_l2_537_file(
 
     staged_local: Path | None = None
     transcoded_tmp: Path | None = None
+
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.check()
 
     def _emit(stage: str, file_progress: float, msg: str, **extra: Any) -> None:
         if progress_callback is None:
@@ -136,14 +142,22 @@ def ingest_l2_537_file(
             pass
 
     try:
+        _check_cancel()
         if unc_flag:
             _emit("STAGING", 0.05, f"[L2 537] 正在暂存远程文件 {orig_name} ...")
             stage_dir = work_tmp / "unc_stage"
             stage_dir.mkdir(parents=True, exist_ok=True)
             staged_local = stage_dir / f"{os.getpid()}_{file_id}_{orig_name}"
-            shutil.copyfile(csv_path, staged_local)
+            with csv_path.open("rb") as fin, staged_local.open("wb") as fout:
+                while True:
+                    _check_cancel()
+                    buf = fin.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    fout.write(buf)
             csv_path = staged_local
 
+        _check_cancel()
         file_size_mb = csv_path.stat().st_size / (1024 * 1024)
         _emit(
             "HEADER_DETECT",
@@ -152,6 +166,7 @@ def ingest_l2_537_file(
             file_size_mb=round(file_size_mb, 3),
         )
         fingerprint = compute_file_fingerprint(csv_path, is_unc=unc_flag)
+        _check_cancel()
 
         enc, raw_headers = detect_encoding_and_header(csv_path)
         norm_headers, tlv_count = normalize_headers_dynamic(raw_headers)
@@ -159,7 +174,10 @@ def ingest_l2_537_file(
 
         if enc not in ("utf-8", "utf-8-sig"):
             _emit("TRANSCODE", 0.22, f"[L2 537] 流式转码 {enc} -> UTF-8：{orig_name}")
-        src_path, transcoded_tmp = transcode_to_utf8_if_needed(csv_path, enc, work_tmp / "utf8_stage")
+        src_path, transcoded_tmp = transcode_to_utf8_if_needed(
+            csv_path, enc, work_tmp / "utf8_stage", cancel_token=cancel_token
+        )
+        _check_cancel()
 
         col_ci = {c.lower(): c for c in norm_headers}
         slots_per_subframe = max(1, scs_khz // 15)
@@ -231,48 +249,63 @@ def ingest_l2_537_file(
 
         def _execute_stream_copy(q_char: str) -> int:
             q_sql = "''" if q_char == "" else "'\"'"
+            _check_cancel()
             with duckdb.connect(":memory:") as con:
-                con.execute(f"SET threads={max(1, int(duckdb_threads))};")
-                con.execute(f"SET memory_limit='{duckdb_memory_limit}';")
-                con.execute("SET preserve_insertion_order=false;")
-                con.execute(f"SET temp_directory='{short_tmp}';")
-                con.execute("CREATE TEMP SEQUENCE __l2_rid START 1;")
-                con.execute(
-                    f"""
-                    COPY (
-                        WITH base AS (
-                            SELECT nextval('__l2_rid') AS _rid, *
-                            FROM read_csv(
-                                '{csv_sql}',
-                                header=true,
-                                delim=',',
-                                quote={q_sql},
-                                columns={columns_spec},
-                                auto_detect=false,
-                                nullstr='',
-                                null_padding=true,
-                                strict_mode=false,
-                                ignore_errors=true,
-                                parallel=true
+                bind_cm = cancel_token.bind_duckdb(con) if cancel_token is not None else None
+                if bind_cm is not None:
+                    bind_cm.__enter__()
+                try:
+                    con.execute(f"SET threads={max(1, int(duckdb_threads))};")
+                    con.execute(f"SET memory_limit='{duckdb_memory_limit}';")
+                    con.execute("SET preserve_insertion_order=false;")
+                    con.execute(f"SET temp_directory='{short_tmp}';")
+                    con.execute("CREATE TEMP SEQUENCE __l2_rid START 1;")
+                    con.execute(
+                        f"""
+                        COPY (
+                            WITH base AS (
+                                SELECT nextval('__l2_rid') AS _rid, *
+                                FROM read_csv(
+                                    '{csv_sql}',
+                                    header=true,
+                                    delim=',',
+                                    quote={q_sql},
+                                    columns={columns_spec},
+                                    auto_detect=false,
+                                    nullstr='',
+                                    null_padding=true,
+                                    strict_mode=false,
+                                    ignore_errors=true,
+                                    parallel=true
+                                )
                             )
-                        )
-                        SELECT
-                            (CAST({int(file_seq)} AS BIGINT) * 100000000 + _rid) AS record_id,
-                            '{ds_lit}' AS dataset_id,
-                            '{fid_lit}' AS file_id,
-                            _rid AS file_row_id,
-                            '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
-                            {slot_calc} AS radio_slot,
-                            {cell_key_expr} AS cell_key,
-                            '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id{proj_sql}
-                        FROM base
-                    ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
-                    """
-                )
-                return int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_sql}')").fetchone()[0])
+                            SELECT
+                                (CAST({int(file_seq)} AS BIGINT) * 100000000 + _rid) AS record_id,
+                                '{ds_lit}' AS dataset_id,
+                                '{fid_lit}' AS file_id,
+                                _rid AS file_row_id,
+                                '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
+                                {slot_calc} AS radio_slot,
+                                {cell_key_expr} AS cell_key,
+                                '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id{proj_sql}
+                            FROM base
+                        ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
+                        """
+                    )
+                    _check_cancel()
+                    return int(con.execute(f"SELECT COUNT(*) FROM read_parquet('{pq_sql}')").fetchone()[0])
+                except Exception as exc:
+                    if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+                        raise OperationCancelledError(cancel_token.reason) from exc
+                    raise
+                finally:
+                    if bind_cm is not None:
+                        bind_cm.__exit__(None, None, None)
 
         try:
             total_rows = _execute_stream_copy(quote_char)
+        except OperationCancelledError:
+            raise
         except Exception:
             if quote_char != "":
                 total_rows = _execute_stream_copy("")
@@ -304,7 +337,19 @@ def ingest_l2_537_file(
             "main_parquet": str(out_parquet),
             "error": None,
         }
+    except OperationCancelledError as exc:
+        out_parquet.unlink(missing_ok=True)
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        _emit(
+            "FILE_CANCELLED",
+            1.0,
+            f"[L2 537] 已取消：{orig_name}",
+            error=str(exc),
+            elapsed_s=elapsed_s,
+        )
+        raise
     except Exception as exc:
+        out_parquet.unlink(missing_ok=True)
         elapsed_s = round(time.perf_counter() - t0, 3)
         _emit(
             "FILE_FAILED",
@@ -332,10 +377,15 @@ def attach_l2_537_to_dataset(
     scs_khz: int = 30,
     workers: int | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_token: CancellationToken | None = None,
 ) -> list[dict[str, Any]]:
-    """将 L2 537 CSV 文件并发流式挂载并入库至既有数据集，支持实时进度回调，零重构启用 L1×L2 联合分析。"""
+    """将 L2 537 CSV 文件并发流式挂载并入库至既有数据集，支持实时进度回调与即时取消，零重构启用 L1×L2 联合分析。"""
     settings.ensure_dirs()
     cb_lock = threading.Lock()
+
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.check()
 
     def _emit_job(payload: dict[str, Any]) -> None:
         if progress_callback is None:
@@ -346,11 +396,13 @@ def attach_l2_537_to_dataset(
             except Exception:
                 pass
 
+    _check_cancel()
     _emit_job({"stage": "RESOLVING", "percent": 2, "message": f"[L2 537] 正在解析输入路径（{len(inputs)} 项）..."})
     files = resolve_input_files(inputs, source_type="l2_537", recursive=True)
     if not files:
         raise FileNotFoundError(f"未找到 L2 537 CSV 文件: {inputs}")
 
+    created_new_ds = False
     ds = db.get_dataset(dataset_id)
     if ds is None:
         ds = DatasetAsset(
@@ -360,6 +412,7 @@ def attach_l2_537_to_dataset(
             scs_khz=scs_khz,  # type: ignore[arg-type]
         )
         db.upsert_dataset(ds)
+        created_new_ds = True
 
     total_files = len(files)
     file_states: dict[int, dict[str, Any]] = {
@@ -379,7 +432,7 @@ def attach_l2_537_to_dataset(
 
     def _snapshot(stage: str, message: str, current_idx: int = 0, current_name: str = "") -> dict[str, Any]:
         avg_fp = sum(fs["progress"] for fs in file_states.values()) / max(1, total_files)
-        completed_cnt = sum(1 for fs in file_states.values() if fs["status"] in ("DONE", "FAILED"))
+        completed_cnt = sum(1 for fs in file_states.values() if fs["status"] in ("DONE", "FAILED", "CANCELLED"))
         total_rows = sum(int(fs.get("total_rows") or 0) for fs in file_states.values())
         pct = min(94, max(5, int(round(5 + avg_fp * 89))))
         if stage == "COMMITTING":
@@ -419,6 +472,9 @@ def attach_l2_537_to_dataset(
                     fs["elapsed_s"] = float(ev["elapsed_s"])
                 if st == "FILE_DONE":
                     fs["status"] = "DONE"
+                elif st == "FILE_CANCELLED":
+                    fs["status"] = "CANCELLED"
+                    fs["error"] = str(ev.get("error") or "已取消")
                 elif st == "FILE_FAILED":
                     fs["status"] = "FAILED"
                     fs["error"] = str(ev.get("error") or "")
@@ -437,6 +493,7 @@ def attach_l2_537_to_dataset(
     results_by_idx: dict[int, dict[str, Any]] = {}
 
     def _run_one(idx: int, fpath: Path) -> tuple[int, dict[str, Any]]:
+        _check_cancel()
         t_dir = settings.tmp_dir / f"l2_{dataset_id}_{idx}"
         try:
             res = ingest_l2_537_file(
@@ -449,21 +506,40 @@ def attach_l2_537_to_dataset(
                 duckdb_threads=per_worker_threads,
                 duckdb_memory_limit=settings.duckdb_memory_limit,
                 progress_callback=lambda ev: _on_file_progress({**ev, "file_seq": idx}),
+                cancel_token=cancel_token,
             )
             return idx, res
         finally:
             shutil.rmtree(t_dir, ignore_errors=True)
 
-    if w_cnt <= 1 or total_files == 1:
-        for idx, f in enumerate(files, start=1):
-            _, res = _run_one(idx, f)
-            results_by_idx[idx] = res
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
-            futs = [pool.submit(_run_one, idx, f) for idx, f in enumerate(files, start=1)]
-            for fut in concurrent.futures.as_completed(futs):
-                idx, res = fut.result()
+    try:
+        if w_cnt <= 1 or total_files == 1:
+            for idx, f in enumerate(files, start=1):
+                _check_cancel()
+                _, res = _run_one(idx, f)
                 results_by_idx[idx] = res
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
+                futs = [pool.submit(_run_one, idx, f) for idx, f in enumerate(files, start=1)]
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        idx, res = fut.result()
+                        results_by_idx[idx] = res
+                except OperationCancelledError:
+                    for fut in futs:
+                        fut.cancel()
+                    raise
+
+        _check_cancel()
+    except OperationCancelledError:
+        for res in results_by_idx.values():
+            mp = res.get("main_parquet") or ""
+            if mp:
+                Path(mp).unlink(missing_ok=True)
+        if created_new_ds:
+            db.delete_dataset(dataset_id)
+            shutil.rmtree(settings.parquet_dir / dataset_id, ignore_errors=True)
+        raise
 
     out = [results_by_idx[i] for i in range(1, total_files + 1)]
     _emit_job(_snapshot("COMMITTING", f"[L2 537] 正在写入 SQLite 元数据（共 {len(out)} 份文件）..."))

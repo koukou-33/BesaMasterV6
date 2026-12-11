@@ -244,6 +244,48 @@ class MetadataDB:
             for r in rows
         ]
 
+    def delete_dataset(self, dataset_id: str) -> bool:
+        """删除数据集及其所有源文件记录与会话挂载关系，便于用户清理异常/失败/已取消数据集。"""
+        with self._conn() as con:
+            cur = con.execute("SELECT 1 FROM datasets WHERE dataset_id = ?", (dataset_id,)).fetchone()
+            if cur is None:
+                return False
+            con.execute("DELETE FROM session_datasets WHERE dataset_id = ?", (dataset_id,))
+            con.execute("DELETE FROM source_files WHERE dataset_id = ?", (dataset_id,))
+            con.execute("DELETE FROM datasets WHERE dataset_id = ?", (dataset_id,))
+        return True
+
+    def delete_session(self, session_id: str) -> bool:
+        """删除诊断会话及其挂载记录与历史轮次。"""
+        with self._conn() as con:
+            cur = con.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if cur is None:
+                return False
+            con.execute("DELETE FROM session_datasets WHERE session_id = ?", (session_id,))
+            con.execute("DELETE FROM analysis_turns WHERE session_id = ?", (session_id,))
+            con.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        return True
+
+    def recover_stale_ingesting_datasets(self) -> int:
+        """服务重启自愈：将意外中断遗留的 INGESTING 僵尸数据集恢复为 PARTIAL_READY 或 FAILED，防止前端永久轮询。"""
+        recovered = 0
+        now = _now_iso()
+        with self._conn() as con:
+            rows = con.execute("SELECT dataset_id FROM datasets WHERE status = 'INGESTING'").fetchall()
+            for r in rows:
+                did = r["dataset_id"]
+                ready_cnt = con.execute(
+                    "SELECT COUNT(*) FROM source_files WHERE dataset_id = ? AND status = 'READY'",
+                    (did,),
+                ).fetchone()[0]
+                new_status = "PARTIAL_READY" if int(ready_cnt or 0) > 0 else "FAILED"
+                con.execute(
+                    "UPDATE datasets SET status = ?, updated_at = ? WHERE dataset_id = ?",
+                    (new_status, now, did),
+                )
+                recovered += 1
+        return recovered
+
     def record_source_file(
         self,
         *,
