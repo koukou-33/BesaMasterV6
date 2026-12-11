@@ -42,7 +42,24 @@ from ..schemas import (
 ARRAY_INDEX_RE = re.compile(r"^([A-Za-z0-9_]+)\[(\d+)\]$")
 CONDITION_ID_RE = re.compile(r"^c\d+$")
 VIRTUAL_COHORT_REFS = frozenset({"expected_enabled", "ab_eligible_cohort"})
-VALID_ARRAY_DTYPES = frozenset({"int8", "int16", "int32", "int64", "float32", "float64", "string", "unknown"})
+VALID_FIELD_DTYPES = frozenset(
+    {
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "float32",
+        "float64",
+        "string",
+        "bool",
+        "unknown",
+    }
+)
+VALID_ARRAY_DTYPES = VALID_FIELD_DTYPES
 
 
 def _extract_frontmatter(md_path: Path) -> dict[str, Any]:
@@ -100,6 +117,11 @@ def validate_knowledge_assets(assets_root: Path) -> list[str]:
             dl = meta.get("data_level")
             if dl not in valid_data_levels:
                 errors.append(f"{cat_path}::{fname}: data_level={dl!r} 不在全局 DataLevel 枚举中")
+            f_dt = meta.get("dtype")
+            if f_dt is not None and f_dt not in VALID_FIELD_DTYPES:
+                errors.append(
+                    f"{cat_path}::{fname}: 非法 dtype={f_dt!r}，允许白名单={sorted(VALID_FIELD_DTYPES)}"
+                )
             if meta.get("status") == "VERIFIED":
                 role = meta.get("physical_role")
                 if role not in valid_roles:
@@ -115,7 +137,7 @@ def validate_knowledge_assets(assets_root: Path) -> list[str]:
             arr_dt = meta.get("dtype")
             if arr_dt not in VALID_ARRAY_DTYPES:
                 errors.append(
-                    f"{cat_path}::array_families.{fam_name}: 必须显式声明合法 dtype（如 float32/int32/unknown），当前={arr_dt!r}"
+                    f"{cat_path}::array_families.{fam_name}: 必须显式声明合法 dtype（如 uint8/uint16/uint32/int32/float32/unknown），当前={arr_dt!r}"
                 )
             if meta.get("status") == "VERIFIED":
                 role = meta.get("physical_role")

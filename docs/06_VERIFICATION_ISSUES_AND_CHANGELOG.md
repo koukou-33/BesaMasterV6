@@ -40,7 +40,8 @@
 | **V-30** | 2026-12-10 | 真实工作台接入 V-29 联合看板 + `gemini-frontend-design` 文本排版重构 + Pie/Bar 渲染修复 | 消除真实工作台与示例看板差距：前端新增 `+537` 浏览/上传挂载、快捷 5 步入口与 AMBR 联动联合看板；全面改造结论文本为分段分点 Markdown，重构中间对话流（问题块+折叠展开）与右侧阅读视图（核心结论引导块+可折叠证据链）；浏览器实测顺带发现并根治了工作台 `pie/bar` 图表未定义 `textColor` 空白回归缺陷 | `2756665` | 已修复并回归通过 |
 | **V-31** | 2026-12-10 | 537 数据读取卡住根治：表头自动分流 + 零窗口流式入库 + `+537` 非阻塞分片进度条 | 实测读取 L2 537 CSV 卡住，定位出两层根因：① `+ 导入数据` 默认一律走重型 L1 SRS Pass1/流控/时间对齐流程；② `etl_l2_537` 存在 `ROW_NUMBER() OVER ()` 全表窗口物化、`auto_detect=true` 宽表嗅探与前端同步阻塞上传。全面改为 `<1ms` 表头自动识别分流、`CREATE TEMP SEQUENCE` 单趟流式入库（10 万行仅 ~0.37s），并将 `+537` 升级为后台异步任务 + 16MB 分片上传 + 实时进度条 | `73278db` | 已修复并回归通过 |
 | **V-32** | 2026-12-10 | 全链路取消控制与同类卡滞/残留治理：导入取消、上传中止、停止分析、数据/会话清理与重启自愈 | 针对异常数据导入无法终止及同类长耗时/残留场景，新增 `CancellationToken` + DuckDB 原生 `con.interrupt()` 强中断机制，补齐后台导入/挂载取消（自动清理半成品 Parquet 与僵尸记录）、16MB 分片上传中止清理、诊断轮次“停止”中断、侧栏数据集/会话删除以及服务重启僵尸 `INGESTING` 自愈 | `0a0e07d` | 已修复并回归通过 |
-| **V-33** | 2026-12-10 | 数据导入支持配置文件夹路径与按文件名前缀分流（`NR_SRS*`→SRS、`Dest_T537*`→L2 537） | 工作台导入弹窗新增文件夹路径配置（支持浏览勾选子文件夹、手动输入/粘贴本地或 UNC 文件夹路径点击 `+ 添加此文件夹` 递归入库，以及本地文件夹选择器）；后端优先按文件名前缀确定性分流（`NR_SRS*` 走 L1 SRS 管道，`Dest_T537*` 走 L2 537 流式管道，未命中前缀再回退表头探测），整目录导入自动默认以文件夹名命名并可直接执行 5 步联合分析 | 当前提交 | 已实现并回归通过 |
+| **V-33** | 2026-12-10 | 数据导入支持配置文件夹路径与按文件名前缀分流（`NR_SRS*`→SRS、`Dest_T537*`→L2 537） | 工作台导入弹窗新增文件夹路径配置（支持浏览勾选子文件夹、手动输入/粘贴本地或 UNC 文件夹路径点击 `+ 添加此文件夹` 递归入库，以及本地文件夹选择器）；后端优先按文件名前缀确定性分流（`NR_SRS*` 走 L1 SRS 管道，`Dest_T537*` 走 L2 537 流式管道，未命中前缀再回退表头探测），整目录导入自动默认以文件夹名命名并可直接执行 5 步联合分析 | `64dbed5` | 已实现并回归通过 |
+| **V-34** | 2026-12-10 | 数据字段与数组族 `dtype` 白名单扩展支持 `uint8 / uint16 / uint32` | 在 `validator.py` 的标量字段与数组族 `dtype` 白名单及 `etl_srs.py::load_catalog_dtypes()`、`prototypes/etl_benchmark.py` 与 `l1_srs/README.md` 同步新增无符号整型 `uint8 / uint16 / uint32`（及 `uint64 / bool`），ETL 统一安全映射为 DuckDB `BIGINT`（无符号差值运算不溢出） | 当前提交 | 已实现并回归通过 |
 
 ---
 
@@ -432,3 +433,13 @@
      - **服务器目录浏览页签**：路径栏新增 `+ 添加此文件夹`（支持直接粘贴本地目录或 `\\服务器\共享目录` 一键加入导入列表），目录列表中每个子文件夹自带复选框可直接勾选递归导入，文件行展示 `SRS` / `537` 分流标签；
      - **本地文件上传页签**：新增 `选择本地文件夹（自动筛选）` 按钮（`webkitdirectory`），一键选中本地文件夹并自动筛选其中 `NR_SRS*` 与 `Dest_T537*` CSV、回填文件夹名作为默认数据集名称。
 - **回归用例**：`tests/test_real_data_e2e.py::test_v33_folder_import_and_filename_prefix_routing`。
+
+---
+
+### V-34：数据字段与数组族 `dtype` 白名单扩展支持 `uint8 / uint16 / uint32`
+- **需求背景**：基带 C/C++ 结构体字段与数组族大量采用无符号整型（`uint8` / `uint16` / `uint32`），此前 `validator.py::VALID_ARRAY_DTYPES` 与 `etl_srs.py::load_catalog_dtypes()` 仅覆盖有符号 `int8 / int16 / int32 / int64`，Code Agent 或人工补全无符号字段时会触发静态门禁报错或漏掉显式整型转换。
+- **修改方案**：
+  1. `src/srs_agent/knowledge/validator.py`：统一 `VALID_FIELD_DTYPES` 与 `VALID_ARRAY_DTYPES`，新增 `uint8`、`uint16`、`uint32`（同步兼容 `uint64` 与 `bool`），并对标量 `fields` 补齐 `dtype` 白名单校验；
+  2. `src/srs_agent/data/etl_srs.py::load_catalog_dtypes()` 与 `prototypes/etl_benchmark.py`：将 `uint8 / uint16 / uint32 / uint64` 统一映射为 DuckDB `BIGINT`（完整容纳 `0..4,294,967,295` 且减法差值运算不会发生无符号下溢回绕），同步支持 `bool/boolean → BOOLEAN`；
+  3. `knowledge_assets/field_catalog/l1_srs/README.md`：更新字段与数组族示例注释，明确标注 `uint8 / uint16 / uint32`。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_knowledge_assets_validator_passes_and_catches_c_prefix_typos`。

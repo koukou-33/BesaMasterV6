@@ -197,7 +197,7 @@ def load_catalog_dtypes(catalog_path: Path | None) -> dict[str, str]:
         if not raw_dt:
             return None
         dt_low = str(raw_dt).lower()
-        if dt_low in ("int8", "int16", "int32", "int64", "bigint", "integer"):
+        if dt_low in ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "bigint", "integer"):
             return "BIGINT"
         if dt_low in ("float32", "float64", "double", "float"):
             return "DOUBLE"

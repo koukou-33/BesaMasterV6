@@ -42,7 +42,7 @@ array_families:  # 长数组族（> 4 元素，落盘至 l1_srs_arrays.parquet�
 taValue:
   status: CODE_VERIFIED                 # 人工复核后可升级为 VERIFIED
   tlv_segment: tlv1                     # 保留原值，切勿修改
-  dtype: int16                          # int8/int16/int32/int64/uint16/uint32/float32/float64/string/bool
+  dtype: int16                          # int8/int16/int32/int64/uint8/uint16/uint32/uint64/float32/float64/string/bool/unknown
   physical_role: PROPAGATION_DELAY      # 必填，见下方合法枚举
   data_level: ue                        # 必填，见下方合法枚举（CI 强校验）
   zh_name: 时间提前量偏移 TA              # 必填，简洁中文名（供报告与别名匹配）
@@ -93,7 +93,7 @@ taValue:
    - Code Agent 若在源码中发现不同定义，只能新增补充说明或提交冲突报告，**绝对禁止修改或删除已有 `source: HUMAN` 条目**（系统 `apply_field_catalog_patch` 会在代码层硬拦截）。
 2. **稀疏最大规格数组规则（`array_families`）**
    - CSV 表头默认按基带硬件最大规格展开（如 `isRsrp[0..255]` 共 256 列），实际导出时仅有效通道有值（如 64T64R 仅 `[0..63]` 有数据，`[64..255]` 为 `NULL`）。
-   - 补全 `array_families` 时，必须声明合法 `dtype`（`int16`/`int32`/`float32`/`float64` 等）、`max_len`、`valid_len_ref`（如 `rxAntNum`）及 `data_level`（如 `antenna`/`beam`/`rb`/`pdp`）。
+   - 补全 `array_families` 时，必须声明合法 `dtype`（`uint8`/`uint16`/`uint32`/`int16`/`int32`/`float32`/`float64` 等）、`max_len`、`valid_len_ref`（如 `rxAntNum`）及 `data_level`（如 `antenna`/`beam`/`rb`/`pdp`）。
 3. **易混淆无线概念必须显式备注**
    - 例：`ueLayerNum` 在 L1 SRS 跟踪中指的是**终端 SRS 能力流数**（有效集合 `{1, 2, 4, 8}`），**不是** L2 实际调度流数（L2 537 中的 `schedRank`），补充类似字段时务必在 `notes` 注明。
 4. **准确填写 `aliases` 以支持自然语言问诊**

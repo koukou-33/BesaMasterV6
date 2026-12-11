@@ -52,6 +52,32 @@ def test_knowledge_assets_validator_passes_and_catches_c_prefix_typos(tmp_path: 
     errs = validate_knowledge_assets(staged)
     assert any("codeUsrSpfSw_TYPO" in e for e in errs), f"未捕获 c 开头拼写错误: {errs}"
 
+    # 3. 验证 uint8 / uint16 / uint32 均属于标量字段与数组族合法 dtype 白名单，且 ETL 正确映射为 BIGINT
+    import yaml
+    from srs_agent.data.etl_srs import load_catalog_dtypes as prod_load_catalog_dtypes
+
+    staged_u = tmp_path / "assets_uint"
+    shutil.copytree(ASSETS_ROOT, staged_u)
+    cat_file = staged_u / "field_catalog" / "l1_srs" / "v1.yaml"
+    cat_data = yaml.safe_load(cat_file.read_text(encoding="utf-8"))
+    cat_data["fields"]["testU8Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint8"}
+    cat_data["fields"]["testU16Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint16"}
+    cat_data["fields"]["testU32Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint32"}
+    cat_data["array_families"]["testU8Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint8", "length": 2, "storage": "main_flat"}
+    cat_data["array_families"]["testU16Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint16", "length": 2, "storage": "main_flat"}
+    cat_data["array_families"]["testU32Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint32", "length": 2, "storage": "main_flat"}
+    cat_file.write_text(yaml.safe_dump(cat_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    assert validate_knowledge_assets(staged_u) == []
+    mapped = prod_load_catalog_dtypes(cat_file)
+    for k in ("testU8Field", "testU16Field", "testU32Field", "testU8Arr[0]", "testU16Arr[1]", "testU32Arr[0]"):
+        assert mapped.get(k) == "BIGINT"
+
+    # 非法 dtype 必须被门禁拦截
+    cat_data["fields"]["badTypeField"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint128"}
+    cat_file.write_text(yaml.safe_dump(cat_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    bad_errs = validate_knowledge_assets(staged_u)
+    assert any("badTypeField" in e and "uint128" in e for e in bad_errs)
+
 
 def test_etl_gbk_detection_with_pure_ascii_header(tmp_path: Path) -> None:
     csv_file = tmp_path / "NR_SRS_gbk.csv"
