@@ -1,0 +1,375 @@
+id: ta_anomaly_causal_graph
+version: 1
+target_metrics:
+  - taValue
+description: >
+  5G NR L1 SRS 时间提前量（taValue）异常跳变领域因果排查图。
+  结合双小区差分对照（DiD）、领先-滞后时序因果链（Lead-Lag）、1D 非线性阈值触发规则、
+  离散配置/状态翻转以及数组级信道/波束/PDP 指标变化，对 6 类基带物理成因进行确定性假设检验、
+  证伪排序，并生成严格有界（最多 2 轮）的定向复扫计划。
+
+hypotheses:
+  - id: H1_LINK_BUDGET_THRESHOLD_COLLAPSE
+    title: "双频/同射频拉远链路预算门限触发坍塌 (Link-Budget Threshold Collapse)"
+    mechanism: >
+      单 UE 在双频/同射频小区拉远移动过程中，两小区同步经历路径损耗增加与信号衰落，
+      但目标小区（如高频段或上行链路增益偏低小区）初始链路预算偏低（pre_gap < 0），
+      因而先于对比小区提前跌破基带 SRS 定时/信道检测门限（usrRsrp / preSinr 领先越限），
+      触发目标小区 taValue 失锁或阶跃跳变，而对比小区仍处于门限上方维持平稳。
+    check_metrics:
+      - usrRsrp
+      - preSinr
+      - preSinrUeCurr
+      - userLevelRsrp
+    array_metrics:
+      - cheReliaRho
+      - portFreqRsrpUser
+    discrete_flags:
+      - resourceDtxStatus
+    did_expectation: common_drift_threshold_gap
+    temporal_expectation: LEADING
+    confirm_criteria:
+      - type: did_pattern
+        metrics: [usrRsrp, preSinr, preSinrUeCurr, userLevelRsrp]
+        patterns: [common_drift_threshold_gap]
+        direction: negative
+        weight: 0.30
+        description: "双小区呈同向衰落且目标小区存在初始覆盖/SINR 缺口 (common_drift_threshold_gap)"
+      - type: temporal_role
+        metrics: [usrRsrp, preSinr, preSinrUeCurr, userLevelRsrp]
+        roles: [LEADING]
+        min_lead_frames: 1
+        weight: 0.25
+        description: "usrRsrp 或 preSinr 劣化起点领先于 taValue 突变 (LEADING)"
+      - type: threshold_rule
+        metrics: [usrRsrp, preSinr, preSinrUeCurr, userLevelRsrp]
+        direction: "<"
+        min_lift: 1.5
+        min_p_triggered: 0.5
+        require_target_crossed_before_event: true
+        weight: 0.35
+        description: "1D 阈值规则显示目标小区在 TA 突变前跌破 RSRP/SINR 门限且异常概率显著提升 (lift >= 1.5)"
+      - type: co_moving
+        metrics: [usrRsrp, preSinr, preSinrUeCurr, userLevelRsrp]
+        direction: negative
+        min_z_shift: 1.5
+        weight: 0.10
+        description: "目标小区 usrRsrp / preSinr 与 taValue 跳变呈显著负向伴随变化"
+    falsify_criteria:
+      - type: metric_stable
+        metrics: [usrRsrp, preSinr]
+        require_all: false
+        max_z_shift: 1.5
+        description: "可观测的 usrRsrp 与 preSinr 均保持平稳未见显著衰落，排除链路预算门限坍塌"
+      - type: did_pattern_mismatch
+        metrics: [usrRsrp, preSinr]
+        forbidden_patterns: [common_drift_no_gap]
+        require_no_threshold: true
+        description: "双小区无基线链路预算缺口且无有效非线性门限分化，不符合差异化越限机制"
+    followup_focus_metrics:
+      - usrRsrp
+      - preSinr
+      - preSinrUeCurr
+      - userLevelRsrp
+      - resourceDtxStatus
+    followup_focus_arrays:
+      - cheReliaRho
+      - portFreqRsrpUser
+    engineering_next_steps:
+      - "核对目标小区与对比小区的频段路损差（如 3.5GHz vs 2.6GHz/700MHz）及上行接收链路增益/天馈插损差异"
+      - "结合 L1 基带源码核实 TA 估计/跟踪的低 SINR/低 RSRP 保护门限与冻结/回退分支"
+      - "评估在边缘拉远门限附近提前触发异频切换（A2/A3 门限优化）或微调上行 SRS 功控 P0/alpha 参数"
+
+  - id: H2_SRS_POWER_OR_PATHLOSS_LIMIT
+    title: "单载波 UE 发射功率受限或路损饱和 (SRS Power / Pathloss Limit)"
+    mechanism: >
+      UE 在目标载波率先触及最大发射功率上限（ueTxPower 顶格/功率余量耗尽）
+      或 SRS 路损补偿与功率控制（srsPathLoss / srsPower）到达限幅边界，
+      导致目标载波 SRS 接收功率骤降或带宽缩窄引起功率谱密度变化，进而触发 TA 估计偏置。
+    check_metrics:
+      - srsPathLoss
+      - srsPower
+      - ueTxPower
+      - freqUserRbNum
+    array_metrics:
+      - portFreqRsrpUser
+    discrete_flags: []
+    did_expectation: cell_exclusive_jump
+    temporal_expectation: LEADING_OR_COINCIDENT
+    confirm_criteria:
+      - type: co_moving
+        metrics: [srsPathLoss, srsPower, ueTxPower]
+        direction: any
+        min_z_shift: 1.5
+        weight: 0.40
+        required: true
+        description: "srsPathLoss / srsPower / ueTxPower 在事件窗内发生显著伴随变化或触限饱和"
+      - type: did_pattern
+        metrics: [srsPathLoss, srsPower, ueTxPower]
+        patterns: [cell_exclusive_jump, common_drift_threshold_gap]
+        weight: 0.30
+        description: "目标小区相对对比小区呈现单载波功率受限或路损差异化触发"
+      - type: temporal_role
+        metrics: [srsPathLoss, srsPower, ueTxPower]
+        roles: [LEADING, COINCIDENT]
+        weight: 0.20
+        description: "功率/路损变化领先或同步于 taValue 突变"
+      - type: threshold_rule
+        metrics: [srsPathLoss, srsPower, ueTxPower]
+        min_lift: 1.5
+        weight: 0.10
+        description: "存在高路损或满功率门限触发 TA 异常规则"
+    falsify_criteria:
+      - type: metric_stable
+        metrics: [srsPathLoss, srsPower, ueTxPower]
+        require_all: false
+        max_z_shift: 1.5
+        description: "可观测的 srsPathLoss / srsPower / ueTxPower 均平稳未触限，排除单载波功控饱和"
+    followup_focus_metrics:
+      - srsPathLoss
+      - srsPower
+      - ueTxPower
+      - freqUserRbNum
+      - usrRsrp
+    followup_focus_arrays:
+      - portFreqRsrpUser
+    engineering_next_steps:
+      - "核查目标载波 UE 上行 PHR（功率余量）与 SRS 闭环功控参数（p0-NominalWithGrant / alpha）"
+      - "若 L1 SRS 日志未导出 srsPathLoss/srsPower/ueTxPower，联动 L2 537 或空口信令确认终端是否达到最大发射功率"
+      - "核查是否存在边缘 SRS 带宽缩窄（freqUserRbNum 跳变）引起的单 RE 功率谱密度阶跃"
+
+  - id: H3_MULTIPATH_FIRST_PATH_JUMP
+    title: "多径主径切换 / 信道估计可靠性劣化触发首达径跳变 (Multipath First-Path Jump)"
+    mechanism: >
+      在宽带覆盖（usrRsrp）未出现严重整体坍塌的前提下，信道估计可靠性相关系数（cheReliaRho）、
+      瞬时波束赋形 SINR 增益（instBfSinrGain）、分端口频域 RSRP（portFreqRsrpUser）或
+      时延扩展/PDP 主径位置（srsMaxTmDelay / taPdp）剧烈恶化，引发 TA 首达径搜索切径或误锁强反射径。
+    check_metrics:
+      - srsMaxTmDelay
+      - pdpMaxStrongPathIdx
+      - pdpMaxStrongPathVal
+      - srsDopplerFreq
+    array_metrics:
+      - cheReliaRho
+      - instBfSinrGain
+      - portFreqRsrpUser
+      - taPdp
+    discrete_flags:
+      - firstPathEnFlag
+      - losNlosSwich
+    did_expectation: cell_exclusive_jump
+    temporal_expectation: LEADING_OR_COINCIDENT
+    confirm_criteria:
+      - type: array_change
+        metrics: [cheReliaRho, instBfSinrGain, portFreqRsrpUser, taPdp]
+        min_z_shift: 1.5
+        weight: 0.40
+        description: "数组级信道估计可靠性、波束增益、分端口 RSRP 或 PDP 能量分布在事件窗内显著变化"
+      - type: co_moving
+        metrics: [srsMaxTmDelay, pdpMaxStrongPathIdx, pdpMaxStrongPathVal, srsDopplerFreq]
+        direction: any
+        min_z_shift: 1.5
+        weight: 0.25
+        description: "时延扩展或 PDP 最强径指标与 taValue 同步跳变"
+      - type: metric_stable
+        metrics: [usrRsrp]
+        require_all: true
+        max_z_shift: 2.0
+        weight: 0.20
+        is_context_only: true
+        description: "宽带 usrRsrp 未发生剧烈整体坍塌，凸显局部多径/首达径主导机制"
+      - type: temporal_role
+        metrics: [srsMaxTmDelay, pdpMaxStrongPathIdx, cheReliaRho]
+        roles: [LEADING, COINCIDENT]
+        weight: 0.15
+        description: "多径时延扩展或信道估计变化领先或同步于 taValue 跳变"
+    falsify_criteria:
+      - type: array_stable
+        metrics: [cheReliaRho, instBfSinrGain, portFreqRsrpUser, taPdp]
+        require_all: false
+        max_z_shift: 1.5
+        description: "已检数组指标（cheReliaRho / instBfSinrGain / portFreqRsrpUser）均保持平稳，未见多径或波束失配"
+    followup_focus_metrics:
+      - srsMaxTmDelay
+      - pdpMaxStrongPathIdx
+      - pdpMaxStrongPathVal
+      - srsDopplerFreq
+      - firstPathEnFlag
+    followup_focus_arrays:
+      - cheReliaRho
+      - instBfSinrGain
+      - portFreqRsrpUser
+      - taPdp
+    engineering_next_steps:
+      - "回查异常帧前后 v_l1_srs_arrays 的 cheReliaRho、instBfSinrGain、portFreqRsrpUser 与 taPdp 分布，确认是否出现双峰多径或首达径淹没"
+      - "核查基带首达径检测开关/门限（firstPathEnFlag / PDP 峰值比门限）与 TA 平滑滤波限幅逻辑"
+      - "结合路测路线转角与建筑物遮挡（LOS/NLOS 切换点）排查强反射径接管主径问题"
+
+  - id: H4_BWP_OR_SRS_CONFIG_FLIP
+    title: "BWP 或 SRS 离散配置/状态翻转触发 TA 重置 (BWP / SRS Config Flip)"
+    mechanism: >
+      离散配置或特性状态标志（bwpId、bwpReConfigFlag、codeUsrSpfFlag、ueLayerNum、srsAntNum、
+      bwpFilterClearFlag）在事件窗内发生翻转，导致 SRS 频域参考基准变更、历史滤波器清零或
+      TA 估计器状态机重置/偏置。
+    check_metrics:
+      - bwpId
+      - bwpReConfigFlag
+      - codeUsrSpfFlag
+      - ueLayerNum
+      - srsAntNum
+      - freqUserRbNum
+      - bwpFilterClearFlag
+    array_metrics: []
+    discrete_flags:
+      - bwpId
+      - bwpReConfigFlag
+      - codeUsrSpfFlag
+      - ueLayerNum
+      - srsAntNum
+      - bwpFilterClearFlag
+    did_expectation: cell_exclusive_jump
+    temporal_expectation: LEADING_OR_COINCIDENT
+    confirm_criteria:
+      - type: discrete_flip
+        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, bwpFilterClearFlag]
+        weight: 0.65
+        required: true
+        description: "至少一个 BWP/SRS 离散配置或特性标志在事件窗内发生真实翻转 (flipped=True)"
+      - type: temporal_role
+        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, freqUserRbNum]
+        roles: [LEADING, COINCIDENT]
+        weight: 0.20
+        description: "配置/状态翻转时刻领先或同步于 taValue 跳变"
+      - type: did_pattern
+        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, freqUserRbNum]
+        patterns: [cell_exclusive_jump]
+        weight: 0.15
+        description: "离散配置/状态变更仅发生于目标小区 (cell_exclusive_jump)"
+    falsify_criteria:
+      - type: discrete_no_flip
+        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, bwpFilterClearFlag]
+        description: "已检 BWP/SRS 配置与特性标志均保持恒定未翻转，排除配置切换触发 TA 重置"
+    followup_focus_metrics:
+      - bwpId
+      - bwpReConfigFlag
+      - codeUsrSpfFlag
+      - ueLayerNum
+      - srsAntNum
+      - freqUserRbNum
+      - bwpFilterClearFlag
+    followup_focus_arrays: []
+    engineering_next_steps:
+      - "抽样翻转首帧前后的 L1 原始宽表行，核对 BWP 带宽、起始 RB、梳齿与天线轮发配置变化"
+      - "排查基带 bwpFilterClearFlag 或 SPF 切换路径是否触发 TA 历史滤波器复位"
+
+  - id: H5_INTERFERENCE_NI_SPIKE
+    title: "目标小区选择性上行底噪/干扰抬升 (Selective Interference / NI Spike)"
+    mechanism: >
+      目标小区突发选择性上行干扰或底噪抬升（srsUeNiDb / userLevelNi 呈现 cell_exclusive_jump 正向跳变），
+      压低目标小区 SRS SINR 并污染定时相关峰检测，引发 taValue 剧烈偏置，而对比小区底噪维持平稳。
+    check_metrics:
+      - srsUeNiDb
+      - userLevelNi
+      - preSinr
+    array_metrics:
+      - freqAntNi
+      - srsLocCellNiPerSeg
+      - beamLevelNi
+    discrete_flags:
+      - srsIcExecStatus
+    did_expectation: cell_exclusive_jump
+    temporal_expectation: LEADING_OR_COINCIDENT
+    confirm_criteria:
+      - type: did_pattern
+        metrics: [srsUeNiDb, userLevelNi]
+        patterns: [cell_exclusive_jump]
+        direction: positive
+        weight: 0.40
+        required: true
+        description: "目标小区 srsUeNiDb / userLevelNi 呈现单小区独占正向抬升 (cell_exclusive_jump)"
+      - type: co_moving
+        metrics: [srsUeNiDb, userLevelNi]
+        direction: positive
+        min_z_shift: 1.8
+        weight: 0.25
+        description: "srsUeNiDb / userLevelNi 在事件窗内呈显著正向跳变"
+      - type: temporal_role
+        metrics: [srsUeNiDb, userLevelNi]
+        roles: [LEADING, COINCIDENT]
+        weight: 0.20
+        description: "底噪/干扰抬升领先或同步于 taValue 突变"
+      - type: threshold_rule
+        metrics: [srsUeNiDb, userLevelNi]
+        direction: ">="
+        min_lift: 1.5
+        weight: 0.15
+        description: "存在高 NI 门限触发 TA 异常规则"
+    falsify_criteria:
+      - type: metric_stable
+        metrics: [srsUeNiDb, userLevelNi]
+        require_all: false
+        max_z_shift: 1.5
+        description: "目标小区 srsUeNiDb 保持平稳未见突发底噪抬升，排除选择性干扰诱因"
+      - type: did_pattern_mismatch
+        metrics: [srsUeNiDb]
+        forbidden_patterns: [common_drift_no_gap]
+        description: "双小区底噪无单小区独占抬升，不符合选择性干扰机制"
+    followup_focus_metrics:
+      - srsUeNiDb
+      - userLevelNi
+      - preSinr
+      - userNum
+    followup_focus_arrays:
+      - freqAntNi
+      - srsLocCellNiPerSeg
+      - beamLevelNi
+    engineering_next_steps:
+      - "按 symIdx 与 freqAntNi 分解干扰能量分布，区分外部突发干扰、同频码分用户数激增（userNum）或 TDD 远端交叉时隙干扰"
+      - "核查基带干扰抑制（IC/IRC）使能状态（srsIcExecStatus）及抗干扰保护门限"
+
+  - id: H6_REACCESS_OR_CRNTI_TRANSIENT
+    title: "重接入 / 切换 / C-RNTI 变更瞬态 (Re-access / Handover / C-RNTI Transient)"
+    mechanism: >
+      终端发生无线链路失败重建（RLF）、小区切换重入网或随机接入重分配（crnti 变更、
+      resourceDtxStatus 断续或 compFlag 服务态切换），导致基带定时提前量重新初始化，
+      在重入网首几帧内产生明显 TA 阶跃瞬态。
+    check_metrics:
+      - crnti
+      - resourceDtxStatus
+      - compFlag
+    array_metrics: []
+    discrete_flags:
+      - crnti
+      - resourceDtxStatus
+      - compFlag
+    did_expectation: cell_exclusive_jump
+    temporal_expectation: LEADING_OR_COINCIDENT
+    confirm_criteria:
+      - type: discrete_flip
+        metrics: [crnti, resourceDtxStatus, compFlag]
+        weight: 0.65
+        required: true
+        description: "crnti、resourceDtxStatus 或 compFlag 在事件窗内发生状态跳变/变更"
+      - type: temporal_role
+        metrics: [crnti, resourceDtxStatus, compFlag]
+        roles: [LEADING, COINCIDENT]
+        weight: 0.20
+        description: "重接入或 DTX 状态变化领先或同步于 taValue 跳变"
+      - type: did_pattern
+        metrics: [resourceDtxStatus, compFlag]
+        patterns: [cell_exclusive_jump]
+        weight: 0.15
+        description: "接入/服务态跳变集中于目标小区"
+    falsify_criteria:
+      - type: discrete_no_flip
+        metrics: [crnti, resourceDtxStatus, compFlag]
+        description: "crnti 及接入/DTX 状态在事件窗内连续稳定无跳变，排除重接入/切换瞬态"
+    followup_focus_metrics:
+      - crnti
+      - resourceDtxStatus
+      - compFlag
+      - userNum
+    followup_focus_arrays: []
+    engineering_next_steps:
+      - "核查事件窗前后 segment_id 是否出现静默断流切段或 crnti 重新分配"
+      - "联动 L2/RRC 信令排查是否存在 RLF 重建、MAC RAR 初始 TA 下发或辅小区激活瞬态"

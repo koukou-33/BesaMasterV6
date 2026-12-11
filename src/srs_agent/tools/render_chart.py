@@ -8,6 +8,7 @@ from typing import Any
 from ..data.duckdb_session import open_session_duckdb
 from ..data.header_norm import sql_ident
 from ..reporting.chart_spec import (
+    build_causal_coupling_chart_spec,
     build_cdf_chart_spec,
     build_heatmap_chart_spec,
     build_pie_or_bar_chart_spec,
@@ -24,6 +25,113 @@ from ..schemas import (
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
 
 
+def render_causal_coupling_chart(
+    rt: ToolRuntime,
+    *,
+    series_bundle: dict[str, Any],
+    dataset_ids: list[str],
+    title: str | None = None,
+    subtitle: str | None = None,
+    drill_level: DrillLevel = DrillLevel.CELL,
+    mounts: list[SessionDatasetMount] | None = None,
+    scope: ScopeFilter | None = None,
+    scs_khz: int | None = None,
+) -> ToolArtifact:
+    """将 extract_causal_coupling_series 输出渲染为同步多面板因果联动图并注册为标准 ToolArtifact。"""
+    t0 = time.perf_counter()
+    bundle = series_bundle if isinstance(series_bundle, dict) else {}
+    primary_cfg = bundle.get("primary_series") if isinstance(bundle.get("primary_series"), dict) else {}
+    primary_metric = str(bundle.get("primary_metric") or primary_cfg.get("metric") or "primary_metric")
+    target_cell = str(bundle.get("target_cell") or primary_cfg.get("target_cell") or "target_cell")
+    peer_cell = bundle.get("peer_cell") if bundle.get("peer_cell") is not None else primary_cfg.get("peer_cell")
+    coupled_metrics = [
+        str(item.get("metric") or item.get("name") or "")
+        for item in (bundle.get("coupled_series") or [])[:3]
+        if isinstance(item, dict)
+    ]
+
+    qfp = compute_query_fingerprint(
+        {
+            "tool": "render_chart",
+            "chart_type": "causal_coupling",
+            "ds": sorted(dataset_ids),
+            "primary_metric": primary_metric,
+            "target_cell": target_cell,
+            "peer_cell": peer_cell,
+            "coupled_metrics": coupled_metrics,
+            "event_frame_seq": bundle.get("event_frame_seq"),
+            "event_radio_slot": bundle.get("event_radio_slot"),
+            "marker_cnt": len(bundle.get("markers") or []),
+            "title": title,
+            "subtitle": subtitle,
+            "grain": drill_level.value,
+            "scope": scope.model_dump() if scope else {},
+        }
+    )
+    if (cached := rt.get_cached(qfp)) is not None:
+        return cached
+
+    labels = rt.get_dataset_labels(dataset_ids, mounts)
+    spec = build_causal_coupling_chart_spec(
+        bundle,
+        title=title,
+        subtitle=subtitle,
+        artifact_id="pending",
+        dataset_labels=labels,
+        drill_level=drill_level,
+        scs_khz=scs_khz,
+    )
+    cb = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
+    panels = cb.get("panels") if isinstance(cb.get("panels"), list) else []
+    panel_count = len(panels) or len(spec.facet_cells)
+    v_markers = cb.get("vertical_markers") if isinstance(cb.get("vertical_markers"), list) else []
+    th_count = sum(1 for p in panels if isinstance(p, dict) and p.get("threshold") is not None)
+    pts_cnt = sum(len(s.data) for s in spec.series)
+
+    peer_desc = f"{target_cell} vs {peer_cell}" if peer_cell else target_cell
+    hl = (
+        f"已生成 {primary_metric} 因果联动同步堆叠图（{peer_desc}，{panel_count} 个同步子图，"
+        f"{len(v_markers)} 条事件竖虚线，{th_count} 条阈值 T* 水平线，共 {pts_cnt} 点）"
+    )
+    final_ev = CHART_TYPE_TO_EVIDENCE[spec.chart_type]
+    return rt.register_artifact(
+        tool_name="render_chart",
+        op="causal_coupling",
+        evidence_type=final_ev,
+        grain=drill_level,
+        coverage_status=spec.coverage_status,
+        query_fingerprint=qfp,
+        semantic_fingerprint=compute_semantic_fingerprint(
+            tool_name="render_chart",
+            op="causal_coupling",
+            dataset_ids=dataset_ids,
+            metrics=[primary_metric, *[m for m in coupled_metrics if m]],
+            evidence_type=final_ev,
+            drill_level=drill_level,
+            scope=scope,
+        ),
+        row_count=pts_cnt,
+        brief_highlights=hl,
+        summary_dict={
+            "chart_mode": "causal_coupling",
+            "chart_type": spec.chart_type.value,
+            "metric": primary_metric,
+            "primary_metric": primary_metric,
+            "target_cell": target_cell,
+            "peer_cell": peer_cell,
+            "coupled_metrics": coupled_metrics,
+            "panel_count": panel_count,
+            "series_count": len(spec.series),
+            "mark_lines_count": len(spec.mark_lines),
+            "vertical_marker_count": len(v_markers),
+            "threshold_count": th_count,
+            "title": spec.title,
+        },
+        chart_spec=spec,
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+    )
+
+
 def run_render_chart(
     rt: ToolRuntime,
     *,
@@ -37,7 +145,24 @@ def run_render_chart(
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
     changepoint_markers: list[dict[str, Any]] | None = None,
+    series_bundle: dict[str, Any] | None = None,
+    title: str | None = None,
+    subtitle: str | None = None,
 ) -> ToolArtifact:
+    if isinstance(chart_type, str) and chart_type.strip().lower() == "causal_coupling":
+        if not isinstance(series_bundle, dict):
+            raise ValueError("chart_type='causal_coupling' requires a series_bundle dict")
+        return render_causal_coupling_chart(
+            rt,
+            series_bundle=series_bundle,
+            dataset_ids=dataset_ids,
+            title=title,
+            subtitle=subtitle,
+            drill_level=drill_level,
+            mounts=mounts,
+            scope=scope,
+        )
+
     t0 = time.perf_counter()
     req_ct = ChartType(chart_type)
     qfp = compute_query_fingerprint(

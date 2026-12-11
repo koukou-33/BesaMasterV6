@@ -9,6 +9,9 @@ import time
 import uuid
 from typing import Any
 
+from ..data.duckdb_session import open_session_duckdb
+from ..data.waveform import extract_causal_coupling_series
+from ..knowledge.causal_graph import evaluate_causal_hypotheses, find_causal_graph_for_metric
 from ..knowledge.playbook import PlaybookLibrary
 from ..llm.client import InternalLLMClient
 from ..logging_ctx import bind_log_context
@@ -37,7 +40,7 @@ from ..tools.drilldown_and_sql import run_explain_result, run_safe_sql_tool
 from ..tools.inspect_schema import run_inspect_schema
 from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
-from ..tools.render_chart import run_render_chart
+from ..tools.render_chart import render_causal_coupling_chart, run_render_chart
 from ..tools.search_knowledge import run_search_knowledge
 from ..verifier import render_and_verify_direct_answer, verify_claims_against_artifacts
 from .code_handoff import build_code_handoff_payload
@@ -472,6 +475,8 @@ class SRSOrchestrator:
             [ctx.intent.resolved_event_anchor] if ctx.intent.resolved_event_anchor else []
         )
         need_spf_off_bar = False
+        causal_context: dict[str, Any] = {}
+        causal_chart_art: ToolArtifact | None = None
 
         # 处理超域 OOS 直接诚实拒答
         if ctx.intent.primary_intent == PrimaryIntent.EXPLORATORY_OR_OOS and not goals:
@@ -504,6 +509,11 @@ class SRSOrchestrator:
                 step_no += 1
                 bind_log_context(node_name="analyze_loop", step_no=step_no)
                 extra_arts: list[ToolArtifact] = []
+                if ev == EvidenceType.SCATTER_CHART and causal_chart_art is not None:
+                    g.status = "VERIFIED"
+                    if causal_chart_art.artifact_id not in g.supporting_artifact_ids:
+                        g.supporting_artifact_ids.append(causal_chart_art.artifact_id)
+                    continue
                 if ev == EvidenceType.JOINT_L1_L2_ANALYSIS:
                     art, extra_arts = run_joint_ambr_analysis(
                         self.rt,
@@ -511,6 +521,16 @@ class SRSOrchestrator:
                         mounts=ctx.mounts,
                         scope=ctx.scope,
                     )
+                elif ev == EvidenceType.METRIC_COUPLING:
+                    art, extra_arts, c_ctx = self._dispatch_metric_coupling_step(
+                        ctx, target_ds_ids, metrics
+                    )
+                    if c_ctx:
+                        causal_context.update(c_ctx)
+                        for ca in extra_arts:
+                            if (ca.summary_dict or {}).get("chart_mode") == "causal_coupling":
+                                causal_chart_art = ca
+                                break
                 else:
                     art = self._dispatch_evidence_step(
                         ctx, ev, target_ds_ids, metrics, changepoint_markers=detected_changepoints
@@ -575,16 +595,37 @@ class SRSOrchestrator:
 
         # ---------- Node 3: synthesize_and_render（冻结态 + claimable_metrics 选径 + {{claim:id}} 核验） ----------
         bind_log_context(node_name="synthesize_and_render", step_no=step_no + 1)
-        report = self._synthesize_verified_report(ctx, artifacts, gate_dec.stop_reason)
-        self._persist_completed_turn(ctx, report, artifacts, t0, gate_rejections)
+        report = self._synthesize_verified_report(
+            ctx, artifacts, gate_dec.stop_reason, causal_context=causal_context
+        )
+        self._persist_completed_turn(
+            ctx, report, artifacts, t0, gate_rejections, causal_context=causal_context
+        )
 
-        return {
+        turn_meta: dict[str, Any] = {}
+        if causal_context:
+            turn_meta["hypothesis_rounds"] = int(causal_context.get("hypothesis_rounds") or 1)
+            if causal_context.get("causal_graph_id"):
+                turn_meta["causal_graph_id"] = causal_context["causal_graph_id"]
+            if causal_context.get("causal_evaluation"):
+                turn_meta["causal_evaluation"] = causal_context["causal_evaluation"]
+            if "llm_synthesis_used" in causal_context:
+                turn_meta["llm_synthesis_used"] = bool(causal_context["llm_synthesis_used"])
+            if causal_context.get("llm_synthesis_fallback_reason"):
+                turn_meta["llm_synthesis_fallback_reason"] = causal_context["llm_synthesis_fallback_reason"]
+            if causal_context.get("causal_chart_artifact_id"):
+                turn_meta["causal_chart_artifact_id"] = causal_context["causal_chart_artifact_id"]
+
+        result_payload: dict[str, Any] = {
             "status": "COMPLETED" if report.output_mode == "CONCLUSIVE" else "COMPLETED_FACT_ONLY",
             "analysis_id": ctx.analysis_id,
             "intent": ctx.intent.model_dump(),
             "report": report.model_dump(),
             "artifacts": [a.model_dump() for a in art_refs],
         }
+        if turn_meta:
+            result_payload["metadata"] = turn_meta
+        return result_payload
 
     def _resolve_target_dataset_ids(self, ctx: AnalysisContext) -> list[str]:
         b = ctx.intent.dataset_bindings
@@ -662,29 +703,8 @@ class SRSOrchestrator:
                 drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
             )
         if ev == EvidenceType.METRIC_COUPLING:
-            explicit_in_q = self.rt.catalog.extract_metrics_from_text(ctx.question, source_type="l1_srs")
-            is_open_co_move = bool(
-                re.search(
-                    r"(有没有什么指标|什么指标|哪些指标|其他指标|关联指标|跟随|一起变|同时变|共同变|伴随|可能是什么引起|什么引起|什么导致)",
-                    ctx.question,
-                    re.IGNORECASE,
-                )
-            )
-            if len(explicit_in_q) >= 2 and not is_open_co_move:
-                return run_analyze_series(
-                    self.rt, op=AnalyzeSeriesOp.COUPLING, dataset_ids=ds_ids, metrics=explicit_in_q[:2],
-                    drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
-                    event_anchor=ctx.intent.resolved_event_anchor, scan_all=False,
-                )
-            anchor_m = (
-                (ctx.intent.resolved_event_anchor or {}).get("metric")
-                or (metrics[0] if metrics else "taValue")
-            )
-            return run_analyze_series(
-                self.rt, op=AnalyzeSeriesOp.COUPLING, dataset_ids=ds_ids, metrics=[str(anchor_m)],
-                drill_level=ctx.primary_grain, mounts=ctx.mounts, scope=ctx.scope,
-                event_anchor=ctx.intent.resolved_event_anchor, scan_all=True,
-            )
+            art, _, _ = self._dispatch_metric_coupling_step(ctx, ds_ids, metrics)
+            return art
         if ev in (EvidenceType.CDF_CHART, EvidenceType.SCATTER_CHART, EvidenceType.HEATMAP_CHART, EvidenceType.PIE_CHART, EvidenceType.BAR_CHART):
             ct = {
                 EvidenceType.CDF_CHART: ChartType.CDF,
@@ -725,11 +745,665 @@ class SRSOrchestrator:
             purpose="默认小区盘点", mounts=ctx.mounts, scope=ctx.scope,
         )
 
+    def _dispatch_metric_coupling_step(
+        self,
+        ctx: AnalysisContext,
+        ds_ids: list[str],
+        metrics: list[str],
+    ) -> tuple[ToolArtifact, list[ToolArtifact], dict[str, Any]]:
+        """执行 METRIC_COUPLING：支持经典双指标配对模式，以及全量因果深挖（Round 1 + 领域因果图 + 严格有界 <=2 轮 Round 2 + 同步堆叠图）。"""
+        explicit_in_q = self.rt.catalog.extract_metrics_from_text(ctx.question, source_type="l1_srs")
+        is_open_co_move = bool(
+            re.search(
+                r"(有没有什么指标|什么指标|哪些指标|其他指标|关联指标|跟随|一起变|同时变|共同变|伴随"
+                r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘|挖掘.{0,8}(?:因果|关系)|根因|因果)",
+                ctx.question,
+                re.IGNORECASE,
+            )
+        )
+        if len(explicit_in_q) >= 2 and not is_open_co_move:
+            art = run_analyze_series(
+                self.rt,
+                op=AnalyzeSeriesOp.COUPLING,
+                dataset_ids=ds_ids,
+                metrics=explicit_in_q[:2],
+                drill_level=ctx.primary_grain,
+                mounts=ctx.mounts,
+                scope=ctx.scope,
+                event_anchor=ctx.intent.resolved_event_anchor,
+                scan_all=False,
+            )
+            return art, [], {}
+
+        anchor_m = (
+            (ctx.intent.resolved_event_anchor or {}).get("metric")
+            or (metrics[0] if metrics else "taValue")
+        )
+
+        # Round 1: 全列预筛 + 离散翻转 + 双小区 DiD + Lead-Lag + 1D 阈值规则 + 数组切片
+        r1_art = run_analyze_series(
+            self.rt,
+            op=AnalyzeSeriesOp.COUPLING,
+            dataset_ids=ds_ids,
+            metrics=[str(anchor_m)],
+            drill_level=ctx.primary_grain,
+            mounts=ctx.mounts,
+            scope=ctx.scope,
+            event_anchor=ctx.intent.resolved_event_anchor,
+            scan_all=True,
+        )
+        r1_coup = dict(r1_art.summary_dict.get("coupling") or {})
+        active_art = r1_art
+        active_coup = r1_coup
+        hypothesis_rounds = 1
+        causal_eval: dict[str, Any] | None = None
+        graph_id: str | None = None
+
+        # Domain Causal Graph + Bounded Round 2 Hypothesis-Test Loop (严格上限 2 轮)
+        primary_metric = str(r1_coup.get("primary_metric") or r1_coup.get("anchor_metric") or anchor_m)
+        causal_graph = find_causal_graph_for_metric(
+            primary_metric,
+            knowledge_dir=self.rt.settings.knowledge_dir,
+        )
+        if causal_graph is not None and r1_coup.get("mode") == "co_moving_scan":
+            graph_id = str(causal_graph.get("id") or "")
+            causal_eval = evaluate_causal_hypotheses(causal_graph, r1_coup, round2_evidence=None)
+            followup = causal_eval.get("followup_plan") or {}
+            if followup.get("should_run_round2"):
+                from ..cancel import get_active_cancel_token
+
+                tok = get_active_cancel_token()
+                if tok is not None:
+                    tok.check()
+
+                focus_metrics = list(
+                    dict.fromkeys(
+                        [
+                            str(m)
+                            for m in (list(followup.get("focus_metrics") or []) + list(followup.get("check_discrete") or []))
+                            if m
+                        ]
+                    )
+                )
+                focus_arrays = list(
+                    dict.fromkeys([str(a) for a in (followup.get("focus_arrays") or []) if a])
+                )
+                r2_art = run_analyze_series(
+                    self.rt,
+                    op=AnalyzeSeriesOp.COUPLING,
+                    dataset_ids=ds_ids,
+                    metrics=[str(anchor_m)],
+                    drill_level=ctx.primary_grain,
+                    mounts=ctx.mounts,
+                    scope=ctx.scope,
+                    event_anchor=ctx.intent.resolved_event_anchor,
+                    scan_all=True,
+                    peer_cell=r1_coup.get("peer_cell"),
+                    focus_metrics=focus_metrics or None,
+                    focus_arrays=focus_arrays or None,
+                )
+                hypothesis_rounds = 2
+                r2_coup = dict(r2_art.summary_dict.get("coupling") or {})
+                causal_eval = evaluate_causal_hypotheses(
+                    causal_graph, r1_coup, round2_evidence=r2_coup
+                )
+                active_art = r2_art
+                active_coup = r2_coup
+
+            top_h = (causal_eval or {}).get("top_hypothesis") or {}
+            self.rt.logger.emit(
+                "agent_trace",
+                "causal_hypothesis_loop",
+                {
+                    "analysis_id": ctx.analysis_id,
+                    "graph_id": graph_id,
+                    "primary_metric": primary_metric,
+                    "hypothesis_rounds": hypothesis_rounds,
+                    "top_hypothesis_id": top_h.get("id"),
+                    "top_hypothesis_status": top_h.get("status"),
+                    "round2_triggered": hypothesis_rounds >= 2,
+                    "followup_reason": ((causal_eval or {}).get("followup_plan") or {}).get("reason"),
+                },
+            )
+
+        # Synchronized Multi-Metric Causal Coupling Chart
+        extra_arts: list[ToolArtifact] = []
+        causal_chart_id: str | None = None
+        if (
+            active_coup.get("mode") == "co_moving_scan"
+            and active_coup.get("target_cell")
+            and active_coup.get("event_frame_seq") is not None
+        ):
+            chart_metrics: list[str] = []
+            seen_cm: set[str] = {primary_metric}
+
+            def _add_cm(m_cand: Any) -> None:
+                ms = str(m_cand or "").strip()
+                if ms and ms not in seen_cm and len(chart_metrics) < 3:
+                    seen_cm.add(ms)
+                    chart_metrics.append(ms)
+
+            for ll in active_coup.get("lead_lag_analysis") or []:
+                if ll.get("temporal_role") == "LEADING":
+                    _add_cm(ll.get("metric"))
+            for tr in active_coup.get("threshold_rules") or []:
+                _add_cm(tr.get("metric"))
+            for dd in active_coup.get("did_comparison") or []:
+                if dd.get("did_pattern") in ("common_drift_threshold_gap", "cell_exclusive_jump"):
+                    _add_cm(dd.get("metric"))
+            for cm_item in active_coup.get("co_moving_metrics") or []:
+                _add_cm(cm_item.get("metric"))
+
+            if chart_metrics:
+                try:
+                    sentinels_map = self.rt.catalog.get_sentinels_map("l1_srs")
+                    ds_target = ds_ids[0] if ds_ids else None
+                    ds_obj = self.rt.db.get_dataset(ds_target) if ds_target else None
+                    scs_khz = int(getattr(ds_obj, "scs_khz", 30) or 30)
+                    lead_lag_map = {
+                        str(x["metric"]): x
+                        for x in (active_coup.get("lead_lag_analysis") or [])
+                        if isinstance(x, dict) and x.get("metric")
+                    }
+                    did_map = {
+                        str(x["metric"]): x
+                        for x in (active_coup.get("did_comparison") or [])
+                        if isinstance(x, dict) and x.get("metric")
+                    }
+                    with open_session_duckdb(
+                        self.rt.db,
+                        dataset_ids=ds_ids,
+                        mounts=ctx.mounts,
+                        scope=ctx.scope,
+                        catalog_sentinels=sentinels_map,
+                        threads=self.rt.settings.duckdb_threads,
+                        memory_limit=self.rt.settings.duckdb_memory_limit,
+                    ) as (con, meta):
+                        avail = set(meta["l1_columns"])
+                        valid_chart_metrics = [m for m in chart_metrics if m in avail]
+                        if valid_chart_metrics and primary_metric in avail:
+                            series_bundle = extract_causal_coupling_series(
+                                con,
+                                primary_metric=primary_metric,
+                                target_cell=str(active_coup["target_cell"]),
+                                event_frame_seq=int(active_coup["event_frame_seq"]),
+                                top_metrics=valid_chart_metrics,
+                                peer_cell=active_coup.get("peer_cell"),
+                                window_frames=200,
+                                max_points=600,
+                                threshold_info=active_coup.get("threshold_rules") or None,
+                                dataset_id=ds_target,
+                                scs_khz=scs_khz,
+                                available_cols=avail,
+                                lead_lag_map=lead_lag_map,
+                                did_map=did_map,
+                            )
+                            top_h_title = ((causal_eval or {}).get("top_hypothesis") or {}).get("title")
+                            chart_art = render_causal_coupling_chart(
+                                self.rt,
+                                series_bundle=series_bundle,
+                                dataset_ids=ds_ids,
+                                title=f"{primary_metric} 双小区同步因果联动分析",
+                                subtitle=str(top_h_title) if top_h_title else None,
+                                drill_level=ctx.primary_grain,
+                                mounts=ctx.mounts,
+                                scope=ctx.scope,
+                                scs_khz=scs_khz,
+                            )
+                            extra_arts.append(chart_art)
+                            causal_chart_id = chart_art.artifact_id
+                except Exception as exc:
+                    self.rt.logger.emit(
+                        "agent_trace",
+                        "causal_coupling_chart_failed",
+                        {"analysis_id": ctx.analysis_id, "error": str(exc)},
+                    )
+
+        causal_context: dict[str, Any] = {
+            "hypothesis_rounds": hypothesis_rounds,
+            "causal_graph_id": graph_id,
+            "causal_evaluation": causal_eval,
+            "causal_chart_artifact_id": causal_chart_id,
+        }
+        return active_art, extra_arts, causal_context
+
+    @staticmethod
+    def _clean_qualitative_evidence(text: str) -> str:
+        """清洗定性描述文本中夹带的未注册裸数字括号片段，确保报告零幻觉核验 0 违规。"""
+        s = re.sub(r"\s*\[.*\]\s*$", "", str(text or "")).strip()
+        s = re.sub(r"\s*\[[^\]]*\]", "", s).strip()
+        s = re.sub(r"[（(]\s*(?:lift|Δ|delta|score|z_shift|rho)[^）)]*[）)]", "", s, flags=re.IGNORECASE).strip()
+        s = re.sub(r"[（(]\s*如[^）)]*\d[^）)]*[）)]", "", s).strip()
+        return s
+
+    def _build_deterministic_causal_report(
+        self,
+        *,
+        ctx: AnalysisContext,
+        coup_art: ToolArtifact,
+        coup_data: dict[str, Any],
+        claim_index: dict[tuple[str, str], str],
+        causal_context: dict[str, Any],
+        unparsed_warn_prefix: str,
+        prefix: str,
+    ) -> str:
+        """构建零幻觉结构化 Markdown 因果深挖诊断报告（全部量化值均绑定 {{claim:id}}）。"""
+
+        def _cc(mp: str) -> str | None:
+            cid = claim_index.get((coup_art.artifact_id, mp))
+            return f"{{{{claim:{cid}}}}}" if cid else None
+
+        anchor_m = coup_data.get("anchor_metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
+        ev_a = coup_data.get("event_anchor") or ctx.intent.resolved_event_anchor or {}
+        t_cell = coup_data.get("target_cell") or ev_a.get("cell_key")
+        p_cell = coup_data.get("peer_cell")
+        n_scan = int(coup_data.get("scanned_metric_count") or 0)
+        n_pts = int(coup_data.get("paired_samples") or 0)
+        c_ab = _cc("$.coupling.anchor_before")
+        c_aa = _cc("$.coupling.anchor_after")
+        h_rounds = int(causal_context.get("hypothesis_rounds") or 1)
+        causal_eval = causal_context.get("causal_evaluation")
+
+        ev_hdr_parts: list[str] = []
+        if t_cell:
+            ev_hdr_parts.append(f"小区 {t_cell}")
+        if ev_a.get("wall_time"):
+            ev_hdr_parts.append(f"{ev_a['wall_time']}")
+        if ev_a.get("sfn") is not None:
+            ev_hdr_parts.append(f"SFN {ev_a['sfn']}")
+        ev_hdr = f"（{' · '.join(ev_hdr_parts)}）" if ev_hdr_parts else ""
+        peer_hdr = f"，对照小区 {p_cell}" if p_cell else ""
+        anchor_jump = f"，锚点 `{anchor_m}` 呈现 {c_ab} → {c_aa}" if (c_ab and c_aa) else ""
+        round_hdr = (
+            f"，完成{'双轮定向假说核查' if h_rounds >= 2 else '单轮全表因果扫描'}"
+            if causal_eval
+            else ""
+        )
+
+        sections: list[str] = [
+            f"{unparsed_warn_prefix}{prefix}以 `{anchor_m}` 为锚点{ev_hdr}在局部窗口（{n_pts} 条样本）全表扫描 {n_scan} 个数值观测指标{anchor_jump}{peer_hdr}{round_hdr}："
+        ]
+
+        # 伴随变化核心列表与平稳对照（保持既有语义与字段断言兼容）
+        co_list = coup_data.get("co_moving_metrics") or []
+        st_list = coup_data.get("stable_reference_metrics") or []
+        if co_list:
+            co_lines: list[str] = [f"**显著跟随变化指标（检出 {len(co_list)} 个伴随指标）**"]
+            for i, item in enumerate(co_list[:6]):
+                m_name = item["metric"]
+                cb = _cc(f"$.coupling.co_moving_metrics[{i}].val_before")
+                ca = _cc(f"$.coupling.co_moving_metrics[{i}].val_after")
+                cd = _cc(f"$.coupling.co_moving_metrics[{i}].delta")
+                cr = _cc(f"$.coupling.co_moving_metrics[{i}].spearman_rho")
+                segs: list[str] = []
+                if cb and ca:
+                    d_txt = f"，变化 {cd}" if cd else ""
+                    segs.append(f"{cb} → {ca}{d_txt}")
+                if cr:
+                    segs.append(f"Spearman ρ={cr}")
+                co_lines.append(f"- `{m_name}`：{'，'.join(segs)}" if segs else f"- `{m_name}`")
+            sections.append("\n".join(co_lines))
+        else:
+            sections.append("- 在事件窗口内未检出与锚点显著同步跳变的伴随指标。")
+
+        if st_list:
+            st_lines: list[str] = ["**未跟随变化的关键平稳指标（排除参考）**"]
+            for i, item in enumerate(st_list[:4]):
+                m_name = item["metric"]
+                cb = _cc(f"$.coupling.stable_reference_metrics[{i}].val_before")
+                ca = _cc(f"$.coupling.stable_reference_metrics[{i}].val_after")
+                if cb and ca:
+                    st_lines.append(f"- `{m_name}`：{cb} → {ca}（平稳）")
+                else:
+                    st_lines.append(f"- `{m_name}`（平稳）")
+            sections.append("\n".join(st_lines))
+
+        # 一、双小区 DiD 差分对照
+        did_list = coup_data.get("did_comparison") or []
+        if did_list:
+            pat_map = {
+                "common_drift_threshold_gap": "同向共漂+基线电平差 (common_drift_threshold_gap)",
+                "cell_exclusive_jump": "目标小区独占跳变 (cell_exclusive_jump)",
+                "common_drift_no_gap": "同向共漂无基线差 (common_drift_no_gap)",
+            }
+            did_lines = ["**一、双小区 DiD 差分对照**"]
+            for i, item in enumerate(did_list[:5]):
+                m_name = item.get("metric", "")
+                pat_lbl = pat_map.get(str(item.get("did_pattern") or ""), str(item.get("did_pattern") or ""))
+                c_tpre = _cc(f"$.coupling.did_comparison[{i}].target_pre")
+                c_tpost = _cc(f"$.coupling.did_comparison[{i}].target_post")
+                c_td = _cc(f"$.coupling.did_comparison[{i}].target_delta")
+                c_ppre = _cc(f"$.coupling.did_comparison[{i}].peer_pre")
+                c_ppost = _cc(f"$.coupling.did_comparison[{i}].peer_post")
+                c_pd = _cc(f"$.coupling.did_comparison[{i}].peer_delta")
+                c_did = _cc(f"$.coupling.did_comparison[{i}].did_delta")
+                c_pgap = _cc(f"$.coupling.did_comparison[{i}].pre_gap")
+                parts_d: list[str] = []
+                if c_tpre and c_tpost:
+                    td_s = f"（变化 {c_td}）" if c_td else ""
+                    parts_d.append(f"目标小区 {c_tpre} → {c_tpost}{td_s}")
+                if c_ppre and c_ppost:
+                    pd_s = f"（变化 {c_pd}）" if c_pd else ""
+                    parts_d.append(f"对照小区 {c_ppre} → {c_ppost}{pd_s}")
+                if c_did:
+                    parts_d.append(f"DiD 差分 {c_did}")
+                if c_pgap:
+                    parts_d.append(f"事件前基线差 {c_pgap}")
+                if parts_d:
+                    did_lines.append(f"- `{m_name}` [{pat_lbl}]：{'，'.join(parts_d)}")
+                else:
+                    did_lines.append(f"- `{m_name}` [{pat_lbl}]")
+            sections.append("\n".join(did_lines))
+
+        # 二、Lead-Lag 领先/同步/滞后时序因果链
+        ll_list = coup_data.get("lead_lag_analysis") or []
+        if ll_list:
+            role_map = {
+                "LEADING": "领先 (LEADING)",
+                "COINCIDENT": "同步 (COINCIDENT)",
+                "LAGGING": "滞后 (LAGGING)",
+            }
+            ll_lines = ["**二、Lead-Lag 领先/同步/滞后时序因果链**"]
+            for i, item in enumerate(ll_list[:5]):
+                m_name = item.get("metric", "")
+                role_lbl = role_map.get(str(item.get("temporal_role") or ""), str(item.get("temporal_role") or ""))
+                c_lead = _cc(f"$.coupling.lead_lag_analysis[{i}].onset_lead_frames")
+                c_lag = _cc(f"$.coupling.lead_lag_analysis[{i}].best_lag_frames")
+                c_corr = _cc(f"$.coupling.lead_lag_analysis[{i}].peak_corr")
+                parts_l: list[str] = []
+                if c_lead:
+                    parts_l.append(f"起偏领先 {c_lead} 帧")
+                if c_lag:
+                    parts_l.append(f"互相关峰值滞后 {c_lag} 帧")
+                if c_corr:
+                    parts_l.append(f"峰值相关 {c_corr}")
+                ll_lines.append(
+                    f"- `{m_name}` [{role_lbl}]：{'，'.join(parts_l)}"
+                    if parts_l
+                    else f"- `{m_name}` [{role_lbl}]"
+                )
+            sections.append("\n".join(ll_lines))
+
+        # 三、非线性阈值触发规则与条件概率
+        thr_list = coup_data.get("threshold_rules") or []
+        if thr_list:
+            thr_lines = ["**三、非线性阈值触发规则与条件概率**"]
+            for i, item in enumerate(thr_list[:5]):
+                m_name = item.get("metric", "")
+                direction = str(item.get("direction") or "<")
+                c_thr = _cc(f"$.coupling.threshold_rules[{i}].threshold")
+                c_pt = _cc(f"$.coupling.threshold_rules[{i}].p_anomaly_triggered")
+                c_pnt = _cc(f"$.coupling.threshold_rules[{i}].p_anomaly_not_triggered")
+                c_lift = _cc(f"$.coupling.threshold_rules[{i}].lift")
+                c_cl = _cc(f"$.coupling.threshold_rules[{i}].target_cross_lead_frames")
+                c_pe = _cc(f"$.coupling.threshold_rules[{i}].peer_extreme_value")
+                if not c_thr:
+                    continue
+                t_parts: list[str] = []
+                if c_pt and c_pnt:
+                    t_parts.append(f"触发态异常概率 {c_pt} vs 未触发态 {c_pnt}")
+                if c_lift:
+                    t_parts.append(f"提升度 Lift={c_lift}")
+                if item.get("target_crossed_before_event") and c_cl:
+                    t_parts.append(f"目标小区早于突变 {c_cl} 帧越阈")
+                if item.get("peer_crossed") is False:
+                    t_parts.append(f"对照小区未越阈（极值 {c_pe}）" if c_pe else "对照小区未越阈")
+                elif item.get("peer_crossed") is True and c_pe:
+                    t_parts.append(f"对照小区亦越阈（极值 {c_pe}）")
+                thr_lines.append(f"- `{m_name} {direction}` {c_thr}：{'，'.join(t_parts)}")
+            if len(thr_lines) > 1:
+                sections.append("\n".join(thr_lines))
+
+        # 四、离散状态/配置与数组级指标变化
+        disc_list = coup_data.get("discrete_flips") or []
+        arr_list = coup_data.get("array_metric_changes") or []
+        if disc_list or arr_list:
+            da_lines = ["**四、离散状态/配置与数组级指标变化**"]
+            for i, item in enumerate(disc_list[:6]):
+                m_name = item.get("metric", "")
+                c_pre_r = _cc(f"$.coupling.discrete_flips[{i}].pre_top_rate")
+                c_post_r = _cc(f"$.coupling.discrete_flips[{i}].post_top_rate")
+                c_lf = _cc(f"$.coupling.discrete_flips[{i}].lead_frames")
+                rate_txt = f"（主模态占比 {c_pre_r} → {c_post_r}）" if (c_pre_r and c_post_r) else ""
+                if item.get("flipped"):
+                    lf_txt = f"，首次翻转领先 {c_lf} 帧" if c_lf else ""
+                    da_lines.append(f"- 离散/配置 `{m_name}`：发生状态翻转{rate_txt}{lf_txt}")
+                else:
+                    da_lines.append(f"- 离散/配置 `{m_name}`：事件窗内未翻转{rate_txt}")
+            for i, item in enumerate(arr_list[:4]):
+                m_name = item.get("metric_name", "")
+                c_apre = _cc(f"$.coupling.array_metric_changes[{i}].target_pre")
+                c_apost = _cc(f"$.coupling.array_metric_changes[{i}].target_post")
+                c_ad = _cc(f"$.coupling.array_metric_changes[{i}].target_delta")
+                c_pd = _cc(f"$.coupling.array_metric_changes[{i}].peer_delta")
+                c_dd = _cc(f"$.coupling.array_metric_changes[{i}].did_delta")
+                a_parts: list[str] = []
+                if c_apre and c_apost:
+                    a_parts.append(f"目标小区均值 {c_apre} → {c_apost}")
+                if c_ad:
+                    a_parts.append(f"变化 {c_ad}")
+                if c_pd:
+                    a_parts.append(f"对照小区变化 {c_pd}")
+                if c_dd:
+                    a_parts.append(f"双小区差分 {c_dd}")
+                if a_parts:
+                    da_lines.append(f"- 数组族 `{m_name}`：{'，'.join(a_parts)}")
+            if len(da_lines) > 1:
+                sections.append("\n".join(da_lines))
+
+        # 五、领域假设检验与证伪结论（含“可能成因假设”与下一步排查建议）
+        clues = coup_data.get("hypothesis_clues") or []
+        if causal_eval and (causal_eval.get("evaluated_hypotheses") or []):
+            status_map = {
+                "CONFIRMED": "已确认 CONFIRMED",
+                "PLAUSIBLE": "疑似/辅助 PLAUSIBLE",
+                "FALSIFIED": "已证伪 FALSIFIED",
+                "INSUFFICIENT_DATA": "数据待补 INSUFFICIENT_DATA",
+            }
+            h_lines = ["**五、领域假设检验与证伪结论（可能成因假设）**"]
+            for h in (causal_eval.get("evaluated_hypotheses") or [])[:6]:
+                st_lbl = status_map.get(str(h.get("status") or ""), str(h.get("status") or ""))
+                sup = [self._clean_qualitative_evidence(x) for x in (h.get("supporting_evidence") or [])[:2]]
+                fal = [self._clean_qualitative_evidence(x) for x in (h.get("falsifying_evidence") or [])[:2]]
+                sup = [x for x in sup if x]
+                fal = [x for x in fal if x]
+                ev_segs: list[str] = []
+                if sup:
+                    ev_segs.append("支持证据：" + "；".join(sup))
+                if fal:
+                    ev_segs.append("证伪依据：" + "；".join(fal))
+                if not ev_segs and h.get("missing_checks"):
+                    ev_segs.append("当前数据缺少核查列：" + "、".join(str(m) for m in (h.get("missing_checks") or [])[:3]))
+                ev_str = f" — {'；'.join(ev_segs)}" if ev_segs else ""
+                h_lines.append(f"- **`{h.get('id')}` · {h.get('title')}** [{st_lbl}]{ev_str}")
+            top_h = causal_eval.get("top_hypothesis") or {}
+            next_steps = [self._clean_qualitative_evidence(s) for s in (top_h.get("engineering_next_steps") or [])[:3]]
+            if next_steps:
+                h_lines.append("- **下一步排查建议**：" + "；".join(next_steps))
+            sections.append("\n".join(h_lines))
+        elif clues:
+            clue_lines = ["**可能成因假设（基于当前可观测数据的物理线索，最终定因需结合基带源码核实）**"]
+            clue_lines.extend(f"- {self._clean_qualitative_evidence(cl)}" for cl in clues)
+            sections.append("\n".join(clue_lines))
+
+        return "\n\n".join(sections)
+
+    def _try_controlled_llm_causal_synthesis(
+        self,
+        *,
+        ctx: AnalysisContext,
+        coup_art: ToolArtifact,
+        coup_data: dict[str, Any],
+        claims: list[VerifiedClaim],
+        claim_index: dict[tuple[str, str], str],
+        causal_context: dict[str, Any],
+    ) -> tuple[str | None, str | None]:
+        """受控 {{claim:id}} LLM 因果综合报告合成器：严格零裸数字，未通过 verifier.py 核验时无缝回退。"""
+        if not (self.llm and getattr(self.llm, "is_live", False)):
+            return None, "llm_offline"
+
+        coup_claims = [c for c in claims if c.artifact_id == coup_art.artifact_id]
+        if not coup_claims:
+            return None, "no_coupling_claims"
+
+        def _cid(mp: str) -> str | None:
+            return claim_index.get((coup_art.artifact_id, mp))
+
+        claim_table = [
+            {
+                "claim_id": c.claim_id,
+                "label": c.claim_text,
+                "metric_path": c.metric_path,
+                "value": c.value,
+                "unit": c.unit,
+            }
+            for c in coup_claims[:120]
+        ]
+
+        causal_eval = causal_context.get("causal_evaluation") or {}
+        hyp_summary = [
+            {
+                "id": h.get("id"),
+                "title": h.get("title"),
+                "status": h.get("status"),
+                "mechanism": h.get("mechanism"),
+                "supporting": [self._clean_qualitative_evidence(x) for x in (h.get("supporting_evidence") or [])[:3]],
+                "falsifying": [self._clean_qualitative_evidence(x) for x in (h.get("falsifying_evidence") or [])[:2]],
+                "engineering_next_steps": [self._clean_qualitative_evidence(x) for x in (h.get("engineering_next_steps") or [])[:3]],
+            }
+            for h in (causal_eval.get("evaluated_hypotheses") or [])[:6]
+        ]
+
+        structured_input = {
+            "question": ctx.question,
+            "anchor_metric": coup_data.get("anchor_metric"),
+            "target_cell": coup_data.get("target_cell"),
+            "peer_cell": coup_data.get("peer_cell"),
+            "hypothesis_rounds_desc": "双轮定向假说核查" if int(causal_context.get("hypothesis_rounds") or 1) >= 2 else "单轮因果扫描",
+            "did_summary": [
+                {
+                    "metric": d.get("metric"),
+                    "did_pattern": d.get("did_pattern"),
+                    "claims": {
+                        k: _cid(f"$.coupling.did_comparison[{i}].{k}")
+                        for k in ("target_pre", "target_post", "target_delta", "peer_pre", "peer_post", "peer_delta", "did_delta", "pre_gap")
+                        if _cid(f"$.coupling.did_comparison[{i}].{k}")
+                    },
+                }
+                for i, d in enumerate((coup_data.get("did_comparison") or [])[:5])
+            ],
+            "lead_lag_summary": [
+                {
+                    "metric": l.get("metric"),
+                    "temporal_role": l.get("temporal_role"),
+                    "claims": {
+                        k: _cid(f"$.coupling.lead_lag_analysis[{i}].{k}")
+                        for k in ("onset_lead_frames", "best_lag_frames", "peak_corr")
+                        if _cid(f"$.coupling.lead_lag_analysis[{i}].{k}")
+                    },
+                }
+                for i, l in enumerate((coup_data.get("lead_lag_analysis") or [])[:5])
+            ],
+            "threshold_summary": [
+                {
+                    "metric": t.get("metric"),
+                    "direction": t.get("direction"),
+                    "target_crossed_before_event": t.get("target_crossed_before_event"),
+                    "peer_crossed": t.get("peer_crossed"),
+                    "claims": {
+                        k: _cid(f"$.coupling.threshold_rules[{i}].{k}")
+                        for k in ("threshold", "p_anomaly_triggered", "p_anomaly_not_triggered", "lift", "target_cross_lead_frames", "peer_extreme_value")
+                        if _cid(f"$.coupling.threshold_rules[{i}].{k}")
+                    },
+                }
+                for i, t in enumerate((coup_data.get("threshold_rules") or [])[:5])
+            ],
+            "discrete_summary": [
+                {
+                    "metric": df.get("metric"),
+                    "flipped": bool(df.get("flipped")),
+                    "claims": {
+                        k: _cid(f"$.coupling.discrete_flips[{i}].{k}")
+                        for k in ("pre_top_rate", "post_top_rate", "lead_frames")
+                        if _cid(f"$.coupling.discrete_flips[{i}].{k}")
+                    },
+                }
+                for i, df in enumerate((coup_data.get("discrete_flips") or [])[:6])
+            ],
+            "array_summary": [
+                {
+                    "metric_name": a.get("metric_name"),
+                    "claims": {
+                        k: _cid(f"$.coupling.array_metric_changes[{i}].{k}")
+                        for k in ("target_pre", "target_post", "target_delta", "peer_delta", "did_delta")
+                        if _cid(f"$.coupling.array_metric_changes[{i}].{k}")
+                    },
+                }
+                for i, a in enumerate((coup_data.get("array_metric_changes") or [])[:4])
+            ],
+            "stable_reference_metrics": [
+                {
+                    "metric": s.get("metric"),
+                    "claims": {
+                        k: _cid(f"$.coupling.stable_reference_metrics[{i}].{k}")
+                        for k in ("val_before", "val_after")
+                        if _cid(f"$.coupling.stable_reference_metrics[{i}].{k}")
+                    },
+                }
+                for i, s in enumerate((coup_data.get("stable_reference_metrics") or [])[:4])
+            ],
+            "hypothesis_verdicts": hyp_summary,
+            "claim_table": claim_table,
+        }
+
+        sys_prompt = (
+            "你是 5G NR L1 SRS 因果深挖诊断报告撰写专家。请严格基于输入 JSON 中的已核验声明表（claim_table）与假设检验结论，"
+            '输出 JSON: {"report_markdown": "..."}。\n'
+            "绝对红线（违反任意一条将被核验器拒绝）：\n"
+            "1) 严禁在 report_markdown 中直接写出任何裸数字、差值、百分比、阈值、帧数、相关系数或评分！\n"
+            "2) 所有统计数值必须严格使用 {{claim:cX}} 占位符，且 cX 必须精确来自输入 claim_table 中的 claim_id！\n"
+            "3) 章节编号严禁使用阿拉伯数字（如 1. 2.），必须使用中文序号（一、二、三、四、五、）与无序列表 `- `。\n"
+            "4) 报告结构必须清晰涵盖：一、双小区 DiD 差分对照；二、Lead-Lag 领先/同步/滞后时序因果链；"
+            "三、非线性阈值触发规则与条件概率；四、离散状态/配置与数组级指标变化；五、领域假设检验与证伪结论（含可能成因假设、平稳排除参考与下一步排查建议）。"
+        )
+        try:
+            llm_res = self.llm.chat_json(
+                system_prompt=sys_prompt,
+                user_prompt=json.dumps(structured_input, ensure_ascii=False),
+            )
+        except Exception as exc:
+            return None, f"llm_call_error: {exc}"
+
+        if not isinstance(llm_res, dict):
+            return None, "llm_non_dict_response"
+
+        cand = llm_res.get("report_markdown") or llm_res.get("markdown") or llm_res.get("direct_answer_template")
+        if not isinstance(cand, str) or len(cand.strip()) < 20:
+            return None, "llm_missing_report_markdown"
+        cand = cand.strip()
+
+        if not re.search(r"\{\{\s*claim:[A-Za-z0-9_\-]+\s*\}\}", cand):
+            return None, "llm_missing_claim_placeholders"
+
+        # 核验 1：所有 {{claim:id}} 标签均合法且无未核验裸数字
+        _, errs = render_and_verify_direct_answer(cand, claims)
+        if errs:
+            return None, f"verifier_rejected: {'; '.join(errs)}"
+
+        # 核验 2：剥离所有合法 {{claim:id}} 标签后，残余自由文本中严禁残留任何非豁免裸数字（防止 LLM 绕过占位符直接写数值）
+        stripped = re.sub(r"\{\{\s*claim:[A-Za-z0-9_\-]+\s*\}\}", " ", cand)
+        _, bare_errs = render_and_verify_direct_answer(stripped, [])
+        if bare_errs:
+            return None, f"bare_number_rejected: {'; '.join(bare_errs)}"
+
+        return cand, None
+
     def _synthesize_verified_report(
         self,
         ctx: AnalysisContext,
         artifacts: list[ToolArtifact],
         stop_reason: str,
+        causal_context: dict[str, Any] | None = None,
     ) -> FinalReport:
         art_map = {a.artifact_id: a for a in artifacts}
         claims: list[VerifiedClaim] = []
@@ -967,75 +1641,45 @@ class SRSOrchestrator:
                 )
         elif coup_art is not None and ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING:
             coup_data = coup_art.summary_dict.get("coupling") or {}
+            c_ctx = causal_context if causal_context is not None else {}
 
             def _cc(mp: str) -> str | None:
                 cid = claim_index.get((coup_art.artifact_id, mp))
                 return f"{{{{claim:{cid}}}}}" if cid else None
 
             if coup_data.get("mode") == "co_moving_scan":
-                anchor_m = coup_data.get("anchor_metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
-                ev_a = coup_data.get("event_anchor") or ctx.intent.resolved_event_anchor or {}
-                t_cell = coup_data.get("target_cell") or ev_a.get("cell_key")
-                n_scan = int(coup_data.get("scanned_metric_count") or 0)
-                n_pts = int(coup_data.get("paired_samples") or 0)
-                c_ab = _cc("$.coupling.anchor_before")
-                c_aa = _cc("$.coupling.anchor_after")
-
-                ev_hdr_parts: list[str] = []
-                if t_cell:
-                    ev_hdr_parts.append(f"小区 {t_cell}")
-                if ev_a.get("wall_time"):
-                    ev_hdr_parts.append(f"{ev_a['wall_time']}")
-                if ev_a.get("sfn") is not None:
-                    ev_hdr_parts.append(f"SFN {ev_a['sfn']}")
-                ev_hdr = f"（{' · '.join(ev_hdr_parts)}）" if ev_hdr_parts else ""
-                anchor_jump = f"，锚点 `{anchor_m}` 呈现 {c_ab} → {c_aa}" if (c_ab and c_aa) else ""
-
-                co_list = coup_data.get("co_moving_metrics") or []
-                st_list = coup_data.get("stable_reference_metrics") or []
-                clues = coup_data.get("hypothesis_clues") or []
-
-                sections: list[str] = [
-                    f"{unparsed_warn_prefix}{prefix}以 `{anchor_m}` 为锚点{ev_hdr}在局部窗口（{n_pts} 条样本）全表扫描 {n_scan} 个数值观测指标{anchor_jump}："
-                ]
-
-                if co_list:
-                    co_lines: list[str] = [f"**显著跟随变化指标（检出 {len(co_list)} 个）**"]
-                    for i, item in enumerate(co_list[:6]):
-                        m_name = item["metric"]
-                        cb = _cc(f"$.coupling.co_moving_metrics[{i}].val_before")
-                        ca = _cc(f"$.coupling.co_moving_metrics[{i}].val_after")
-                        cd = _cc(f"$.coupling.co_moving_metrics[{i}].delta")
-                        cr = _cc(f"$.coupling.co_moving_metrics[{i}].spearman_rho")
-                        segs: list[str] = []
-                        if cb and ca:
-                            d_txt = f"，变化 {cd}" if cd else ""
-                            segs.append(f"{cb} → {ca}{d_txt}")
-                        if cr:
-                            segs.append(f"Spearman ρ={cr}")
-                        co_lines.append(f"- `{m_name}`：{'，'.join(segs)}" if segs else f"- `{m_name}`")
-                    sections.append("\n".join(co_lines))
+                det_tpl = self._build_deterministic_causal_report(
+                    ctx=ctx,
+                    coup_art=coup_art,
+                    coup_data=coup_data,
+                    claim_index=claim_index,
+                    causal_context=c_ctx,
+                    unparsed_warn_prefix=unparsed_warn_prefix,
+                    prefix=prefix,
+                )
+                llm_tpl, fb_reason = self._try_controlled_llm_causal_synthesis(
+                    ctx=ctx,
+                    coup_art=coup_art,
+                    coup_data=coup_data,
+                    claims=claims,
+                    claim_index=claim_index,
+                    causal_context=c_ctx,
+                )
+                if llm_tpl is not None:
+                    tpl = f"{unparsed_warn_prefix}{prefix}{llm_tpl}" if (unparsed_warn_prefix or prefix) else llm_tpl
+                    c_ctx["llm_synthesis_used"] = True
+                    c_ctx["llm_synthesis_fallback_reason"] = None
                 else:
-                    sections.append("- 在事件窗口内未检出与锚点显著同步跳变的伴随指标。")
-
-                if st_list:
-                    st_lines: list[str] = ["**未跟随变化的关键平稳指标（排除参考）**"]
-                    for i, item in enumerate(st_list[:4]):
-                        m_name = item["metric"]
-                        cb = _cc(f"$.coupling.stable_reference_metrics[{i}].val_before")
-                        ca = _cc(f"$.coupling.stable_reference_metrics[{i}].val_after")
-                        if cb and ca:
-                            st_lines.append(f"- `{m_name}`：{cb} → {ca}（平稳）")
-                        else:
-                            st_lines.append(f"- `{m_name}`（平稳）")
-                    sections.append("\n".join(st_lines))
-
-                if clues:
-                    clue_lines = ["**可能成因假设（基于当前可观测数据的物理线索，最终定因需结合基带源码核实）**"]
-                    clue_lines.extend(f"- {cl}" for cl in clues)
-                    sections.append("\n".join(clue_lines))
-
-                tpl = "\n\n".join(sections)
+                    tpl = det_tpl
+                    c_ctx["llm_synthesis_used"] = False
+                    if fb_reason:
+                        c_ctx["llm_synthesis_fallback_reason"] = fb_reason
+                        if fb_reason.startswith(("verifier_rejected", "bare_number_rejected")):
+                            self.rt.logger.emit(
+                                "agent_trace",
+                                "llm_causal_synthesis_fallback",
+                                {"analysis_id": ctx.analysis_id, "reason": fb_reason},
+                            )
             else:
                 mx = coup_data.get("metric_x") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标X")
                 my = coup_data.get("metric_y") or (ctx.intent.target_metrics[1] if len(ctx.intent.target_metrics) > 1 else "指标Y")
@@ -1277,6 +1921,14 @@ class SRSOrchestrator:
         if all_errs:
             boundaries.extend([f"核验告警: {e}" for e in all_errs])
 
+        suggested_actions: list[str] = []
+        if causal_context and isinstance(causal_context.get("causal_evaluation"), dict):
+            top_h = causal_context["causal_evaluation"].get("top_hypothesis") or {}
+            for step in (top_h.get("engineering_next_steps") or [])[:4]:
+                if step and str(step) not in suggested_actions:
+                    suggested_actions.append(str(step))
+        suggested_actions.append("可在工作台图上框选异常区间发起定向深挖，或点击数据点毫秒级回查原始 CSV 行号。")
+
         report = FinalReport(
             analysis_id=ctx.analysis_id,
             output_mode=output_mode,  # type: ignore[arg-type]
@@ -1286,9 +1938,7 @@ class SRSOrchestrator:
             verified_claims=claims,
             boundary_and_gaps=list(dict.fromkeys(boundaries)),
             code_handoff_payload=code_handoff,
-            suggested_expert_actions=(
-                ["可在工作台图上框选异常区间发起定向深挖，或点击数据点毫秒级回查原始 CSV 行号。"]
-            ),
+            suggested_expert_actions=suggested_actions,
         )
         art_refs = [ArtifactRef.model_validate(a.model_dump()) for a in artifacts]
         report.rendered_markdown = render_final_report_markdown(report, art_refs)
@@ -1301,6 +1951,7 @@ class SRSOrchestrator:
         artifacts: list[ToolArtifact],
         t0: float,
         gate_rejections: int,
+        causal_context: dict[str, Any] | None = None,
     ) -> None:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         status = "COMPLETED" if report.output_mode == "CONCLUSIVE" else "COMPLETED_FACT_ONLY"
@@ -1327,14 +1978,21 @@ class SRSOrchestrator:
             cache_hits=0,
             output_mode=report.output_mode,
         )
+        trace_payload: dict[str, Any] = {
+            "analysis_id": ctx.analysis_id,
+            "output_mode": report.output_mode,
+            "stop_reason": report.stop_reason,
+            "steps": len(artifacts),
+            "latency_ms": round(latency_ms, 2),
+        }
+        if causal_context:
+            trace_payload["hypothesis_rounds"] = int(causal_context.get("hypothesis_rounds") or 1)
+            if causal_context.get("causal_graph_id"):
+                trace_payload["causal_graph_id"] = causal_context["causal_graph_id"]
+            if "llm_synthesis_used" in causal_context:
+                trace_payload["llm_synthesis_used"] = bool(causal_context["llm_synthesis_used"])
         self.rt.logger.emit(
             "agent_trace",
             "turn_completed",
-            {
-                "analysis_id": ctx.analysis_id,
-                "output_mode": report.output_mode,
-                "stop_reason": report.stop_reason,
-                "steps": len(artifacts),
-                "latency_ms": round(latency_ms, 2),
-            },
+            trace_payload,
         )

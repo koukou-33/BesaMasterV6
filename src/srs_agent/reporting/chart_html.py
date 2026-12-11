@@ -14,11 +14,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <title>{title}</title>
 <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
 <style>
-  body {{ margin:0; background:#0b1120; color:#e2e8f0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; display:flex; flex-direction:column; height:100vh; }}
+  body {{ margin:0; background:#0b1120; color:#e2e8f0; font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; display:flex; flex-direction:column; {body_height_css} }}
   header {{ padding:10px 16px; background:#111827; border-bottom:1px solid #1f2937; display:flex; justify-content:space-between; align-items:center; }}
   h1 {{ margin:0; font-size:15px; }}
   .meta {{ font-size:12px; color:#94a3b8; margin-top:2px; }}
-  #chart {{ flex:1; min-height:420px; width:100%; }}
+  #chart {{ {chart_box_css} width:100%; }}
   footer {{ padding:8px 16px; background:#111827; border-top:1px solid #1f2937; font-family:Consolas,monospace; font-size:12px; color:#7dd3fc; }}
 </style>
 </head>
@@ -59,7 +59,295 @@ function formatSlotTime(slotVal, spec, verbose) {{
   return verbose ? `${{label}} (SFN ${{sfn}}, slot ${{Math.floor(slotVal)}})` : label;
 }}
 
-function buildEChartsOption(spec) {{
+function buildCausalCouplingOption(spec, containerEl) {{
+  const cb = spec.children_breakdown || {{}};
+  const panels = (cb.panels && cb.panels.length)
+    ? cb.panels
+    : (spec.facet_cells || ["primary"]).map((lbl, i) => ({{
+        grid_index: i,
+        metric: spec.y_axes?.[i]?.metric || lbl,
+        panel_title: spec.y_axes?.[i]?.panel_title || lbl,
+        is_primary: i === 0,
+        threshold: spec.y_axes?.[i]?.threshold || null
+      }}));
+  const nPanels = panels.length;
+  const allXIdx = panels.map((_, i) => i);
+  const xBounds = spec.shared_x_frame_bounds || null;
+
+  const containerH = Math.max(460, (containerEl && containerEl.clientHeight) ? containerEl.clientHeight : (210 * nPanels + 110));
+  const headerTop = 94;
+  const bottomReserve = 72;
+  const panelGap = 48;
+  const usableH = Math.max(120 * nPanels, containerH - headerTop - bottomReserve - panelGap * (nPanels - 1));
+  const eachH = Math.max(120, Math.floor(usableH / nPanels));
+
+  const gridTops = panels.map((_, i) => headerTop + i * (eachH + panelGap));
+
+  const titles = [{{
+    text: spec.title || "",
+    subtext: spec.subtitle || "",
+    left: 14,
+    top: 6,
+    textStyle: {{ fontSize: 13.5, fontWeight: 600, color: "#e2e8f0" }},
+    subtextStyle: {{ fontSize: 11, color: "#94a3b8" }}
+  }}];
+
+  panels.forEach((p, i) => {{
+    titles.push({{
+      text: p.panel_title || p.metric || `Panel ${{i + 1}}`,
+      left: 82,
+      top: gridTops[i] - 24,
+      textStyle: {{
+        fontSize: 11.5,
+        fontWeight: 600,
+        color: p.is_primary ? "#fda4af" : "#7dd3fc"
+      }}
+    }});
+  }});
+
+  // 统计各子图 Y 范围（确保水平阈值线 T* 不会被 scale:true 裁剪出可视区）
+  const panelYMin = {{}};
+  const panelYMax = {{}};
+  (spec.series || []).forEach(s => {{
+    const gi = s.grid_index || 0;
+    (s.data || []).forEach(pt => {{
+      const y = pt[1];
+      if (typeof y === "number" && Number.isFinite(y)) {{
+        panelYMin[gi] = panelYMin[gi] == null ? y : Math.min(panelYMin[gi], y);
+        panelYMax[gi] = panelYMax[gi] == null ? y : Math.max(panelYMax[gi], y);
+      }}
+    }});
+  }});
+
+  const yAxes = panels.map((p, i) => {{
+    const th = p.threshold || spec.y_axes?.[i]?.threshold || null;
+    let yMin = undefined;
+    let yMax = undefined;
+    if (th && typeof th.value === "number" && Number.isFinite(th.value) && panelYMin[i] != null && panelYMax[i] != null) {{
+      const lo = Math.min(panelYMin[i], th.value);
+      const hi = Math.max(panelYMax[i], th.value);
+      const pad = Math.max(0.5, (hi - lo) * 0.12);
+      yMin = Number((lo - pad).toFixed(3));
+      yMax = Number((hi + pad).toFixed(3));
+    }}
+    return {{
+      type: "value",
+      gridIndex: i,
+      scale: true,
+      min: yMin,
+      max: yMax,
+      name: spec.y_axes?.[i]?.name || p.metric || "",
+      nameLocation: "middle",
+      nameGap: 52,
+      nameTextStyle: {{ fontSize: 11, color: "#94a3b8" }},
+      axisLine: {{ lineStyle: {{ color: "#334155" }} }},
+      splitLine: {{ lineStyle: {{ color: "rgba(148,163,184,0.12)" }} }},
+      axisLabel: {{ fontSize: 10, color: "#94a3b8" }}
+    }};
+  }});
+
+  const vMarkers = (cb.vertical_markers && cb.vertical_markers.length)
+    ? cb.vertical_markers
+    : (spec.mark_lines || []).filter(ml => (ml.grid_index || 0) === 0).map(ml => ({{
+        x_value: ml.x_slot,
+        kind: ml.kind === "changepoint" ? "primary_jump" : "leading_onset",
+        label: ml.label,
+        color: ml.kind === "changepoint" ? "#f43f5e" : "#22d3ee"
+      }}));
+
+  const seriesMeta = cb.series_meta || {{}};
+  const targetPalette = ["#38bdf8", "#a78bfa", "#f59e0b"];
+  const mlAttached = {{}};
+
+  const seriesOpts = (spec.series || []).map(s => {{
+    const gi = s.grid_index || 0;
+    const meta = seriesMeta[s.series_id] || {{}};
+    const isPeer = meta.cell_role === "peer";
+    const isPrimary = gi === 0;
+    const data = s.data || [];
+    const lineColor = isPeer
+      ? "#94a3b8"
+      : (isPrimary ? "#fb7185" : targetPalette[(gi - 1) % targetPalette.length]);
+
+    const sObj = {{
+      name: s.name,
+      type: "line",
+      xAxisIndex: gi,
+      yAxisIndex: gi,
+      showSymbol: !isPeer && data.length <= 45,
+      symbolSize: 4,
+      smooth: false,
+      connectNulls: true,
+      z: isPeer ? 2 : 4,
+      lineStyle: {{
+        width: isPeer ? 1.6 : (isPrimary ? 2.4 : 2.1),
+        type: isPeer ? "dashed" : "solid",
+        color: lineColor,
+        opacity: isPeer ? 0.85 : 1.0
+      }},
+      itemStyle: {{ color: lineColor }},
+      data: data
+    }};
+    if (isPrimary && !isPeer) {{
+      sObj.areaStyle = {{ color: "rgba(251,113,133,0.10)" }};
+    }}
+
+    if (!mlAttached[gi]) {{
+      const mlData = [];
+      vMarkers.forEach((vm, mIdx) => {{
+        const isPrimaryJump = vm.kind === "primary_jump";
+        const matchPanel = vm.metric && panels[gi] && vm.metric === panels[gi].metric;
+        const showLbl = (gi === 0) || (!isPrimaryJump && matchPanel);
+        mlData.push({{
+          xAxis: vm.x_value,
+          name: vm.label,
+          lineStyle: {{
+            type: "dashed",
+            color: vm.color || (isPrimaryJump ? "#f43f5e" : "#22d3ee"),
+            width: isPrimaryJump ? 1.6 : 1.4
+          }},
+          label: {{
+            show: showLbl,
+            position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
+            formatter: vm.label,
+            fontSize: 10,
+            color: vm.color || (isPrimaryJump ? "#fda4af" : "#67e8f9"),
+            backgroundColor: "rgba(15,23,42,0.88)",
+            padding: [2, 5],
+            borderRadius: 3
+          }}
+        }});
+      }});
+
+      const th = panels[gi]?.threshold || spec.y_axes?.[gi]?.threshold || null;
+      if (th && typeof th.value === "number" && Number.isFinite(th.value)) {{
+        mlData.push({{
+          yAxis: th.value,
+          name: th.label || `T* = ${{th.value}}`,
+          lineStyle: {{ type: "dashed", color: "#fbbf24", width: 1.5 }},
+          label: {{
+            show: true,
+            position: "insideEndTop",
+            formatter: th.label || `T* = ${{th.value}}`,
+            fontSize: 10,
+            color: "#fde68a",
+            backgroundColor: "rgba(15,23,42,0.90)",
+            padding: [2, 6],
+            borderRadius: 3
+          }}
+        }});
+      }}
+
+      if (mlData.length) {{
+        mlAttached[gi] = true;
+        sObj.markLine = {{
+          symbol: "none",
+          silent: true,
+          animation: false,
+          data: mlData
+        }};
+      }}
+    }}
+    return sObj;
+  }});
+
+  return {{
+    backgroundColor: "#0b1120",
+    title: titles,
+    legend: {{
+      top: 48,
+      left: 14,
+      right: 110,
+      type: "scroll",
+      textStyle: {{ fontSize: 11, color: "#cbd5e1" }}
+    }},
+    axisPointer: {{
+      link: [{{ xAxisIndex: "all" }}],
+      lineStyle: {{ color: "#38bdf8", width: 1, type: "dashed" }}
+    }},
+    tooltip: {{
+      trigger: "axis",
+      axisPointer: {{ type: "cross" }},
+      backgroundColor: "rgba(15,23,42,0.95)",
+      borderColor: "#334155",
+      textStyle: {{ color: "#e2e8f0", fontSize: 11.5 }},
+      formatter: (params) => {{
+        const list = Array.isArray(params) ? params : [params];
+        if (!list.length) return "";
+        const xVal = Array.isArray(list[0].value) ? list[0].value[0] : list[0].axisValue;
+        const lines = [`<div style="font-weight:600;margin-bottom:4px;color:#7dd3fc;">${{formatSlotTime(xVal, spec, true)}}</div>`];
+        list.forEach(p => {{
+          const yVal = Array.isArray(p.value) ? p.value[1] : p.value;
+          if (yVal == null) return;
+          lines.push(`${{p.marker}} ${{p.seriesName}}: <b>${{yVal}}</b>`);
+        }});
+        return lines.join("<br/>");
+      }}
+    }},
+    toolbox: {{
+      right: 16,
+      top: 8,
+      feature: {{
+        brush: {{ type: ["lineX", "clear"], title: {{ lineX: "横向框选时间区间", clear: "清除框选" }} }},
+        restore: {{ title: "重置缩放" }}
+      }}
+    }},
+    brush: {{
+      xAxisIndex: allXIdx,
+      brushType: "lineX",
+      brushMode: "single",
+      throttleType: "debounce",
+      throttleDelay: 200,
+      brushStyle: {{ borderWidth: 1, color: "rgba(56,189,248,0.16)", borderColor: "#38bdf8" }}
+    }},
+    grid: panels.map((_, i) => ({{
+      left: 82,
+      right: 34,
+      top: gridTops[i],
+      height: eachH
+    }})),
+    xAxis: panels.map((_, i) => ({{
+      type: "value",
+      gridIndex: i,
+      scale: spec.x_unit === "epoch_ms",
+      min: xBounds ? xBounds[0] : undefined,
+      max: xBounds ? xBounds[1] : undefined,
+      name: i === nPanels - 1 ? spec.x_axis_name : "",
+      nameLocation: "middle",
+      nameGap: 26,
+      nameTextStyle: {{ fontSize: 11, color: "#94a3b8" }},
+      axisLine: {{ lineStyle: {{ color: "#334155" }} }},
+      splitLine: {{ lineStyle: {{ color: "rgba(148,163,184,0.10)" }} }},
+      axisLabel: {{
+        formatter: v => formatSlotTime(v, spec, false),
+        fontSize: 10,
+        color: "#94a3b8",
+        hideOverlap: true
+      }}
+    }})),
+    yAxis: yAxes,
+    dataZoom: [
+      {{ type: "inside", xAxisIndex: allXIdx }},
+      {{
+        type: "slider",
+        xAxisIndex: allXIdx,
+        bottom: 10,
+        height: 20,
+        borderColor: "#334155",
+        backgroundColor: "#111827",
+        fillerColor: "rgba(56,189,248,0.18)",
+        textStyle: {{ color: "#94a3b8", fontSize: 10 }},
+        labelFormatter: v => formatSlotTime(v, spec, false)
+      }}
+    ],
+    series: seriesOpts
+  }};
+}}
+
+function buildEChartsOption(spec, containerEl) {{
+  if (spec.children_breakdown && spec.children_breakdown.mode === "causal_coupling") {{
+    return buildCausalCouplingOption(spec, containerEl);
+  }}
   const cells = (spec.facet_cells && spec.facet_cells.length) ? spec.facet_cells : ["default_cell"];
   const nCells = cells.length;
   let option = {{
@@ -329,7 +617,7 @@ function buildEChartsOption(spec) {{
     return;
   }}
   const chart = echarts.init(el, "dark");
-  chart.setOption(buildEChartsOption(SPEC), true);
+  chart.setOption(buildEChartsOption(SPEC, el), true);
   if (SPEC.chart_type === "scatter") {{
     chart.dispatchAction({{ type: "takeGlobalCursor", key: "brush", brushOption: {{ brushType: "lineX", brushMode: "single" }} }});
     chart.on("brushEnd", (params) => {{
@@ -354,13 +642,28 @@ function buildEChartsOption(spec) {{
 """
 
 
+def _compute_chart_container_css(spec: ChartSpec) -> tuple[str, str]:
+    """为多子图 causal_coupling 规约分配充足动态高度（~210px * panel_count + 110px，最低 460px），
+    同时保持现有单/双小区图表布局 100% 不变。"""
+    cb = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
+    if cb.get("mode") == "causal_coupling":
+        panels = cb.get("panels")
+        panel_count = max(1, len(panels) if isinstance(panels, list) and panels else len(spec.facet_cells or [1]))
+        height_px = max(460, 210 * panel_count + 110)
+        return "min-height:100vh;", f"height:{height_px}px; min-height:{height_px}px;"
+    return "height:100vh;", "flex:1; min-height:420px;"
+
+
 def render_chart_html(spec: ChartSpec, out_path: Path | None = None) -> str:
+    body_height_css, chart_box_css = _compute_chart_container_css(spec)
     html = _HTML_TEMPLATE.format(
         title=spec.title,
         artifact_id=spec.artifact_id,
         chart_type=spec.chart_type.value,
         drill_level=spec.drill_level.value,
         coverage_status=spec.coverage_status,
+        body_height_css=body_height_css,
+        chart_box_css=chart_box_css,
         spec_json=safe_json_dumps(spec.model_dump()),
     )
     if out_path is not None:

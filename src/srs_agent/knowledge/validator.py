@@ -1,4 +1,4 @@
-"""知识资产与 Playbook 静态契约门禁（CI 必跑，v6.1）
+r"""知识资产与 Playbook 静态契约门禁（CI 必跑，v6.1）
 
 v6.1 强化校验内容：
 1. _concepts.yaml physical_roles 白名单完整性；
@@ -14,7 +14,10 @@ v6.1 强化校验内容：
 4. features/*.md YAML frontmatter：
    - [Bug 修复] 修复原 `not v.startswith("c")` 误跳过所有 `c` 开头字段（如 `codeUsrSpfFlag` / `compFlag` / `crnti`）的严重漏检缺陷，
      改为精确匹配条件引用 `^c\d+$` 与显式声明的衍生切片标识（`expected_enabled` / `ab_eligible_cohort`）；
-   - 所有引用标量字段与数组下标均真实存在于对应 field_catalog 且不越界。
+   - 所有引用标量字段与数组下标均真实存在于对应 field_catalog 且不越界；
+5. playbooks/causal_graphs/*.yaml：
+   - 必填顶层字段（id / version / target_metrics / description / hypotheses）与跨文件 graph id 唯一性；
+   - 假设必填字段完整性、图内 hypothesis id 唯一性以及 did_expectation / temporal_expectation / criterion type 等枚举白名单校验。
 """
 
 from __future__ import annotations
@@ -26,6 +29,13 @@ from typing import Any
 
 import yaml
 
+from .causal_graph import (
+    VALID_CRITERION_TYPES,
+    VALID_DID_EXPECTATIONS,
+    VALID_DID_PATTERNS,
+    VALID_TEMPORAL_EXPECTATIONS,
+    VALID_TEMPORAL_ROLES,
+)
 from ..schemas import (
     ANALYZE_SERIES_OP_TO_EVIDENCE,
     CHART_TYPE_TO_EVIDENCE,
@@ -277,7 +287,187 @@ def validate_knowledge_assets(assets_root: Path) -> list[str]:
             elif ref not in known_scalars:
                 errors.append(f"{feat_path}: 引用字段 {ref!r} 未在 {st} 字段字典中定义")
 
+    # 4. 校验 playbooks/causal_graphs/*.yaml
+    _validate_causal_graphs(assets_root, errors)
+
     return errors
+
+
+_REQUIRED_CAUSAL_HYP_KEYS = (
+    "id",
+    "title",
+    "mechanism",
+    "check_metrics",
+    "array_metrics",
+    "discrete_flags",
+    "did_expectation",
+    "temporal_expectation",
+    "confirm_criteria",
+    "falsify_criteria",
+    "followup_focus_metrics",
+    "followup_focus_arrays",
+    "engineering_next_steps",
+)
+_CAUSAL_HYP_STR_LIST_KEYS = (
+    "check_metrics",
+    "array_metrics",
+    "discrete_flags",
+    "followup_focus_metrics",
+    "followup_focus_arrays",
+    "engineering_next_steps",
+)
+_VALID_THRESHOLD_DIRECTIONS = frozenset({"<", ">=", "<=", ">"})
+_VALID_DELTA_DIRECTIONS = frozenset({"positive", "negative", "any"})
+
+
+def _validate_causal_graphs(assets_root: Path, errors: list[str]) -> None:
+    cg_dir = assets_root / "playbooks" / "causal_graphs"
+    if not cg_dir.is_dir():
+        return
+
+    seen_graph_ids: set[str] = set()
+    for cg_path in sorted(cg_dir.glob("*.yaml")):
+        data = yaml.safe_load(cg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            errors.append(f"{cg_path}: 因果图顶层必须为 YAML 映射对象")
+            continue
+
+        gid = data.get("id")
+        if not isinstance(gid, str) or not gid.strip():
+            errors.append(f"{cg_path}: 缺失或非法的顶层 id")
+        elif gid in seen_graph_ids:
+            errors.append(f"{cg_path}: 重复的因果图 id={gid!r}")
+        else:
+            seen_graph_ids.add(gid)
+
+        version = data.get("version")
+        if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+            errors.append(f"{cg_path}: version 必须为 >= 1 的整数，当前={version!r}")
+
+        target_metrics = data.get("target_metrics")
+        if (
+            not isinstance(target_metrics, list)
+            or not target_metrics
+            or not all(isinstance(m, str) and m.strip() for m in target_metrics)
+        ):
+            errors.append(f"{cg_path}: target_metrics 必须为非空字符串列表")
+
+        desc = data.get("description")
+        if not isinstance(desc, str) or not desc.strip():
+            errors.append(f"{cg_path}: 缺失或空的 description")
+
+        hyps = data.get("hypotheses")
+        if not isinstance(hyps, list) or not hyps:
+            errors.append(f"{cg_path}: hypotheses 必须为非空假设列表")
+            continue
+
+        seen_hyp_ids: set[str] = set()
+        for idx, hyp in enumerate(hyps):
+            if not isinstance(hyp, dict):
+                errors.append(f"{cg_path}: hypotheses[{idx}] 必须为对象")
+                continue
+
+            hid = hyp.get("id")
+            if not isinstance(hid, str) or not hid.strip():
+                errors.append(f"{cg_path}: hypotheses[{idx}] 缺失或非法的 id")
+                hid_label = f"hypotheses[{idx}]"
+            else:
+                hid_label = hid
+                if hid in seen_hyp_ids:
+                    errors.append(f"{cg_path}::{hid}: 图内存在重复的假设 id")
+                else:
+                    seen_hyp_ids.add(hid)
+
+            for req_key in _REQUIRED_CAUSAL_HYP_KEYS:
+                if req_key not in hyp:
+                    errors.append(f"{cg_path}::{hid_label}: 缺失必填假设字段 {req_key!r}")
+
+            for str_key in ("title", "mechanism"):
+                val = hyp.get(str_key)
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"{cg_path}::{hid_label}: {str_key} 必须为非空字符串")
+
+            for list_key in _CAUSAL_HYP_STR_LIST_KEYS:
+                val = hyp.get(list_key)
+                if not isinstance(val, list) or not all(
+                    isinstance(x, str) and x.strip() for x in val
+                ):
+                    errors.append(f"{cg_path}::{hid_label}: {list_key} 必须为字符串列表")
+
+            did_exp = hyp.get("did_expectation")
+            if did_exp not in VALID_DID_EXPECTATIONS:
+                errors.append(
+                    f"{cg_path}::{hid_label}: did_expectation={did_exp!r} 不在白名单 {sorted(VALID_DID_EXPECTATIONS)} 中"
+                )
+
+            temp_exp = hyp.get("temporal_expectation")
+            if temp_exp not in VALID_TEMPORAL_EXPECTATIONS:
+                errors.append(
+                    f"{cg_path}::{hid_label}: temporal_expectation={temp_exp!r} 不在白名单 {sorted(VALID_TEMPORAL_EXPECTATIONS)} 中"
+                )
+
+            for crit_section in ("confirm_criteria", "falsify_criteria"):
+                crits = hyp.get(crit_section)
+                if not isinstance(crits, list):
+                    errors.append(f"{cg_path}::{hid_label}: {crit_section} 必须为列表")
+                    continue
+                if crit_section == "confirm_criteria" and not crits:
+                    errors.append(f"{cg_path}::{hid_label}: confirm_criteria 不能为空")
+                    continue
+                for c_idx, crit in enumerate(crits):
+                    if not isinstance(crit, dict):
+                        errors.append(
+                            f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: 准则必须为对象"
+                        )
+                        continue
+                    ctype = crit.get("type")
+                    if ctype not in VALID_CRITERION_TYPES:
+                        errors.append(
+                            f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: 非法 criterion type={ctype!r}"
+                        )
+                    for pat_key in ("patterns", "forbidden_patterns"):
+                        if pat_key in crit:
+                            pats = crit[pat_key]
+                            if not isinstance(pats, list) or not all(
+                                p in VALID_DID_PATTERNS for p in pats
+                            ):
+                                errors.append(
+                                    f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: {pat_key} 包含非法 DiD 模式 {pats!r}"
+                                )
+                    if "roles" in crit:
+                        roles = crit["roles"]
+                        if not isinstance(roles, list) or not all(
+                            r in VALID_TEMPORAL_ROLES for r in roles
+                        ):
+                            errors.append(
+                                f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: roles 包含非法时序角色 {roles!r}"
+                            )
+                    if "direction" in crit and crit["direction"] is not None:
+                        dval = crit["direction"]
+                        if ctype == "threshold_rule":
+                            if dval not in _VALID_THRESHOLD_DIRECTIONS:
+                                errors.append(
+                                    f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: 非法 threshold direction={dval!r}"
+                                )
+                        elif ctype in ("did_pattern", "co_moving"):
+                            if dval not in _VALID_DELTA_DIRECTIONS:
+                                errors.append(
+                                    f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: 非法 direction={dval!r}"
+                                )
+                    if "weight" in crit:
+                        w = crit["weight"]
+                        if isinstance(w, bool) or not isinstance(w, (int, float)) or w <= 0:
+                            errors.append(
+                                f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: weight 必须为正数，当前={w!r}"
+                            )
+                    for bool_key in ("required", "is_context_only"):
+                        if bool_key in crit and not isinstance(crit[bool_key], bool):
+                            errors.append(
+                                f"{cg_path}::{hid_label}.{crit_section}[{c_idx}]: {bool_key} 必须为布尔值，当前={crit[bool_key]!r}"
+                            )
+
+
+validate_all = validate_knowledge_assets
 
 
 if __name__ == "__main__":

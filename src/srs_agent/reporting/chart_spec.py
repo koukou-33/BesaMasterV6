@@ -553,3 +553,760 @@ def build_joint_timeseries_chart_spec(
         mark_lines=all_mark_lines,
         series=all_series,
     )
+
+
+_DID_PATTERN_LABELS: dict[str, str] = {
+    "cell_exclusive_jump": "单小区独有跳变",
+    "common_drift_threshold_gap": "同漂移/基线差",
+    "common_drift_no_gap": "同向漂移",
+}
+
+
+def _to_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
+
+
+def _parse_time_label_to_utc_ms(label: Any, date_hint: str | None = None) -> int | None:
+    """将 HH:MM:SS(.mmm) 或带日期的墙钟字符串解析为 UTC 毫秒。"""
+    if label is None:
+        return None
+    text = str(label).strip()
+    if not text or text.startswith("+"):
+        return None
+    if "T" in text and ("-" in text or "/" in text):
+        parts = text.split("T", 1)
+        return _parse_wall_utc_ms(parts[0], parts[1].rstrip("Z"))
+    if " " in text:
+        parts = text.split(" ", 1)
+        parsed = _parse_wall_utc_ms(parts[0], parts[1])
+        if parsed is not None:
+            return parsed
+    return _parse_wall_utc_ms(date_hint or "1970-01-01", text)
+
+
+def _extract_xy_points(
+    raw: Any,
+    shared_x: list[float] | None,
+    x_scale: float,
+) -> list[list[float]]:
+    """兼容平行数组 / [[x, y], ...] / 字典列表 / {frame_seq, values} 等多种序列格式。"""
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        for k in ("points", "data", "xy"):
+            if k in raw and raw[k] is not None:
+                return _extract_xy_points(raw[k], shared_x, x_scale)
+        xs_raw = (
+            raw.get("epoch_ms")
+            or raw.get("radio_slots")
+            or raw.get("radio_slot")
+            or raw.get("slots")
+            or raw.get("frame_seq")
+            or raw.get("x")
+        )
+        ys_raw = raw.get("values") if "values" in raw else raw.get("y")
+        if isinstance(ys_raw, (list, tuple)):
+            xs_use = [_to_finite_float(v) for v in xs_raw] if isinstance(xs_raw, (list, tuple)) else shared_x
+            if xs_use is None:
+                return []
+            pts: list[list[float]] = []
+            for x_v, y_v in zip(xs_use, ys_raw):
+                xf = _to_finite_float(x_v)
+                yf = _to_finite_float(y_v)
+                if xf is not None and yf is not None:
+                    pts.append([round(xf * x_scale, 4), round(yf, 4)])
+            return pts
+        return []
+
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        return []
+
+    first_non_none = next((item for item in raw if item is not None), None)
+    if first_non_none is None:
+        return []
+
+    pts_out: list[list[float]] = []
+    if isinstance(first_non_none, (list, tuple)):
+        for pair in raw:
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                continue
+            xf = _to_finite_float(pair[0])
+            yf = _to_finite_float(pair[1])
+            if xf is not None and yf is not None:
+                pts_out.append([round(xf * x_scale, 4), round(yf, 4)])
+        return pts_out
+
+    if isinstance(first_non_none, dict):
+        for rec in raw:
+            if not isinstance(rec, dict):
+                continue
+            x_raw = (
+                rec.get("x")
+                if "x" in rec
+                else rec.get("frame_seq")
+                if "frame_seq" in rec
+                else rec.get("radio_slot")
+                if "radio_slot" in rec
+                else rec.get("epoch_ms")
+            )
+            y_raw = (
+                rec.get("y")
+                if "y" in rec
+                else rec.get("value")
+                if "value" in rec
+                else rec.get("val")
+            )
+            xf = _to_finite_float(x_raw)
+            yf = _to_finite_float(y_raw)
+            if xf is not None and yf is not None:
+                pts_out.append([round(xf * x_scale, 4), round(yf, 4)])
+        return pts_out
+
+    # 1D 标量数组：与 shared_x 对齐
+    if shared_x is None:
+        return []
+    for x_v, y_v in zip(shared_x, raw):
+        xf = _to_finite_float(x_v)
+        yf = _to_finite_float(y_v)
+        if xf is not None and yf is not None:
+            pts_out.append([round(xf * x_scale, 4), round(yf, 4)])
+    return pts_out
+
+
+def _extract_cell_pair(
+    entry: dict[str, Any],
+    *,
+    target_cell: str,
+    peer_cell: str | None,
+    shared_x: list[float] | None,
+    x_scale: float,
+) -> tuple[list[list[float]], list[list[float]]]:
+    """从单个指标条目提取 (target_points, peer_points)，兼容多种键名与 cells 字典。"""
+    entry_x = shared_x
+    for xk in ("frame_seq", "radio_slots", "radio_slot", "slots", "epoch_ms"):
+        if isinstance(entry.get(xk), (list, tuple)) and entry.get(xk):
+            parsed_x = [_to_finite_float(v) for v in entry[xk]]
+            if any(v is not None for v in parsed_x):
+                entry_x = [v if v is not None else float("nan") for v in parsed_x]
+                break
+
+    cells_map = entry.get("cells") if isinstance(entry.get("cells"), dict) else {}
+
+    target_raw = None
+    for tk in ("target_values", "target_cell_values", "target_points", "target_series", "target", target_cell):
+        if tk in entry and entry[tk] is not None:
+            target_raw = entry[tk]
+            break
+    if target_raw is None and target_cell in cells_map:
+        target_raw = cells_map[target_cell]
+
+    peer_raw = None
+    for pk in ("peer_values", "peer_cell_values", "peer_points", "peer_series", "peer"):
+        if pk in entry and entry[pk] is not None:
+            peer_raw = entry[pk]
+            break
+    if peer_raw is None and peer_cell:
+        if peer_cell in entry and entry[peer_cell] is not None:
+            peer_raw = entry[peer_cell]
+        elif peer_cell in cells_map:
+            peer_raw = cells_map[peer_cell]
+
+    return (
+        _extract_xy_points(target_raw, entry_x, x_scale),
+        _extract_xy_points(peer_raw, entry_x, x_scale),
+    )
+
+
+def _normalize_threshold_meta(
+    item: dict[str, Any],
+    bundle_thresholds: dict[str, Any],
+) -> dict[str, Any] | None:
+    """规范化面板阈值 T* 元信息，生成简洁可读的水平参考线标签。"""
+    metric = str(item.get("metric") or item.get("name") or "")
+    raw_th = item.get("threshold")
+    if raw_th is None:
+        raw_th = item.get("threshold_rule")
+    if raw_th is None and metric and metric in bundle_thresholds:
+        raw_th = bundle_thresholds[metric]
+
+    val: float | None = None
+    direction = str(item.get("threshold_direction") or "").strip()
+    p_trig = _to_finite_float(item.get("p_anomaly_triggered"))
+    lift = _to_finite_float(item.get("lift"))
+    custom_label = str(item.get("threshold_label") or "").strip()
+
+    if isinstance(raw_th, dict):
+        for vk in ("threshold", "value", "t_star", "split_value"):
+            cand = _to_finite_float(raw_th.get(vk))
+            if cand is not None:
+                val = cand
+                break
+        direction = str(raw_th.get("direction") or raw_th.get("op") or direction).strip()
+        if p_trig is None:
+            p_trig = _to_finite_float(raw_th.get("p_anomaly_triggered") or raw_th.get("trigger_anomaly_rate"))
+        if lift is None:
+            lift = _to_finite_float(raw_th.get("lift"))
+        custom_label = str(raw_th.get("label") or custom_label).strip()
+    else:
+        val = _to_finite_float(raw_th)
+        if val is None:
+            val = _to_finite_float(item.get("threshold_value") or item.get("t_star"))
+
+    if val is None:
+        return None
+
+    val_str = f"{val:g}"
+    op_str = f"{direction} " if direction else "= "
+    if custom_label:
+        label = custom_label
+    else:
+        parts = [f"T* {op_str}{val_str}"]
+        if p_trig is not None:
+            pct = p_trig * 100.0 if 0.0 <= p_trig <= 1.0 else p_trig
+            parts.append(f"异常率 {pct:.0f}%")
+        elif lift is not None:
+            parts.append(f"lift {lift:.1f}x")
+        label = " | ".join(parts)
+
+    return {
+        "value": round(val, 4),
+        "direction": direction or None,
+        "p_anomaly_triggered": round(p_trig, 4) if p_trig is not None else None,
+        "lift": round(lift, 3) if lift is not None else None,
+        "label": label,
+    }
+
+
+def _format_causal_panel_title(
+    metric: str,
+    *,
+    is_primary: bool,
+    target_cell: str,
+    peer_cell: str | None,
+    temporal_role: str | None,
+    lead_frames: int | float | None,
+    did_pattern: str | None,
+    has_threshold: bool,
+) -> tuple[str, str]:
+    """返回 (panel_title_with_badge, short_badge)。"""
+    tags: list[str] = []
+    if is_primary:
+        tags.append("主异常指标")
+        if peer_cell:
+            tags.append(f"{target_cell} vs {peer_cell}")
+        else:
+            tags.append(str(target_cell))
+    else:
+        role_u = str(temporal_role or "").strip().upper()
+        lf = _to_finite_float(lead_frames)
+        if role_u:
+            if lf is not None and abs(lf) > 0:
+                lf_i = int(round(lf))
+                if role_u == "LEADING":
+                    tags.append(f"LEADING +{abs(lf_i)}frm")
+                elif role_u == "LAGGING":
+                    tags.append(f"LAGGING -{abs(lf_i)}frm")
+                else:
+                    sign = "+" if lf_i > 0 else ""
+                    tags.append(f"{role_u} {sign}{lf_i}frm")
+            else:
+                tags.append(role_u)
+        if did_pattern:
+            tags.append(_DID_PATTERN_LABELS.get(str(did_pattern), str(did_pattern)))
+        if has_threshold:
+            tags.append("阈值触发")
+
+    badge = " | ".join(tags)
+    full = f"{metric} [{badge}]" if badge else metric
+    return full, badge
+
+
+def _extract_vertical_markers(
+    series_bundle: dict[str, Any],
+    *,
+    x_unit: str,
+    slots_per_frame: int,
+    primary_metric: str,
+    date_hint: str | None,
+) -> list[dict[str, Any]]:
+    """提取全子图共享的垂直虚线事件锚点（主异常突变点 + 领先/阈值触发点 + 离散状态翻转点）。"""
+    raw_markers = series_bundle.get("markers")
+    marker_items: list[dict[str, Any]] = []
+    if isinstance(raw_markers, list):
+        marker_items = [m for m in raw_markers if isinstance(m, dict)]
+    elif isinstance(raw_markers, dict):
+        for mk, mv in raw_markers.items():
+            if isinstance(mv, dict):
+                merged = dict(mv)
+                merged.setdefault("kind", mk)
+                marker_items.append(merged)
+            elif _to_finite_float(mv) is not None:
+                marker_items.append({"kind": mk, "frame_seq": mv})
+
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[float, str]] = set()
+    has_primary = False
+
+    def _resolve_marker_x(m: dict[str, Any]) -> float | None:
+        if x_unit == "epoch_ms":
+            em = _to_finite_float(m.get("epoch_ms") or m.get("x_ms"))
+            if em is not None:
+                return em
+            tl = m.get("time_label") or m.get("wall_time")
+            parsed_ms = _parse_time_label_to_utc_ms(tl, date_hint)
+            return float(parsed_ms) if parsed_ms is not None else None
+        # slot 模式：若显式给 radio_slot/x_slot 则直接使用，否则按 frame_seq * slots_per_frame 换算
+        rs = _to_finite_float(m.get("radio_slot") if "radio_slot" in m else m.get("x_slot"))
+        if rs is not None:
+            return rs
+        fs = _to_finite_float(
+            m.get("frame_seq")
+            if "frame_seq" in m
+            else m.get("event_frame_seq")
+            if "event_frame_seq" in m
+            else m.get("x_frame")
+            if "x_frame" in m
+            else m.get("x")
+        )
+        if fs is not None:
+            return fs * float(slots_per_frame)
+        return None
+
+    for m in marker_items:
+        x_val = _resolve_marker_x(m)
+        if x_val is None:
+            continue
+        raw_kind = str(m.get("kind") or m.get("type") or "leading_onset").strip().lower()
+        if any(k in raw_kind for k in ("primary", "event", "jump", "changepoint")):
+            canon_kind = "primary_jump"
+            spec_kind = "changepoint"
+            color = "#f43f5e"
+            has_primary = True
+        elif any(k in raw_kind for k in ("flip", "bwp", "discrete", "config")):
+            canon_kind = "discrete_flip"
+            spec_kind = "bwp_switch"
+            color = "#a78bfa"
+        elif "threshold" in raw_kind or "cross" in raw_kind:
+            canon_kind = "leading_threshold_cross"
+            spec_kind = "feature_toggle"
+            color = "#34d399"
+        else:
+            canon_kind = "leading_onset"
+            spec_kind = "feature_toggle"
+            color = "#22d3ee"
+
+        dedup_key = (round(x_val, 3), canon_kind)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        time_lbl = str(m.get("time_label") or m.get("wall_time") or "").strip()
+        m_metric = str(m.get("metric") or "").strip()
+        custom_lbl = str(m.get("label") or m.get("name") or "").strip()
+        if custom_lbl:
+            lbl = custom_lbl
+        elif canon_kind == "primary_jump":
+            lbl = f"{primary_metric} 突变" + (f" @{time_lbl}" if time_lbl else "")
+        elif canon_kind == "discrete_flip":
+            lbl = f"状态翻转{f' ({m_metric})' if m_metric else ''}" + (f" @{time_lbl}" if time_lbl else "")
+        elif canon_kind == "leading_threshold_cross":
+            lbl = f"阈值穿越{f' ({m_metric})' if m_metric else ''}" + (f" @{time_lbl}" if time_lbl else "")
+        else:
+            lbl = f"领先变化{f' ({m_metric})' if m_metric else ''}" + (f" @{time_lbl}" if time_lbl else "")
+
+        out.append(
+            {
+                "x_value": round(x_val, 4),
+                "kind": canon_kind,
+                "spec_kind": spec_kind,
+                "label": lbl,
+                "metric": m_metric or None,
+                "time_label": time_lbl or None,
+                "color": color,
+            }
+        )
+
+    # 若 markers 中未包含主异常突变点，自动从顶层 event_radio_slot / event_frame_seq 补齐
+    if not has_primary:
+        ev_stub: dict[str, Any] = {}
+        for k in ("event_radio_slot", "event_slot", "event_frame_seq", "event_epoch_ms"):
+            if series_bundle.get(k) is not None:
+                if k in ("event_radio_slot", "event_slot"):
+                    ev_stub["radio_slot"] = series_bundle[k]
+                elif k == "event_epoch_ms":
+                    ev_stub["epoch_ms"] = series_bundle[k]
+                else:
+                    ev_stub["frame_seq"] = series_bundle[k]
+        ev_x = _resolve_marker_x(ev_stub)
+        if ev_x is not None:
+            ev_tl = str(series_bundle.get("event_time_label") or series_bundle.get("event_wall_time") or "").strip()
+            lbl = f"{primary_metric} 突变" + (f" @{ev_tl}" if ev_tl else "")
+            out.insert(
+                0,
+                {
+                    "x_value": round(ev_x, 4),
+                    "kind": "primary_jump",
+                    "spec_kind": "changepoint",
+                    "label": lbl,
+                    "metric": primary_metric,
+                    "time_label": ev_tl or None,
+                    "color": "#f43f5e",
+                },
+            )
+
+    return out
+
+
+def build_causal_coupling_chart_spec(
+    series_bundle: dict[str, Any],
+    title: str | None = None,
+    subtitle: str | None = None,
+    *,
+    artifact_id: str = "pending",
+    dataset_labels: dict[str, str] | None = None,
+    drill_level: DrillLevel = DrillLevel.CELL,
+    coverage_status: str = "complete",
+    scs_khz: int | None = None,
+) -> ChartSpec:
+    """构建同步联动双小区 + 多指标因果堆叠图 ChartSpec（ECharts 5 多 grid 垂直联动）。
+
+    布局与交互特性：
+    - Grid 0（顶部主图）：主异常指标（如 taValue），同时叠加异常小区（高亮实线）与对照小区（平稳虚线，若存在）。
+    - Grid 1..K（下方最多 3 个联动子图）：Top Leading / DiD 差异 / 阈值触发指标，展示统一对齐时间轴下的双小区曲线，
+      并附带时序角色 & DiD 标签徽章（如 `preSinr [LEADING +12frm | 阈值触发]`）。
+    - 全面板统一对齐 X 轴（帧级对齐 + 墙钟 HH:MM:SS.mmm 锚点）、全局 axisPointer 联动、底部共享 dataZoom 与横向框选。
+    - 贯穿全子图的垂直虚线 markLine（主异常突变时刻 + 领先/阈值触发时刻）以及携阈值面板的水平虚线 markLine（T*）。
+    """
+    bundle = series_bundle if isinstance(series_bundle, dict) else {}
+    primary_cfg = bundle.get("primary_series") if isinstance(bundle.get("primary_series"), dict) else {}
+
+    primary_metric = str(
+        bundle.get("primary_metric")
+        or primary_cfg.get("metric")
+        or primary_cfg.get("name")
+        or "primary_metric"
+    )
+    target_cell = str(
+        bundle.get("target_cell")
+        or primary_cfg.get("target_cell")
+        or "target_cell"
+    )
+    raw_peer = bundle.get("peer_cell") if bundle.get("peer_cell") is not None else primary_cfg.get("peer_cell")
+    peer_cell = str(raw_peer).strip() if raw_peer is not None and str(raw_peer).strip() else None
+
+    eff_scs = int(scs_khz or bundle.get("scs_khz") or 30)
+    slots_per_subframe = max(1, eff_scs // 15)
+    slots_per_frame = int(bundle.get("slots_per_frame") or (10 * slots_per_subframe))
+
+    # 解析共享 X 轴坐标体系（优先使用精确 radio_slot 与 time_anchor_slot 对齐，否则用 frame_seq * slots_per_frame，支持 epoch_ms）
+    raw_epoch_xs = bundle.get("epoch_ms") or bundle.get("timestamps_ms")
+    raw_slot_xs = bundle.get("radio_slots") or bundle.get("radio_slot") or bundle.get("slots")
+    raw_frame_xs = bundle.get("frame_seq") or bundle.get("frames")
+
+    if bundle.get("x_unit") == "epoch_ms" or (raw_epoch_xs and not raw_frame_xs and not raw_slot_xs):
+        x_unit: str = "epoch_ms"
+        x_scale = 1.0
+        shared_x_raw = raw_epoch_xs
+    elif raw_slot_xs:
+        x_unit = "slot"
+        x_scale = 1.0
+        shared_x_raw = raw_slot_xs
+    else:
+        x_unit = "slot"
+        x_scale = float(slots_per_frame)
+        shared_x_raw = raw_frame_xs
+
+    shared_x: list[float] | None = None
+    if isinstance(shared_x_raw, (list, tuple)) and shared_x_raw:
+        shared_x = [
+            fv if (fv := _to_finite_float(v)) is not None else float("nan")
+            for v in shared_x_raw
+        ]
+
+    # 收集顶层阈值映射（支持 dict 或 rule list 两种常见形式）
+    bundle_thresholds: dict[str, Any] = {}
+    for th_key in ("threshold_info", "threshold_rules", "thresholds"):
+        th_src = bundle.get(th_key)
+        if isinstance(th_src, dict):
+            for k, v in th_src.items():
+                bundle_thresholds.setdefault(str(k), v)
+        elif isinstance(th_src, list):
+            for rule in th_src:
+                if isinstance(rule, dict) and rule.get("metric"):
+                    bundle_thresholds.setdefault(str(rule["metric"]), rule)
+
+    # 墙钟时间锚点（让前端和离线 HTML 统一渲染 HH:MM:SS.mmm）
+    date_hint = str(bundle.get("uw_date") or bundle.get("date") or "").strip() or None
+    time_anchor_slot: int | None = (
+        int(bundle["time_anchor_slot"])
+        if bundle.get("time_anchor_slot") is not None
+        else None
+    )
+    time_anchor_epoch_ms: int | None = (
+        int(bundle["time_anchor_epoch_ms"])
+        if bundle.get("time_anchor_epoch_ms") is not None
+        else None
+    )
+    time_labels = bundle.get("time_labels") or bundle.get("wall_times") or []
+    if x_unit == "slot" and (time_anchor_slot is None or time_anchor_epoch_ms is None):
+        if shared_x and isinstance(time_labels, (list, tuple)):
+            for x_v, t_lbl in zip(shared_x, time_labels):
+                xf = _to_finite_float(x_v)
+                if xf is None:
+                    continue
+                t_ms = _parse_time_label_to_utc_ms(t_lbl, date_hint)
+                if t_ms is not None:
+                    time_anchor_slot = int(round(xf * x_scale))
+                    time_anchor_epoch_ms = t_ms
+                    break
+
+    # 组装面板定义：Panel 0 = 主指标，Panel 1..3 = 最多 3 个联动指标
+    coupled_raw = bundle.get("coupled_series") or []
+    coupled_items = [c for c in coupled_raw if isinstance(c, dict)][:3]
+
+    panels_input: list[tuple[bool, dict[str, Any]]] = [(True, primary_cfg or {"metric": primary_metric})]
+    for c_item in coupled_items:
+        panels_input.append((False, c_item))
+
+    facet_cells: list[str] = []
+    y_axes: list[dict[str, Any]] = []
+    all_series: list[ChartSeriesSpec] = []
+    panel_metas: list[dict[str, Any]] = []
+    series_meta: dict[str, dict[str, Any]] = {}
+    all_x_vals: list[float] = []
+
+    for gi, (is_primary, p_cfg) in enumerate(panels_input):
+        m_name = primary_metric if is_primary else str(p_cfg.get("metric") or p_cfg.get("name") or f"metric_{gi}")
+        t_pts, p_pts = _extract_cell_pair(
+            p_cfg,
+            target_cell=target_cell,
+            peer_cell=peer_cell,
+            shared_x=shared_x,
+            x_scale=x_scale,
+        )
+        # 若顶层直接挂了 target_values/peer_values 作为主指标兜底
+        if is_primary and not t_pts and not p_pts:
+            t_pts, p_pts = _extract_cell_pair(
+                bundle,
+                target_cell=target_cell,
+                peer_cell=peer_cell,
+                shared_x=shared_x,
+                x_scale=x_scale,
+            )
+
+        for pt in t_pts:
+            all_x_vals.append(pt[0])
+        for pt in p_pts:
+            all_x_vals.append(pt[0])
+
+        temporal_role = None if is_primary else p_cfg.get("temporal_role")
+        lead_frames = (
+            None
+            if is_primary
+            else (
+                p_cfg.get("lead_frames")
+                if p_cfg.get("lead_frames") is not None
+                else p_cfg.get("onset_lead_frames")
+                if p_cfg.get("onset_lead_frames") is not None
+                else p_cfg.get("best_lag_frames")
+            )
+        )
+        did_pattern = None if is_primary else p_cfg.get("did_pattern")
+        th_meta = None if is_primary else _normalize_threshold_meta(p_cfg, bundle_thresholds)
+        unit = str(p_cfg.get("unit") or "").strip()
+
+        panel_title, badge = _format_causal_panel_title(
+            m_name,
+            is_primary=is_primary,
+            target_cell=target_cell,
+            peer_cell=peer_cell if p_pts else None,
+            temporal_role=temporal_role,
+            lead_frames=lead_frames,
+            did_pattern=did_pattern,
+            has_threshold=th_meta is not None,
+        )
+        facet_cells.append(panel_title)
+        y_axis_entry: dict[str, Any] = {
+            "name": f"{m_name} ({unit})" if unit else m_name,
+            "panel_title": panel_title,
+            "badge": badge,
+            "metric": m_name,
+            "grid_index": gi,
+            "cell_key": panel_title,
+            "is_primary": is_primary,
+            "temporal_role": temporal_role,
+            "lead_frames": lead_frames,
+            "did_pattern": did_pattern,
+            "threshold": th_meta,
+        }
+        y_axes.append(y_axis_entry)
+        panel_metas.append(
+            {
+                "grid_index": gi,
+                "metric": m_name,
+                "panel_title": panel_title,
+                "badge": badge,
+                "is_primary": is_primary,
+                "temporal_role": temporal_role,
+                "lead_frames": lead_frames,
+                "did_pattern": did_pattern,
+                "unit": unit,
+                "threshold": th_meta,
+            }
+        )
+
+        # Target cell 曲线（高亮异常线）
+        t_sid = f"causal_g{gi}_target_{m_name}"
+        t_name = f"{m_name} · {target_cell} (异常小区)" if is_primary else f"{m_name} · {target_cell}"
+        all_series.append(
+            ChartSeriesSpec(
+                series_id=t_sid,
+                name=t_name,
+                grid_index=gi,
+                channel_role="line_metric",
+                symbol="circle" if len(t_pts) <= 45 else "none",
+                large=False,
+                data=t_pts,
+            )
+        )
+        series_meta[t_sid] = {
+            "cell_role": "target",
+            "cell_key": target_cell,
+            "metric": m_name,
+            "is_primary": is_primary,
+            "grid_index": gi,
+        }
+
+        # Peer cell 曲线（平稳对照虚线，可选）
+        if peer_cell and p_pts:
+            p_sid = f"causal_g{gi}_peer_{m_name}"
+            p_name = f"{m_name} · {peer_cell} (对照小区)" if is_primary else f"{m_name} · {peer_cell} (对照)"
+            all_series.append(
+                ChartSeriesSpec(
+                    series_id=p_sid,
+                    name=p_name,
+                    grid_index=gi,
+                    channel_role="line_metric",
+                    symbol="none",
+                    large=False,
+                    data=p_pts,
+                )
+            )
+            series_meta[p_sid] = {
+                "cell_role": "peer",
+                "cell_key": peer_cell,
+                "metric": m_name,
+                "is_primary": is_primary,
+                "grid_index": gi,
+            }
+
+    # 提取贯穿所有面板的垂直虚线事件锚点
+    v_markers = _extract_vertical_markers(
+        bundle,
+        x_unit=x_unit,
+        slots_per_frame=slots_per_frame,
+        primary_metric=primary_metric,
+        date_hint=date_hint,
+    )
+    for vm in v_markers:
+        all_x_vals.append(float(vm["x_value"]))
+
+    # 若仍缺少墙钟锚点，尝试使用主异常点的 (x_value, time_label) 作为墙钟锚点
+    if x_unit == "slot" and (time_anchor_slot is None or time_anchor_epoch_ms is None):
+        for vm in v_markers:
+            if vm.get("time_label"):
+                t_ms = _parse_time_label_to_utc_ms(vm["time_label"], date_hint)
+                if t_ms is not None:
+                    time_anchor_slot = int(round(float(vm["x_value"])))
+                    time_anchor_epoch_ms = t_ms
+                    break
+
+    # 将垂直虚线同步铺设到所有子图面板（0..K），保证纵贯全局联动对照
+    mark_lines: list[ChartMarkLine] = []
+    for gi in range(len(panels_input)):
+        for vm in v_markers:
+            mark_lines.append(
+                ChartMarkLine(
+                    x_slot=float(vm["x_value"]),
+                    kind=vm["spec_kind"],  # type: ignore[arg-type]
+                    label=str(vm["label"]),
+                    grid_index=gi,
+                )
+            )
+
+    shared_frame_bounds: tuple[int, int] | None = None
+    if x_unit == "slot" and all_x_vals:
+        lo = int(math.floor(min(all_x_vals)))
+        hi = int(math.ceil(max(all_x_vals)))
+        if hi <= lo:
+            lo -= slots_per_frame
+            hi += slots_per_frame
+        shared_frame_bounds = (lo, hi)
+        if time_anchor_slot is None:
+            time_anchor_slot = lo
+
+    # 自动构造清晰标题与副标题
+    if not title:
+        if peer_cell:
+            title = f"{primary_metric} 双小区多指标因果联动图（{target_cell} vs {peer_cell}）"
+        else:
+            title = f"{primary_metric} 多指标因果联动图（{target_cell}）"
+
+    if subtitle is None:
+        sub_parts: list[str] = []
+        ev_tl = str(bundle.get("event_time_label") or bundle.get("event_wall_time") or "").strip()
+        ev_fs = bundle.get("event_frame_seq")
+        if ev_tl:
+            sub_parts.append(f"异常时刻 {ev_tl}")
+        elif ev_fs is not None:
+            sub_parts.append(f"异常帧 SFN {ev_fs}")
+        if coupled_items:
+            sub_parts.append(f"同步联动 {len(coupled_items)} 项关键指标")
+        th_cnt = sum(1 for pm in panel_metas if pm.get("threshold") is not None)
+        if th_cnt:
+            sub_parts.append(f"含 {th_cnt} 条阈值 T* 参考线")
+        sub_parts.append(f"{eff_scs}kHz 帧级对齐")
+        subtitle = " · ".join(sub_parts)
+
+    x_axis_name = (
+        "时间 (HH:MM:SS.mmm · 全子图帧级同步)"
+        if (x_unit == "epoch_ms" or time_anchor_epoch_ms is not None)
+        else "相对时间 (+s / SFN · 全子图帧级同步)"
+    )
+
+    return ChartSpec(
+        artifact_id=artifact_id,
+        chart_type=ChartType.SCATTER,
+        title=title,
+        subtitle=subtitle,
+        drill_level=drill_level,
+        coverage_status=coverage_status,  # type: ignore[arg-type]
+        scs_khz=eff_scs,
+        x_unit=x_unit,  # type: ignore[arg-type]
+        dataset_labels=dataset_labels or {},
+        x_axis_name=x_axis_name,
+        y_axes=y_axes,
+        facet_cells=facet_cells or [primary_metric],
+        shared_x_frame_bounds=shared_frame_bounds,
+        time_anchor_slot=time_anchor_slot,
+        time_anchor_epoch_ms=time_anchor_epoch_ms,
+        mark_lines=mark_lines,
+        series=all_series,
+        children_breakdown={
+            "mode": "causal_coupling",
+            "primary_metric": primary_metric,
+            "target_cell": target_cell,
+            "peer_cell": peer_cell,
+            "panel_count": len(panel_metas),
+            "panels": panel_metas,
+            "vertical_markers": v_markers,
+            "series_meta": series_meta,
+        },
+    )
+

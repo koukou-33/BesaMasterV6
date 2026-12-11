@@ -443,3 +443,24 @@
   2. `src/srs_agent/data/etl_srs.py::load_catalog_dtypes()` 与 `prototypes/etl_benchmark.py`：将 `uint8 / uint16 / uint32 / uint64` 统一映射为 DuckDB `BIGINT`（完整容纳 `0..4,294,967,295` 且减法差值运算不会发生无符号下溢回绕），同步支持 `bool/boolean → BOOLEAN`；
   3. `knowledge_assets/field_catalog/l1_srs/README.md`：更新字段与数组族示例注释，明确标注 `uint8 / uint16 / uint32`。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_knowledge_assets_validator_passes_and_catches_c_prefix_typos`。
+
+---
+
+### V-35：确定性因果深挖引擎、声明式领域因果图（有界 2 轮假说核查）、同步多面板联动图与受控 `{{claim:id}}` LLM 因果综合
+- **需求背景**：在单用户双频同射频拉远（单小区 `taValue` 突变而对照小区平稳）等复杂根因排查场景下，旧版 `scan_co_moving_metrics` 存在 24 列硬截断（遗漏未映射基带内部列）、缺少双小区 DiD 差分对照、无 Lead-Lag 领先/滞后因果序与非线性阈值触发挖掘、无数组级与离散状态核查，且缺乏领域假设证伪闭环与同步堆叠可视化。
+- **架构与实现方案（Batch 1 + Batch 2）**：
+  1. **确定性因果深挖引擎（`src/srs_agent/data/waveform.py` + `src/srs_agent/tools/analyze_series.py`）**：
+     - 移除 `[:24]` 硬截断，通过 DuckDB 分块单遍预筛扫描 `v_l1_srs_valid` 全部数值列（含未映射内部列并常驻领域核心列），全量遵守 `CancellationToken`；
+     - 完整向后兼容旧版返回键，新增 `discrete_flips`（离散/标志/配置及 `crnti` 状态翻转检测）、`did_comparison`（自动识别平稳 `peer_cell`，区分 `common_drift_threshold_gap` / `cell_exclusive_jump` / `common_drift_no_gap`）、`lead_lag_analysis`（起偏领先帧数与滞后互相关，标注 `LEADING` / `COINCIDENT` / `LAGGING`）、`threshold_rules`（1D 决策树桩最优门限 `T*`、条件异常率与 Lift、双小区越阈对比）与 `array_metric_changes`（兼容 `v_l1_srs_arrays` 宽/长表及扁平 `family[idx]` 列）；
+     - 新增 `extract_causal_coupling_series()` 输出帧对齐双小区多指标画图数据包；`run_analyze_series` 支持 `peer_cell / focus_metrics / focus_arrays` 并为全量因果证据注册确定性 `ClaimableMetric`。
+  2. **同步多面板因果联动图（`src/srs_agent/reporting/chart_spec.py` + `chart_html.py` + `tools/render_chart.py`）**：
+     - 新增 `build_causal_coupling_chart_spec()` 与 `render_causal_coupling_chart()`（并接入 `run_render_chart(chart_type="causal_coupling")`），以动态高度堆叠主指标 + Top 3 耦合指标（实线目标小区 vs 虚线对照小区），支持跨全子图联动 `axisPointer`、共享底部 `dataZoom`、贯穿事件竖虚线与阈值 `T*` 水平参考线。
+  3. **声明式 5G NR 领域因果图与有界假说评估器（`knowledge_assets/playbooks/causal_graphs/ta_anomaly.yaml` + `src/srs_agent/knowledge/causal_graph.py` + `validator.py`）**：
+     - 新增 `ta_anomaly_causal_graph`（6 类基带物理假设 `H1`~`H6`）与 `load_causal_graphs` / `find_causal_graph_for_metric` / `evaluate_causal_hypotheses`，确定性输出 `CONFIRMED / PLAUSIBLE / FALSIFIED / INSUFFICIENT_DATA` 排序及严格有界（`<= 2` 轮）的 `followup_plan`；
+     - 扩展 `validator.py` 校验 `playbooks/causal_graphs/*.yaml` 并修复 docstring `SyntaxWarning`。
+  4. **编排器闭环、路由护栏与受控 `{{claim:id}}` LLM 因果综合（`src/srs_agent/agent/graph.py` + `intent_router.py`）**：
+     - `intent_router.py` 新增 `_CAUSAL_DEEP_DIVE_RE`，确保双小区拉远归因与关系挖掘问句稳定路由至 `METRIC_COUPLING`，同时保持 30/30 Golden Set 100% 准确；
+     - `graph.py` 升级 `METRIC_COUPLING` 为 Round-1 扫描 → 领域因果图评估 → 严格至多 1 次 Round-2 定向复扫（记录 `hypothesis_rounds` 至 trace 与 `metadata`）→ 自动挂载 `causal_coupling` 同步堆叠图；
+     - 构建 5 节零幻觉确定性 Markdown 因果诊断报告，并新增 `_try_controlled_llm_causal_synthesis()`：仅投喂冻结 `ClaimableMetric` 表与假设结论、严禁裸数字并经 `verifier.py` 双重核验，未配置 LLM 或检出任意违规时自动无缝回退确定性报告。
+- **回归用例**：`tests/test_causal_deep_dive.py`（6/6 全通过）及全量 `tests/` + 30/30 Golden Set 回归通过。
+

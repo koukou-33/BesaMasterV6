@@ -54,11 +54,17 @@ _FEATURE_AUDIT_RE = re.compile(
     r"|未生效|不生效|OFF\s*原因|生效原因|为什么\s*OFF|开关.*生效)",
     re.IGNORECASE,
 )
+_CAUSAL_DEEP_DIVE_RE = re.compile(
+    r"(什么指标.{0,12}变|有哪些指标.{0,12}变|哪些指标.{0,12}变|其他指标.{0,12}变|关联指标"
+    r"|跟随.{0,8}变|跟着.{0,8}变|一起变|同时变|共同变|伴随.{0,8}变"
+    r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘.{0,8}关系|挖掘.{0,8}(?:因果|关系)|根因分析|因果分析)",
+    re.IGNORECASE,
+)
 _COUPLING_RE = re.compile(
     r"(同步|联动|符合预期|相关性|相关系数|耦合|跟.{0,12}有关系"
     r"|跟随|跟着.{0,8}变|一起变|同时变|共同变|伴随|随.{0,8}一起"
     r"|什么指标.{0,12}变|有哪些指标.{0,12}变|哪些指标.{0,12}变|关联指标|其他指标.{0,12}变"
-    r"|可能是什么引起|什么引起|什么导致)",
+    r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘.{0,8}关系|挖掘.{0,8}(?:因果|关系)|根因分析|因果分析)",
     re.IGNORECASE,
 )
 _DATA_AUDIT_RE = re.compile(
@@ -558,7 +564,9 @@ def parse_intent_two_stage(
             len(enabled_ids) == 1 and ("小区" in q or bool(_ANOMALY_OR_GAP_RE.search(q)))
         ):
             _override_primary(
-                PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE,
+                PrimaryIntent.METRIC_COUPLING
+                if _CAUSAL_DEEP_DIVE_RE.search(q)
+                else (PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE),
                 "intra_dataset_cell_comparison",
             )
         elif not _AB_VERB_RE.search(q) and rule_with_ctx_primary != PrimaryIntent.AB_COMPARISON:
@@ -581,7 +589,9 @@ def parse_intent_two_stage(
         _override_primary(rule_with_ctx_primary, "unjustified_feature_audit")
 
     # 5) METRIC_COUPLING 双向护栏：有联动/伴随/成因排查信号时，禁止降级为 METRIC_OBSERVE/DATA_AUDIT/ANOMALY_DIAGNOSE
-    has_coupling_signal = bool(_COUPLING_RE.search(q)) and not _is_intra_dataset_cell_comparison(q)
+    has_coupling_signal = bool(_CAUSAL_DEEP_DIVE_RE.search(q)) or (
+        bool(_COUPLING_RE.search(q)) and not _is_intra_dataset_cell_comparison(q)
+    )
     if has_coupling_signal and primary in (
         PrimaryIntent.METRIC_OBSERVE,
         PrimaryIntent.DATA_AUDIT,
@@ -775,6 +785,8 @@ def _classify_primary_intent_rules(q: str, enabled_cnt: int, has_ctrl: bool) -> 
     ):
         return PrimaryIntent.MULTI_BENCHMARK
     if _is_intra_dataset_cell_comparison(q):
+        if _CAUSAL_DEEP_DIVE_RE.search(q):
+            return PrimaryIntent.METRIC_COUPLING
         return PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
     if _MULTI_DATASET_AB_RE.search(q) or _AB_VERB_RE.search(q):
         return PrimaryIntent.AB_COMPARISON
