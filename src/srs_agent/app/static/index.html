@@ -645,11 +645,16 @@ async function toggleMount(did, enabled, arm) {
   await refreshAll();
 }
 
-/* ---------------- V-29 Integrated Joint Dashboard State & Renderers ---------------- */
+/* ---------------- V-29 / V-38 Integrated Joint Dashboard State & Renderers ---------------- */
 let activeJointSummary = null;
 let activeJointAmbr = null;
 let activeJointTblFilter = "all";
 let activeJointChartArts = [];
+let activeJointChartKind = null;
+let activeJointAmbrQuery = "";
+let jointAmbrExpanded = false;
+let jointOnDemandFetched = new Set();
+let chartLoadSeq = 0;
 
 const JOINT_CHART_SHORT = {
   l2_rank: "图1 · L2 Rank",
@@ -659,14 +664,26 @@ const JOINT_CHART_SHORT = {
   l1_port_rsrp: "图5 · L1 Port RSRP"
 };
 
+function getJointChartKind(art) {
+  const tag = String((art && art.chart_tag) || "");
+  if (tag.startsWith("l2_rank")) return "l2_rank";
+  if (tag.startsWith("l2_mcs")) return "l2_mcs";
+  if (tag.startsWith("l1_rho")) return "l1_rho";
+  if (tag.startsWith("l1_bfgain")) return "l1_bfgain";
+  if (tag.startsWith("l1_port_rsrp")) return "l1_port_rsrp";
+  const hl = String((art && (art.title || art.brief_highlights)) || "");
+  if (/suRank|schRank|调度流数/i.test(hl)) return "l2_rank";
+  if (/cw0SuMcs|tb0SchMcs|MCS/i.test(hl)) return "l2_mcs";
+  if (/cheReliaRho|可靠性/i.test(hl)) return "l1_rho";
+  if (/instBfSinrGain|赋形增益/i.test(hl)) return "l1_bfgain";
+  if (/portFreqRsrpUser|分端口/i.test(hl)) return "l1_port_rsrp";
+  return null;
+}
+
 function shortJointChartLabel(art, fallbackIdx) {
-  const hl = String(art.brief_highlights || "");
-  if (/suRank|schRank|调度流数/i.test(hl)) return JOINT_CHART_SHORT.l2_rank;
-  if (/cw0SuMcs|tb0SchMcs|MCS/i.test(hl)) return JOINT_CHART_SHORT.l2_mcs;
-  if (/cheReliaRho|可靠性/i.test(hl)) return JOINT_CHART_SHORT.l1_rho;
-  if (/instBfSinrGain|赋形增益/i.test(hl)) return JOINT_CHART_SHORT.l1_bfgain;
-  if (/portFreqRsrpUser|分端口/i.test(hl)) return JOINT_CHART_SHORT.l1_port_rsrp;
-  const et = String(art.evidence_type || "chart");
+  const kind = getJointChartKind(art);
+  if (kind && JOINT_CHART_SHORT[kind]) return JOINT_CHART_SHORT[kind];
+  const et = String((art && art.evidence_type) || "chart");
   if (et === "pie_chart") return "构成占比图";
   if (et === "bar_chart") return "原因拆解图";
   if (et === "scatter_chart") return `时序图 ${fallbackIdx + 1}`;
@@ -674,8 +691,25 @@ function shortJointChartLabel(art, fallbackIdx) {
 }
 
 function extractAmbrFromHighlight(art) {
-  const m = String(art.brief_highlights || "").match(/AMBR=([^\s（(]+)/);
+  if (!art) return null;
+  if (art.ambr !== undefined && art.ambr !== null && String(art.ambr).trim() !== "") {
+    return String(art.ambr).trim();
+  }
+  const src = String(art.title || art.brief_highlights || "");
+  const m = src.match(/AMBR=([^\s（(]+)/);
   return m ? m[1] : null;
+}
+
+function sortAmbrKeys(keys) {
+  return [...keys].map(k => String(k).trim()).filter(Boolean).sort((a, b) => {
+    const na = Number(a);
+    const nb = Number(b);
+    const aNum = !Number.isNaN(na) && a !== "";
+    const bNum = !Number.isNaN(nb) && b !== "";
+    if (aNum && bNum && na !== nb) return na - nb;
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return a.localeCompare(b);
+  });
 }
 
 function fmtJointNum(v, dec = 2) {
@@ -687,6 +721,10 @@ function resetJointPanel() {
   activeJointSummary = null;
   activeJointAmbr = null;
   activeJointChartArts = [];
+  activeJointChartKind = null;
+  activeJointAmbrQuery = "";
+  jointAmbrExpanded = false;
+  jointOnDemandFetched = new Set();
   document.getElementById("mdJointBtn").style.display = "none";
   document.getElementById("jointAmbrSelect").style.display = "none";
   document.getElementById("jointPanel").innerHTML = "";
@@ -697,17 +735,53 @@ function resetJointPanel() {
 function getAvailableJointAmbrs(summary) {
   if (!summary || !summary.available) return [];
   if (summary.mode === "ab_aligned" && summary.ab_comparison) {
-    return summary.ab_comparison.common_ambrs || [];
+    return sortAmbrKeys(summary.ab_comparison.common_ambrs || []);
   }
   const dsKeys = Object.keys(summary.datasets || {});
   if (!dsKeys.length) return [];
-  return Object.keys((summary.datasets[dsKeys[0]].ambr_mapping || {}).ambrs || {}).sort();
+  return sortAmbrKeys(Object.keys((summary.datasets[dsKeys[0]].ambr_mapping || {}).ambrs || {}));
+}
+
+function getJointChartsForAmbr(ambrKey) {
+  const ak = ambrKey != null ? String(ambrKey).trim() : "";
+  if (!ak) return [];
+  const byAmbr = activeJointSummary && activeJointSummary.chart_artifacts_by_ambr;
+  if (byAmbr && Array.isArray(byAmbr[ak]) && byAmbr[ak].length > 0) {
+    return byAmbr[ak];
+  }
+  return activeJointChartArts.filter(a => extractAmbrFromHighlight(a) === ak);
+}
+
+function stepJointAmbr(delta) {
+  const ambrs = getAvailableJointAmbrs(activeJointSummary);
+  if (!ambrs.length) return;
+  const idx = Math.max(0, ambrs.indexOf(activeJointAmbr));
+  const nextIdx = Math.min(ambrs.length - 1, Math.max(0, idx + delta));
+  if (nextIdx !== idx) selectJointAmbr(ambrs[nextIdx]);
+}
+
+function setJointAmbrQuery(val) {
+  activeJointAmbrQuery = String(val || "");
+  renderJointDashboard();
+  const inp = document.getElementById("jointAmbrSearchInput");
+  if (inp) {
+    inp.focus();
+    const len = inp.value.length;
+    inp.setSelectionRange(len, len);
+  }
+}
+
+function toggleJointAmbrExpanded() {
+  jointAmbrExpanded = !jointAmbrExpanded;
+  renderJointDashboard();
 }
 
 async function selectJointAmbr(ambrKey) {
-  activeJointAmbr = ambrKey;
+  const ak = String(ambrKey || "").trim();
+  if (!ak) return;
+  activeJointAmbr = ak;
   const sel = document.getElementById("jointAmbrSelect");
-  if (sel && sel.value !== ambrKey) sel.value = ambrKey;
+  if (sel && sel.value !== ak) sel.value = ak;
   renderJointDashboard();
   await renderJointChartTabs(turnLoadSeq);
 }
@@ -717,20 +791,77 @@ function setJointTblFilter(filter) {
   renderJointDashboard();
 }
 
+async function ensureJointChartsForAmbr(ambrKey, seq, myChartSeq) {
+  const ak = String(ambrKey || "").trim();
+  let list = getJointChartsForAmbr(ak);
+  if (list.length || !activeJointSummary || jointOnDemandFetched.has(ak)) return list;
+  const dsIds = Object.keys(activeJointSummary.datasets || {});
+  if (!dsIds.length) return [];
+  jointOnDemandFetched.add(ak);
+
+  const el = document.getElementById("chartBox");
+  const existing = window.echarts ? echarts.getInstanceByDom(el) : null;
+  if (existing) existing.dispose();
+  currentChart = null;
+  document.getElementById("chartTabs").innerHTML = "";
+  el.innerHTML = `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:var(--text-sm);padding:20px;text-align:center;">正在按需生成 AMBR ${escapeHtml(ak)} 的联合对比图...</div>`;
+
+  try {
+    const resp = await api("/api/joint-analysis", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dataset_ids: dsIds,
+        feature_flag_field: activeJointSummary.feature_flag_field || "codeUsrSpfFlag",
+        target_ambrs: [ak],
+        max_ambr_charts: 1
+      })
+    });
+    if (seq !== turnLoadSeq || myChartSeq !== chartLoadSeq) return [];
+    const fetched = (resp && Array.isArray(resp.charts)) ? resp.charts : [];
+    const normalized = fetched
+      .filter(c => c && c.artifact_id && (!c.ambr || String(c.ambr).trim() === ak))
+      .map(c => ({
+        artifact_id: c.artifact_id,
+        ambr: ak,
+        chart_tag: c.chart_tag || "",
+        title: c.title || "",
+        brief_highlights: `已生成 ${c.title || ("AMBR=" + ak)}`,
+        evidence_type: "scatter_chart"
+      }));
+    if (normalized.length) {
+      if (!activeJointSummary.chart_artifacts_by_ambr) activeJointSummary.chart_artifacts_by_ambr = {};
+      activeJointSummary.chart_artifacts_by_ambr[ak] = normalized;
+      const seen = new Set(activeJointChartArts.map(x => x.artifact_id));
+      normalized.forEach(item => {
+        if (!seen.has(item.artifact_id)) activeJointChartArts.push(item);
+      });
+      return normalized;
+    }
+  } catch (_) {}
+  return [];
+}
+
 async function renderJointChartTabs(seq) {
+  const myChartSeq = ++chartLoadSeq;
   const tabsEl = document.getElementById("chartTabs");
-  const filtered = activeJointAmbr
-    ? activeJointChartArts.filter(a => extractAmbrFromHighlight(a) === activeJointAmbr)
-    : activeJointChartArts;
-  const list = filtered.length ? filtered : activeJointChartArts;
+  const ak = activeJointAmbr ? String(activeJointAmbr).trim() : null;
+  let list = ak ? await ensureJointChartsForAmbr(ak, seq, myChartSeq) : activeJointChartArts;
+  if (seq !== turnLoadSeq || myChartSeq !== chartLoadSeq) return;
   if (!list.length) {
-    resetChartPanel("当前 AMBR 暂无可绘制图表产物");
+    resetChartPanel(ak ? `AMBR ${ak} 暂无可绘制时序图数据` : "当前 AMBR 暂无可绘制图表产物", { keepJointAmbrSelect: Boolean(activeJointSummary) });
     return;
   }
+  let targetIdx = 0;
+  if (activeJointChartKind) {
+    const matchedIdx = list.findIndex(a => getJointChartKind(a) === activeJointChartKind);
+    if (matchedIdx >= 0) targetIdx = matchedIdx;
+  }
+  activeJointChartKind = getJointChartKind(list[targetIdx]) || activeJointChartKind;
   tabsEl.innerHTML = '<div class="seg-group">' + list.map((a, ci) =>
-    `<button class="${ci === 0 ? 'active-btn' : ''}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(shortJointChartLabel(a, ci))}</button>`
+    `<button class="${ci === targetIdx ? 'active-btn' : ''}" data-chart-kind="${escapeHtml(getJointChartKind(a) || '')}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(shortJointChartLabel(a, ci))}</button>`
   ).join("") + '</div>';
-  await renderChartArtifact(list[0].artifact_id, seq);
+  await renderChartArtifact(list[targetIdx].artifact_id, seq, myChartSeq);
 }
 
 function renderJointDashboard() {
@@ -756,12 +887,62 @@ function renderJointDashboard() {
   const ak = activeJointAmbr;
   const isAb = s.mode === "ab_aligned" && Boolean(s.ab_comparison);
   const dsKeys = Object.keys(s.datasets || {});
+  const curIdx = ambrs.indexOf(ak);
+  const qNorm = activeJointAmbrQuery.trim().toLowerCase();
+  const visibleAmbrs = qNorm ? ambrs.filter(a => a.toLowerCase().includes(qNorm)) : ambrs;
 
-  const ambrSegHtml = ambrs.length > 1
-    ? `<div class="seg-group" role="tablist" aria-label="选择拉齐 AMBR">${ambrs.map(a =>
-        `<button class="${a === ak ? 'active-btn' : ''}" onclick="selectJointAmbr('${escapeHtml(a)}')">AMBR ${escapeHtml(a)}</button>`
-      ).join("")}</div>`
-    : `<span style="font-size:var(--text-sm);color:var(--accent);font-weight:600;">AMBR ${escapeHtml(ak)}</span>`;
+  const ambrChipSub = (a) => {
+    if (isAb) {
+      const d = (((s.ab_comparison.per_ambr || {})[a] || {}).l2_diffs || {}).spectral_efficiency;
+      if (d && d.rel_pct != null) return `${d.rel_pct >= 0 ? "+" : ""}${Number(d.rel_pct).toFixed(1)}%`;
+      return "";
+    }
+    const cnt = ((((s.datasets[dsKeys[0]] || {}).ambr_mapping || {}).ambrs || {})[a] || {}).crntis?.length || 0;
+    return cnt > 1 ? `${cnt} CRNTI` : "";
+  };
+
+  let ambrBarHtml = "";
+  if (ambrs.length > 1) {
+    const useSearch = ambrs.length > 6;
+    const canCollapse = visibleAmbrs.length > 8;
+    const chipsCls = canCollapse && !jointAmbrExpanded ? "joint-ambr-chips is-collapsed" : "joint-ambr-chips";
+    const selectOpts = ambrs.map((a, i) => {
+      const sub = ambrChipSub(a);
+      const lbl = `AMBR ${a}${sub ? ` (${sub})` : ""} · ${i + 1}/${ambrs.length}`;
+      return `<option value="${escapeHtml(a)}" ${a === ak ? "selected" : ""}>${escapeHtml(lbl)}</option>`;
+    }).join("");
+    const chipsHtml = visibleAmbrs.length
+      ? visibleAmbrs.map(a => {
+          const sub = ambrChipSub(a);
+          return `<button type="button" class="joint-ambr-chip ${a === ak ? 'active-btn' : ''}" onclick="selectJointAmbr('${escapeHtml(a)}')"><span>AMBR ${escapeHtml(a)}</span>${sub ? `<span class="joint-ambr-chip-sub">${escapeHtml(sub)}</span>` : ""}</button>`;
+        }).join("")
+      : `<span style="font-size:var(--text-sm);color:var(--text-muted);">未匹配到包含「${escapeHtml(activeJointAmbrQuery)}」的 AMBR</span>`;
+
+    ambrBarHtml = `
+      <div class="joint-ambr-bar" role="region" aria-label="AMBR 切换与筛选">
+        <div class="joint-ambr-bar-hd">
+          <div class="joint-ambr-bar-meta">
+            <span>${isAb ? "拉齐 AMBR 列表" : "用户 AMBR 列表"}</span>
+            <span class="joint-ambr-count">${curIdx + 1} / ${ambrs.length}</span>
+          </div>
+          <div class="joint-ambr-controls">
+            <button type="button" class="joint-ambr-nav-btn" title="上一个 AMBR" ${curIdx <= 0 ? "disabled" : ""} onclick="stepJointAmbr(-1)">‹</button>
+            <select class="joint-ambr-inline-select" aria-label="快速下拉切换 AMBR" onchange="selectJointAmbr(this.value)">${selectOpts}</select>
+            <button type="button" class="joint-ambr-nav-btn" title="下一个 AMBR" ${curIdx >= ambrs.length - 1 ? "disabled" : ""} onclick="stepJointAmbr(1)">›</button>
+            ${useSearch ? `<input id="jointAmbrSearchInput" class="joint-ambr-search" placeholder="筛选 AMBR..." value="${escapeHtml(activeJointAmbrQuery)}" oninput="setJointAmbrQuery(this.value)" />` : ""}
+            ${canCollapse ? `<button type="button" class="joint-ambr-nav-btn" onclick="toggleJointAmbrExpanded()">${jointAmbrExpanded ? "收起" : `展开全部 (${visibleAmbrs.length})`}</button>` : ""}
+          </div>
+        </div>
+        <div class="${chipsCls}" role="tablist" aria-label="选择拉齐 AMBR">${chipsHtml}</div>
+      </div>
+    `;
+  } else {
+    ambrBarHtml = "";
+  }
+
+  const singleAmbrBadge = ambrs.length === 1
+    ? `<span class="joint-ambr-count">AMBR ${escapeHtml(ak)}</span>`
+    : "";
 
   let html = `
     <div class="joint-head-row">
@@ -769,8 +950,9 @@ function renderJointDashboard() {
         <h3 class="joint-head-title">${isAb ? "L2 537 + L1 SRS 5 步 A/B 拉齐联合对照" : "L2 537 + L1 SRS 单数据集 4 步联合分析"}</h3>
         <div class="joint-head-sub">筛选口径：${escapeHtml(s.l2_filter || "schErrCode==0x0 AND schType==DRB")} · 特性标志位：${escapeHtml(s.feature_flag_field || "codeUsrSpfFlag")}</div>
       </div>
-      ${ambrSegHtml}
+      ${singleAmbrBadge}
     </div>
+    ${ambrBarHtml}
   `;
 
   if (isAb) {
@@ -778,10 +960,28 @@ function renderJointDashboard() {
     const onlyA = ab.only_in_a || [];
     const onlyB = ab.only_in_b || [];
     if (onlyA.length || onlyB.length) {
-      const parts = [];
-      if (onlyA.length) parts.push(`仅 ${ab.label_a} 独有 AMBR=${onlyA.join(", ")}`);
-      if (onlyB.length) parts.push(`仅 ${ab.label_b} 独有 AMBR=${onlyB.join(", ")}`);
-      html += `<div class="joint-unmatched-note">单侧未匹配 AMBR 已隔离不参与拉齐：${escapeHtml(parts.join("；"))}</div>`;
+      const totalUnmatched = onlyA.length + onlyB.length;
+      if (totalUnmatched > 6) {
+        const previewParts = [];
+        if (onlyA.length) previewParts.push(`仅 ${ab.label_a} 独有 ${onlyA.length} 个`);
+        if (onlyB.length) previewParts.push(`仅 ${ab.label_b} 独有 ${onlyB.length} 个`);
+        html += `
+          <div class="joint-unmatched-note">
+            <details class="joint-unmatched-details">
+              <summary>单侧未匹配 AMBR 已隔离不参与拉齐：${escapeHtml(previewParts.join("；"))}（点击展开明细）</summary>
+              <div class="joint-unmatched-list">
+                ${onlyA.length ? `<div><strong>${escapeHtml(ab.label_a)} 独有：</strong>${escapeHtml(onlyA.join(", "))}</div>` : ""}
+                ${onlyB.length ? `<div><strong>${escapeHtml(ab.label_b)} 独有：</strong>${escapeHtml(onlyB.join(", "))}</div>` : ""}
+              </div>
+            </details>
+          </div>
+        `;
+      } else {
+        const parts = [];
+        if (onlyA.length) parts.push(`仅 ${ab.label_a} 独有 AMBR=${onlyA.join(", ")}`);
+        if (onlyB.length) parts.push(`仅 ${ab.label_b} 独有 AMBR=${onlyB.join(", ")}`);
+        html += `<div class="joint-unmatched-note">单侧未匹配 AMBR 已隔离不参与拉齐：${escapeHtml(parts.join("；"))}</div>`;
+      }
     }
 
     const cmp = (ab.per_ambr || {})[ak];
@@ -952,14 +1152,17 @@ function renderJointDashboard() {
 }
 
 /* ---------------- Turns & Session Chart Synchronization ---------------- */
-function resetChartPanel(emptyMsg) {
+function resetChartPanel(emptyMsg, opts) {
+  chartLoadSeq++;
   selectedSlotRange = null;
   currentSpec = null;
   currentChartAid = null;
   document.getElementById("brushBar").style.display = "none";
   document.getElementById("drillBox").style.display = "none";
   document.getElementById("chartTabs").innerHTML = "";
-  document.getElementById("jointAmbrSelect").style.display = "none";
+  if (!(opts && opts.keepJointAmbrSelect)) {
+    document.getElementById("jointAmbrSelect").style.display = "none";
+  }
   document.getElementById("exportHtmlLink").style.display = "none";
   const el = document.getElementById("chartBox");
   const existing = window.echarts ? echarts.getInstanceByDom(el) : null;
@@ -1000,16 +1203,16 @@ async function displayTurn(turn, idx, seq) {
         document.getElementById("reportBarTitle").textContent = "5 步联合对照看板与核验报告";
         const ambrSel = document.getElementById("jointAmbrSelect");
         if (ambrs.length > 0) {
-          ambrSel.innerHTML = ambrs.map(a => `<option value="${escapeHtml(a)}">AMBR ${escapeHtml(a)}</option>`).join("");
+          ambrSel.innerHTML = ambrs.map((a, i) => `<option value="${escapeHtml(a)}">AMBR ${escapeHtml(a)} (${i + 1}/${ambrs.length})</option>`).join("");
           ambrSel.value = activeJointAmbr;
           ambrSel.style.display = "inline-block";
         }
         renderJointDashboard();
         setReportMode("joint");
-        if (chartArts.length) {
+        if (ambrs.length > 0 || chartArts.length) {
           await renderJointChartTabs(seq);
         } else {
-          resetChartPanel("本轮联合分析未产出可绘制时序图");
+          resetChartPanel("本轮联合分析未产出可绘制时序图", { keepJointAmbrSelect: ambrs.length > 0 });
         }
         return;
       }
@@ -1029,13 +1232,19 @@ async function displayTurn(turn, idx, seq) {
   } else {
     tabsEl.innerHTML = "";
   }
-  await renderChartArtifact(chartArts[0].artifact_id, seq);
+  const myChartSeq = ++chartLoadSeq;
+  await renderChartArtifact(chartArts[0].artifact_id, seq, myChartSeq);
 }
 
 async function switchTurnChart(aid, btnEl) {
   document.querySelectorAll("#chartTabs button").forEach(b => b.classList.remove("active-btn"));
-  if (btnEl) btnEl.classList.add("active-btn");
-  await renderChartArtifact(aid, turnLoadSeq);
+  if (btnEl) {
+    btnEl.classList.add("active-btn");
+    const kind = btnEl.getAttribute("data-chart-kind");
+    if (kind) activeJointChartKind = kind;
+  }
+  const myChartSeq = ++chartLoadSeq;
+  await renderChartArtifact(aid, turnLoadSeq, myChartSeq);
 }
 
 function statusLabel(st) {
@@ -1278,9 +1487,10 @@ async function triggerBrushRawPeek() {
     + JSON.stringify(data.sample_rows.slice(0, 6), null, 2);
 }
 
-async function renderChartArtifact(aid, seq) {
+async function renderChartArtifact(aid, seq, cSeq) {
   const spec = await api(`/api/artifacts/${aid}/spec`);
   if (seq != null && seq !== turnLoadSeq) return;
+  if (cSeq != null && cSeq !== chartLoadSeq) return;
   currentSpec = spec;
   currentChartAid = aid;
   selectedSlotRange = null;

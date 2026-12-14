@@ -506,3 +506,69 @@ def test_v36_pass2a_bulk_load_narrow_flow_and_time_align_perf(tmp_path: Path, mo
     assert arr_rows == [(i, 10_000_000 + i, 6) for i in range(1, 6)]
     con2.close()
 
+
+def test_v38_joint_multi_ambr_layout_and_chart_switching(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from srs_agent.app.api_server import create_app
+    from srs_agent.config import load_settings
+    from srs_agent.data.etl_l2_537 import attach_l2_537_to_dataset
+    from srs_agent.data.etl_srs import ingest_dataset
+    from srs_agent.tools.joint_analysis import run_joint_ambr_analysis
+    from srs_agent.tools.registry import ToolRuntime
+
+    ambr_list = ["100", "200", "500", "1000", "2000", "5000"]
+    l1_lines = [
+        "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb,cheReliaRho[0],cheReliaRho[1],instBfSinrGain[0],instBfSinrGain[1],portFreqRsrpUser[0],portFreqRsrpUser[1],portFreqRsrpUser[2],portFreqRsrpUser[3]"
+    ]
+    l2_lines = [
+        "uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs"
+    ]
+    for i, ak in enumerate(ambr_list):
+        crnti = 1000 + i
+        l2_lines.append(f"2026/05/26,10:00:{i+1:02d},{100 + i*20},{5 + i},101,{ak},{crnti},0x0,DRB,{1000 + i*100},50,SRS,SU,2,2,{15 + i},{14 + i}")
+        l2_lines.append(f"2026/05/26,10:00:{i+10:02d},{110 + i*20},{6 + i},101,{ak},{crnti},0x0,DRB,{1100 + i*100},50,PMI,SU,2,2,{16 + i},{15 + i}")
+        l1_lines.append(f"2026/05/26,10:00:{i+1:02d},{5 + i},0,101,{crnti},0,0,0,1,{-95 + i},{10 + i},-115,20000,18000,{2.0 + i*0.5},1.5,-95,-96,-97,-98")
+
+    l1_csv = tmp_path / "NR_SRS_multi_ambr.csv"
+    l2_csv = tmp_path / "Dest_T537_multi_ambr.csv"
+    l1_csv.write_text("\n".join(l1_lines) + "\n", encoding="utf-8")
+    l2_csv.write_text("\n".join(l2_lines) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws_v38")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(l1_csv)], settings=settings, db=rt.db, dataset_id="ds_v38", display_name="多AMBR测试")
+    attach_l2_537_to_dataset([str(l2_csv)], settings=settings, db=rt.db, dataset_id=ds.dataset_id)
+
+    # 1. Default max_ambr_charts=30 generates charts for ALL 6 AMBRs (beyond old cap=3), sorted numerically
+    summary_art, chart_arts = run_joint_ambr_analysis(rt, dataset_ids=[ds.dataset_id])
+    by_ambr = summary_art.summary_dict.get("chart_artifacts_by_ambr") or {}
+    assert list(by_ambr.keys()) == ambr_list
+    # Every AMBR (including #4=1000, #5=2000, #6=5000) has distinct chart artifacts with matching AMBR title
+    first_aids = [by_ambr[ak][0]["artifact_id"] for ak in ambr_list]
+    assert len(set(first_aids)) == len(ambr_list)
+    spec_5000 = rt.load_chart_spec(by_ambr["5000"][0]["artifact_id"])
+    assert spec_5000 is not None and "AMBR=5000" in spec_5000["title"]
+
+    # 2. On-demand API call for a single target AMBR (used when historical session or >30 AMBRs)
+    client = TestClient(create_app(settings))
+    resp = client.post(
+        "/api/joint-analysis",
+        json={"dataset_ids": [ds.dataset_id], "target_ambrs": ["5000"], "max_ambr_charts": 1},
+    )
+    assert resp.status_code == 200, resp.text
+    charts = resp.json()["charts"]
+    assert len(charts) == 5
+    assert all(c["ambr"] == "5000" for c in charts)
+
+    # 3. Verify frontend scalable AMBR layout & race-safe switching assets
+    html = (Path(__file__).resolve().parents[1] / "src" / "srs_agent" / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    css = (Path(__file__).resolve().parents[1] / "src" / "srs_agent" / "app" / "static" / "styles.css").read_text(encoding="utf-8")
+    assert "joint-ambr-bar" in html and ".joint-ambr-bar" in css
+    assert "joint-ambr-chips" in html and ".joint-ambr-chips" in css
+    assert "chart_artifacts_by_ambr" in html
+    assert "ensureJointChartsForAmbr" in html
+    assert "chartLoadSeq" in html
+    assert "/api/datasets/upload-jobs" in html
+
+

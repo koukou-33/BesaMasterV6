@@ -25,6 +25,18 @@ from ..schemas import (
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
 
 
+def _sort_ambr_keys(keys: list[str] | set[str]) -> list[str]:
+    """按数值升序排列 AMBR 键（非纯数字时回退字典序），避免 '1000' 排在 '200' 之前。"""
+    def _key(val: Any) -> tuple[int, float, str]:
+        s = str(val).strip()
+        try:
+            return (0, float(s), s)
+        except ValueError:
+            return (1, 0.0, s)
+
+    return sorted((str(k).strip() for k in keys), key=_key)
+
+
 def run_joint_ambr_analysis(
     rt: ToolRuntime,
     *,
@@ -33,7 +45,7 @@ def run_joint_ambr_analysis(
     target_ambrs: list[str] | None = None,
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
-    max_ambr_charts: int = 3,
+    max_ambr_charts: int = 30,
 ) -> tuple[ToolArtifact, list[ToolArtifact]]:
     """执行固化 5 步 L2 537 + L1 SRS 联合分析：
     - 单数据集：输出步骤 1~4（AMBR↔CRNTI 映射、L2 KPI、L2 双图 + L1 汇总与 3 组带 BWP 竖虚线时序图）；
@@ -372,6 +384,7 @@ def run_joint_ambr_analysis(
                 }
             )
 
+        per_ambr_entries: list[dict[str, Any]] = []
         for tag, ttl, sub, fcs in (
             (f"l2_rank_{tag_suffix}", f"AMBR={ambr_key} L2 调度流数对比 (suRank / schRank)", f"537 跟踪 (schErrCode=0x0 & DRB · tti升序) · {arm_desc}", facets_rank),
             (f"l2_mcs_{tag_suffix}", f"AMBR={ambr_key} L2 调度 MCS 对比 (cw0SuMcs / tb0SchMcs)", f"537 跟踪 (schErrCode=0x0 & DRB · tti升序) · {arm_desc}", facets_mcs),
@@ -382,13 +395,34 @@ def run_joint_ambr_analysis(
             ca = _register_joint_chart(chart_tag=tag, ambr_key=ambr_key, title=ttl, subtitle=sub, facets=fcs)
             if ca is not None:
                 chart_artifacts.append(ca)
+                per_ambr_entries.append(
+                    {
+                        "artifact_id": ca.artifact_id,
+                        "ambr": ambr_key,
+                        "chart_tag": tag,
+                        "title": ttl,
+                        "brief_highlights": ca.brief_highlights,
+                        "evidence_type": ca.evidence_type.value,
+                    }
+                )
+        if per_ambr_entries:
+            chart_artifacts_by_ambr[ambr_key] = per_ambr_entries
+
+    chart_artifacts_by_ambr: dict[str, list[dict[str, Any]]] = {}
 
     if is_ab_mode and ab_comparison:
-        for ak in ab_comparison["common_ambrs"][:max_ambr_charts]:
+        ab_comparison["common_ambrs"] = _sort_ambr_keys(ab_comparison.get("common_ambrs") or [])
+        ab_comparison["only_in_a"] = _sort_ambr_keys(ab_comparison.get("only_in_a") or [])
+        ab_comparison["only_in_b"] = _sort_ambr_keys(ab_comparison.get("only_in_b") or [])
+        target_chart_ambrs = ab_comparison["common_ambrs"]
+        if target_ambrs:
+            t_set = {str(x).strip() for x in target_ambrs}
+            target_chart_ambrs = [a for a in target_chart_ambrs if a in t_set]
+        for ak in target_chart_ambrs[:max_ambr_charts]:
             _build_5_charts_for_ambr(ak, dataset_ids[:2])
     else:
         did0 = dataset_ids[0]
-        ambr_keys = sorted(((per_ds_results[did0].get("ambr_mapping") or {}).get("ambrs") or {}).keys())
+        ambr_keys = _sort_ambr_keys(((per_ds_results[did0].get("ambr_mapping") or {}).get("ambrs") or {}).keys())
         if target_ambrs:
             t_set = {str(x).strip() for x in target_ambrs}
             ambr_keys = [a for a in ambr_keys if a in t_set]
@@ -449,6 +483,8 @@ def run_joint_ambr_analysis(
             "datasets": compact_datasets,
             "ab_comparison": ab_comparison,
             "generated_chart_artifact_ids": [a.artifact_id for a in chart_artifacts],
+            "chart_artifacts_by_ambr": chart_artifacts_by_ambr,
+            "max_ambr_charts": max_ambr_charts,
         },
         claimable_metrics=claims,
         limitations=limitations,

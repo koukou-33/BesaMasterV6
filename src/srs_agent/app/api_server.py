@@ -45,7 +45,7 @@ class JointAnalysisRequest(BaseModel):
     dataset_ids: list[str]
     feature_flag_field: str = "codeUsrSpfFlag"
     target_ambrs: list[str] | None = None
-    max_ambr_charts: int = 3
+    max_ambr_charts: int = 30
 
 
 class UploadSessionCreateRequest(BaseModel):

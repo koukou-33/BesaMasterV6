@@ -1076,12 +1076,184 @@ button.subtle-btn {
   color: var(--text-muted);
 }
 
+/* V-38 Scalable AMBR selector bar (handles 1 to 100+ AMBRs cleanly without horizontal overflow) */
+.joint-ambr-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-recessed);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+}
+
+.joint-ambr-bar-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.joint-ambr-bar-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.joint-ambr-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--divider);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.joint-ambr-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.joint-ambr-nav-btn {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--divider);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.joint-ambr-nav-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-color: var(--accent);
+}
+
+.joint-ambr-nav-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.joint-ambr-inline-select {
+  height: 26px;
+  max-width: 240px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--divider);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.joint-ambr-search {
+  height: 26px;
+  width: 136px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--divider);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.joint-ambr-search:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.joint-ambr-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.joint-ambr-chips.is-collapsed {
+  max-height: 74px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.joint-ambr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--divider);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.joint-ambr-chip:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-color: var(--text-muted);
+}
+
+.joint-ambr-chip.active-btn {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface));
+  border-color: var(--accent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.joint-ambr-chip-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.joint-ambr-chip.active-btn .joint-ambr-chip-sub {
+  color: var(--accent);
+}
+
 .joint-unmatched-note {
   padding: 8px 12px;
   border-left: 2.5px solid var(--status-warn);
   background: var(--bg-subtle);
   font-size: var(--text-sm);
   color: var(--status-warn);
+}
+
+.joint-unmatched-details summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.joint-unmatched-list {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+#chartTabs .seg-group {
+  flex-wrap: wrap;
 }
 
 /* Hairline-divided symmetrical 3x2 KPI Delta Grid (zero nested card boxes) */

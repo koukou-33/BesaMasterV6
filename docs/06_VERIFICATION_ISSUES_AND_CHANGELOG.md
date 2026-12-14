@@ -495,5 +495,21 @@
   2. `src/srs_agent/data/etl_srs.py`：`stage_raw` 行号生成由全局序列锁 `nextval('seq_srs_row_id')` 改为无锁 `ROW_NUMBER() OVER ()`（实测更稳定且微快），完整保留 `_bulk_load_temp_table_via_csv`（253x）与 6 窄列流控窗口。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_v36_pass2a_bulk_load_narrow_flow_and_time_align_perf` 及 `srs-agent validate` 通过。
 
+---
+
+### V-38：L1/L2 联合分析多 AMBR 排布优化与切换 AMBR 图片不更新根因修复
+- **实测问题**：
+  1. **多 AMBR 排布混乱**：联合分析看板把所有 AMBR 按钮硬塞进标题栏右侧的不换行 `.seg-group`（`inline-flex`），AMBR 较多时横向溢出挤压标题与布局，且按字典序排序导致 `1000` 排在 `200` 之前；单侧未匹配 AMBR 多时平铺占屏；
+  2. **切换 AMBR 后图片不变**：
+     - 后端 `joint_analysis.py` 与 `api_server.py` 默认 `max_ambr_charts=3`，虽然所有 AMBR 的底层序列都已查完，但仅给前 3 个 AMBR 注册了图表产物；
+     - 前端 `index.html::renderJointChartTabs` 在 `filtered` 为空时竟静默回退为 `activeJointChartArts`（第 1 个 AMBR 的图），且仅依赖脆弱的 `brief_highlights` 正则匹配、缺少异步切图防竞态序号，导致切换至第 4 个及之后的 AMBR（或快速切换）时图表始终停留在旧图；同时空图调用 `resetChartPanel` 会意外隐藏顶部 `#jointAmbrSelect`。
+- **修改方案**：
+  1. `src/srs_agent/tools/joint_analysis.py` & `src/srs_agent/app/api_server.py`：默认 `max_ambr_charts` 由 `3` 提升至 `30`；新增 `_sort_ambr_keys()` 按数值升序排列；在 `summary_dict` 中写入精确索引 `chart_artifacts_by_ambr`；
+  2. `src/srs_agent/app/static/styles.css` & `src/srs_agent/app/static/index.html`：
+     - 新增独立可伸缩 `.joint-ambr-bar`（计数徽标 `当前/总数` + `‹ / ›` 上下切换 + 下拉速选 + `>6` 个自动出现搜索筛选框 + `flex-wrap` 自动换行与高度折叠/展开芯片区 + 单侧未匹配 AMBR `>6` 个折叠 `<details>`）；
+     - 彻底移除静默回退到 AMBR #1 图表的缺陷：优先查 `summary.chart_artifacts_by_ambr[ambrKey]`，缺失时自动调用 `POST /api/joint-analysis`（`target_ambrs=[ambrKey]`）按需生成并缓存；引入 `chartLoadSeq` 消除快速切换异步竞态；切换 AMBR 时保持当前图表类型 Tab（如保持在 `图3 · L1 cheReliaRho`）；无图时保留 `#jointAmbrSelect` 可见。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v38_joint_multi_ambr_layout_and_chart_switching`、`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 与 Node.js JS 语法/行为验证全部通过。
+
+
 
 
