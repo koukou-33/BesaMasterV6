@@ -779,7 +779,66 @@ class SRSOrchestrator:
                 event_anchor=ctx.intent.resolved_event_anchor,
                 scan_all=False,
             )
-            return art, [], {}
+            extra_pair_arts: list[ToolArtifact] = []
+            pair_ctx: dict[str, Any] = {}
+            pair_coup = dict(art.summary_dict.get("coupling") or {})
+            if pair_coup.get("mode") == "pairwise_coupling" and art.row_count > 0:
+                mx = str(pair_coup.get("metric_x") or explicit_in_q[0])
+                my = str(pair_coup.get("metric_y") or explicit_in_q[1])
+                per_cell_keys = sorted((pair_coup.get("per_cell") or {}).keys())
+                t_cell = per_cell_keys[0] if per_cell_keys else None
+                p_cell = per_cell_keys[1] if len(per_cell_keys) >= 2 else None
+                try:
+                    sentinels_map = self.rt.catalog.get_sentinels_map("l1_srs")
+                    ds_target = ds_ids[0] if ds_ids else None
+                    ds_obj = self.rt.db.get_dataset(ds_target) if ds_target else None
+                    scs_khz = int(getattr(ds_obj, "scs_khz", 30) or 30)
+                    with open_session_duckdb(
+                        self.rt.db,
+                        dataset_ids=ds_ids,
+                        mounts=ctx.mounts,
+                        scope=ctx.scope,
+                        catalog_sentinels=sentinels_map,
+                        threads=self.rt.settings.duckdb_threads,
+                        memory_limit=self.rt.settings.duckdb_memory_limit,
+                    ) as (con, meta):
+                        avail = set(meta["l1_columns"])
+                        if mx in avail and my in avail:
+                            series_bundle = extract_causal_coupling_series(
+                                con,
+                                primary_metric=mx,
+                                target_cell=t_cell,
+                                event_frame_seq=None,
+                                top_metrics=[my],
+                                peer_cell=p_cell,
+                                window_frames=0,
+                                max_points=600,
+                                dataset_id=ds_target,
+                                scs_khz=scs_khz,
+                                available_cols=avail,
+                            )
+                            rho_s = pair_coup.get("spearman_rho")
+                            sub_txt = f"同轴双指标趋势对照 · 全局 Spearman ρ={rho_s}" if rho_s is not None else "同轴双指标趋势对照"
+                            chart_art = render_causal_coupling_chart(
+                                self.rt,
+                                series_bundle=series_bundle,
+                                dataset_ids=ds_ids,
+                                title=f"{mx} 与 {my} 双指标同轴联动趋势图",
+                                subtitle=sub_txt,
+                                drill_level=ctx.primary_grain,
+                                mounts=ctx.mounts,
+                                scope=ctx.scope,
+                                scs_khz=scs_khz,
+                            )
+                            extra_pair_arts.append(chart_art)
+                            pair_ctx["causal_chart_artifact_id"] = chart_art.artifact_id
+                except Exception as exc:
+                    self.rt.logger.emit(
+                        "agent_trace",
+                        "pairwise_coupling_chart_failed",
+                        {"analysis_id": ctx.analysis_id, "error": str(exc)},
+                    )
+            return art, extra_pair_arts, pair_ctx
 
         anchor_m = (
             (ctx.intent.resolved_event_anchor or {}).get("metric")
@@ -1362,15 +1421,28 @@ class SRSOrchestrator:
             "claim_table": claim_table,
         }
 
+        field_contexts: dict[str, Any] = {}
+        ctx_candidates = [str(coup_data.get("anchor_metric") or "")]
+        for cm in (coup_data.get("co_moving_metrics") or [])[:6]:
+            if cm.get("metric"):
+                ctx_candidates.append(str(cm["metric"]))
+        for fc_name in dict.fromkeys(c for c in ctx_candidates if c):
+            fc = self.rt.catalog.get_field_context(fc_name)
+            if fc:
+                field_contexts[fc_name] = fc
+
+        structured_input["field_contexts"] = field_contexts
+
         sys_prompt = (
-            "你是 5G NR L1 SRS 因果深挖诊断报告撰写专家。请严格基于输入 JSON 中的已核验声明表（claim_table）与假设检验结论，"
+            "你是 5G NR L1 SRS 因果深挖诊断报告撰写专家。请严格基于输入 JSON 中的已核验声明表（claim_table）、字段字典语义（field_contexts）与假设检验结论，"
             '输出 JSON: {"report_markdown": "..."}。\n'
             "绝对红线（违反任意一条将被核验器拒绝）：\n"
             "1) 严禁在 report_markdown 中直接写出任何裸数字、差值、百分比、阈值、帧数、相关系数或评分！\n"
             "2) 所有统计数值必须严格使用 {{claim:cX}} 占位符，且 cX 必须精确来自输入 claim_table 中的 claim_id！\n"
             "3) 章节编号严禁使用阿拉伯数字（如 1. 2.），必须使用中文序号（一、二、三、四、五、）与无序列表 `- `。\n"
             "4) 报告结构必须清晰涵盖：一、双小区 DiD 差分对照；二、Lead-Lag 领先/同步/滞后时序因果链；"
-            "三、非线性阈值触发规则与条件概率；四、离散状态/配置与数组级指标变化；五、领域假设检验与证伪结论（含可能成因假设、平稳排除参考与下一步排查建议）。"
+            "三、非线性阈值触发规则与条件概率；四、离散状态/配置与数组级指标变化；五、领域假设检验与证伪结论（含可能成因假设、平稳排除参考与下一步排查建议）。\n"
+            "5) 严禁将协议报文长度/TLV/预留字段（如 tlv*_len/rsv）、时钟/时间戳拷贝（如 bfUpdateTime/frmNum）、内部调度计数器或 UE/芯片标识（如 crnti/chipUeId）作为物理层因果解释或根因！"
         )
         try:
             llm_res = self.llm.chat_json(
@@ -1397,6 +1469,301 @@ class SRSOrchestrator:
             return None, f"verifier_rejected: {'; '.join(errs)}"
 
         # 核验 2：剥离所有合法 {{claim:id}} 标签后，残余自由文本中严禁残留任何非豁免裸数字（防止 LLM 绕过占位符直接写数值）
+        stripped = re.sub(r"\{\{\s*claim:[A-Za-z0-9_\-]+\s*\}\}", " ", cand)
+        _, bare_errs = render_and_verify_direct_answer(stripped, [])
+        if bare_errs:
+            return None, f"bare_number_rejected: {'; '.join(bare_errs)}"
+
+        return cand, None
+
+    @staticmethod
+    def _extract_user_metric_definitions(question: str) -> str | None:
+        """提取用户在问句中显式给出的现场物理定义（例如“ta测量的是首径，srsMaxTmDelay测量的是末径位置”）。"""
+        parts = re.split(r"[？?！!\n]+", (question or "").strip())
+        defs: list[str] = []
+        for p in parts:
+            clauses = re.split(r"[，,；;。]+", p.strip())
+            for cl in clauses:
+                cl = cl.strip()
+                if len(cl) >= 4 and re.search(r"(?:测量的是|测的是|指的是|代表的是|代表|定义为|对应的是|表示)", cl):
+                    defs.append(cl)
+        return "；".join(defs) if defs else None
+
+    @staticmethod
+    def _sanitize_prose_numbers(text: str) -> str:
+        """清除定性参考文本中可能触发零幻觉核验器误报的孤立裸数字，保留定性语义。"""
+        s = re.sub(r"\s*\[[^\]]*\]", "", str(text or "")).strip()
+        s = re.sub(r"[（(][^）)]*\d[^）)]*[）)]", "", s)
+        s = re.sub(r"(?<![A-Za-z0-9_])[+\-]?\d+(?:\.\d+)?%?(?![A-Za-z0-9_])", "", s)
+        s = re.sub(r"\s{2,}", " ", s).strip(" ，,;；。")
+        return s
+
+    def _build_deterministic_pairwise_coupling_report(
+        self,
+        *,
+        ctx: AnalysisContext,
+        coup_art: ToolArtifact,
+        coup_data: dict[str, Any],
+        claim_index: dict[tuple[str, str], str],
+        knowledge_art: ToolArtifact | None,
+        unparsed_warn_prefix: str,
+        prefix: str,
+    ) -> str:
+        """构建 T4 双指标同轴联动与无线物理解读确定性报告（全分小区定量 + 字段语义 + 第一性原理推演，100% 绑定 {{claim:id}}）。"""
+        mx = str(coup_data.get("metric_x") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标X"))
+        my = str(coup_data.get("metric_y") or (ctx.intent.target_metrics[1] if len(ctx.intent.target_metrics) > 1 else "指标Y"))
+
+        if coup_data.get("mode") == "pairwise_coupling_missing":
+            missing = coup_data.get("missing_metrics") or []
+            return (
+                f"{unparsed_warn_prefix}{prefix}无法完成 `{mx}` 与 `{my}` 的双指标同轴联动分析："
+                f"当前数据集缺少或全为空的关键字段：`{'`、`'.join(str(m) for m in missing)}`，请核对原始 CSV 字段导出配置。"
+            )
+
+        def _cc(mp: str) -> str | None:
+            cid = claim_index.get((coup_art.artifact_id, mp))
+            return f"{{{{claim:{cid}}}}}" if cid else None
+
+        n_pts = int(coup_data.get("paired_samples") or 0)
+        strength_map = {
+            "strong": "强相关",
+            "moderate": "中等相关",
+            "weak": "弱相关",
+            "insufficient_samples": "样本不足",
+        }
+        dir_map = {"positive": "正相关", "negative": "负相关", "flat": "无明显单调方向"}
+        pat_map = {
+            "co_rising": "同步抬升",
+            "co_falling": "同步回落",
+            "diverging_y_shift_x_flat": f"{mx} 平稳而 {my} 显著变化",
+            "diverging_x_shift_y_flat": f"{mx} 显著变化而 {my} 相对平稳",
+            "diverging_opposite": "反向变化（趋势分化）",
+            "fluctuating_coupled": "同频协同波动",
+            "stable_both": "双指标均保持平稳",
+            "weak_or_uncoupled": "弱耦合/非同步波动",
+        }
+
+        sections: list[str] = [
+            f"{unparsed_warn_prefix}{prefix}`{mx}` 与 `{my}` 双指标同轴联动与无线物理层趋势解读（共配对 {n_pts} 条有效观测）："
+        ]
+
+        # 一、字段物理语义与分析前提（优先采信用户现场定义 + 融合 v1.yaml 字典语义）
+        sem_lines: list[str] = ["**一、字段物理语义与分析前提**"]
+        user_def = self._extract_user_metric_definitions(ctx.question)
+        if user_def:
+            clean_udef = self._sanitize_prose_numbers(user_def)
+            if clean_udef:
+                sem_lines.append(f"- **现场物理定义（优先采信）**：{clean_udef}。")
+        for mf in (mx, my):
+            fc = self.rt.catalog.get_field_context(mf)
+            if fc:
+                zh = str(fc.get("zh_name") or mf)
+                role = str(fc.get("physical_role") or "UNMAPPED")
+                unit_s = str(fc.get("unit") or "").strip()
+                scale_v = fc.get("scale")
+                scale_note = "已配置定点换算系数" if scale_v is not None else "scale 为 null（定量物理换算需结合基带源码核实，当前仅基于原始量纲做趋势与相关性判断）"
+                unit_txt = f"，单位 `{unit_s}`" if unit_s else ""
+                sem_lines.append(f"- **`{mf}`（{zh}）**：物理角色 `{role}`{unit_txt}；{scale_note}。")
+            else:
+                sem_lines.append(f"- **`{mf}`**：当前字段字典尚未映射，按现场观测序列与用户定义参与趋势分析。")
+        sections.append("\n".join(sem_lines))
+
+        # 二、全局及分小区联动与趋势定量对照
+        quant_lines: list[str] = ["**二、全局及分小区联动与趋势定量对照**"]
+        c_rho = _cc("$.coupling.spearman_rho")
+        c_rp = _cc("$.coupling.pearson_r")
+        c_xs = _cc("$.coupling.x_start_med")
+        c_xe = _cc("$.coupling.x_end_med")
+        c_ys = _cc("$.coupling.y_start_med")
+        c_ye = _cc("$.coupling.y_end_med")
+        c_dd = _cc("$.coupling.diff_delta")
+        c_ll = _cc("$.coupling.lead_lag_frames")
+        str_zh = strength_map.get(str(coup_data.get("coupling_strength") or ""), str(coup_data.get("coupling_strength") or ""))
+        dir_zh = dir_map.get(str(coup_data.get("direction") or ""), str(coup_data.get("direction") or ""))
+        ov_pat = pat_map.get(str(coup_data.get("overall_trend_pattern") or ""), str(coup_data.get("overall_trend_pattern") or ""))
+
+        g_segs: list[str] = []
+        if c_rho:
+            rp_s = f"、Pearson r={c_rp}" if c_rp else ""
+            g_segs.append(f"Spearman 秩相关 ρ={c_rho}{rp_s}（{str_zh} / {dir_zh}）")
+        else:
+            g_segs.append("有效配对样本不足或序列恒定，无法计算相关系数")
+        if c_xs and c_xe:
+            g_segs.append(f"`{mx}` 起止段中位数 {c_xs} → {c_xe}")
+        if c_ys and c_ye:
+            g_segs.append(f"`{my}` 起止段中位数 {c_ys} → {c_ye}")
+        if c_dd:
+            g_segs.append(f"相对差值（`{my}-{mx}`）变化 {c_dd}")
+        if c_ll:
+            g_segs.append(f"帧级互相关滞后 {c_ll}")
+        if ov_pat:
+            g_segs.append(f"整体形态：{ov_pat}")
+        quant_lines.append("- **全局汇总**：" + "；".join(g_segs) + "。")
+
+        per_cell = coup_data.get("per_cell") or {}
+        if len(per_cell) >= 2:
+            for ck in sorted(per_cell.keys())[:10]:
+                cc = per_cell[ck]
+                cc_rho = _cc(f"$.coupling.per_cell.{ck}.spearman_rho")
+                cc_xs = _cc(f"$.coupling.per_cell.{ck}.x_start_med")
+                cc_xe = _cc(f"$.coupling.per_cell.{ck}.x_end_med")
+                cc_ys = _cc(f"$.coupling.per_cell.{ck}.y_start_med")
+                cc_ye = _cc(f"$.coupling.per_cell.{ck}.y_end_med")
+                cc_dd = _cc(f"$.coupling.per_cell.{ck}.diff_delta")
+                cc_pat = pat_map.get(str(cc.get("trend_pattern") or ""), str(cc.get("trend_pattern") or ""))
+                cc_str = strength_map.get(str(cc.get("coupling_strength") or ""), "")
+                c_segs: list[str] = []
+                if cc_rho:
+                    c_segs.append(f"Spearman ρ={cc_rho}（{cc_str}）")
+                if cc_xs and cc_xe:
+                    c_segs.append(f"`{mx}` {cc_xs} → {cc_xe}")
+                if cc_ys and cc_ye:
+                    c_segs.append(f"`{my}` {cc_ys} → {cc_ye}")
+                if cc_dd:
+                    c_segs.append(f"差值变化 {cc_dd}")
+                if cc_pat:
+                    c_segs.append(f"趋势形态：{cc_pat}")
+                quant_lines.append(f"- **小区 {ck}（{int(cc.get('paired_samples') or 0)} 条样本）**：" + "；".join(c_segs) + "。")
+        sections.append("\n".join(quant_lines))
+
+        # 三、无线物理层综合解读与第一性原理推演
+        phys_lines: list[str] = ["**三、无线物理层综合解读与第一性原理推演**"]
+        clues = coup_data.get("first_principle_clues") or []
+        for cl in clues:
+            clean_cl = self._sanitize_prose_numbers(cl)
+            if clean_cl:
+                phys_lines.append(f"- {clean_cl}。")
+        if knowledge_art is not None:
+            for hit in (knowledge_art.summary_dict.get("hits") or [])[:2]:
+                snip = self._sanitize_prose_numbers(str(hit.get("snippet") or hit.get("content") or ""))
+                if len(snip) >= 12 and hit.get("doc_type") == "first_principle":
+                    phys_lines.append(f"- **知识库第一性原理参考**：{snip}。")
+        if len(phys_lines) == 1:
+            phys_lines.append(
+                f"- 当前观测体现了 `{mx}` 与 `{my}` 在同一无线时隙轴上的联合演化特征；建议结合右侧双面板同轴趋势图，对照具体突变时间点与小区级覆盖/干扰状态进一步定因。"
+            )
+        sections.append("\n".join(phys_lines))
+
+        return "\n\n".join(sections)
+
+    def _try_controlled_llm_pairwise_synthesis(
+        self,
+        *,
+        ctx: AnalysisContext,
+        coup_art: ToolArtifact,
+        coup_data: dict[str, Any],
+        claims: list[VerifiedClaim],
+        claim_index: dict[tuple[str, str], str],
+        knowledge_art: ToolArtifact | None,
+    ) -> tuple[str | None, str | None]:
+        """受控 {{claim:id}} LLM 双指标无线物理解读合成器（T4）：引入 5G NR 通信领域知识，严格零裸数字，未通过 verifier 时无缝回退。"""
+        if not (self.llm and getattr(self.llm, "is_live", False)):
+            return None, "llm_offline"
+        if coup_data.get("mode") != "pairwise_coupling":
+            return None, "not_pairwise_mode"
+
+        coup_claims = [c for c in claims if c.artifact_id == coup_art.artifact_id]
+        if not coup_claims:
+            return None, "no_pairwise_claims"
+
+        def _cid(mp: str) -> str | None:
+            return claim_index.get((coup_art.artifact_id, mp))
+
+        mx = str(coup_data.get("metric_x") or "")
+        my = str(coup_data.get("metric_y") or "")
+        field_contexts = {
+            mf: self.rt.catalog.get_field_context(mf)
+            for mf in (mx, my)
+            if mf and self.rt.catalog.get_field_context(mf)
+        }
+        per_cell_struct: dict[str, Any] = {}
+        for ck, cc in (coup_data.get("per_cell") or {}).items():
+            per_cell_struct[ck] = {
+                "paired_samples": cc.get("paired_samples"),
+                "coupling_strength": cc.get("coupling_strength"),
+                "direction": cc.get("direction"),
+                "trend_pattern": cc.get("trend_pattern"),
+                "claims": {
+                    k: _cid(f"$.coupling.per_cell.{ck}.{k}")
+                    for k in ("spearman_rho", "pearson_r", "x_start_med", "x_end_med", "x_delta", "y_start_med", "y_end_med", "y_delta", "diff_delta", "lead_lag_frames")
+                    if _cid(f"$.coupling.per_cell.{ck}.{k}")
+                },
+            }
+
+        kb_refs: list[str] = []
+        if knowledge_art is not None:
+            for hit in (knowledge_art.summary_dict.get("hits") or [])[:4]:
+                txt = str(hit.get("snippet") or hit.get("content") or "").strip()
+                if txt:
+                    kb_refs.append(txt[:280])
+
+        structured_input = {
+            "question": ctx.question,
+            "user_field_definition": self._extract_user_metric_definitions(ctx.question),
+            "metric_x": mx,
+            "metric_y": my,
+            "field_contexts": field_contexts,
+            "overall": {
+                "paired_samples": coup_data.get("paired_samples"),
+                "coupling_strength": coup_data.get("coupling_strength"),
+                "direction": coup_data.get("direction"),
+                "trend_pattern": coup_data.get("overall_trend_pattern"),
+                "claims": {
+                    k: _cid(f"$.coupling.{k}")
+                    for k in ("spearman_rho", "pearson_r", "x_start_med", "x_end_med", "x_delta", "y_start_med", "y_end_med", "y_delta", "diff_start_med", "diff_end_med", "diff_delta", "lead_lag_frames")
+                    if _cid(f"$.coupling.{k}")
+                },
+            },
+            "per_cell": per_cell_struct,
+            "first_principle_clues": coup_data.get("first_principle_clues") or [],
+            "knowledge_refs": kb_refs,
+            "claim_table": [
+                {
+                    "claim_id": c.claim_id,
+                    "label": c.claim_text,
+                    "metric_path": c.metric_path,
+                    "value": c.value,
+                    "unit": c.unit,
+                }
+                for c in coup_claims[:80]
+            ],
+        }
+
+        sys_prompt = (
+            "你是 5G NR 无线通信物理层与基带维护专家。请结合你的无线通信领域知识（如多径时延扩展 Delay Spread、首径与末径相对跨度、LOS/NLOS 传播切换、上行 TA 闭环定时跟踪、上行功控与链路预算、不同频段绕射与衰落差异等），"
+            "严格基于输入 JSON 中的已核验声明表（claim_table）、用户现场字段定义（user_field_definition，优先级最高）与字段字典语义（field_contexts），"
+            '输出 JSON: {"report_markdown": "..."}。\n'
+            "绝对红线（违反任意一条将被核验器拒绝）：\n"
+            "1) 严禁在 report_markdown 中直接写出任何裸数字、差值、百分比、物理换算系数、阈值、帧数或相关系数！\n"
+            "2) 所有统计数值必须严格使用 {{claim:cX}} 占位符，且 cX 必须精确来自输入 claim_table 中的 claim_id！\n"
+            "3) 章节编号严禁使用阿拉伯数字（如 1. 2.），必须使用中文序号（一、二、三、）与无序列表 `- `。\n"
+            "4) 报告结构必须清晰涵盖：一、字段物理语义与分析前提（优先采信 user_field_definition，若 scale 为 null 需诚实声明不臆造换算系数）；"
+            "二、全局及分小区定量趋势对照（引用每个小区的相关系数与起止变化声明）；"
+            "三、无线物理层综合解读与工程排查建议（深入解释趋势形态在无线传播/信道/算法层面说明了什么问题）。"
+        )
+        try:
+            llm_res = self.llm.chat_json(
+                system_prompt=sys_prompt,
+                user_prompt=json.dumps(structured_input, ensure_ascii=False),
+            )
+        except Exception as exc:
+            return None, f"llm_call_error: {exc}"
+
+        if not isinstance(llm_res, dict):
+            return None, "llm_non_dict_response"
+
+        cand = llm_res.get("report_markdown") or llm_res.get("markdown") or llm_res.get("direct_answer_template")
+        if not isinstance(cand, str) or len(cand.strip()) < 20:
+            return None, "llm_missing_report_markdown"
+        cand = cand.strip()
+
+        if not re.search(r"\{\{\s*claim:[A-Za-z0-9_\-]+\s*\}\}", cand):
+            return None, "llm_missing_claim_placeholders"
+
+        _, errs = render_and_verify_direct_answer(cand, claims)
+        if errs:
+            return None, f"verifier_rejected: {'; '.join(errs)}"
+
         stripped = re.sub(r"\{\{\s*claim:[A-Za-z0-9_\-]+\s*\}\}", " ", cand)
         _, bare_errs = render_and_verify_direct_answer(stripped, [])
         if bare_errs:
@@ -1897,19 +2264,49 @@ class SRSOrchestrator:
                                 {"analysis_id": ctx.analysis_id, "reason": fb_reason},
                             )
             else:
-                mx = coup_data.get("metric_x") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标X")
-                my = coup_data.get("metric_y") or (ctx.intent.target_metrics[1] if len(ctx.intent.target_metrics) > 1 else "指标Y")
-                c_rho = _cc("$.coupling.spearman_rho")
-                n_pts = int(coup_data.get("paired_samples") or 0)
-                strength = coup_data.get("coupling_strength") or "unknown"
-                direction = coup_data.get("direction") or "flat"
-                rho_txt = f"Spearman 秩相关系数为 {c_rho}（强度={strength}，方向={direction}）" if c_rho else "有效配对样本不足，无法计算相关系数"
-                tpl = f"{unparsed_warn_prefix}{prefix}`{mx}` 与 `{my}` 联动相关性分析（配对 {n_pts} 条样本）：\n- {rho_txt}。"
+                kb_art = next((a for a in artifacts if a.evidence_type == EvidenceType.KNOWLEDGE_RETRIEVAL), None)
+                det_pair_tpl = self._build_deterministic_pairwise_coupling_report(
+                    ctx=ctx,
+                    coup_art=coup_art,
+                    coup_data=coup_data,
+                    claim_index=claim_index,
+                    knowledge_art=kb_art,
+                    unparsed_warn_prefix=unparsed_warn_prefix,
+                    prefix=prefix,
+                )
+                llm_pair_tpl, fb_pair_reason = self._try_controlled_llm_pairwise_synthesis(
+                    ctx=ctx,
+                    coup_art=coup_art,
+                    coup_data=coup_data,
+                    claims=claims,
+                    claim_index=claim_index,
+                    knowledge_art=kb_art,
+                )
+                if llm_pair_tpl is not None:
+                    tpl = f"{unparsed_warn_prefix}{prefix}{llm_pair_tpl}" if (unparsed_warn_prefix or prefix) else llm_pair_tpl
+                    c_ctx["llm_synthesis_used"] = True
+                    c_ctx["llm_synthesis_fallback_reason"] = None
+                else:
+                    tpl = det_pair_tpl
+                    c_ctx["llm_synthesis_used"] = False
+                    if fb_pair_reason:
+                        c_ctx["llm_synthesis_fallback_reason"] = fb_pair_reason
+                        if fb_pair_reason.startswith(("verifier_rejected", "bare_number_rejected")):
+                            self.rt.logger.emit(
+                                "agent_trace",
+                                "llm_pairwise_synthesis_fallback",
+                                {"analysis_id": ctx.analysis_id, "reason": fb_pair_reason},
+                            )
         elif cp_art is not None:
             metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
             div_note = _build_div_note()
             total_det = int(cp_data.get("total_detected_changepoints") or len(cps))
             bucket_map = cp_data.get("time_bucket_summary") or {}
+
+            def _cpc(mp: str) -> str | None:
+                cid = claim_index.get((cp_art.artifact_id, mp))
+                return f"{{{{claim:{cid}}}}}" if cid else None
+
             if cps:
                 ev_lines: list[str] = []
                 for i, ev in enumerate(cps[:12]):
@@ -1927,10 +2324,29 @@ class SRSOrchestrator:
                     stable_cells = [c["cell_key"] for c in (cp_data.get("cell_summaries") or []) if c.get("stable")]
                     if stable_cells:
                         asym_block = f"\n\n**跨小区同帧对照**\n- 同帧期其他小区（{', '.join(stable_cells)}）保持平稳无突变，确认存在跨小区同帧不对称突变。"
-                header_cnt = f"`{metric_name}` 共检出 {total_det} 处显著突变"
+
+                # T2 双口径精确计数：去重聚类独立事件数（持续阶跃 + 孤立尖峰）+ 分小区次数 + 原始逐帧跳变总数
+                c_ep = _cpc("$.changepoint_scan.event_cluster_count")
+                c_sust = _cpc("$.changepoint_scan.sustained_step_episode_count")
+                c_spike = _cpc("$.changepoint_scan.isolated_spike_episode_count")
+                c_raw = _cpc("$.changepoint_scan.total_detected_changepoints")
+                cell_ep_map = cp_data.get("cell_episode_counts") or {}
+                cell_ep_parts = [
+                    f"小区 {ck} {c_ce}"
+                    for ck in sorted(cell_ep_map.keys())[:10]
+                    if (c_ce := _cpc(f"$.changepoint_scan.cell_episode_counts.{ck}.total_episodes"))
+                ]
+                cell_ep_txt = f"；分小区独立事件：{'、'.join(cell_ep_parts)}" if cell_ep_parts else ""
+                if c_ep and c_sust and c_spike and c_raw:
+                    header_cnt = (
+                        f"`{metric_name}` 共识别 {c_ep}独立突变事件（同小区 160 ms 冷却窗口去重聚类："
+                        f"持续阶跃/平台转移 {c_sust}、单帧/孤立毛刺 {c_spike}；对应 {c_raw}显著突变{cell_ep_txt}）"
+                    )
+                else:
+                    header_cnt = f"`{metric_name}` 共检出 {total_det} 处显著突变"
                 if total_det > len(cps):
                     b_txt = "、".join(f"{k} 段 {v} 次" for k, v in bucket_map.items())
-                    header_cnt += f"（按时间分段与平台显著性精选展示 {len(cps)} 处代表事件；分时段分布：{b_txt}）"
+                    header_cnt += f"（按时间分段与平台显著性精选展示 {len(cps)} 处代表事件；分时段原始跳变分布：{b_txt}）"
                 tpl = (
                     f"{unparsed_warn_prefix}{prefix}{header_cnt}：\n"
                     + "\n".join(ev_lines)
@@ -2094,6 +2510,101 @@ class SRSOrchestrator:
                 ds_blocks.append(f"**数据集「{d_label}」SPF（`{flag_col}`）生效情况**\n" + "\n".join(seg_bullets))
 
             tpl = f"{unparsed_warn_prefix}{prefix}" + "\n\n".join(ds_blocks)
+        elif (
+            (stats_art := next((a for a in artifacts if a.evidence_type == EvidenceType.STATS_SUMMARY), None)) is not None
+            and ctx.intent.primary_intent == PrimaryIntent.METRIC_OBSERVE
+            and any(int((st or {}).get("valid_cnt") or 0) > 0 for st in (stats_art.summary_dict.get("metrics") or {}).values())
+        ):
+            # T1 分小区结构化指标观测合成：严格区分各小区 P50/P95/范围/标准差与同小区内抖动率，杜绝跨小区混算失真
+            prof_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SERIES_PROFILE), None)
+            stats_map = stats_art.summary_dict.get("metrics") or {}
+            profs_map = (prof_art.summary_dict.get("profiles") or {}) if prof_art else {}
+
+            def _sc(mp: str) -> str | None:
+                cid = claim_index.get((stats_art.artifact_id, mp))
+                return f"{{{{claim:{cid}}}}}" if cid else None
+
+            def _pc(mp: str) -> str | None:
+                if prof_art is None:
+                    return None
+                cid = claim_index.get((prof_art.artifact_id, mp))
+                return f"{{{{claim:{cid}}}}}" if cid else None
+
+            metric_blocks: list[str] = []
+            for m_name, st in stats_map.items():
+                if not isinstance(st, dict) or int(st.get("valid_cnt") or 0) == 0:
+                    continue
+                by_cell = st.get("by_cell") or {}
+                m_lines: list[str] = []
+                if len(by_cell) >= 2:
+                    m_lines.append(f"**`{m_name}` 分小区统计与波形稳定性（共 {len(by_cell)} 个小区）**")
+                    for ck in sorted(by_cell.keys())[:10]:
+                        cst = by_cell[ck]
+                        c_p50 = _sc(f"$.metrics.{m_name}.by_cell.{ck}.p50")
+                        c_p95 = _sc(f"$.metrics.{m_name}.by_cell.{ck}.p95")
+                        c_min = _sc(f"$.metrics.{m_name}.by_cell.{ck}.min")
+                        c_max = _sc(f"$.metrics.{m_name}.by_cell.{ck}.max")
+                        c_std = _sc(f"$.metrics.{m_name}.by_cell.{ck}.std_dev")
+                        c_jit = _pc(f"$.profiles.{m_name}.by_cell.{ck}.jitter_mean_abs_diff")
+                        c_sent = _sc(f"$.metrics.{m_name}.by_cell.{ck}.sentinel_cnt")
+                        parts_c: list[str] = []
+                        if c_p50:
+                            parts_c.append(f"P50={c_p50}")
+                        if c_p95:
+                            parts_c.append(f"P95={c_p95}")
+                        if c_min and c_max:
+                            parts_c.append(f"范围 {c_min} ~ {c_max}")
+                        if c_std:
+                            parts_c.append(f"标准差={c_std}")
+                        if c_jit:
+                            parts_c.append(f"同小区一阶抖动率={c_jit}")
+                        if int(cst.get("sentinel_cnt") or 0) > 0 and c_sent:
+                            parts_c.append(f"已剔除哨兵 {c_sent}")
+                        sd_v = float(cst.get("std_dev") or 0.0)
+                        rng_v = (
+                            float(cst["max"]) - float(cst["min"])
+                            if (cst.get("min") is not None and cst.get("max") is not None)
+                            else 0.0
+                        )
+                        stab_lbl = "平稳" if (sd_v <= 1e-6 or rng_v <= 1e-6) else ("波动/跳变明显" if sd_v >= 5.0 else "存在一定波动")
+                        n_c = int(cst.get("valid_cnt") or 0)
+                        m_lines.append(f"- **小区 {ck}（{n_c} 条有效样本 · {stab_lbl}）**：" + "，".join(parts_c))
+                    g_p50 = _sc(f"$.metrics.{m_name}.p50")
+                    g_p95 = _sc(f"$.metrics.{m_name}.p95")
+                    g_min = _sc(f"$.metrics.{m_name}.min")
+                    g_max = _sc(f"$.metrics.{m_name}.max")
+                    g_jit = _pc(f"$.profiles.{m_name}.jitter_mean_abs_diff")
+                    g_parts = [p for p in (
+                        f"P50={g_p50}" if g_p50 else "",
+                        f"P95={g_p95}" if g_p95 else "",
+                        f"范围 {g_min} ~ {g_max}" if (g_min and g_max) else "",
+                        f"小区内加权抖动率={g_jit}" if g_jit else "",
+                    ) if p]
+                    if g_parts:
+                        m_lines.append(f"- **全量汇总参考（{int(st.get('valid_cnt') or 0)} 条有效样本）**：" + "，".join(g_parts))
+                else:
+                    m_lines.append(f"**`{m_name}` 指标统计与波形特征（{int(st.get('valid_cnt') or 0)} 条有效样本）**")
+                    g_p50 = _sc(f"$.metrics.{m_name}.p50")
+                    g_p95 = _sc(f"$.metrics.{m_name}.p95")
+                    g_min = _sc(f"$.metrics.{m_name}.min")
+                    g_max = _sc(f"$.metrics.{m_name}.max")
+                    g_std = _sc(f"$.metrics.{m_name}.std_dev")
+                    g_jit = _pc(f"$.profiles.{m_name}.jitter_mean_abs_diff")
+                    g_parts = [p for p in (
+                        f"P50={g_p50}" if g_p50 else "",
+                        f"P95={g_p95}" if g_p95 else "",
+                        f"范围 {g_min} ~ {g_max}" if (g_min and g_max) else "",
+                        f"标准差={g_std}" if g_std else "",
+                        f"一阶抖动率={g_jit}" if g_jit else "",
+                    ) if p]
+                    if g_parts:
+                        m_lines.append("- " + "，".join(g_parts))
+                metric_blocks.append("\n".join(m_lines))
+
+            tpl = (
+                f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成分小区指标观测核验：\n\n"
+                + "\n\n".join(metric_blocks)
+            )
         elif claims:
             bullet_parts = [f"- **{c.claim_text}**：{{{{claim:{c.claim_id}}}}}" for c in claims[:6]]
             tpl = (
@@ -2110,25 +2621,54 @@ class SRSOrchestrator:
         rendered_ans, ans_errs = render_and_verify_direct_answer(tpl, claims)
         all_errs = claim_errs + ans_errs
 
-        # 检查是否命中 scale=null 待源码补齐边界（如 taValue/srsMaxTmDelay 耦合分析，含上下文继承指标与伴随检出指标）
+        # 动态检查是否命中 scale=null 待源码补齐边界（若外部 Code Agent 已补齐 v1.yaml 中的 scale，则自动不再触发误报）
         code_handoff = None
-        coup_metrics_involved: set[str] = {m.lower() for m in ctx.intent.target_metrics}
+        cand_fields: list[str] = []
+        for m in ctx.intent.target_metrics:
+            if m and m not in cand_fields:
+                cand_fields.append(m)
         if coup_art is not None:
             cd = coup_art.summary_dict.get("coupling") or {}
-            if cd.get("anchor_metric"):
-                coup_metrics_involved.add(str(cd["anchor_metric"]).lower())
-            for cm_item in cd.get("co_moving_metrics") or []:
-                if cm_item.get("metric"):
-                    coup_metrics_involved.add(str(cm_item["metric"]).lower())
-        if ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING and (
-            any(m in ctx.question.lower() for m in ("ta", "tavalue", "ds", "srsmaxtmdelay"))
-            or bool(coup_metrics_involved & {"tavalue", "srsmaxtmdelay", "srsmaxtmdelaydiff"})
-        ):
+            for k in ("metric_x", "metric_y", "anchor_metric"):
+                v = cd.get(k)
+                if v and str(v) not in cand_fields:
+                    cand_fields.append(str(v))
+            for cm_item in (cd.get("co_moving_metrics") or [])[:6]:
+                if cm_item.get("metric") and str(cm_item["metric"]) not in cand_fields:
+                    cand_fields.append(str(cm_item["metric"]))
+        q_low = ctx.question.lower()
+        if any(tok in q_low for tok in ("ta", "tavalue")) and "taValue" not in cand_fields:
+            cand_fields.append("taValue")
+        if any(tok in q_low for tok in ("ds", "srsmaxtmdelay")) and "srsMaxTmDelay" not in cand_fields:
+            cand_fields.append("srsMaxTmDelay")
+
+        missing_scale_fields: list[str] = []
+        _SCALE_SENSITIVE_ROLES = {
+            "PROPAGATION_DELAY",
+            "CHANNEL_DISPERSION",
+            "SIGNAL_POWER",
+            "INTERFERENCE_NOISE",
+            "SINR",
+            "BF_GAIN",
+        }
+        for fname in cand_fields:
+            fmeta = self.rt.catalog.get_field_meta(fname)
+            if (
+                fmeta is not None
+                and fmeta.get("scale") is None
+                and str(fmeta.get("physical_role") or "") in _SCALE_SENSITIVE_ROLES
+            ):
+                missing_scale_fields.append(fname)
+
+        if ctx.intent.primary_intent == PrimaryIntent.METRIC_COUPLING and missing_scale_fields:
             code_handoff = build_code_handoff_payload(
                 analysis_id=ctx.analysis_id,
                 reason="MISSING_SCALE_OR_UNIT",
-                anomaly_summary="taValue / srsMaxTmDelay 当前字典 scale 为 null，如需定量换算物理距离(m)与微秒(us)，需由 Code Agent 结合基带源码补齐。",
-                suspect_field_names=["taValue", "srsMaxTmDelay"],
+                anomaly_summary=(
+                    f"{' / '.join(missing_scale_fields)} 当前字典 scale 为 null，"
+                    "如需定量换算物理量纲（如距离 m / 时延 us），需由 Code Agent 结合基带源码补齐。"
+                ),
+                suspect_field_names=missing_scale_fields,
                 artifacts=artifacts,
                 catalog=self.rt.catalog,
             )

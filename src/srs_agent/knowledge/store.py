@@ -56,7 +56,7 @@ class HybridKnowledgeStore:
                 body = (
                     f"{fname} {meta.get('zh_name', '')} {aliases} "
                     f"role={meta.get('physical_role', '')} level={meta.get('data_level', '')} "
-                    f"unit={meta.get('unit', '')} {meta.get('notes', '')}"
+                    f"unit={meta.get('unit', '')} scale={meta.get('scale', '')} {meta.get('notes', '')}"
                 )
                 self._add_doc(
                     doc_id=f"field:{st}:{fname}",
@@ -180,8 +180,9 @@ class HybridKnowledgeStore:
             if base <= 0.0:
                 continue
 
-            # VERIFIED 字段 8x 提权，防止 300+ UNMAPPED_FIELD 挤占 Top-K
-            boost = 8.0 if doc["status"] == "VERIFIED" else 1.0
+            # VERIFIED 8x / CODE_VERIFIED 6x 提权，防止 300+ UNMAPPED_FIELD 挤占 Top-K
+            st_u = str(doc["status"] or "").upper()
+            boost = 8.0 if st_u == "VERIFIED" else (6.0 if st_u == "CODE_VERIFIED" else 1.0)
             scored.append((round(base * boost, 5), doc))
 
         scored.sort(key=lambda x: x[0], reverse=True)

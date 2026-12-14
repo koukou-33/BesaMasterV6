@@ -32,7 +32,11 @@ def build_code_handoff_payload(
             SuspectFieldRef(
                 field=fn,
                 source_type="l1_srs",
-                current_status="VERIFIED" if meta.get("status") == "VERIFIED" else "UNMAPPED_FIELD",
+                current_status=(
+                    "VERIFIED"
+                    if meta.get("status") == "VERIFIED"
+                    else ("CODE_VERIFIED" if meta.get("status") == "CODE_VERIFIED" else "UNMAPPED_FIELD")
+                ),
                 code_ref=meta.get("code_ref"),
                 observed_anomaly=f"unit={meta.get('unit', 'raw')}, scale={meta.get('scale')}",
             )

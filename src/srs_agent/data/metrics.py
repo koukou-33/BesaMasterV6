@@ -97,6 +97,88 @@ def compute_metric_summary(
     }
 
 
+def compute_metric_summary_by_cell(
+    con: duckdb.DuckDBPyConnection,
+    metric: str,
+    *,
+    where_sql: str = "TRUE",
+    view_name: str = "v_l1_srs_valid",
+    raw_view_name: str = "v_l1_srs_raw",
+    sentinels: list[int | float] | None = None,
+    max_cells: int = 12,
+) -> dict[str, dict[str, Any]]:
+    """V-44 (T1)：单遍 DuckDB GROUP BY cell_key 计算各小区完整稳健统计量（min/p10/p50/p95/max/std/P95-P50/哨兵数）。"""
+    q = sql_ident(metric)
+    lin_expr = (
+        f"CASE WHEN COUNT({q}) > 0 THEN 10.0 * LOG10(AVG(POW(10.0, {q} / 10.0))) ELSE NULL END"
+        if metric in LINEAR_POWER_FIELDS
+        else "NULL"
+    )
+    rows = con.execute(
+        f"""
+        SELECT
+            CAST(cell_key AS VARCHAR) AS ck,
+            COUNT(*) AS total_rows,
+            COUNT({q}) AS valid_cnt,
+            AVG({q}) AS arith_mean,
+            {lin_expr} AS linear_power_mean,
+            STDDEV_SAMP({q}) AS std_dev,
+            MIN({q}) AS min_val,
+            QUANTILE_CONT({q}, 0.10) AS p10,
+            QUANTILE_CONT({q}, 0.50) AS p50,
+            QUANTILE_CONT({q}, 0.95) AS p95,
+            MAX({q}) AS max_val
+        FROM {view_name}
+        WHERE ({where_sql}) AND cell_key IS NOT NULL
+        GROUP BY cell_key
+        ORDER BY cell_key
+        LIMIT {int(max_cells)}
+        """
+    ).fetchall()
+    if not rows:
+        return {}
+
+    sent_by_cell: dict[str, int] = {}
+    if sentinels:
+        s_list = ", ".join(str(v) for v in sentinels)
+        s_rows = con.execute(
+            f"""
+            SELECT CAST(cell_key AS VARCHAR) AS ck, COUNT(*)
+            FROM {raw_view_name}
+            WHERE ({where_sql}) AND cell_key IS NOT NULL AND {q} IN ({s_list})
+            GROUP BY cell_key
+            """
+        ).fetchall()
+        for sr in s_rows:
+            if sr[0] is not None:
+                sent_by_cell[str(sr[0])] = int(sr[1] or 0)
+
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        ck = str(r[0])
+        tot = int(r[1] or 0)
+        vcnt = int(r[2] or 0)
+        p50 = float(r[8]) if r[8] is not None else None
+        p95 = float(r[9]) if r[9] is not None else None
+        burst = round(p95 - p50, 4) if (p50 is not None and p95 is not None) else None
+        out[ck] = {
+            "cell_key": ck,
+            "total_rows": tot,
+            "valid_cnt": vcnt,
+            "arith_mean": round(float(r[3]), 4) if r[3] is not None else None,
+            "linear_power_mean": round(float(r[4]), 4) if r[4] is not None else None,
+            "std_dev": round(float(r[5]), 4) if r[5] is not None else None,
+            "min": round(float(r[6]), 4) if r[6] is not None else None,
+            "p10": round(float(r[7]), 4) if r[7] is not None else None,
+            "p50": round(p50, 4) if p50 is not None else None,
+            "p95": round(p95, 4) if p95 is not None else None,
+            "max": round(float(r[10]), 4) if r[10] is not None else None,
+            "burst_spread_p95_p50": burst,
+            "sentinel_cnt": sent_by_cell.get(ck, 0),
+        }
+    return out
+
+
 def compute_ab_comparison(
     con: duckdb.DuckDBPyConnection,
     metric: str,

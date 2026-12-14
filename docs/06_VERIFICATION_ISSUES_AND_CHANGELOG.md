@@ -588,6 +588,43 @@
     4. 新增 `aliases` 防串台 5 条红线与 `srs-agent validate` / 别名查重提交前自检清单。
 - **验证**：`srs-agent validate` 100% 通过，文档内全部 YAML/JSON 示范块均脚本验证 100% 命中 `validator.py` 白名单。
 
+---
+
+### V-44：单份数据问答四项实测问题（T1~T4）全链路修复 + 外部 Code Agent `v1.yaml` 5 处运行时消费闭环
+- **实测问题**：
+  - **T1（`这份数据是udt，他的ta在各个小区的变化是怎样？`）**：统计摘要与波形抖动率按全量混算，未按小区区分输出 `P50`/`P95`/范围/标准差及同小区内一阶抖动率（跨小区交错行导致伪抖动）。
+  - **T2（`01:34内有几次变化，在什么时候`）**：一是“有几次变化”类问法未命中异常变点扫描路由；二是突变计次仅报原始逐帧跳变总数，未对同小区快速震荡（如 `18→74→20→58`）和单点尖峰回落做物理冷却窗去重聚类，导致次数虚高。
+  - **T3（`01:34:56 Sfn 151这次突变有什么关联指标一起变化了吗，能说明什么问题`）**：一是把 `tlv6_dup5_len`、`bfUpdataTime`、`chipUeId`、`resetCnt` 等非物理协议/时间戳/计数/ID 列误纳入伴随变化与因果解读，并暴露原始 `crnti` 身份值；二是单点秒级时刻（`01:34:56`）未自动扩展前后对比窗，导致事件前基线丢失。
+  - **T4（`ta测量的是首径，srsMaxTmDelay测量的是末径位置，他俩的变化趋势能说明什么？`）**：仅返回全局单一 Spearman 秩相关系数与单指标图，未区分多小区趋势、未出双指标同轴同步图、也未引入 5G NR 无线物理层知识与用户现场字段定义做解释；同时运行时存在 5 处对外部 Code Agent 更新的 `l1_srs/v1.yaml` 消费断点（不识别 `CODE_VERIFIED`、未索引 `scale`、漏提 `BF_GAIN`、`code_handoff` 硬编码 `taValue/srsMaxTmDelay` 未动态检测 `scale is None`）。
+- **修改方案**：
+  1. **T1 分小区统计与同小区内抖动率（`metrics.py`、`compute_stats.py`、`waveform.py`、`analyze_series.py`、`graph.py`）**：
+     - 新增 `compute_metric_summary_by_cell()` 单次 DuckDB `GROUP BY cell_key` 聚合各小区 `p50/p95/min/max/std_dev/valid_cnt/sentinel_cnt`，并在 `ComputeStatsOp.SUMMARY` 挂载 `by_cell` 与对应断言；
+     - `extract_6d_waveform_profile()` 按 `(cell_key, domain_id)` 分别计算同小区内一阶差分抖动率并加权汇总，消除跨小区交错伪抖动；
+     - `graph.py` 新增 `METRIC_OBSERVE` 分小区结构化合成块，按小区清晰展示 `P50/P95`/范围/标准差/抖动率与平稳判定，并保留全局汇总参考。
+  2. **T2 路由补齐 + 160ms 物理冷却窗聚类与双口径计次（`intent_router.py`、`waveform.py`、`analyze_series.py`、`graph.py`）**：
+     - `_ANOMALY_OR_GAP_RE` 增补 `(?:有|共)?(?:几|多少)次(?:变化|跳变|突变|波动|抬升|回落)`，确保“有几次变化”直达 `ANOMALY_DIAGNOSE`；
+     - `scan_changepoints()` 在同 `(cell_key, domain_id)` 内以 160 ms 物理冷却窗聚类连续震荡与“起跳+回落”尖峰对，同时保护相隔 >=50 ms 的独立平台阶跃与 >250 ms 墙钟间隔不被误合并；输出 `event_cluster_count`、`sustained_step_episode_count`、`isolated_spike_episode_count`、`cell_episode_counts`、`clustered_events`，并保留兼容的 `changepoints` 与 `total_detected_changepoints`；
+     - 报告同步以 `{{claim:id}}` 呈现双口径计数（独立突变事件数 + 持续阶跃/孤立毛刺拆解 + 分小区独立事件数 + 对应原始显著突变数）。
+  3. **T3 多层非物理列过滤 + 身份脱敏 + 单点事件窗自动扩展（`waveform.py`、`analyze_series.py`、`intent_router.py`、`graph.py`）**：
+     - 新增 `_is_non_physical_column(cname, catalog)` 4 层过滤器（系统坐标黑名单 → 显式物理白名单如 `pdpMaxStrongPathIdx/bwpId/srsMaxTmDelay` → 动态读取 `catalog.is_non_physical_field()` 识别 `IDENTITY/TIME_COORD/[NON_PHYSICAL_METADATA]` → TLV/len/tag/rsv、时间戳拷贝、芯片/UE ID、调试计数器正则黑名单），叠加未映射列 `_is_monotonic_clock_or_counter()` 统计过滤，同时保留 `dbgAgcGain`/`postTaErr` 等真实未映射物理列；
+     - `_detect_discrete_flips()` 对 `crnti` 脱敏 `pre_mode`/`post_mode` 为 `[REDACTED_ID]`，保留 `flipped`/`pre_top_rate`/`post_top_rate`/`lead_frames` 支撑 H6 假设检验；
+     - `intent_router.py` 支持带单点秒级时刻（如 `01:34:56 SFN 151`）时正常解析历史事件锚点，并对 `METRIC_COUPLING` 单点时刻自动扩展 `[-15s, +10s]` 事件前后对比窗；
+     - `_try_controlled_llm_causal_synthesis()` 注入 `v1.yaml` `field_contexts` 并增补第 5 条硬红线禁止将非物理元数据列写入因果解释。
+  4. **T4 双指标分小区联动 + 2 面板同步图 + 无线物理层解读（`intent_router.py`、`waveform.py`、`analyze_series.py`、`graph.py`）**：
+     - `intent_router.py` 新增 `_PAIRWISE_TREND_INTERPRET_RE`，支持 >=2 个显式指标的趋势解读问法（含跨小区提问）稳定路由至 `METRIC_COUPLING`；
+     - 升级 `analyze_metric_coupling()` 输出全局与分小区 `per_cell`（`spearman_rho`/`pearson_r`/起止段中位数与增量/差值 `y-x` 趋势/帧级互相关滞后/`trend_pattern`）与第一性原理线索 `first_principle_clues`，`analyze_series.py` 对缺失双指标显式声明边界而不再静默退化；
+     - `_dispatch_metric_coupling_step()` 为双指标配对查询生成 2 面板帧级同步 `causal_coupling` 图表（同时呈现两个指标与多小区对照）；
+     - 新增 `_build_deterministic_pairwise_coupling_report()` 与受控 `{{claim:id}}` `_try_controlled_llm_pairwise_synthesis()`，优先采信用户现场字段定义 + 融合 `v1.yaml` 字段语义与 `_concepts.yaml` 第一性原理/5G NR 通信领域知识，严格通过零裸数字双轨核验并在离线或拒收时无缝回退。
+  5. **补齐外部 Code Agent `v1.yaml` 5 处运行时消费断点（`schemas.py`、`code_handoff.py`、`catalog.py`、`store.py`、`compute_stats.py`、`graph.py`）**：
+     - 全链路识别 `CODE_VERIFIED` 与 `VERIFIED`（含 `SuspectFieldRef`、统计映射判定与 Hybrid RAG 6x 提权）；
+     - `HybridKnowledgeStore` 将 `scale` 纳入 FTS5 索引；`KnowledgeCatalog` 增补 `BF_GAIN` 角色抽取及 `is_mapped_field()` / `is_non_physical_field()` / `get_field_context()`；
+     - `graph.py` 将 `code_handoff` 升级为动态检测涉及物理字段的 `scale is None`（若外部 Code Agent 已补齐 `scale` 则自动不再触发误报）。
+- **验证与回归**：
+  - `srs-agent validate` 100% 通过；
+  - 新增 `tests/test_v61_all_fixes.py::test_v44_single_dataset_t1_t2_t3_t4_and_catalog_links` 覆盖 T1~T4 端到端与外部 `v1.yaml` 动态消费闭环；
+  - 全仓 `pytest -v` **42/42 全部通过（0 失败）**。
+
+
 
 
 

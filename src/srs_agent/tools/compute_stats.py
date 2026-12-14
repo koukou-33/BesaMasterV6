@@ -66,8 +66,7 @@ def run_compute_stats(
 
     unmapped_queried: list[str] = []
     for m in target_metrics:
-        meta_f = rt.catalog.get_field_meta(m, "l1_srs")
-        if meta_f is None or meta_f.get("status") != "VERIFIED":
+        if not rt.catalog.is_mapped_field(m, "l1_srs"):
             unmapped_queried.append(m)
 
     claims: dict[str, ClaimableMetric] = {}
@@ -99,9 +98,14 @@ def run_compute_stats(
             cov_status = "partial"
 
         if op_enum == ComputeStatsOp.SUMMARY:
+            from ..data.metrics import compute_metric_summary_by_cell
+
             per_metric: dict[str, Any] = {}
             for m in valid_metrics:
                 st = compute_metric_summary(con, m, sentinels=sentinels_map.get(m))
+                by_cell = compute_metric_summary_by_cell(con, m, sentinels=sentinels_map.get(m), max_cells=10) if "cell_key" in avail else {}
+                if len(by_cell) >= 2:
+                    st["by_cell"] = by_cell
                 per_metric[m] = st
                 row_count = max(row_count, st["total_rows"])
                 unit = rt.catalog.get_field_unit(m)
@@ -127,14 +131,50 @@ def run_compute_stats(
                         unit="条",
                         label=f"{m} 哨兵屏蔽条数",
                     )
+                # V-44 (T1)：多小区时注册分小区 P50/P95/min/max/样本数断言（上限 10 小区，保护断言预算）
+                if len(by_cell) >= 2:
+                    for ck, cst in list(by_cell.items())[:10]:
+                        if cst.get("valid_cnt", 0) <= 0:
+                            continue
+                        for c_field, c_unit, c_lbl in (
+                            ("p50", unit, f"小区 {ck} {m} P50 中位数"),
+                            ("p95", unit, f"小区 {ck} {m} P95"),
+                            ("min", unit, f"小区 {ck} {m} 最小值"),
+                            ("max", unit, f"小区 {ck} {m} 最大值"),
+                            ("std_dev", unit, f"小区 {ck} {m} 标准差"),
+                            ("valid_cnt", "条", f"小区 {ck} {m} 有效样本数"),
+                        ):
+                            if cst.get(c_field) is not None:
+                                claims[f"$.metrics.{m}.by_cell.{ck}.{c_field}"] = ClaimableMetric(
+                                    metric_path=f"$.metrics.{m}.by_cell.{ck}.{c_field}",
+                                    value=cst[c_field],
+                                    unit=c_unit,
+                                    label=c_lbl,
+                                )
+                        if cst.get("sentinel_cnt", 0) > 0:
+                            claims[f"$.metrics.{m}.by_cell.{ck}.sentinel_cnt"] = ClaimableMetric(
+                                metric_path=f"$.metrics.{m}.by_cell.{ck}.sentinel_cnt",
+                                value=cst["sentinel_cnt"],
+                                unit="条",
+                                label=f"小区 {ck} {m} 哨兵屏蔽条数",
+                            )
                 for sv in st.get("suspected_sentinels") or []:
                     suspected_hits.append({"field": m, "value": sv})
                     limitations.append(f"[SUSPECTED_SENTINEL] 未登记字段 {m} 命中疑似硬件边界值 {sv}")
             summary_dict["metrics"] = per_metric
-            highlights = "; ".join(
-                f"{m}: P50={v['p50']}, P95={v['p95']}, valid={v['valid_cnt']}"
-                for m, v in per_metric.items()
-            ) or "无有效统计指标"
+            hl_items: list[str] = []
+            for m, v in per_metric.items():
+                bc = v.get("by_cell") or {}
+                if len(bc) >= 2:
+                    bc_str = " | ".join(
+                        f"小区{ck}: P50={cv['p50']}, P95={cv['p95']}, range=[{cv['min']}~{cv['max']}]"
+                        for ck, cv in list(bc.items())[:6]
+                        if cv.get("valid_cnt", 0) > 0
+                    )
+                    hl_items.append(f"{m} (全局 P50={v['p50']}, P95={v['p95']}; {bc_str})")
+                else:
+                    hl_items.append(f"{m}: P50={v['p50']}, P95={v['p95']}, valid={v['valid_cnt']}")
+            highlights = "; ".join(hl_items) or "无有效统计指标"
 
         elif op_enum == ComputeStatsOp.COMPARE_GROUPS:
             if len(dataset_ids) < 2:

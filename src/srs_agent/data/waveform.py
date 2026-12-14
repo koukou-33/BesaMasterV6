@@ -89,61 +89,98 @@ def extract_6d_waveform_profile(
     *,
     dataset_id: str | None = None,
 ) -> dict[str, Any]:
-    """提取 6 维正交波形特征：整体水平、尖峰毛刺、漂移斜率、一阶抖动、IQR 离散度、断续/翻转率。"""
+    """提取 6 维正交波形特征（支持按 cell_key 分小区提取，消除多小区交错拼接产生的跨小区伪抖动）。"""
     q = sql_ident(metric)
     where = f"dataset_id = '{dataset_id.replace(chr(39), chr(39)*2)}'" if dataset_id else "TRUE"
+    cols_view = {str(r[0]) for r in con.execute("DESCRIBE v_l1_srs_valid").fetchall()}
+    cell_sel = "CAST(cell_key AS VARCHAR)" if "cell_key" in cols_view else "'default_cell'"
     rows = con.execute(
         f"""
-        SELECT radio_slot, {q}
+        SELECT {cell_sel} AS ck, radio_slot, {q}
         FROM v_l1_srs_valid
         WHERE ({where}) AND radio_slot IS NOT NULL
         ORDER BY radio_slot, file_row_id
         """
     ).fetchall()
 
+    def _profile_pts(pts_raw: list[tuple[float, float]], total_cnt: int) -> dict[str, Any]:
+        n_c = len(pts_raw)
+        if n_c == 0:
+            return {"sample_count": 0, "missing_ratio": 1.0}
+        slots_c = [p[0] for p in pts_raw]
+        vals_c = [p[1] for p in pts_raw]
+        svals_c = sorted(vals_c)
+
+        def _pct_c(p: float) -> float:
+            idx = min(n_c - 1, max(0, int(round(p * (n_c - 1)))))
+            return svals_c[idx]
+
+        mean_c = sum(vals_c) / n_c
+        p10_c, p25_c, p50_c, p75_c, p95_c = _pct_c(0.10), _pct_c(0.25), _pct_c(0.50), _pct_c(0.75), _pct_c(0.95)
+        iqr_c = p75_c - p25_c
+        diffs_c = [abs(vals_c[i] - vals_c[i - 1]) for i in range(1, n_c)]
+        mad_c = sum(diffs_c) / len(diffs_c) if diffs_c else 0.0
+        ms_c = sum(slots_c) / n_c
+        denom_c = sum((s - ms_c) ** 2 for s in slots_c)
+        slope_c = (
+            (sum((s - ms_c) * (v - mean_c) for s, v in zip(slots_c, vals_c)) / denom_c) * 1000.0
+            if denom_c > 1e-9
+            else 0.0
+        )
+        spike_c = sum(1 for v in vals_c if v > p95_c or v < p10_c)
+        return {
+            "sample_count": n_c,
+            "missing_ratio": round((total_cnt - n_c) / max(1, total_cnt), 4),
+            "level_mean": round(mean_c, 4),
+            "level_p50": round(p50_c, 4),
+            "min": round(svals_c[0], 4),
+            "max": round(svals_c[-1], 4),
+            "spike_p10": round(p10_c, 4),
+            "spike_p95": round(p95_c, 4),
+            "spike_ratio": round(spike_c / n_c, 4),
+            "drift_slope_per_1k_slot": round(slope_c, 4),
+            "jitter_mean_abs_diff": round(mad_c, 4),
+            "dispersion_iqr": round(iqr_c, 4),
+        }
+
     total = len(rows)
-    valid = [(float(r[0]), float(r[1])) for r in rows if r[1] is not None]
-    n = len(valid)
-    if n == 0:
+    valid_all: list[tuple[float, float]] = []
+    by_cell_pts: dict[str, list[tuple[float, float]]] = {}
+    by_cell_tot: dict[str, int] = {}
+    for r in rows:
+        ck = str(r[0] or "default_cell")
+        by_cell_tot[ck] = by_cell_tot.get(ck, 0) + 1
+        if r[2] is not None:
+            fv = float(r[2])
+            if math.isfinite(fv):
+                pt = (float(r[1]), fv)
+                valid_all.append(pt)
+                by_cell_pts.setdefault(ck, []).append(pt)
+
+    if not valid_all:
         return {"metric": metric, "sample_count": 0, "missing_ratio": 1.0}
 
-    slots = [p[0] for p in valid]
-    vals = [p[1] for p in valid]
-    svals = sorted(vals)
+    prof_all = _profile_pts(valid_all, total)
+    prof_all["metric"] = metric
 
-    def _pct(p: float) -> float:
-        idx = min(n - 1, max(0, int(round(p * (n - 1)))))
-        return svals[idx]
+    if len(by_cell_pts) >= 2:
+        by_cell_out: dict[str, dict[str, Any]] = {}
+        jitter_num = 0.0
+        jitter_den = 0
+        for ck in sorted(by_cell_pts.keys())[:10]:
+            cp = _profile_pts(by_cell_pts[ck], by_cell_tot.get(ck, len(by_cell_pts[ck])))
+            cp["cell_key"] = ck
+            by_cell_out[ck] = cp
+            if cp.get("sample_count", 0) >= 2 and cp.get("jitter_mean_abs_diff") is not None:
+                w = int(cp["sample_count"]) - 1
+                jitter_num += float(cp["jitter_mean_abs_diff"]) * w
+                jitter_den += w
+        if jitter_den > 0:
+            # 用同小区内加权一阶差分取代跨小区交错伪抖动
+            prof_all["jitter_mean_abs_diff"] = round(jitter_num / jitter_den, 4)
+        prof_all["by_cell"] = by_cell_out
 
-    mean_v = sum(vals) / n
-    p10, p25, p50, p75, p95 = _pct(0.10), _pct(0.25), _pct(0.50), _pct(0.75), _pct(0.95)
-    iqr = p75 - p25
-
-    diffs = [abs(vals[i] - vals[i - 1]) for i in range(1, n)]
-    mean_abs_diff = sum(diffs) / len(diffs) if diffs else 0.0
-
-    ms = sum(slots) / n
-    denom = sum((s - ms) ** 2 for s in slots)
-    slope_per_1k_slot = (
-        (sum((s - ms) * (v - mean_v) for s, v in zip(slots, vals)) / denom) * 1000.0
-        if denom > 1e-9
-        else 0.0
-    )
-
-    spike_cnt = sum(1 for v in vals if v > p95 or v < p10)
-    return {
-        "metric": metric,
-        "sample_count": n,
-        "missing_ratio": round((total - n) / max(1, total), 4),
-        "level_mean": round(mean_v, 4),
-        "level_p50": round(p50, 4),
-        "spike_p10": round(p10, 4),
-        "spike_p95": round(p95, 4),
-        "spike_ratio": round(spike_cnt / n, 4),
-        "drift_slope_per_1k_slot": round(slope_per_1k_slot, 4),
-        "jitter_mean_abs_diff": round(mean_abs_diff, 4),
-        "dispersion_iqr": round(iqr, 4),
-    }
+    return prof_all
 
 
 def _row_wall_time(
@@ -653,6 +690,118 @@ def scan_changepoints(
             r_idx += 1
         cross_cell_divergences.sort(key=lambda x: (x["wall_time"], x["radio_slot"]))
 
+    # V-44 (T2)：物理时间冷却窗聚类（同 (cell_key, domain_id) 内 <= 160ms 的连续回跳/毛刺/震荡归并为 1 次独立变化事件簇）：
+    # - 兼容 SFN 60 与 SFN 77 (170ms) 不误合并；
+    # - 合并 100ms 级快速震荡（如 18->74->20->58）及“起跳+瞬时回落”单点尖峰对，避免重复计次；
+    # - 保护稳定持续的独立平台阶跃（如 20->65 保持 >=5 帧后再 65->25，或墙钟间隔 >250ms）不被误合并。
+    cooldown_slots = int(round(160.0 / slot_ms))
+    plateau_sep_slots = int(round(50.0 / slot_ms))
+
+    def _wall_gap_ms(t_a: str, t_b: str) -> float | None:
+        try:
+            def _to_ms(s: str) -> float:
+                core, *frac = s.strip().split(".")
+                hh, mm, ss = (int(x) for x in core.split(":"))
+                ms_v = int(frac[0][:3].ljust(3, "0")) if frac else 0
+                return (hh * 3600 + mm * 60 + ss) * 1000.0 + ms_v
+            return abs(_to_ms(t_b) - _to_ms(t_a))
+        except Exception:
+            return None
+
+    ev_by_cd: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for ev in all_events:
+        ev_by_cd.setdefault((ev["cell_key"], ev["domain_id"]), []).append(ev)
+
+    all_clusters: list[dict[str, Any]] = []
+    cell_episode_counts: dict[str, dict[str, int]] = {
+        ck: {"total_episodes": 0, "sustained_steps": 0, "isolated_spikes": 0, "raw_jumps": cell_cp_counts.get(ck, 0)}
+        for ck in by_cell
+    }
+    time_bucket_episode_summary: dict[str, int] = {}
+
+    for (ck, dom), cd_evs in ev_by_cd.items():
+        cd_evs.sort(key=lambda e: e["radio_slot"])
+        groups: list[list[dict[str, Any]]] = []
+        for ev in cd_evs:
+            if not groups:
+                groups.append([ev])
+            else:
+                prev_ev = groups[-1][-1]
+                slot_gap = ev["radio_slot"] - prev_ev["radio_slot"]
+                w_gap = _wall_gap_ms(str(prev_ev.get("wall_time") or ""), str(ev.get("wall_time") or ""))
+                both_sustained = (
+                    "平台阶跃" in str(prev_ev.get("pattern") or "")
+                    and "平台阶跃" in str(ev.get("pattern") or "")
+                    and slot_gap >= plateau_sep_slots
+                )
+                wall_far = w_gap is not None and w_gap > 250.0
+                if slot_gap <= cooldown_slots and not both_sustained and not wall_far:
+                    groups[-1].append(ev)
+                else:
+                    groups.append([ev])
+
+        for grp in groups:
+            # 簇代表点优先选平台突破首跳，否则选首个起跳点（保留 onset 语义，绝不被后续回落覆盖）
+            pb_evs = [g for g in grp if g.get("is_plateau_breakout")]
+            rep = pb_evs[0] if pb_evs else grp[0]
+            pat = str(rep.get("pattern") or "")
+            returned_to_base = (
+                len(grp) == 2
+                and abs(float(grp[-1]["value_after"]) - float(grp[0]["value_before"]))
+                <= max(2.0, 0.25 * abs(float(grp[0]["step_delta"])))
+            )
+            is_spike = (
+                any(k in pat for k in ("尖峰", "掉坑", "突跳", "突降"))
+                and (len(grp) == 1 or returned_to_base)
+            )
+            ep_kind = "isolated_spike" if is_spike else "sustained_step"
+            ep = dict(rep)
+            ep["episode_kind"] = ep_kind
+            ep["sub_jump_count"] = len(grp)
+            ep["cluster_end_wall_time"] = grp[-1]["wall_time"]
+            ep["cluster_span_ms"] = round((grp[-1]["radio_slot"] - grp[0]["radio_slot"]) * slot_ms, 1)
+            all_clusters.append(ep)
+
+            cec = cell_episode_counts.setdefault(
+                ck, {"total_episodes": 0, "sustained_steps": 0, "isolated_spikes": 0, "raw_jumps": 0}
+            )
+            cec["total_episodes"] += 1
+            if is_spike:
+                cec["isolated_spikes"] += 1
+            else:
+                cec["sustained_steps"] += 1
+            mb = ep["minute_bucket"]
+            time_bucket_episode_summary[mb] = time_bucket_episode_summary.get(mb, 0) + 1
+
+    # 按分钟分桶轮询选取代表事件簇（上限 max_points），并补充跨小区同帧对照信息
+    cl_by_bucket: dict[str, list[dict[str, Any]]] = {}
+    for ep in all_clusters:
+        cl_by_bucket.setdefault(ep["minute_bucket"], []).append(ep)
+    for mb in cl_by_bucket:
+        cl_by_bucket[mb].sort(key=lambda e: e["significance_score"], reverse=True)
+    clustered_events: list[dict[str, Any]] = []
+    if len(all_clusters) <= max_points:
+        clustered_events = list(all_clusters)
+    else:
+        ordered_cl_b = sorted(cl_by_bucket.keys())
+        r_cl = 0
+        while len(clustered_events) < max_points:
+            added_cl = False
+            for mb in ordered_cl_b:
+                bl = cl_by_bucket[mb]
+                if r_cl < len(bl):
+                    clustered_events.append(bl[r_cl])
+                    added_cl = True
+                    if len(clustered_events) >= max_points:
+                        break
+            if not added_cl:
+                break
+            r_cl += 1
+    clustered_events.sort(key=lambda e: (e["wall_time"], e["radio_slot"], e["cell_key"]))
+
+    sustained_ep_cnt = sum(c["sustained_steps"] for c in cell_episode_counts.values())
+    spike_ep_cnt = sum(c["isolated_spikes"] for c in cell_episode_counts.values())
+
     obs_tr = [min(observed_times), max(observed_times)] if observed_times else None
     return {
         "metric": metric,
@@ -662,8 +811,15 @@ def scan_changepoints(
         "actual_time_range": actual_time_range or obs_tr,
         "total_detected_changepoints": len(all_events),
         "changepoint_count": len(events),
+        "event_cluster_count": len(all_clusters),
+        "sustained_step_episode_count": sustained_ep_cnt,
+        "isolated_spike_episode_count": spike_ep_cnt,
+        "cooldown_ms": 160,
+        "cell_episode_counts": cell_episode_counts,
         "time_bucket_summary": dict(sorted(time_bucket_summary.items())),
+        "time_bucket_episode_summary": dict(sorted(time_bucket_episode_summary.items())),
         "changepoints": events,
+        "clustered_events": clustered_events,
         "cell_summaries": cell_summaries,
         "has_same_frame_asymmetric_changepoint": has_asymmetric,
         "cross_cell_divergences": cross_cell_divergences,
@@ -672,43 +828,278 @@ def scan_changepoints(
     }
 
 
+def _compute_pairwise_trend_summary(
+    slots: list[int],
+    xs: list[float],
+    ys: list[float],
+    *,
+    slots_per_frame: int = 20,
+) -> dict[str, Any]:
+    """计算单组（全局或单小区）双指标相关性、起止段中位数与增量、差值 (y-x) 趋势、滞后帧数与形态分类。"""
+    n = len(xs)
+    rho = spearman_corr(xs, ys)
+    r_p = _pearson(xs, ys)
+    strength = "insufficient_samples"
+    if rho is not None:
+        a = abs(rho)
+        strength = "strong" if a >= 0.6 else ("moderate" if a >= 0.3 else "weak")
+    direction = "positive" if (rho is not None and rho > 0) else ("negative" if (rho is not None and rho < 0) else "flat")
+
+    x_p50 = round(float(statistics.median(xs)), 4) if n else None
+    y_p50 = round(float(statistics.median(ys)), 4) if n else None
+    seg_n = max(1, min(20, n // 4)) if n >= 4 else max(1, n // 2) if n >= 2 else n
+    x_start = round(float(statistics.median(xs[:seg_n])), 4) if n >= 2 else x_p50
+    x_end = round(float(statistics.median(xs[-seg_n:])), 4) if n >= 2 else x_p50
+    y_start = round(float(statistics.median(ys[:seg_n])), 4) if n >= 2 else y_p50
+    y_end = round(float(statistics.median(ys[-seg_n:])), 4) if n >= 2 else y_p50
+    x_delta = round(x_end - x_start, 4) if (x_start is not None and x_end is not None) else None
+    y_delta = round(y_end - y_start, 4) if (y_start is not None and y_end is not None) else None
+
+    diffs = [y - x for x, y in zip(xs, ys)]
+    d_start = round(float(statistics.median(diffs[:seg_n])), 4) if n >= 2 else (round(diffs[0], 4) if n == 1 else None)
+    d_end = round(float(statistics.median(diffs[-seg_n:])), 4) if n >= 2 else d_start
+    d_delta = round(d_end - d_start, 4) if (d_start is not None and d_end is not None) else None
+
+    # 帧级互相关滞后估计（positive 表示 X 领先于 Y）
+    lead_lag_frames: int | None = None
+    if n >= 6 and slots:
+        fx = _aggregate_frame_medians(slots, [float(v) for v in xs], slots_per_frame)
+        fy = _aggregate_frame_medians(slots, [float(v) for v in ys], slots_per_frame)
+        common_f = sorted(set(fx.keys()) & set(fy.keys()))
+        if len(common_f) >= 6:
+            f_min, f_max = common_f[0], common_f[-1]
+            span = max(1, f_max - f_min)
+            step = 1 if span <= 200 else max(1, span // 160)
+            grid_f = list(range(f_min, f_max + 1, step))
+
+            def _grid(fmap: dict[int, float]) -> list[float]:
+                pts = sorted(fmap.items())
+                out: list[float] = []
+                pi = 0
+                for gf in grid_f:
+                    while pi + 1 < len(pts) and pts[pi + 1][0] <= gf:
+                        pi += 1
+                    out.append(pts[pi][1])
+                return out
+
+            gx = _grid(fx)
+            gy = _grid(fy)
+            if max(gx) > min(gx) and max(gy) > min(gy):
+                ng = len(gx)
+                max_lag = min(20, max(2, ng // 4))
+                best_abs = -1.0
+                best_lag: int | None = None
+                for lag_s in range(-max_lag, max_lag + 1):
+                    if lag_s >= 0:
+                        xs_s, ys_s = gx[: ng - lag_s], gy[lag_s:]
+                    else:
+                        xs_s, ys_s = gx[-lag_s:], gy[: ng + lag_s]
+                    if len(xs_s) < 4:
+                        continue
+                    rv = _pearson(xs_s, ys_s)
+                    if rv is None:
+                        continue
+                    ar = abs(rv)
+                    lag_f = int(lag_s * step)
+                    if ar > best_abs + 0.01 or (
+                        abs(ar - best_abs) <= 0.01 and best_lag is not None and abs(lag_f) < abs(best_lag)
+                    ):
+                        best_abs = ar
+                        best_lag = lag_f
+                if best_abs >= 0.25:
+                    lead_lag_frames = best_lag
+
+    # 趋势形态分类
+    x_std = statistics.pstdev(xs) if n >= 2 else 0.0
+    y_std = statistics.pstdev(ys) if n >= 2 else 0.0
+    x_thr = max(0.5 * x_std, 1.0 if (n and (max(xs) - min(xs)) > 4.0) else 0.1)
+    y_thr = max(0.5 * y_std, 1.0 if (n and (max(ys) - min(ys)) > 4.0) else 0.1)
+    x_dir = 1 if (x_delta is not None and x_delta >= x_thr) else (-1 if (x_delta is not None and x_delta <= -x_thr) else 0)
+    y_dir = 1 if (y_delta is not None and y_delta >= y_thr) else (-1 if (y_delta is not None and y_delta <= -y_thr) else 0)
+
+    if x_dir == 1 and y_dir == 1:
+        trend_pattern = "co_rising"
+    elif x_dir == -1 and y_dir == -1:
+        trend_pattern = "co_falling"
+    elif x_dir == 0 and y_dir != 0:
+        trend_pattern = "diverging_y_shift_x_flat"
+    elif x_dir != 0 and y_dir == 0:
+        trend_pattern = "diverging_x_shift_y_flat"
+    elif x_dir != 0 and y_dir != 0 and x_dir != y_dir:
+        trend_pattern = "diverging_opposite"
+    elif rho is not None and abs(rho) >= 0.4:
+        trend_pattern = "fluctuating_coupled"
+    elif x_std <= 1e-6 and y_std <= 1e-6:
+        trend_pattern = "stable_both"
+    else:
+        trend_pattern = "weak_or_uncoupled"
+
+    return {
+        "paired_samples": n,
+        "spearman_rho": rho,
+        "pearson_r": r_p,
+        "coupling_strength": strength,
+        "direction": direction,
+        "x_p50": x_p50,
+        "y_p50": y_p50,
+        "x_start_med": x_start,
+        "x_end_med": x_end,
+        "x_delta": x_delta,
+        "y_start_med": y_start,
+        "y_end_med": y_end,
+        "y_delta": y_delta,
+        "diff_start_med": d_start,
+        "diff_end_med": d_end,
+        "diff_delta": d_delta,
+        "lead_lag_frames": lead_lag_frames,
+        "trend_pattern": trend_pattern,
+    }
+
+
+def _infer_pairwise_first_principle_clues(
+    metric_x: str,
+    metric_y: str,
+    overall: dict[str, Any],
+    per_cell: dict[str, dict[str, Any]],
+) -> list[str]:
+    """根据双指标身份与分小区趋势形态归纳第一性原理无线物理解读线索（零裸数字，兼容 verifier）。"""
+    clues: list[str] = []
+    pair_low = {metric_x.lower(), metric_y.lower()}
+    patterns = {ck: str(st.get("trend_pattern") or "") for ck, st in per_cell.items()}
+    pat_vals = set(patterns.values())
+    overall_pat = str(overall.get("trend_pattern") or "")
+
+    # 1) TA（首径/定时提前）与 srsMaxTmDelay（末径/最大时延）联合诊断
+    if "tavalue" in pair_low and ({"srsmaxtmdelay", "srsmaxtmdelaydiff"} & pair_low):
+        if "co_rising" in pat_vals or overall_pat == "co_rising":
+            clues.append(
+                "首径（taValue）与末径/最大时延（srsMaxTmDelay）同步抬升，物理上指向传播距离整体拉远或直达径整体后移；"
+                "若二者相对差值（末径-首径）同步拉大，则额外表明多径时延扩展（Delay Spread）展宽、散射/反射径增强（由 LOS 向 NLOS 过渡）"
+            )
+        elif "co_falling" in pat_vals or overall_pat == "co_falling":
+            clues.append(
+                "首径（taValue）与末径/最大时延（srsMaxTmDelay）同步回落，指向终端靠近基站或更近主导径切入，信道传播时延整体收敛"
+            )
+        elif "diverging_y_shift_x_flat" in pat_vals or overall_pat == "diverging_y_shift_x_flat":
+            clues.append(
+                "首径（taValue）整体平稳而末径/最大时延（srsMaxTmDelay）发生显著抬升或波动，指向直达主径位置未变但远端强反射/散射多径突现，信道时延扩展展宽"
+            )
+        elif "diverging_x_shift_y_flat" in pat_vals or overall_pat == "diverging_x_shift_y_flat":
+            clues.append(
+                "首径（taValue）发生显著偏移而末径/最大时延（srsMaxTmDelay）相对平稳，需重点排查首径检测切换、TA 闭环调整（MAC CE TA Command）或弱首径漏检导致的定时跟踪跳变"
+            )
+        elif "diverging_opposite" in pat_vals or overall_pat == "diverging_opposite":
+            clues.append(
+                "首径（taValue）与末径/最大时延（srsMaxTmDelay）呈反向变化，说明二者并未随整体距离刚性平移，而是信道多径结构（首径与尾径相对跨度）发生剧烈重组或定时估计参考窗发生相对滑动"
+            )
+        elif "fluctuating_coupled" in pat_vals or overall_pat == "fluctuating_coupled":
+            clues.append(
+                "首径（taValue）与末径/最大时延（srsMaxTmDelay）在波动过程中呈显著同频耦合，表明多径能量簇在时间窗内协同起伏，二者共同受传播环境切换或定时跟踪环状态影响"
+            )
+        else:
+            clues.append(
+                "首径（taValue）与末径/最大时延（srsMaxTmDelay）相关性较弱或分小区解耦，说明首径定时追踪与末径时延扩展由不同物理/算法机制主导（例如单小区多径散射变化未触发闭环 TA 调整，或存在量纲/窗口参考系差异）"
+            )
+    # 2) RSRP / NI / SINR 链路预算三角关系
+    elif pair_low & {"usrrsrp", "presinr", "presinruecurr", "srsueinidb", "srsuenidb"}:
+        if "usrrsrp" in pair_low and ({"presinr", "presinruecurr"} & pair_low):
+            if overall.get("direction") == "positive" and overall.get("coupling_strength") in ("strong", "moderate"):
+                clues.append("有用信号功率（usrRsrp）与信干噪比（preSinr）呈正相关联动，符合“底噪相对平稳时 SINR 由覆盖信号主导”的第一性原理预期")
+            else:
+                clues.append("有用信号功率（usrRsrp）与信干噪比（preSinr）未呈明显正相关，需核查底噪干扰（srsUeNiDb）抬升、同频导频碰撞、SRS 带宽切换或高电平饱和限幅")
+        elif "srsuenidb" in pair_low and ({"presinr", "presinruecurr"} & pair_low):
+            clues.append("底噪干扰（srsUeNiDb）与信干噪比（preSinr）按第一性原理应呈负相关；若相关性偏弱，需核查有用信号同步波动或脉冲干扰占比")
+        elif "tavalue" in pair_low and "usrrsrp" in pair_low:
+            clues.append("拉远过程中 TA 抬升与 RSRP 的联动受上行功控（OLPC/CLPC）影响：未达满发功率前 RSRP 可保持平稳，进入功率受限边缘区后随 TA 抬升呈负相关缓降")
+
+    # 3) 多小区分化提示
+    if len(per_cell) >= 2:
+        active_cells = [ck for ck, p in patterns.items() if p not in ("stable_both", "weak_or_uncoupled")]
+        flat_cells = [ck for ck, p in patterns.items() if p in ("stable_both", "weak_or_uncoupled")]
+        if active_cells and flat_cells:
+            clues.append(
+                f"多小区呈现明显分化：小区 {'、'.join(active_cells)} 耦合/趋势变化突出，而小区 {'、'.join(flat_cells)} 相对平稳或弱耦合，指向小区级无线传播路径或频段特性差异（如不同频点绕射/衰落差异、波束指向或局部遮挡）"
+            )
+    return clues
+
+
 def analyze_metric_coupling(
     con: duckdb.DuckDBPyConnection,
     metric_x: str,
     metric_y: str,
     *,
     dataset_id: str | None = None,
+    scs_khz: int = 30,
 ) -> dict[str, Any]:
-    """同轴计算双指标 Spearman 秩相关、Pearson 相关及方向一致性。"""
+    """同轴计算双指标全局及分小区 Spearman 秩相关、Pearson 相关、起止趋势增量、差值 (y-x) 趋势与第一性原理线索。"""
     qx, qy = sql_ident(metric_x), sql_ident(metric_y)
     where = f"dataset_id = '{dataset_id.replace(chr(39), chr(39)*2)}'" if dataset_id else "TRUE"
+    cols_view = {str(r[0]) for r in con.execute("DESCRIBE v_l1_srs_valid").fetchall()}
+    cell_expr = "COALESCE(CAST(cell_key AS VARCHAR), 'default_cell')" if "cell_key" in cols_view else "'default_cell'"
     rows = con.execute(
         f"""
-        SELECT radio_slot, {qx}, {qy}
+        SELECT {cell_expr} AS ck, radio_slot, {qx}, {qy}
         FROM v_l1_srs_valid
         WHERE ({where}) AND {qx} IS NOT NULL AND {qy} IS NOT NULL
         ORDER BY radio_slot, file_row_id
         """
     ).fetchall()
-    xs = [float(r[1]) for r in rows]
-    ys = [float(r[2]) for r in rows]
-    n = len(xs)
-    rho = spearman_corr(xs, ys)
-    r_p = _pearson(xs, ys)
 
-    strength = "insufficient_samples"
-    if rho is not None:
-        a = abs(rho)
-        strength = "strong" if a >= 0.6 else ("moderate" if a >= 0.3 else "weak")
+    slots_per_frame = 10 * max(1, scs_khz // 15)
+    all_slots: list[int] = []
+    all_xs: list[float] = []
+    all_ys: list[float] = []
+    by_cell_raw: dict[str, tuple[list[int], list[float], list[float]]] = {}
+
+    for r in rows:
+        ck = str(r[0]) if r[0] is not None else "default_cell"
+        sl = int(r[1]) if r[1] is not None else 0
+        fx = float(r[2])
+        fy = float(r[3])
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+        all_slots.append(sl)
+        all_xs.append(fx)
+        all_ys.append(fy)
+        b_s, b_x, b_y = by_cell_raw.setdefault(ck, ([], [], []))
+        b_s.append(sl)
+        b_x.append(fx)
+        b_y.append(fy)
+
+    overall = _compute_pairwise_trend_summary(all_slots, all_xs, all_ys, slots_per_frame=slots_per_frame)
+    per_cell: dict[str, dict[str, Any]] = {}
+    for ck in sorted(by_cell_raw.keys()):
+        b_s, b_x, b_y = by_cell_raw[ck]
+        c_sum = _compute_pairwise_trend_summary(b_s, b_x, b_y, slots_per_frame=slots_per_frame)
+        c_sum["cell_key"] = ck
+        per_cell[ck] = c_sum
+
+    clues = _infer_pairwise_first_principle_clues(metric_x, metric_y, overall, per_cell)
 
     return {
+        "mode": "pairwise_coupling",
         "metric_x": metric_x,
         "metric_y": metric_y,
-        "paired_samples": n,
-        "spearman_rho": rho,
-        "pearson_r": r_p,
-        "coupling_strength": strength,
-        "direction": "positive" if (rho is not None and rho > 0) else ("negative" if (rho is not None and rho < 0) else "flat"),
+        "paired_samples": overall["paired_samples"],
+        "spearman_rho": overall["spearman_rho"],
+        "pearson_r": overall["pearson_r"],
+        "coupling_strength": overall["coupling_strength"],
+        "direction": overall["direction"],
+        "x_p50": overall["x_p50"],
+        "y_p50": overall["y_p50"],
+        "x_start_med": overall["x_start_med"],
+        "x_end_med": overall["x_end_med"],
+        "x_delta": overall["x_delta"],
+        "y_start_med": overall["y_start_med"],
+        "y_end_med": overall["y_end_med"],
+        "y_delta": overall["y_delta"],
+        "diff_start_med": overall["diff_start_med"],
+        "diff_end_med": overall["diff_end_med"],
+        "diff_delta": overall["diff_delta"],
+        "lead_lag_frames": overall["lead_lag_frames"],
+        "overall_trend_pattern": overall["trend_pattern"],
+        "per_cell": per_cell,
+        "first_principle_clues": clues,
     }
 
 
@@ -775,6 +1166,92 @@ _NON_METRIC_COORD_COLS = {
     "spfPreSinrThd_is_filled",
     "spfPreSinr3D4DThd_is_filled",
 }
+
+# T3 物理量显式白名单：即使列名含 Id/Idx/Time 子串也属于真实无线物理/配置维度，严禁误杀
+_PHYSICAL_ALLOWLIST = {
+    "pdpMaxStrongPathIdx",
+    "bwpId",
+    "srsMaxTmDelay",
+    "srsMaxTmDelayDiff",
+    "ucTimeChnCorrThld",
+    "timeFreqMeasSelDl",
+    "timeFreqMeasSelUl",
+    "srsPpdTimeDomianNiFlag",
+    "taValue",
+    "usrRsrp",
+    "srsUeNiDb",
+    "preSinr",
+    "preSinrUeCurr",
+    "srsDopplerFreq",
+    "freqUserRbNum",
+    "freqUserRbStart",
+}
+
+_NON_PHYSICAL_TLV_LEN_RE = re.compile(
+    r"(?:^tlv\d*_.*|_(?:len|lenth|length|tag|slot|rsv\d*)$"
+    r"|^(?:uwlenth|totallen|pdplen|rsrplen|noiselen|bestpmilen|rsv\d*)$"
+    r"|(?:tlv|pkt|msg|buf|hdr|pdp|rsrp|noise|pmi|total|uw|dup\d+).*(?:len|lenth|length)$"
+    r"|(?<![a-z])(?:rsv|reserve|reserved|padding|pad)\d*$)",
+    re.IGNORECASE,
+)
+_NON_PHYSICAL_TIME_RE = re.compile(
+    r"(?:updata?time|timestamp|systime|localtime|tick\d*$|subfrm|frmnum|frameid|slotid|tticnt|(?<![a-z])sfn$)",
+    re.IGNORECASE,
+)
+_NON_PHYSICAL_ID_RE = re.compile(
+    r"(?:chip.*(?:id|idx)|ueid|cellid|gnbid|usridxinchip|useridxinchip|instid|procid|taskid|coreid|crnti|(?<![a-z])rnti$)",
+    re.IGNORECASE,
+)
+_NON_PHYSICAL_CNT_RE = re.compile(
+    r"(?:(?:reset|sche|filter|rpt|report|tx|rx|msg|pkt|err|drop|buf|alloc|free|tti|frm|slot|subfrm|dup|tlv).*cnt\d*$"
+    r"|seq\d*$|seqnum$|^(?:reset|filter|sche|rpt)cnt\d*$)",
+    re.IGNORECASE,
+)
+
+
+def _is_non_physical_column(cname: str, catalog: Any | None = None) -> bool:
+    """多层非物理列过滤器（T3）：
+    Layer 1: 系统坐标与填充标志硬黑名单；
+    Layer 2: 显式物理白名单豁免（如 pdpMaxStrongPathIdx / bwpId / srsMaxTmDelay）；
+    Layer 3: 动态读取 KnowledgeCatalog（识别 IDENTITY/TIME_COORD 或 [NON_PHYSICAL_METADATA]，支持外部 Code Agent 更新的 v1.yaml）；
+    Layer 4: 协议 TLV/len/tag/rsv、时间戳拷贝、芯片/用户 ID 及单调调试计数器正则黑名单（保留 dbgAgcGain/postTaErr 等未映射物理列）。
+    """
+    if not cname or cname in _NON_METRIC_COORD_COLS or cname.endswith("_is_filled"):
+        return True
+    if cname in _PHYSICAL_ALLOWLIST:
+        return False
+    if catalog is not None:
+        if hasattr(catalog, "is_non_physical_field") and catalog.is_non_physical_field(cname):
+            return True
+        if hasattr(catalog, "is_mapped_field") and catalog.is_mapped_field(cname):
+            return False
+    if (
+        _NON_PHYSICAL_TLV_LEN_RE.search(cname)
+        or _NON_PHYSICAL_TIME_RE.search(cname)
+        or _NON_PHYSICAL_ID_RE.search(cname)
+        or _NON_PHYSICAL_CNT_RE.search(cname)
+    ):
+        return True
+    return False
+
+
+def _is_monotonic_clock_or_counter(ys: list[float]) -> bool:
+    """统计兜底过滤：识别未命名规范的单调递增时钟/帧号/递增计数器列（防进入伴随物理因果链）。"""
+    n = len(ys)
+    if n < 12:
+        return False
+    n_dist = len(set(ys))
+    if n_dist < max(6, int(0.40 * n)):
+        return False
+    sample_check = ys[: min(30, n)]
+    if not all(abs(v - round(v)) < 1e-6 for v in sample_check):
+        return False
+    diffs = [ys[i] - ys[i - 1] for i in range(1, n)]
+    non_dec = sum(1 for d in diffs if d >= 0.0)
+    pos = sum(1 for d in diffs if d > 0.0)
+    span = ys[-1] - ys[0]
+    return (non_dec / len(diffs) >= 0.96) and (pos / len(diffs) >= 0.30) and (span >= max(10.0, 0.5 * n))
+
 
 _PRIORITY_PHYSICAL_METRICS = [
     "usrRsrp",
@@ -1216,6 +1693,10 @@ def _detect_discrete_flips(
             c_vals = [(sl, v) for sl, v in c_vals if v is not None]
             c_item = _eval_series("crnti", c_vals, keep_if_unflipped=True)
             if c_item is not None:
+                # T3 身份脱敏：保留 flipped/pre_top_rate/post_top_rate/lead_frames 供 H6 假说评估，屏蔽原始临时标识防泄露
+                c_item["pre_mode"] = "[REDACTED_ID]" if c_item.get("pre_mode") is not None else None
+                c_item["post_mode"] = "[REDACTED_ID]" if c_item.get("post_mode") is not None else None
+                c_item["identity_redacted"] = True
                 flips.append(c_item)
         except OperationCancelledError:
             raise
@@ -2094,9 +2575,10 @@ def scan_co_moving_metrics(
     peer_cell: str | None = None,
     focus_metrics: list[str] | None = None,
     focus_arrays: list[str] | None = None,
+    catalog: Any | None = None,
 ) -> dict[str, Any]:
     """1-to-N 全表伴随变化与确定性因果深挖扫描（100% 向后兼容旧版全部返回键）：
-    1) DuckDB 单遍全列预筛（移除 24 列硬截断，覆盖未映射基带内部列 + 保留领域核心列）；
+    1) DuckDB 单遍全列预筛（移除 24 列硬截断，过滤非物理元数据列，覆盖未映射基带物理列 + 保留领域核心列）；
     2) 离散/标志位/配置状态翻转检测 (discrete_flips)；
     3) 双小区差分对照 (did_comparison + 自动识别平稳 peer_cell)；
     4) 起偏领先/滞后时序与互相关峰值分析 (lead_lag_analysis)；
@@ -2113,10 +2595,15 @@ def scan_co_moving_metrics(
     avail_set = (set(available_cols) & all_view_cols) if available_cols is not None else set(all_view_cols)
 
     numeric_cols_set: set[str] = set()
+    filtered_non_physical_cols: list[str] = []
     for r in desc_rows:
         cname = str(r[0])
         ctype = str(r[1]).upper()
-        if cname in _NON_METRIC_COORD_COLS or cname == anchor_metric or cname.endswith("_is_filled"):
+        if cname == anchor_metric:
+            continue
+        if _is_non_physical_column(cname, catalog=catalog):
+            if cname not in _NON_METRIC_COORD_COLS and not cname.endswith("_is_filled"):
+                filtered_non_physical_cols.append(cname)
             continue
         if _is_numeric_duckdb_type(ctype) and cname in avail_set:
             numeric_cols_set.add(cname)
@@ -2324,6 +2811,16 @@ def scan_co_moving_metrics(
                     post_y.append(fy)
 
         if len(ys) < 4:
+            continue
+
+        is_known_physical = (
+            cname in _PHYSICAL_ALLOWLIST
+            or cname in _PRIORITY_PHYSICAL_METRICS
+            or cname in focus_clean
+            or (catalog is not None and hasattr(catalog, "is_mapped_field") and catalog.is_mapped_field(cname))
+        )
+        if not is_known_physical and _is_monotonic_clock_or_counter(ys):
+            filtered_non_physical_cols.append(cname)
             continue
 
         metric_frames[cname] = _aggregate_frame_medians(slots, col_vals_raw, slots_per_frame)
@@ -2557,6 +3054,7 @@ def scan_co_moving_metrics(
         "array_metric_changes": array_metric_changes,
         "focus_metrics_applied": focus_clean,
         "focus_arrays_applied": focus_arrays_clean,
+        "filtered_non_physical_count": len(filtered_non_physical_cols),
     }
 
 

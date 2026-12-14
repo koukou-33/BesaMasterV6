@@ -899,6 +899,262 @@ def test_v42_per_ambr_feature_activation_no_null_dilution_and_unmatched_declarat
     assert "joint_ambr_activation" in html_act and "520px" in html_act
 
 
+def test_v44_single_dataset_t1_t2_t3_t4_and_catalog_links(tmp_path: Path) -> None:
+    """V-44 端到端回归测试：覆盖单份数据问答 T1~T4 修复 + 外部 Code Agent v1.yaml 消费闭环。
+    - T1：分小区 P50/P95/标准差/同小区内一阶抖动率（消除跨小区交错伪抖动）；
+    - T2：同小区 160ms 物理冷却窗聚类（震荡 18->74->20->58 合并为 1 次持续阶跃事件 + 尖峰回落合并为 1 次孤立毛刺，双口径计次）；
+    - T3：多层非物理列过滤（tlv6_dup5_len/bfUpdataTime/chipUeId/resetCnt/单调时钟列绝不入伴随因果链，真实物理列 kFactor/dbgAgcGain 保留，crnti 原始 ID 脱敏）；
+    - T4：双指标分小区联动 + 2 面板同步同轴图 + 离线第一性原理 & 受控 LLM 无线物理解读 + 动态 scale/CODE_VERIFIED 识别。
+    """
+    from srs_agent.agent.graph import SRSOrchestrator
+    from srs_agent.config import load_settings
+    from srs_agent.data.etl_srs import ingest_dataset
+    from srs_agent.knowledge.catalog import KnowledgeCatalog
+    from srs_agent.knowledge.store import HybridKnowledgeStore
+    from srs_agent.schemas import SessionDatasetMount
+    from srs_agent.tools.registry import ToolRuntime
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    csv_p = tmp_path / "NR_SRS_v44_t1234.csv"
+    header = (
+        "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,"
+        "ueLayerNum,taValue,srsMaxTmDelay,usrRsrp,srsUeNiDb,preSinr,bwpId,bwpReConfigFlag,"
+        "freqUserRbNum,resourceId,symIdx,kFactor,dbgAgcGain,"
+        "tlv6_dup5_len,bfUpdataTime,chipUeId,resetCnt,weirdMonoClock"
+    )
+    lines = [header]
+    tti = 1000
+    # 01:34:40 ~ 01:34:59：40 帧（每 2 帧=1 秒，保证时间与帧对齐清晰）
+    # 小区 101_1：
+    #   - idx=0..9:  平台 ta=18, srsMaxTmDelay=22, kFactor=12, dbgAgcGain=40
+    #   - idx=10:    单点孤立尖峰 ta=90 -> idx=11 回落 ta=18（相邻 1 帧=10ms -> 应聚类为 1 次孤立毛刺事件）
+    #   - idx=12..25: 平台 ta=18, srsMaxTmDelay=22..30 缓升
+    #   - idx=26 (01:34:56, SFN 151): 平台突破 ta=74，随后 10ms~30ms 快速震荡 74->20->58->60（应聚类为 1 次持续阶跃事件），
+    #     同时 kFactor 骤降 12->2、dbgAgcGain 跳变 40->68、srsMaxTmDelay 同步抬升至 85
+    #   - 非物理噪声列 tlv6_dup5_len / bfUpdataTime / chipUeId / resetCnt / weirdMonoClock 故意在 idx=26 剧烈跳变或单调递增
+    # 小区 302_2：全程平稳 ta=16, srsMaxTmDelay=20（用于验证 T1 分小区零抖动 + T4 多小区分化）
+    for idx in range(40):
+        frm = 125 + idx
+        if idx < 26:
+            sec = 40 + (idx * 15) // 26
+            ms = (idx * 10) % 1000
+        else:
+            # 01:34:56 起每帧 10ms（SFN 151 起真实 100ms 快速震荡）
+            off_ms = (idx - 26) * 10
+            sec = 56 + off_ms // 1000
+            ms = off_ms % 1000
+        wt = f"01:34:{sec:02d}.{ms:03d}"
+
+        if idx == 10:
+            ta_101 = 90
+        elif idx < 26:
+            ta_101 = 18
+        elif idx in (26, 27, 28):
+            ta_101 = 74
+        elif idx in (29, 30, 31):
+            ta_101 = 20
+        else:
+            ta_101 = 58
+
+        ds_101 = 22 + (idx // 3) if idx < 26 else 85
+        kf_101 = 12.0 if idx < 26 else 2.0
+        agc_101 = 40.0 if idx < 26 else 68.0
+        rsrp_101 = -88.0 if idx < 26 else -98.0
+        sinr_101 = 18.0 if idx < 26 else 7.0
+        # 故意在 idx=26 让非物理列剧烈变化，检验 T3 过滤器能否 100% 拦下！
+        tlv_len = 128 if idx < 26 else 512
+        bf_tm = 10000 + idx * 50
+        chip_id = 301 if idx < 26 else 999
+        rst_cnt = 1 if idx < 26 else 99
+        mono_clk = 5000 + idx * 17
+        crnti_101 = 45219 if idx < 26 else 45219
+
+        lines.append(
+            f"{tti},2026/10/11,{wt},1,0,{frm},6,0,{crnti_101},101,2,{ta_101},{ds_101},{rsrp_101},-118.0,{sinr_101},0,0,272,0,0,"
+            f"{kf_101},{agc_101},{tlv_len},{bf_tm},{chip_id},{rst_cnt},{mono_clk}"
+        )
+        tti += 1
+        lines.append(
+            f"{tti},2026/10/11,{wt},2,0,{frm},6,0,45219,302,2,16,20,-84.0,-118.0,22.0,0,0,272,0,0,"
+            f"12.0,40.0,128,{bf_tm},302,1,{mono_clk}"
+        )
+        tti += 1
+
+    csv_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_p)], settings=settings, db=rt.db, dataset_id="ds_v44", display_name="V44单份实测")
+    sess = rt.db.create_session("V-44单份数据四问回归")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    orch = SRSOrchestrator(rt)
+
+    # ---------- T1: 分小区 P50/P95 & 同小区内一阶抖动率 ----------
+    r1 = orch.run_turn(session_id=sess.session_id, question="这份数据是udt，他的ta在各个小区的变化是怎样？")
+    assert r1["status"] == "COMPLETED"
+    assert r1["report"]["output_mode"] == "CONCLUSIVE"
+    stats_art = next(a for a in r1["artifacts"] if a["evidence_type"] == "stats_summary")
+    stats_sd = rt.load_artifact(stats_art["artifact_id"]).summary_dict
+    by_cell_ta = stats_sd["metrics"]["taValue"]["by_cell"]
+    assert "101_1" in by_cell_ta and "302_2" in by_cell_ta
+    assert by_cell_ta["302_2"]["p50"] == 16.0 and by_cell_ta["302_2"]["p95"] == 16.0
+    assert by_cell_ta["101_1"]["p95"] >= 60.0
+
+    prof_art = next(a for a in r1["artifacts"] if a["evidence_type"] == "series_profile")
+    prof_sd = rt.load_artifact(prof_art["artifact_id"]).summary_dict
+    assert prof_sd["profiles"]["taValue"]["by_cell"]["302_2"]["jitter_mean_abs_diff"] == 0.0
+    ans1 = r1["report"]["direct_answer"]
+    assert "101_1" in ans1 and "302_2" in ans1 and "P50=" in ans1 and "P95=" in ans1
+    assert "usrRsrp" not in ans1
+
+    # ---------- T2: 01:34内物理冷却窗事件聚类与双口径计次 ----------
+    r2 = orch.run_turn(session_id=sess.session_id, question="01:34内有几次变化，在什么时候")
+    assert r2["status"] == "COMPLETED"
+    assert r2["report"]["output_mode"] == "CONCLUSIVE"
+    cp_art = next(a for a in r2["artifacts"] if a["evidence_type"] == "changepoint_scan")
+    cp_sd = rt.load_artifact(cp_art["artifact_id"]).summary_dict["changepoint_scan"]
+    assert cp_sd["total_detected_changepoints"] >= 4  # 尖峰2跳 + 01:34:56震荡多跳
+    assert cp_sd["event_cluster_count"] == 2  # 精确聚类为 2 次独立事件（1 次孤立毛刺 + 1 次持续阶跃）
+    assert cp_sd["isolated_spike_episode_count"] == 1
+    assert cp_sd["sustained_step_episode_count"] == 1
+    assert cp_sd["cell_episode_counts"]["101_1"]["total_episodes"] == 2
+    assert cp_sd["cell_episode_counts"]["302_2"]["total_episodes"] == 0
+    ans2 = r2["report"]["direct_answer"]
+    assert "独立突变事件" in ans2 and "2 次" in ans2 and "SFN 151" in ans2
+
+    # ---------- T3: 多层非物理列过滤 + crnti 原始 ID 脱敏 + 物理列保留 ----------
+    r3 = orch.run_turn(
+        session_id=sess.session_id,
+        question="01:34:56 SFN 151这次突变有什么关联指标一起变化了吗，能说明什么问题",
+    )
+    assert r3["status"] == "COMPLETED"
+    assert r3["intent"]["primary_intent"] == "METRIC_COUPLING"
+    assert r3["report"]["output_mode"] == "CONCLUSIVE"
+    coup3_art = next(a for a in r3["artifacts"] if a["evidence_type"] == "metric_coupling")
+    coup3 = rt.load_artifact(coup3_art["artifact_id"]).summary_dict["coupling"]
+    co_names3 = {x["metric"] for x in coup3["co_moving_metrics"]}
+    all_scan_names3 = co_names3 | {x["metric"] for x in coup3["stable_reference_metrics"]}
+    for forbidden in ("tlv6_dup5_len", "bfUpdataTime", "chipUeId", "resetCnt", "weirdMonoClock"):
+        assert forbidden not in all_scan_names3, f"{forbidden} 不应进入伴随扫描结果"
+        assert forbidden not in r3["report"]["direct_answer"]
+    assert "kFactor" in co_names3 or "dbgAgcGain" in co_names3
+    # 验证 crnti 原始 ID 已脱敏
+    crnti_flips = [d for d in coup3.get("discrete_flips") or [] if d.get("metric") == "crnti"]
+    assert crnti_flips and crnti_flips[0]["pre_mode"] == "[REDACTED_ID]"
+    assert crnti_flips[0]["identity_redacted"] is True
+    assert "45219" not in r3["report"]["direct_answer"]
+
+    # ---------- T4: 双指标分小区联动 + 2 面板同步图 + 无线物理解读（离线 + 受控 LLM） ----------
+    q4 = "ta测量的是首径，srsMaxTmDelay测量的是末径位置，他俩的变化趋势能说明什么？"
+    r4 = orch.run_turn(session_id=sess.session_id, question=q4)
+    assert r4["status"] == "COMPLETED"
+    assert r4["intent"]["primary_intent"] == "METRIC_COUPLING"
+    assert r4["report"]["output_mode"] == "CONCLUSIVE"
+    coup4_art = next(a for a in r4["artifacts"] if a["evidence_type"] == "metric_coupling")
+    coup4 = rt.load_artifact(coup4_art["artifact_id"]).summary_dict["coupling"]
+    assert coup4["mode"] == "pairwise_coupling"
+    assert "101_1" in coup4["per_cell"] and "302_2" in coup4["per_cell"]
+    assert coup4["first_principle_clues"], "应产出第一性原理无线物理解读线索"
+    # 必须产出 2 面板同步 causal_coupling 图表（同时展示 taValue 与 srsMaxTmDelay）
+    chart4_arts = [a for a in r4["artifacts"] if a["evidence_type"] == "scatter_chart"]
+    assert len(chart4_arts) == 1
+    chart4_rec = rt.load_artifact(chart4_arts[0]["artifact_id"])
+    assert chart4_rec.summary_dict.get("chart_mode") == "causal_coupling"
+    assert chart4_rec.summary_dict.get("panel_count") == 2
+    assert {chart4_rec.summary_dict.get("primary_metric"), *(chart4_rec.summary_dict.get("coupled_metrics") or [])} == {
+        "taValue",
+        "srsMaxTmDelay",
+    }
+    # 离线确定性报告应包含现场定义、分小区对照、无线物理解读与默认 scale=null code_handoff
+    ans4 = r4["report"]["direct_answer"]
+    assert "首径" in ans4 and "末径" in ans4
+    assert "101_1" in ans4 and "302_2" in ans4
+    assert "多径" in ans4 or "时延" in ans4
+    assert r4["report"]["code_handoff_payload"] is not None
+
+    # 验证受控 LLM 无线物理解读（含 {{claim:cX}} 接受路径）
+    class _PairwiseLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            if "意图路由器" in system_prompt:
+                return {"primary_intent": "METRIC_COUPLING", "confidence": 0.95}
+            payload = json.loads(user_prompt)
+            c_rho = payload["overall"]["claims"]["spearman_rho"]
+            assert payload["user_field_definition"] and "首径" in payload["user_field_definition"]
+            return {
+                "report_markdown": (
+                    "**一、字段物理语义与分析前提**\n"
+                    "- 优先采信现场定义：`taValue` 表征首径位置，`srsMaxTmDelay` 表征末径位置；当前字典尚未补齐定点换算系数。\n\n"
+                    "**二、全局及分小区定量趋势对照**\n"
+                    f"- 全局秩相关为 {{{{claim:{c_rho}}}}}，多小区呈现明显路径分化。\n\n"
+                    "**三、无线物理层综合解读**\n"
+                    "- 首径与末径协同抬升且相对跨度扩大，符合终端拉远过程中由 LOS 向多径散射 NLOS 演化的物理特征。"
+                )
+            }
+
+    orch_live = SRSOrchestrator(rt, llm_client=_PairwiseLLM())  # type: ignore[arg-type]
+    r4_live = orch_live.run_turn(session_id=sess.session_id, question=q4)
+    assert r4_live["report"]["output_mode"] == "CONCLUSIVE"
+    assert r4_live.get("metadata", {}).get("llm_synthesis_used") is True
+    assert "LOS" in r4_live["report"]["direct_answer"]
+
+    # ---------- 5 处外部 Code Agent v1.yaml 消费闭环（CODE_VERIFIED + scale 动态判定 + BF_GAIN + NON_PHYSICAL_METADATA） ----------
+    import shutil
+    import yaml
+
+    kb_copy = tmp_path / "kb_custom"
+    shutil.copytree(repo_root / "knowledge_assets", kb_copy)
+    v1_path = kb_copy / "field_catalog" / "l1_srs" / "v1.yaml"
+    v1_doc = yaml.safe_load(v1_path.read_text(encoding="utf-8"))
+    for fname in ("taValue", "srsMaxTmDelay"):
+        if fname in v1_doc["fields"]:
+            v1_doc["fields"][fname]["status"] = "CODE_VERIFIED"
+            v1_doc["fields"][fname]["scale"] = "0.5208us"
+            v1_doc["fields"][fname]["unit"] = "raw(0.5208us)"
+    v1_doc["fields"]["customBfMetric"] = {
+        "zh_name": "自定义波束赋形增益",
+        "physical_role": "BF_GAIN",
+        "dtype": "float32",
+        "status": "CODE_VERIFIED",
+        "scale": "0.1dB",
+        "unit": "dB",
+        "aliases": ["自定义BF增益"],
+        "notes": "Code Agent 源码核实波束赋形增益。",
+    }
+    v1_doc["fields"]["customMetaCol"] = {
+        "zh_name": "自定义协议头元字段",
+        "physical_role": "IDENTITY",
+        "dtype": "uint32",
+        "status": "CODE_VERIFIED",
+        "scale": None,
+        "notes": "[NON_PHYSICAL_METADATA] 仅协议打包调试用。",
+    }
+    v1_path.write_text(yaml.safe_dump(v1_doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    cat_custom = KnowledgeCatalog(kb_copy)
+    assert cat_custom.is_mapped_field("taValue") is True
+    assert cat_custom.is_mapped_field("customBfMetric") is True
+    assert cat_custom.is_non_physical_field("customMetaCol") is True
+    assert "customBfMetric" in cat_custom.extract_metrics_from_text("帮我看下自定义BF增益的变化")
+    ks_custom = HybridKnowledgeStore(cat_custom)
+    scale_hits = ks_custom.search("0.5208us", source_types=["l1_srs"], top_k=5)
+    assert any(h["doc_id"].endswith(":taValue") or h["doc_id"].endswith(":srsMaxTmDelay") for h in scale_hits)
+
+    # 使用已补齐 scale 的自定义知识库重跑 T4 -> code_handoff_payload 自动不再误触发！
+    settings_c = load_settings(workspace_dir=tmp_path / "ws_custom", knowledge_dir=kb_copy)
+    rt_c = ToolRuntime(settings_c)
+    ds_c, _ = ingest_dataset([str(csv_p)], settings=settings_c, db=rt_c.db, dataset_id="ds_v44_c", display_name="V44自定义字典集")
+    sess_c = rt_c.db.create_session("V-44自定义字典验证")
+    rt_c.db.mount_dataset(SessionDatasetMount(session_id=sess_c.session_id, dataset_id=ds_c.dataset_id, role_arm="SINGLE"))
+    orch_c = SRSOrchestrator(rt_c)
+    r4_c = orch_c.run_turn(session_id=sess_c.session_id, question=q4)
+    assert r4_c["report"]["output_mode"] == "CONCLUSIVE"
+    assert r4_c["report"]["code_handoff_payload"] is None
+    assert "已配置定点换算系数" in r4_c["report"]["direct_answer"]
+
+
 
 
 

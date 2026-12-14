@@ -470,7 +470,7 @@ class VerifiedClaim(BaseModel):
 class SuspectFieldRef(BaseModel):
     field: str
     source_type: str = "l1_srs"
-    current_status: Literal["VERIFIED", "UNMAPPED_FIELD"] = "VERIFIED"
+    current_status: Literal["VERIFIED", "CODE_VERIFIED", "UNMAPPED_FIELD"] = "VERIFIED"
     code_ref: str | None = None
     observed_anomaly: str = ""
 

@@ -66,6 +66,42 @@ class KnowledgeCatalog:
     def get_field_meta(self, field_name: str, source_type: str = "l1_srs") -> dict[str, Any] | None:
         return (self.fields_by_source.get(source_type.lower()) or {}).get(field_name)
 
+    def is_mapped_field(self, field_name: str, source_type: str = "l1_srs") -> bool:
+        """VERIFIED 与 CODE_VERIFIED 均视为已核实映射字段。"""
+        meta = self.get_field_meta(field_name, source_type)
+        if not isinstance(meta, dict):
+            return False
+        return str(meta.get("status") or "").upper() in {"VERIFIED", "CODE_VERIFIED"}
+
+    def is_non_physical_field(self, field_name: str, source_type: str = "l1_srs") -> bool:
+        """基于字段字典判定是否为非物理元数据/时间坐标/内部身份列（同时识别 VERIFIED 与 CODE_VERIFIED）。"""
+        meta = self.get_field_meta(field_name, source_type)
+        if not isinstance(meta, dict):
+            return False
+        status = str(meta.get("status") or "").upper()
+        role = str(meta.get("physical_role") or "").upper()
+        notes = str(meta.get("notes") or "")
+        if "[NON_PHYSICAL_METADATA" in notes.upper():
+            return True
+        if status in {"VERIFIED", "CODE_VERIFIED"} and role in {"IDENTITY", "TIME_COORD"}:
+            return True
+        return False
+
+    def get_field_context(self, field_name: str, source_type: str = "l1_srs") -> dict[str, Any]:
+        """提取字段的权威语义上下文（zh_name / physical_role / unit / scale / notes / status）供报告与受控 LLM 通信推理消费。"""
+        meta = self.get_field_meta(field_name, source_type) or {}
+        return {
+            "field": field_name,
+            "status": str(meta.get("status") or "UNMAPPED_FIELD"),
+            "zh_name": str(meta.get("zh_name") or ""),
+            "physical_role": str(meta.get("physical_role") or ""),
+            "data_level": str(meta.get("data_level") or ""),
+            "unit": str(meta.get("unit") or ""),
+            "scale": meta.get("scale"),
+            "notes": str(meta.get("notes") or ""),
+            "code_ref": meta.get("code_ref"),
+        }
+
     def resolve_metric_alias(self, token: str, source_type: str = "l1_srs") -> str | None:
         t = token.strip().lower()
         fields = self.fields_by_source.get(source_type.lower()) or {}
@@ -100,6 +136,7 @@ class KnowledgeCatalog:
             "SINR",
             "PROPAGATION_DELAY",
             "CHANNEL_DISPERSION",
+            "BF_GAIN",
             "THRESHOLD",
             "FEATURE_FLAG",
             "FEATURE_SWITCH",

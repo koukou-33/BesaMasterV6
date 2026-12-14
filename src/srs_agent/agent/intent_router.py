@@ -73,12 +73,19 @@ _COUPLING_RE = re.compile(
     r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘.{0,8}关系|挖掘.{0,8}(?:因果|关系)|根因分析|因果分析)",
     re.IGNORECASE,
 )
+_PAIRWISE_TREND_INTERPRET_RE = re.compile(
+    r"(?:(?:他俩|它俩|二者|两者|这两个指标|两个指标).{0,12}(?:变化|趋势|关系|差异|联动|说明什么|能说明|意味着)"
+    r"|(?:变化趋势|走势|趋势).{0,10}(?:能说明什么|说明什么|意味着什么|反映什么)"
+    r"|(?:一起看|联合看|结合看|有什么关系|什么关系))",
+    re.IGNORECASE,
+)
 _DATA_AUDIT_RE = re.compile(
     r"(有哪些字段|字段盘点|盘点|流控丢了多少|坏行|体检|数据质量|缺失列)",
     re.IGNORECASE,
 )
 _ANOMALY_OR_GAP_RE = re.compile(
-    r"(什么时候开始|恶化|掉坑|突变|没有突变|为什么.*高|毛刺|大气波导|局部差异|时间点是什么时候|差距较大|差距大|差异较大|差异大|偏大|不同步)",
+    r"(什么时候开始|恶化|掉坑|突变|没有突变|为什么.*高|毛刺|大气波导|局部差异|时间点是什么时候|差距较大|差距大|差异较大|差异大|偏大|不同步"
+    r"|(?:有|共)?(?:几|多少)次(?:变化|跳变|突变|波动|抬升|回落))",
     re.IGNORECASE,
 )
 
@@ -395,8 +402,14 @@ def parse_intent_two_stage(
     time_range_source: str = "explicit" if detected_time_range is not None else "none"
     resolved_event_anchor: dict[str, Any] | None = None
 
-    # 若本轮未直接写出标准墙钟时间，尝试解析事件指代（如“18突变到74这个时间点” / “SFN 151” / “这个突变”）
-    if detected_time_range is None and not _FULL_RANGE_RESET_RE.search(q):
+    # 若本轮未直接写出区间墙钟时间（或仅给出单点秒时刻如“01:34:56 SFN 151这次突变”），尝试解析事件指代并扩展事件前后对比窗口
+    is_single_sec_point = bool(
+        detected_time_range is not None
+        and detected_time_range[0]
+        and detected_time_range[1]
+        and detected_time_range[0] == detected_time_range[1]
+    )
+    if (detected_time_range is None or is_single_sec_point) and not _FULL_RANGE_RESET_RE.search(q):
         ev_anchor, ev_tr, ev_note = _resolve_event_reference(q, inherited_context)
         if ev_anchor is not None:
             resolved_event_anchor = ev_anchor
@@ -464,7 +477,9 @@ def parse_intent_two_stage(
         )
 
     # ---------- Stage 2: 规则 + 多轮上下文继承 + 可选内网 LLM 结构化分类 + 后置硬护栏 ----------
-    rule_primary = _classify_primary_intent_rules(q, len(enabled_ids), bool(control_actions))
+    rule_primary = _classify_primary_intent_rules(
+        q, len(enabled_ids), bool(control_actions), explicit_metric_count=len(explicit_metrics)
+    )
     primary = rule_primary
     inherited_flag = False
     target_metrics: list[str] = list(explicit_metrics)
@@ -571,13 +586,16 @@ def parse_intent_two_stage(
         _override_primary(rule_with_ctx_primary, "non_oos_with_enabled_datasets")
 
     # 3) AB_COMPARISON / MULTI_BENCHMARK 双向防误判与防降级
+    is_pairwise_trend_q = len(explicit_metrics) >= 2 and bool(
+        _COUPLING_RE.search(q) or _PAIRWISE_TREND_INTERPRET_RE.search(q)
+    )
     if primary == PrimaryIntent.AB_COMPARISON and not _MULTI_DATASET_AB_RE.search(q):
         if _is_intra_dataset_cell_comparison(q) or (
             len(enabled_ids) == 1 and ("小区" in q or bool(_ANOMALY_OR_GAP_RE.search(q)))
         ):
             _override_primary(
                 PrimaryIntent.METRIC_COUPLING
-                if _CAUSAL_DEEP_DIVE_RE.search(q)
+                if (_CAUSAL_DEEP_DIVE_RE.search(q) or is_pairwise_trend_q)
                 else (PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE),
                 "intra_dataset_cell_comparison",
             )
@@ -610,9 +628,11 @@ def parse_intent_two_stage(
     elif primary == PrimaryIntent.FEATURE_AUDIT and not has_feature_signal and not is_feature_ctx:
         _override_primary(rule_with_ctx_primary, "unjustified_feature_audit")
 
-    # 5) METRIC_COUPLING 双向护栏：有联动/伴随/成因排查信号时，禁止降级为 METRIC_OBSERVE/DATA_AUDIT/ANOMALY_DIAGNOSE
-    has_coupling_signal = bool(_CAUSAL_DEEP_DIVE_RE.search(q)) or (
-        bool(_COUPLING_RE.search(q)) and not _is_intra_dataset_cell_comparison(q)
+    # 5) METRIC_COUPLING 双向护栏：有联动/伴随/成因排查或双指标趋势解读信号时，禁止降级为 METRIC_OBSERVE/DATA_AUDIT/ANOMALY_DIAGNOSE
+    has_coupling_signal = (
+        bool(_CAUSAL_DEEP_DIVE_RE.search(q))
+        or is_pairwise_trend_q
+        or (bool(_COUPLING_RE.search(q)) and not _is_intra_dataset_cell_comparison(q))
     )
     if has_coupling_signal and primary in (
         PrimaryIntent.METRIC_OBSERVE,
@@ -623,6 +643,7 @@ def parse_intent_two_stage(
     elif (
         primary == PrimaryIntent.METRIC_COUPLING
         and not _COUPLING_RE.search(q)
+        and not is_pairwise_trend_q
         and len(explicit_metrics) < 2
         and rule_with_ctx_primary != PrimaryIntent.METRIC_COUPLING
     ):
@@ -667,6 +688,22 @@ def parse_intent_two_stage(
         time_parse_note = f"沿用上一轮聚焦时间窗口 {rng_desc}"
         unparsed_time_warning = None
         inherited_flag = True
+
+    # 10) 单点事件时刻（如“01:34:56 这次突变有什么关联指标”）若尚未扩展且进入 METRIC_COUPLING，自动扩展为 [-15s, +10s] 对比窗以确保事件前基线存在
+    if (
+        primary == PrimaryIntent.METRIC_COUPLING
+        and detected_time_range is not None
+        and detected_time_range[0]
+        and detected_time_range[1]
+        and detected_time_range[0] == detected_time_range[1]
+    ):
+        t_center = detected_time_range[0]
+        t_lo = _shift_hms(t_center, -15)
+        t_hi = _shift_hms(t_center, 10)
+        if t_lo and t_hi:
+            detected_time_range = (t_lo, t_hi)
+            time_range_source = "event_anchor"
+            time_parse_note = f"检测到单点事件时刻 {t_center}，已自动扩展为事件前后对比窗口 {t_lo} ~ {t_hi}"
 
     guardrail_reason = "; ".join(override_reasons) if override_reasons else None
 
@@ -811,22 +848,31 @@ def parse_intent_two_stage(
     )
 
 
-def _classify_primary_intent_rules(q: str, enabled_cnt: int, has_ctrl: bool) -> PrimaryIntent:
+def _classify_primary_intent_rules(
+    q: str,
+    enabled_cnt: int,
+    has_ctrl: bool,
+    *,
+    explicit_metric_count: int = 0,
+) -> PrimaryIntent:
     if has_ctrl and not re.search(r"对比|占比|变化|为什么|排查|统计|看看|分析|相关|体检", q):
         return PrimaryIntent.SESSION_CONTROL
     if _MULTI_BENCHMARK_RE.search(q) or (
         enabled_cnt >= 3 and re.search(r"统计.*(?:中位数|P95|占比)", q)
     ):
         return PrimaryIntent.MULTI_BENCHMARK
+    is_pairwise_trend = explicit_metric_count >= 2 and bool(
+        _COUPLING_RE.search(q) or _PAIRWISE_TREND_INTERPRET_RE.search(q)
+    )
     if _is_intra_dataset_cell_comparison(q):
-        if _CAUSAL_DEEP_DIVE_RE.search(q):
+        if _CAUSAL_DEEP_DIVE_RE.search(q) or is_pairwise_trend:
             return PrimaryIntent.METRIC_COUPLING
         return PrimaryIntent.ANOMALY_DIAGNOSE if _ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
     if _MULTI_DATASET_AB_RE.search(q) or _AB_VERB_RE.search(q):
         return PrimaryIntent.AB_COMPARISON
     if _FEATURE_AUDIT_RE.search(q):
         return PrimaryIntent.FEATURE_AUDIT
-    if _COUPLING_RE.search(q):
+    if _COUPLING_RE.search(q) or is_pairwise_trend:
         return PrimaryIntent.METRIC_COUPLING
     if _ANOMALY_OR_GAP_RE.search(q):
         return PrimaryIntent.ANOMALY_DIAGNOSE
