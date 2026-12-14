@@ -1333,20 +1333,32 @@ def test_joint_l2_537_l1_srs_5step_ambr_ab_workflow(tmp_path: Path) -> None:
     assert 0.65 < l1_sum_a["mean_cheReliaRho_0_norm"] < 0.75
     assert 0.80 < l1_sum_b["mean_cheReliaRho_0_norm"] < 0.90
 
-    # 步骤 3 & 4.2~4.4：全部 5 张对比图（均含 A/B 2 个分面 + epoch_ms 墙钟横轴；3 张 L1 图含 bwp_switch & bwp_reconfig 竖虚线 + flag_overlay）
-    assert len(chart_arts) == 5
+    # 步骤 3 & 4.2~4.4 & V-41：全部 6 张对比图（5 张 A/B 双分面纵轴拉齐散点图 + 1 张同指标跨组变化对比图）
+    assert len(chart_arts) == 6
     tags = [c.summary_dict["chart_tag"] for c in chart_arts]
-    assert tags == ["l2_rank_ab", "l2_mcs_ab", "l1_rho_ab", "l1_bfgain_ab", "l1_port_rsrp_ab"]
+    assert tags == ["l2_rank_ab", "l2_mcs_ab", "l1_rho_ab", "l1_bfgain_ab", "l1_port_rsrp_ab", "ab_metric_change"]
     from srs_agent.schemas import ChartSpec
     for c in chart_arts:
         raw_spec = rt.load_chart_spec(c.artifact_id)
         assert raw_spec is not None
         spec = ChartSpec.model_validate(raw_spec)
+        html = render_chart_html(spec)
+        tag = c.summary_dict["chart_tag"]
+        if tag == "ab_metric_change":
+            assert spec.chart_type.value == "bar"
+            cb = spec.children_breakdown or {}
+            assert cb.get("mode") == "joint_group_compare"
+            assert len(cb.get("delta_items") or []) >= 6
+            assert "joint_group_compare" in html
+            continue
         assert spec.x_unit == "epoch_ms"
         assert len(spec.facet_cells) == 2
-        html = render_chart_html(spec)
+        # V-41：A/B 两个分面的纵轴 min/max 必须严格拉齐一致
+        assert spec.y_axes[0].get("min") == spec.y_axes[1].get("min")
+        assert spec.y_axes[0].get("max") == spec.y_axes[1].get("max")
+        assert isinstance(spec.y_axes[0].get("min"), (int, float))
         assert "epoch_ms" in html
-        if c.summary_dict["chart_tag"].startswith("l1_"):
+        if tag.startswith("l1_"):
             ml_kinds = {ml.kind for ml in spec.mark_lines}
             assert "bwp_switch" in ml_kinds
             assert "bwp_reconfig" in ml_kinds

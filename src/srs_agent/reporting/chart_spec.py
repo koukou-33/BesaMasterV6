@@ -549,6 +549,50 @@ def build_joint_timeseries_chart_spec(
                 )
             )
 
+    # V-41：跨所有分面拉齐纵轴量程（忽略 flag_overlay 与 sentinel_top），确保 A/B 两组及多小区上下对比可直接目视对齐
+    meas_ys: list[float] = []
+    for s in all_series:
+        if s.channel_role in ("flag_overlay", "sentinel_top"):
+            continue
+        for pt in s.data:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                yv = _to_finite_float(pt[1])
+                if yv is not None:
+                    meas_ys.append(yv)
+
+    shared_y_bounds: list[float] | None = None
+    if meas_ys:
+        raw_min = min(meas_ys)
+        raw_max = max(meas_ys)
+        span = raw_max - raw_min
+        y_names_joined = " ".join(str(ya.get("name") or "") for ya in y_axes).lower()
+        is_rho_norm = ("ρ" in y_names_joined or "rho" in y_names_joined) and raw_min >= -0.05 and raw_max <= 1.15
+        is_small_rank = (
+            "rank" in y_names_joined
+            and raw_min >= 0.0
+            and raw_max <= 8.5
+            and all(abs(v - round(v)) < 1e-6 for v in meas_ys[:200])
+        )
+        if is_rho_norm:
+            pad = max(0.04, span * 0.08)
+            y_lo = max(0.0, round(raw_min - pad, 3))
+            y_hi = min(1.05, round(max(raw_max + pad, y_lo + 0.1), 3))
+        elif is_small_rank:
+            y_lo = 0.0
+            y_hi = float(max(1, int(math.ceil(raw_max + 0.5))))
+        else:
+            pad = max(0.5, abs(raw_max) * 0.15) if span <= 1e-9 else span * 0.08
+            y_lo = round(raw_min - pad, 3)
+            y_hi = round(raw_max + pad, 3)
+        shared_y_bounds = [y_lo, y_hi]
+        for ya in y_axes:
+            ya["min"] = y_lo
+            ya["max"] = y_hi
+
+    children_bd: dict[str, Any] = {}
+    if shared_y_bounds is not None:
+        children_bd["shared_y_bounds"] = shared_y_bounds
+
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.SCATTER,
@@ -563,6 +607,185 @@ def build_joint_timeseries_chart_spec(
         facet_cells=facet_cells or ["default"],
         mark_lines=all_mark_lines,
         series=all_series,
+        children_breakdown=children_bd,
+    )
+
+
+def build_joint_group_metric_compare_chart_spec(
+    *,
+    artifact_id: str,
+    ambr_key: str,
+    title: str,
+    subtitle: str,
+    label_a: str,
+    label_b: str,
+    l2_diffs: dict[str, dict[str, Any]],
+    l1_diffs: dict[str, dict[str, Any]],
+    dataset_labels: dict[str, str] | None = None,
+    drill_level: DrillLevel = DrillLevel.SEGMENT,
+    coverage_status: str = "complete",
+) -> ChartSpec:
+    """V-41：构建“相同指标在不同组（Arm A vs Arm B）的变化对比图”（3 面板同量纲布局）：
+    - 顶栏：全量核心 L1+L2 指标跨组变化全景（相对变化 % 或 dB 差值，附精确 A→B 标签）；
+    - 左下：比例类指标（0~100% 统一纵轴）A/B 并列分组柱图；
+    - 右下：调度性能与增益指标 A/B 并列分组柱图。
+    """
+    delta_items: list[dict[str, Any]] = []
+    overview_specs = (
+        ("l1", "mean_usrRsrp", "L1 RSRP", "dBm", True),
+        ("l1", "mean_preSinr", "L1 SINR", "dB", True),
+        ("l1", "feature_activation_ratio_pct", "特性生效%", "%", False),
+        ("l1", "mean_cheReliaRho_0_norm", "ρ[0]/32767", "", False),
+        ("l1", "mean_instBfSinrGain_0", "BF增益[0]", "dB", True),
+        ("l2", "srs_weight_ratio_pct", "SRS权%", "%", False),
+        ("l2", "su_ratio_pct", "SU占比%", "%", False),
+        ("l2", "mean_schRank", "均值schRank", "", False),
+        ("l2", "mean_tb0SchMcs", "均值tb0MCS", "", False),
+        ("l2", "spectral_efficiency", "L2 谱效", "Byte/RB", False),
+    )
+    for layer, key, short_lbl, unit, prefer_db_delta in overview_specs:
+        src = l1_diffs if layer == "l1" else l2_diffs
+        item = src.get(key) or {}
+        va = _to_finite_float(item.get("a"))
+        vb = _to_finite_float(item.get("b"))
+        delta = _to_finite_float(item.get("delta"))
+        rel_pct = _to_finite_float(item.get("rel_pct"))
+        if va is None or vb is None:
+            continue
+        if delta is None:
+            delta = round(vb - va, 4)
+        # 对占比类(%)展示百分点差(pp)，对 dB/dBm 展示绝对 dB 差，对其他正数指标展示相对变化 %
+        if unit == "%":
+            bar_val = round(delta, 2)
+            bar_unit = "pp"
+            bar_label = f"{bar_val:+.1f}pp"
+        elif prefer_db_delta:
+            bar_val = round(delta, 2)
+            bar_unit = "dB"
+            bar_label = f"{bar_val:+.2f}dB"
+        elif rel_pct is not None:
+            bar_val = round(rel_pct, 2)
+            bar_unit = "%"
+            bar_label = f"{bar_val:+.1f}%"
+        else:
+            bar_val = round(delta, 2)
+            bar_unit = unit
+            bar_label = f"{bar_val:+.2f}"
+        delta_items.append(
+            {
+                "key": key,
+                "layer": "L1 SRS" if layer == "l1" else "L2 537",
+                "name": short_lbl,
+                "full_label": str(item.get("label") or short_lbl),
+                "unit": unit,
+                "a": round(va, 4),
+                "b": round(vb, 4),
+                "delta": round(delta, 4),
+                "rel_pct": round(rel_pct, 2) if rel_pct is not None else None,
+                "bar_val": bar_val,
+                "bar_unit": bar_unit,
+                "bar_label": bar_label,
+            }
+        )
+
+    ratio_items: list[dict[str, Any]] = []
+    ratio_specs = (
+        ("l1", "feature_activation_ratio_pct", "特性生效%", 1.0),
+        ("l2", "srs_weight_ratio_pct", "SRS权%", 1.0),
+        ("l2", "pmi_weight_ratio_pct", "PMI权%", 1.0),
+        ("l2", "openloop_weight_ratio_pct", "开环权%", 1.0),
+        ("l2", "su_ratio_pct", "SU占比%", 1.0),
+        ("l1", "mean_cheReliaRho_0_norm", "ρ[0]×100%", 100.0),
+    )
+    for layer, key, short_lbl, scale in ratio_specs:
+        src = l1_diffs if layer == "l1" else l2_diffs
+        item = src.get(key) or {}
+        va = _to_finite_float(item.get("a"))
+        vb = _to_finite_float(item.get("b"))
+        if va is None and vb is None:
+            continue
+        ratio_items.append(
+            {
+                "name": short_lbl,
+                "a": round(va * scale, 2) if va is not None else None,
+                "b": round(vb * scale, 2) if vb is not None else None,
+                "unit": "%",
+            }
+        )
+
+    perf_items: list[dict[str, Any]] = []
+    perf_specs = (
+        ("l2", "spectral_efficiency", "L2谱效", "Byte/RB"),
+        ("l2", "mean_suRank", "suRank", ""),
+        ("l2", "mean_schRank", "schRank", ""),
+        ("l2", "mean_cw0SuMcs", "suMCS", ""),
+        ("l2", "mean_tb0SchMcs", "schMCS", ""),
+        ("l1", "mean_preSinr", "preSinr", "dB"),
+        ("l1", "mean_instBfSinrGain_0", "BF增益[0]", "dB"),
+    )
+    for layer, key, short_lbl, unit in perf_specs:
+        src = l1_diffs if layer == "l1" else l2_diffs
+        item = src.get(key) or {}
+        va = _to_finite_float(item.get("a"))
+        vb = _to_finite_float(item.get("b"))
+        if va is None and vb is None:
+            continue
+        perf_items.append(
+            {
+                "name": short_lbl,
+                "a": round(va, 2) if va is not None else None,
+                "b": round(vb, 2) if vb is not None else None,
+                "unit": unit,
+            }
+        )
+
+    return ChartSpec(
+        artifact_id=artifact_id,
+        chart_type=ChartType.BAR,
+        title=title,
+        subtitle=subtitle,
+        drill_level=drill_level,
+        coverage_status=coverage_status,  # type: ignore[arg-type]
+        dataset_labels=dataset_labels or {"arm_a": label_a, "arm_b": label_b},
+        x_axis_name="核心指标",
+        y_axes=[
+            {"name": "跨组变化幅度", "grid_index": 0},
+            {"name": "比例对比 (%)", "grid_index": 1, "min": 0.0, "max": 100.0},
+            {"name": "调度与增益实测值", "grid_index": 2},
+        ],
+        facet_cells=["跨组变化总览", "比例类指标 (%)", "调度与增益实测"],
+        series=[
+            ChartSeriesSpec(
+                series_id="joint_group_delta_overview",
+                name=f"{label_a} → {label_b} 跨组变化",
+                grid_index=0,
+                channel_role="bar_rank",
+                symbol="none",
+                large=False,
+                data=[
+                    {
+                        "name": it["name"],
+                        "value": it["bar_val"],
+                        "pct": it["rel_pct"],
+                        "a": it["a"],
+                        "b": it["b"],
+                        "delta": it["delta"],
+                        "unit": it["unit"],
+                        "bar_label": it["bar_label"],
+                    }
+                    for it in delta_items
+                ],
+            )
+        ],
+        children_breakdown={
+            "mode": "joint_group_compare",
+            "ambr": ambr_key,
+            "label_a": label_a,
+            "label_b": label_b,
+            "delta_items": delta_items,
+            "ratio_items": ratio_items,
+            "perf_items": perf_items,
+        },
     )
 
 

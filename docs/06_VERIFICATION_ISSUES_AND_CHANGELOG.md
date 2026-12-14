@@ -536,6 +536,22 @@
   3. `src/srs_agent/reporting/chart_html.py` & `src/srs_agent/app/static/index.html`：为 `flag_overlay` 启用 `connectNulls: false`，为密集散点自适应点径（`>800` 点使用 `4px`，否则 `6px`）。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_v40_joint_srs_pure_scatter_per_cell_and_sorted_x` 与 `tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 全量通过。
 
+---
+
+### V-41：L1/L2 联合分析多子图纵轴统一拉齐 + 新增「图 6 · 同指标跨组变化对比图」
+- **需求与实测问题**：
+  1. 联合分析中 A/B 两组及多小区上下分面的纵轴各自 `scale: true` 独立缩放，导致数值差异无法直观目视对比；
+  2. 缺少一张聚焦“相同指标在不同组（Arm A vs Arm B）变化情况”的直观对比总览图。
+- **修改方案**：
+  1. **全分面纵轴统一拉齐（`src/srs_agent/reporting/chart_spec.py` + `chart_html.py` + `index.html`）**：
+     - `build_joint_timeseries_chart_spec()` 自动聚合全部测量分面的全局最小/最大值（忽略 `flag_overlay` 与 `sentinel_top`），按物理量纲添加合理留白（归一化 `cheReliaRho` 贴合 `[0, 1.05]`、`Rank` 贴合整层 `[0, ceil]`），写入每个 `y_axes[i]` 的 `min` / `max` 与 `children_breakdown.shared_y_bounds`；
+     - `index.html` 与 `chart_html.py` 的散点图渲染器统一读取 `y_axes[i].min/max`，确保 A/B 两组及多小区上下子图纵轴严格拉齐。
+  2. **新增图 6 · 同指标跨组变化对比图（`ab_metric_change`）**：
+     - `chart_spec.py` 新增 `build_joint_group_metric_compare_chart_spec()`，`joint_analysis.py` 在 A/B 多组模式下自动为每个拉齐 AMBR 生成第 6 张图（`ab_metric_change`）；
+     - `index.html` 与 `chart_html.py` 实现 3 面板同量纲交互渲染：顶栏全宽展示 L1+L2 核心指标跨组变化幅度（`%` / `pp` / `dB`，悬停展示精确 `A → B` 与 `Δ`）；左下展示 `0~100%` 比例类指标（特性生效%、SRS/PMI/开环权占比%、SU占比%、`ρ[0]×100%`）A/B 并列分组柱图；右下展示调度与增益指标（谱效、Rank、MCS、`preSinr`、`BF Gain[0]`）A/B 并列分组柱图，窄屏自动竖向堆叠。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v41_joint_shared_y_axis_and_group_metric_compare_chart`、`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 与 Node.js ECharts 选项执行校验全通过。
+
+
 
 
 

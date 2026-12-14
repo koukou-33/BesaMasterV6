@@ -13,7 +13,10 @@ from ..data.joint_l1_l2 import (
     extract_ambr_crnti_mapping,
     extract_l2_537_user_series,
 )
-from ..reporting.chart_spec import build_joint_timeseries_chart_spec
+from ..reporting.chart_spec import (
+    build_joint_group_metric_compare_chart_spec,
+    build_joint_timeseries_chart_spec,
+)
 from ..schemas import (
     ClaimableMetric,
     DrillLevel,
@@ -463,6 +466,74 @@ def run_joint_ambr_analysis(
                         "evidence_type": ca.evidence_type.value,
                     }
                 )
+
+        # V-41 新增图 6：A/B 多组模式下绘制“相同指标在不同组的变化对比图”
+        if is_pair and ab_comparison and ambr_key in (ab_comparison.get("per_ambr") or {}):
+            cmp_ambr = ab_comparison["per_ambr"][ambr_key]
+            la = str(ab_comparison.get("label_a") or labels.get(ds_pair[0], ds_pair[0]))
+            lb = str(ab_comparison.get("label_b") or labels.get(ds_pair[1], ds_pair[1]))
+            g_title = f"AMBR={ambr_key} 同指标跨组变化对比 ({la} vs {lb})"
+            g_sub = f"相同 AMBR 拉齐跨组对比 · 上栏：全指标变化幅度；下栏：比例类(%)与调度/增益实测并列对比"
+            g_spec = build_joint_group_metric_compare_chart_spec(
+                artifact_id="pending",
+                ambr_key=ambr_key,
+                title=g_title,
+                subtitle=g_sub,
+                label_a=la,
+                label_b=lb,
+                l2_diffs=cmp_ambr.get("l2_diffs") or {},
+                l1_diffs=cmp_ambr.get("l1_diffs") or {},
+                dataset_labels=labels,
+                drill_level=DrillLevel.SEGMENT,
+                coverage_status="complete",
+            )
+            delta_cnt = len((g_spec.children_breakdown or {}).get("delta_items") or [])
+            if delta_cnt > 0:
+                g_tag = "ab_metric_change"
+                g_qfp = compute_query_fingerprint(
+                    {"tool": "joint_analysis_chart", "tag": g_tag, "ambr": ambr_key, "ds": list(dataset_ids), "flag": feature_flag_field}
+                )
+                g_art = rt.register_artifact(
+                    tool_name="joint_analysis",
+                    op=f"chart_{g_tag}",
+                    evidence_type=EvidenceType.BAR_CHART,
+                    grain=DrillLevel.SEGMENT,
+                    coverage_status="complete",
+                    query_fingerprint=g_qfp,
+                    semantic_fingerprint=compute_semantic_fingerprint(
+                        tool_name="joint_analysis",
+                        op=f"chart_{g_tag}_{ambr_key}",
+                        dataset_ids=dataset_ids,
+                        metrics=[g_tag, ambr_key],
+                        evidence_type=EvidenceType.BAR_CHART,
+                        drill_level=DrillLevel.SEGMENT,
+                        scope=scope,
+                    ),
+                    row_count=delta_cnt,
+                    brief_highlights=f"已生成 {g_title}（覆盖 {delta_cnt} 项 L1+L2 核心指标跨组变化对比）",
+                    summary_dict={
+                        "chart_tag": g_tag,
+                        "ambr": ambr_key,
+                        "title": g_title,
+                        "mark_line_count": 0,
+                        "series_count": 3,
+                        "points": delta_cnt,
+                    },
+                    chart_spec=g_spec,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                chart_artifacts.append(g_art)
+                per_ambr_entries.append(
+                    {
+                        "artifact_id": g_art.artifact_id,
+                        "ambr": ambr_key,
+                        "chart_tag": g_tag,
+                        "title": g_title,
+                        "brief_highlights": g_art.brief_highlights,
+                        "evidence_type": g_art.evidence_type.value,
+                    }
+                )
+
         if per_ambr_entries:
             chart_artifacts_by_ambr[ambr_key] = per_ambr_entries
 

@@ -661,7 +661,8 @@ const JOINT_CHART_SHORT = {
   l2_mcs: "图2 · L2 MCS",
   l1_rho: "图3 · L1 cheReliaRho",
   l1_bfgain: "图4 · L1 BF Gain",
-  l1_port_rsrp: "图5 · L1 Port RSRP"
+  l1_port_rsrp: "图5 · L1 Port RSRP",
+  ab_metric_change: "图6 · 同指标跨组变化"
 };
 
 function getJointChartKind(art) {
@@ -671,12 +672,14 @@ function getJointChartKind(art) {
   if (tag.startsWith("l1_rho")) return "l1_rho";
   if (tag.startsWith("l1_bfgain")) return "l1_bfgain";
   if (tag.startsWith("l1_port_rsrp")) return "l1_port_rsrp";
+  if (tag.startsWith("ab_metric_change")) return "ab_metric_change";
   const hl = String((art && (art.title || art.brief_highlights)) || "");
   if (/suRank|schRank|调度流数/i.test(hl)) return "l2_rank";
   if (/cw0SuMcs|tb0SchMcs|MCS/i.test(hl)) return "l2_mcs";
   if (/cheReliaRho|可靠性/i.test(hl)) return "l1_rho";
   if (/instBfSinrGain|赋形增益/i.test(hl)) return "l1_bfgain";
   if (/portFreqRsrpUser|分端口/i.test(hl)) return "l1_port_rsrp";
+  if (/同指标跨组变化|跨组变化/i.test(hl)) return "ab_metric_change";
   return null;
 }
 
@@ -1627,17 +1630,25 @@ function renderChartFromSpec(spec) {
         showMaxLabel: false
       }
     }));
-    const yAxesOpt = cells.map((ck, i) => ({
-      type: "value",
-      gridIndex: i,
-      scale: true,
-      axisLine: { lineStyle: { color: sliderBorder } },
-      splitLine: { lineStyle: { color: gridLine } },
-      name: spec.y_axes[i]?.name || `小区 ${ck}`,
-      nameGap: 8,
-      nameTextStyle: { fontSize: 11.5, color: axisAccent, fontWeight: 600, align: "left" },
-      axisLabel: { fontSize: 10.5, color: subColor }
-    }));
+    const yAxesOpt = cells.map((ck, i) => {
+      const ys = (spec.y_axes && spec.y_axes[i]) || {};
+      const hasMin = typeof ys.min === "number" && Number.isFinite(ys.min);
+      const hasMax = typeof ys.max === "number" && Number.isFinite(ys.max);
+      const obj = {
+        type: "value",
+        gridIndex: i,
+        scale: !(hasMin && hasMax),
+        axisLine: { lineStyle: { color: sliderBorder } },
+        splitLine: { lineStyle: { color: gridLine } },
+        name: ys.name || `小区 ${ck}`,
+        nameGap: 8,
+        nameTextStyle: { fontSize: 11.5, color: axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { fontSize: 10.5, color: subColor }
+      };
+      if (hasMin) obj.min = ys.min;
+      if (hasMax) obj.max = ys.max;
+      return obj;
+    });
     if (hasFlagOverlay) {
       const flagColor = light ? "#6d28d9" : "#a78bfa";
       cells.forEach((_, i) => {
@@ -1829,6 +1840,118 @@ function renderChartFromSpec(spec) {
       labelLine: { show: true, length: 12, length2: 14 },
       data: s0,
     }];
+  } else if (spec.children_breakdown && spec.children_breakdown.mode === "joint_group_compare") {
+    const cb = spec.children_breakdown;
+    const la = cb.label_a || "Arm A";
+    const lb = cb.label_b || "Arm B";
+    const deltaItems = cb.delta_items || [];
+    const ratioItems = cb.ratio_items || [];
+    const perfItems = cb.perf_items || [];
+    const colA = light ? "#64748b" : "#94a3b8";
+    const colB = axisAccent;
+    const posColor = light ? "#0284c7" : "#22d3ee";
+    const negColor = "#f43f5e";
+    opt.tooltip = {
+      trigger: "axis",
+      axisPointer: { type: "shadow" },
+      backgroundColor: light ? "#ffffff" : "#111c2c",
+      borderColor: light ? "#cbd5e1" : "#283c56",
+      textStyle: { color: titleColor, fontSize: 12 },
+      formatter: (params) => {
+        const arr = Array.isArray(params) ? params : [params];
+        if (!arr.length) return "";
+        const p0 = arr[0];
+        if (p0.seriesIndex === 0) {
+          const it = deltaItems[p0.dataIndex] || {};
+          const relStr = it.rel_pct != null ? ` (${it.rel_pct >= 0 ? "+" : ""}${it.rel_pct}%)` : "";
+          const u = it.unit ? ` ${it.unit}` : "";
+          return `<b>${escapeHtml(it.full_label || p0.name)}</b><br/>${escapeHtml(la)}: <b>${it.a}${escapeHtml(u)}</b><br/>${escapeHtml(lb)}: <b>${it.b}${escapeHtml(u)}</b><br/>变化 Δ: <b>${it.delta >= 0 ? "+" : ""}${it.delta}${escapeHtml(u)}${escapeHtml(relStr)}</b>`;
+        }
+        return `<b>${escapeHtml(p0.name)}</b><br/>` + arr.map(p => `${p.marker}${escapeHtml(p.seriesName)}: <b>${p.value ?? "—"}</b>`).join("<br/>");
+      }
+    };
+    opt.legend = {
+      top: isNarrow ? 34 : 50,
+      left: 14,
+      data: [la, lb],
+      textStyle: { fontSize: 11.5, color: subColor }
+    };
+    opt.grid = isNarrow
+      ? [
+          { left: 48, right: 16, top: 76, height: "24%" },
+          { left: 48, right: 16, top: "40%", height: "24%" },
+          { left: 48, right: 16, top: "71%", bottom: 28 }
+        ]
+      : [
+          { left: 56, right: 24, top: 88, height: "32%" },
+          { left: 56, right: "53%", top: "56%", bottom: 38 },
+          { left: "54%", right: 24, top: "56%", bottom: 38 }
+        ];
+    opt.xAxis = [
+      {
+        type: "category", gridIndex: 0, data: deltaItems.map(x => x.name),
+        axisLine: { lineStyle: { color: sliderBorder } },
+        axisLabel: { color: subColor, fontSize: 10.5, rotate: deltaItems.length > 7 ? 18 : 0 }
+      },
+      {
+        type: "category", gridIndex: 1, data: ratioItems.map(x => x.name),
+        axisLine: { lineStyle: { color: sliderBorder } },
+        axisLabel: { color: subColor, fontSize: 10, rotate: 18 }
+      },
+      {
+        type: "category", gridIndex: 2, data: perfItems.map(x => x.name),
+        axisLine: { lineStyle: { color: sliderBorder } },
+        axisLabel: { color: subColor, fontSize: 10, rotate: 18 }
+      }
+    ];
+    opt.yAxis = [
+      {
+        type: "value", gridIndex: 0, name: "跨组变化 (% / pp / dB)",
+        nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { color: subColor, fontSize: 10.5 },
+        splitLine: { lineStyle: { color: gridLine } }
+      },
+      {
+        type: "value", gridIndex: 1, min: 0, max: 100, name: "比例对比 (%)",
+        nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { color: subColor, fontSize: 10.5 },
+        splitLine: { lineStyle: { color: gridLine } }
+      },
+      {
+        type: "value", gridIndex: 2, name: "调度与增益实测",
+        nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { color: subColor, fontSize: 10.5 },
+        splitLine: { lineStyle: { color: gridLine } }
+      }
+    ];
+    opt.series = [
+      {
+        name: `${la} → ${lb} 变化`,
+        type: "bar",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
+        barMaxWidth: 28,
+        data: deltaItems.map(x => ({
+          value: x.bar_val,
+          bar_label: x.bar_label,
+          itemStyle: {
+            color: x.bar_val >= 0 ? posColor : negColor,
+            borderRadius: x.bar_val >= 0 ? [3, 3, 0, 0] : [0, 0, 3, 3]
+          }
+        })),
+        label: {
+          show: true,
+          position: "top",
+          fontSize: 10,
+          color: titleColor,
+          formatter: p => (p.data && p.data.bar_label) || String(p.value)
+        }
+      },
+      { name: la, type: "bar", xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 18, itemStyle: { color: colA, borderRadius: [3, 3, 0, 0] }, data: ratioItems.map(x => x.a) },
+      { name: lb, type: "bar", xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 18, itemStyle: { color: colB, borderRadius: [3, 3, 0, 0] }, data: ratioItems.map(x => x.b) },
+      { name: la, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: { color: colA, borderRadius: [3, 3, 0, 0] }, data: perfItems.map(x => x.a) },
+      { name: lb, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: { color: colB, borderRadius: [3, 3, 0, 0] }, data: perfItems.map(x => x.b) }
+    ];
   } else {
     const s0 = spec.series[0]?.data || [];
     const maxLen = s0.reduce((m, x) => Math.max(m, String(x.name || x.key || "").length), 6);

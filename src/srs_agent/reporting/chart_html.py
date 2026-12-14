@@ -415,13 +415,21 @@ function buildEChartsOption(spec, containerEl) {{
       nameGap: 26,
       axisLabel: {{ formatter: v => formatSlotTime(v, spec, false), fontSize: 10 }}
     }}));
-    const yAxesOpt = cells.map((ck, i) => ({{
-      type: "value",
-      gridIndex: i,
-      scale: true,
-      name: spec.y_axes[i]?.name || `小区 ${{ck}}`,
-      nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }}
-    }}));
+    const yAxesOpt = cells.map((ck, i) => {{
+      const ys = (spec.y_axes && spec.y_axes[i]) || {{}};
+      const hasMin = typeof ys.min === "number" && Number.isFinite(ys.min);
+      const hasMax = typeof ys.max === "number" && Number.isFinite(ys.max);
+      const obj = {{
+        type: "value",
+        gridIndex: i,
+        scale: !(hasMin && hasMax),
+        name: ys.name || `小区 ${{ck}}`,
+        nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }}
+      }};
+      if (hasMin) obj.min = ys.min;
+      if (hasMax) obj.max = ys.max;
+      return obj;
+    }});
     if (hasFlagOverlay) {{
       cells.forEach((_, i) => {{
         yAxesOpt.push({{
@@ -590,6 +598,66 @@ function buildEChartsOption(spec, containerEl) {{
       label: {{ show: true, formatter: "{{b}}\\n{{c}} ({{d}}%)" }},
       data: cats.map(c => ({{ name: c.name || c.key, value: c.value ?? c.count }}))
     }}];
+  }} else if (spec.children_breakdown && spec.children_breakdown.mode === "joint_group_compare") {{
+    const cb = spec.children_breakdown;
+    const la = cb.label_a || "Arm A";
+    const lb = cb.label_b || "Arm B";
+    const deltaItems = cb.delta_items || [];
+    const ratioItems = cb.ratio_items || [];
+    const perfItems = cb.perf_items || [];
+    const colA = "#64748b";
+    const colB = "#38bdf8";
+    option.tooltip = {{
+      trigger: "axis",
+      axisPointer: {{ type: "shadow" }},
+      formatter: (params) => {{
+        const arr = Array.isArray(params) ? params : [params];
+        if (!arr.length) return "";
+        const p0 = arr[0];
+        if (p0.seriesIndex === 0) {{
+          const it = deltaItems[p0.dataIndex] || {{}};
+          const relStr = it.rel_pct != null ? ` (${{it.rel_pct >= 0 ? "+" : ""}}${{it.rel_pct}}%)` : "";
+          const u = it.unit ? ` ${{it.unit}}` : "";
+          return `<b>${{it.full_label || p0.name}}</b><br/>${{la}}: <b>${{it.a}}${{u}}</b><br/>${{lb}}: <b>${{it.b}}${{u}}</b><br/>变化 Δ: <b>${{it.delta >= 0 ? "+" : ""}}${{it.delta}}${{u}}${{relStr}}</b>`;
+        }}
+        return `<b>${{p0.name}}</b><br/>` + arr.map(p => `${{p.marker}}${{p.seriesName}}: <b>${{p.value ?? "—"}}</b>`).join("<br/>");
+      }}
+    }};
+    option.legend = {{ top: 44, left: 16, data: [la, lb], textStyle: {{ fontSize: 11, color: "#94a3b8" }} }};
+    option.grid = [
+      {{ left: 56, right: 24, top: 82, height: "33%" }},
+      {{ left: 56, right: "53%", top: "55%", bottom: 38 }},
+      {{ left: "54%", right: 24, top: "55%", bottom: 38 }}
+    ];
+    option.xAxis = [
+      {{ type: "category", gridIndex: 0, data: deltaItems.map(x => x.name), axisLabel: {{ fontSize: 10, rotate: deltaItems.length > 7 ? 20 : 0 }} }},
+      {{ type: "category", gridIndex: 1, data: ratioItems.map(x => x.name), axisLabel: {{ fontSize: 10, rotate: 18 }} }},
+      {{ type: "category", gridIndex: 2, data: perfItems.map(x => x.name), axisLabel: {{ fontSize: 10, rotate: 18 }} }}
+    ];
+    option.yAxis = [
+      {{ type: "value", gridIndex: 0, name: "跨组变化 (% / pp / dB)", nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }} }},
+      {{ type: "value", gridIndex: 1, min: 0, max: 100, name: "比例对比 (%)", nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }} }},
+      {{ type: "value", gridIndex: 2, name: "调度与增益实测", nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }} }}
+    ];
+    option.series = [
+      {{
+        name: `${{la}} → ${{lb}} 变化`,
+        type: "bar",
+        xAxisIndex: 0,
+        yAxisIndex: 0,
+        barMaxWidth: 28,
+        data: deltaItems.map(x => ({{
+          value: x.bar_val,
+          bar_label: x.bar_label,
+          itemStyle: {{ color: x.bar_val >= 0 ? "#22d3ee" : "#f43f5e", borderRadius: x.bar_val >= 0 ? [3, 3, 0, 0] : [0, 0, 3, 3] }}
+        }})),
+        label: {{ show: true, position: "top", fontSize: 10, color: "#e2e8f0", formatter: p => (p.data && p.data.bar_label) || String(p.value) }}
+      }},
+      {{ name: la, type: "bar", xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 18, itemStyle: {{ color: colA }}, data: ratioItems.map(x => x.a) }},
+      {{ name: lb, type: "bar", xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 18, itemStyle: {{ color: colB }}, data: ratioItems.map(x => x.b) }},
+      {{ name: la, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: {{ color: colA }}, data: perfItems.map(x => x.a) }},
+      {{ name: lb, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: {{ color: colB }}, data: perfItems.map(x => x.b) }}
+    ];
   }} else {{
     const cats = spec.series[0]?.data || [];
     const maxLen = cats.reduce((m, c) => Math.max(m, String(c.name || c.key || "").length), 6);
@@ -645,7 +713,7 @@ function buildEChartsOption(spec, containerEl) {{
 
 
 def _compute_chart_container_css(spec: ChartSpec) -> tuple[str, str]:
-    """为多子图 causal_coupling 规约分配充足动态高度（~210px * panel_count + 110px，最低 460px），
+    """为多子图 causal_coupling 与 joint_group_compare 规约分配充足动态高度，
     同时保持现有单/双小区图表布局 100% 不变。"""
     cb = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
     if cb.get("mode") == "causal_coupling":
@@ -653,6 +721,8 @@ def _compute_chart_container_css(spec: ChartSpec) -> tuple[str, str]:
         panel_count = max(1, len(panels) if isinstance(panels, list) and panels else len(spec.facet_cells or [1]))
         height_px = max(460, 210 * panel_count + 110)
         return "min-height:100vh;", f"height:{height_px}px; min-height:{height_px}px;"
+    if cb.get("mode") == "joint_group_compare":
+        return "min-height:100vh;", "height:620px; min-height:620px;"
     return "height:100vh;", "flex:1; min-height:420px;"
 
 

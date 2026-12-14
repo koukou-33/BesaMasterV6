@@ -662,5 +662,83 @@ def test_v40_joint_srs_pure_scatter_per_cell_and_sorted_x(tmp_path: Path) -> Non
             assert flag_series and any(any(p[1] is None for p in fs.data) for fs in flag_series)
 
 
+def test_v41_joint_shared_y_axis_and_group_metric_compare_chart() -> None:
+    from srs_agent.reporting.chart_html import render_chart_html
+    from srs_agent.reporting.chart_spec import (
+        build_joint_group_metric_compare_chart_spec,
+        build_joint_timeseries_chart_spec,
+    )
+
+    # 1. Disjoint Y ranges across Arm A (1.0..2.0) and Arm B (5.0..7.0) must align to exact same Y-axis min/max
+    spec = build_joint_timeseries_chart_spec(
+        artifact_id="art_y_align",
+        title="AMBR=1000 L1 赋形增益 (instBfSinrGain[0..1])",
+        subtitle="A/B 纵轴拉齐测试",
+        dataset_labels={"arm_a": "基线组A", "arm_b": "特性组B"},
+        facets=[
+            {
+                "facet_label": "基线组A · 小区 101_0 · AMBR 1000",
+                "y_axis_name": "BF Gain dB (基线组A)",
+                "series": [
+                    {"name": "instBfSinrGain[0] (基线组A)", "data": [[1000, 1.0], [2000, 2.0]], "role": "normal"},
+                    {"name": "codeUsrSpfFlag (基线组A)", "data": [[1000, 0], [2000, 1]], "role": "flag_overlay"},
+                ],
+                "mark_lines": [],
+            },
+            {
+                "facet_label": "特性组B · 小区 101_0 · AMBR 1000",
+                "y_axis_name": "BF Gain dB (特性组B)",
+                "series": [
+                    {"name": "instBfSinrGain[0] (特性组B)", "data": [[1000, 5.0], [2000, 7.0]], "role": "normal"},
+                    {"name": "codeUsrSpfFlag (特性组B)", "data": [[1000, 1], [2000, 1]], "role": "flag_overlay"},
+                ],
+                "mark_lines": [],
+            },
+        ],
+    )
+    assert len(spec.y_axes) == 2
+    assert spec.y_axes[0]["min"] == spec.y_axes[1]["min"]
+    assert spec.y_axes[0]["max"] == spec.y_axes[1]["max"]
+    assert spec.y_axes[0]["min"] <= 1.0 and spec.y_axes[0]["max"] >= 7.0
+    assert spec.children_breakdown["shared_y_bounds"] == [spec.y_axes[0]["min"], spec.y_axes[0]["max"]]
+    html_ts = render_chart_html(spec)
+    assert "ys.min" in html_ts and "ys.max" in html_ts
+
+    # 2. 6th chart: build_joint_group_metric_compare_chart_spec 3-panel cross-group metric change chart
+    g_spec = build_joint_group_metric_compare_chart_spec(
+        artifact_id="art_ab_cmp",
+        ambr_key="1000",
+        title="AMBR=1000 同指标跨组变化对比 (基线组A vs 特性组B)",
+        subtitle="跨组变化测试",
+        label_a="基线组A",
+        label_b="特性组B",
+        l2_diffs={
+            "spectral_efficiency": {"label": "L2 谱效", "a": 20.0, "b": 30.0, "delta": 10.0, "rel_pct": 50.0},
+            "srs_weight_ratio_pct": {"label": "SRS权占比", "a": 50.0, "b": 75.0, "delta": 25.0, "rel_pct": 50.0},
+            "su_ratio_pct": {"label": "SU占比", "a": 75.0, "b": 80.0, "delta": 5.0, "rel_pct": 6.67},
+            "mean_schRank": {"label": "均值schRank", "a": 1.8, "b": 2.9, "delta": 1.1, "rel_pct": 61.1},
+            "mean_tb0SchMcs": {"label": "均值tb0SchMcs", "a": 17.0, "b": 21.5, "delta": 4.5, "rel_pct": 26.47},
+        },
+        l1_diffs={
+            "feature_activation_ratio_pct": {"label": "特性生效比例", "a": 25.0, "b": 75.0, "delta": 50.0, "rel_pct": 200.0},
+            "mean_usrRsrp": {"label": "均值usrRsrp", "a": -94.0, "b": -93.8, "delta": 0.2, "rel_pct": -0.21},
+            "mean_preSinr": {"label": "均值preSinr", "a": 11.0, "b": 12.2, "delta": 1.2, "rel_pct": 10.91},
+            "mean_cheReliaRho_0_norm": {"label": "cheReliaRho[0]/32767", "a": 0.70, "b": 0.85, "delta": 0.15, "rel_pct": 21.43},
+            "mean_instBfSinrGain_0": {"label": "instBfSinrGain[0]", "a": 2.5, "b": 5.25, "delta": 2.75, "rel_pct": 110.0},
+        },
+    )
+    cb = g_spec.children_breakdown
+    assert cb["mode"] == "joint_group_compare"
+    assert len(cb["delta_items"]) == 10
+    assert len(cb["ratio_items"]) >= 4
+    assert len(cb["perf_items"]) >= 5
+    # Verify dBm metric uses dB delta label instead of misleading negative-%
+    rsrp_item = next(x for x in cb["delta_items"] if x["key"] == "mean_usrRsrp")
+    assert rsrp_item["bar_unit"] == "dB" and rsrp_item["bar_label"] == "+0.20dB"
+    html_g = render_chart_html(g_spec)
+    assert "joint_group_compare" in html_g and "620px" in html_g
+
+
+
 
 
