@@ -521,6 +521,22 @@
   3. 同步更新 `_configureModalForMode()` 文案与 `onLocalFolderChanged()` 展示（区分文件夹/文件图标、展示子目录相对路径、空目录无 CSV 时给出黄色警告、多文件列表限高滚动）。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_v39_local_folder_picker_no_bubbling_hijack` 与 Node.js 全量语法检查通过。
 
+---
+
+### V-40：修复联合分析 SRS 图表“乱飞直线”与误用折线图问题（全面回归纯散点 + 分小区子图 + 墙钟升序）
+- **实测问题**：联合分析中 SRS 的 `cheReliaRho`、`instBfSinrGain`、`portFreqRsrpUser` 图表出现大量满屏乱飞的直线，且表现为折线图而非此前约定的纯散点图，与 537 图差异明显。
+- **根因定位**：
+  1. **误用折线图**：`joint_analysis.py` 此前将 5 组联合分析图的测量序列硬编码为 `role: "line_metric"`，前端与 `chart_html.py` 将其渲染为 ECharts `type: "line"`，违背了无线时序测量默认使用纯散点图的设计约定；
+  2. **排序键与横轴错配（飞线主因）**：`joint_l1_l2.py::compute_l1_srs_user_summary_and_series` 按局部相对槽号 `ORDER BY radio_slot` 取数（多文件/多小区/多域均从 0 归零），却用墙钟 `x_ms`（`uwDate + uwTime`）作横轴，导致点序在多文件/多小区间来回倒跳（如 `10:00:01 → 10:05:01 → 10:00:02`），折线图随之拉出满屏乱飞的横/斜直线；
+  3. **未按小区区分**：L1 SRS 查询未取 `cell_key`/`logicCellId`，多小区数值直接混入同一条曲线，且 `prev_bwp_by_crnti` 未按 `(cell_key, crnti)` 区分，双小区不同 `bwpId` 会误报大量虚假 BWP 切换竖线；
+  4. **时间戳回退混用隐患**：若少量行缺墙钟回退至 1970 相对槽号，会与 2026 墙钟混排拉伸横轴；`flag_overlay` 跨大断档也未断开 `null`。
+- **修改方案**：
+  1. `src/srs_agent/data/joint_l1_l2.py`：在 L1 SRS 与 L2 537 序列提取中增加 `cell_key`/`logicCellId` 提取、1970/墙钟一致性过滤（`_filter_epoch_consistency`）、严格按墙钟 `x_ms` 升序排序（`_sort_and_downsample`）、按 `(cell_key, crnti)` 独立检测 BWP 切换，并返回分小区序列 `series_by_cell` 与 `bwp_mark_lines_by_cell`；
+  2. `src/srs_agent/tools/joint_analysis.py` & `src/srs_agent/reporting/chart_spec.py`：全部 5 组联合分析测量序列改为纯散点（`channel_role="normal"`、`symbol="circle"`、`large` 大数据加速）；多小区数据自动按 `(数据集, 小区)` 拆分为独立子图；`build_joint_timeseries_chart_spec` 强制按 `x_ms` 升序，并在 `flag_overlay` 超过 30s 断档处插入 `null` 断开；
+  3. `src/srs_agent/reporting/chart_html.py` & `src/srs_agent/app/static/index.html`：为 `flag_overlay` 启用 `connectNulls: false`，为密集散点自适应点径（`>800` 点使用 `4px`，否则 `6px`）。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v40_joint_srs_pure_scatter_per_cell_and_sorted_x` 与 `tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 全量通过。
+
+
 
 
 

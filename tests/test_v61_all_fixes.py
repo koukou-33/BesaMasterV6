@@ -588,4 +588,79 @@ def test_v39_local_folder_picker_no_bubbling_hijack() -> None:
     assert "function openLocalFolderPicker(" in html
 
 
+def test_v40_joint_srs_pure_scatter_per_cell_and_sorted_x(tmp_path: Path) -> None:
+    from srs_agent.config import load_settings
+    from srs_agent.data.etl_l2_537 import attach_l2_537_to_dataset
+    from srs_agent.data.etl_srs import ingest_dataset
+    from srs_agent.schemas import ChartSpec
+    from srs_agent.tools.joint_analysis import run_joint_ambr_analysis
+    from srs_agent.tools.registry import ToolRuntime
+
+    hdr_l1 = (
+        "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,"
+        "codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb,cheReliaRho[0],cheReliaRho[1],"
+        "instBfSinrGain[0],instBfSinrGain[1],portFreqRsrpUser[0],portFreqRsrpUser[1],portFreqRsrpUser[2],portFreqRsrpUser[3]"
+    )
+    # 文件1（10:00:01~10:00:03）与文件2（10:05:01~10:05:03）均从 frmNum=5 开始（radio_slot 独立归零），
+    # 且同时包含小区 101（bwpId=0）与小区 302（bwpId=1）交错上报
+    f1_lines = [
+        hdr_l1,
+        "2026/05/26,10:00:01,5,0,101,1001,0,0,0,1,-85,18,-115,28000,26000,5.0,4.5,-85,-86,-87,-88",
+        "2026/05/26,10:00:01,5,0,302,1001,1,0,0,0,-105,6,-115,12000,10000,1.2,0.8,-105,-106,-107,-108",
+        "2026/05/26,10:00:02,6,0,101,1001,0,0,0,1,-86,17,-115,27500,25500,4.8,4.2,-86,-87,-88,-89",
+        "2026/05/26,10:00:02,6,0,302,1001,1,0,0,0,-106,5,-115,11500,9800,1.0,0.7,-106,-107,-108,-109",
+    ]
+    f2_lines = [
+        hdr_l1,
+        "2026/05/26,10:05:01,5,0,101,1001,0,0,0,1,-84,19,-115,29000,27000,5.2,4.7,-84,-85,-86,-87",
+        "2026/05/26,10:05:01,5,0,302,1001,1,0,0,0,-104,7,-115,12500,10500,1.4,0.9,-104,-105,-106,-107",
+        "2026/05/26,10:05:02,6,0,101,1001,0,0,0,1,-83,20,-115,29500,27500,5.5,4.9,-83,-84,-85,-86",
+        "2026/05/26,10:05:02,6,0,302,1001,1,0,0,0,-103,8,-115,13000,11000,1.5,1.0,-103,-104,-105,-106",
+    ]
+    l2_lines = [
+        "uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs",
+        "2026/05/26,10:00:01,100,5,101,1000,1001,0x0,DRB,1200,50,SRS,SU,2,2,20,19",
+        "2026/05/26,10:05:02,200,6,101,1000,1001,0x0,DRB,1400,50,SRS,SU,2,2,21,20",
+    ]
+    l1_f1 = tmp_path / "NR_SRS_part1.csv"
+    l1_f2 = tmp_path / "NR_SRS_part2.csv"
+    l2_f = tmp_path / "Dest_T537_part1.csv"
+    l1_f1.write_text("\n".join(f1_lines) + "\n", encoding="utf-8")
+    l1_f2.write_text("\n".join(f2_lines) + "\n", encoding="utf-8")
+    l2_f.write_text("\n".join(l2_lines) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws_v40")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(l1_f1), str(l1_f2)], settings=settings, db=rt.db, dataset_id="ds_v40", display_name="双小区多文件")
+    attach_l2_537_to_dataset([str(l2_f)], settings=settings, db=rt.db, dataset_id=ds.dataset_id)
+
+    summary_art, chart_arts = run_joint_ambr_analysis(rt, dataset_ids=[ds.dataset_id])
+    assert len(chart_arts) == 5
+
+    # 1. 小区 101 恒为 bwpId=0，小区 302 恒为 bwpId=1 -> 按 (cell_key, crnti) 区分，绝不误报跨小区 BWP 切换！
+    l1_sum = summary_art.summary_dict["datasets"][ds.dataset_id]["l1_summary"]["1000"]
+    assert l1_sum["cell_count"] == 2
+    assert l1_sum["bwp_switch_count"] == 0
+
+    for c in chart_arts:
+        spec = ChartSpec.model_validate(rt.load_chart_spec(c.artifact_id))
+        tag = c.summary_dict["chart_tag"]
+        # 2. 全部 5 组图均使用纯散点（channel_role == "normal"），严禁测量值退化为 line_metric 折线
+        meas_roles = {s.channel_role for s in spec.series if s.channel_role != "flag_overlay"}
+        assert meas_roles == {"normal"}, f"{tag} should use pure scatter normal, got {meas_roles}"
+        # 3. 每条序列横轴 x_ms 严格单调不减（彻底杜绝多文件 radio_slot 复位导致的跨时段飞线）
+        for s in spec.series:
+            xs = [p[0] for p in s.data if p[1] is not None]
+            assert xs == sorted(xs), f"{tag}/{s.name} x_ms not monotonic: {xs}"
+        # 4. L1 SRS 3 组图必须按小区拆分独立子图（101_0 与 302_0）
+        if tag.startswith("l1_"):
+            assert len(spec.facet_cells) == 2
+            assert any("101_0" in fc for fc in spec.facet_cells)
+            assert any("302_0" in fc for fc in spec.facet_cells)
+            # flag_overlay 在 10:00:02 -> 10:05:01 (>30s 断档) 之间应插入 null 断开不拉飞线
+            flag_series = [s for s in spec.series if s.channel_role == "flag_overlay"]
+            assert flag_series and any(any(p[1] is None for p in fs.data) for fs in flag_series)
+
+
+
 

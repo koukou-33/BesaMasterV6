@@ -476,6 +476,7 @@ function buildEChartsOption(spec, containerEl) {{
         name: s.name,
         type: "line",
         step: "end",
+        connectNulls: false,
         xAxisIndex: gi,
         yAxisIndex: nCells + gi,
         showSymbol: false,
@@ -486,6 +487,7 @@ function buildEChartsOption(spec, containerEl) {{
       }} : (isLine ? {{
         name: s.name,
         type: "line",
+        connectNulls: false,
         xAxisIndex: gi,
         yAxisIndex: gi,
         showSymbol: data.length <= 60,
@@ -499,7 +501,7 @@ function buildEChartsOption(spec, containerEl) {{
         yAxisIndex: gi,
         large: s.large,
         symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-        symbolSize: s.channel_role === "normal" ? 6 : 10,
+        symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : 6) : 10,
         itemStyle: isSent ? {{ color: "#f43f5e" }} : (s.channel_role === "extreme" ? {{ color: "#f59e0b" }} : undefined),
         data: data
       }});

@@ -354,6 +354,23 @@ def compute_l2_537_user_kpis(
     return {"available": True, "filter": "schErrCode==0x0 AND schType==DRB", "per_ambr": per_ambr}
 
 
+def _filter_epoch_consistency(
+    records: list[tuple[int, str, str, int, Any]],
+) -> list[tuple[int, str, str, int, Any]]:
+    """防止同一序列中混入 2026 墙钟时间戳(>=1e11) 与 1970 相对槽号回退(<1e11) 造成横轴跨越数十年。"""
+    wall_cnt = sum(1 for rec in records if rec[0] >= 100_000_000_000)
+    if wall_cnt > 0 and wall_cnt < len(records):
+        return [rec for rec in records if rec[0] >= 100_000_000_000]
+    return records
+
+
+def _sort_and_downsample(points: list[list[Any]], max_points: int) -> list[list[Any]]:
+    if not points:
+        return []
+    pts_sorted = sorted(points, key=lambda p: p[0])
+    return _stride_downsample(pts_sorted, max_points)
+
+
 def extract_l2_537_user_series(
     con: duckdb.DuckDBPyConnection,
     dataset_id: str,
@@ -363,14 +380,15 @@ def extract_l2_537_user_series(
     scs_khz: int = 30,
     max_points: int = 4000,
 ) -> dict[str, Any]:
-    """步骤 3：按 tti 升序提取指定 AMBR 的有效 DRB 时序数据（图1: suRank/schRank；图2: cw0SuMcs/tb0SchMcs）。"""
+    """步骤 3：按时间/tti 升序提取指定 AMBR 的有效 DRB 时序数据（图1: suRank/schRank；图2: cw0SuMcs/tb0SchMcs），并支持按小区区分。"""
     ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
     if not ambr_c:
-        return {"available": False, "rank_series": {}, "mcs_series": {}}
+        return {"available": False, "cells": [], "rank_series": {}, "mcs_series": {}, "rank_series_by_cell": {}, "mcs_series_by_cell": {}}
 
     tti_c = _ci_col(l2_cols, "tti", "uwTtiCnt1", "radio_slot")
     date_c = _ci_col(l2_cols, "uwDate", "date")
     time_c = _ci_col(l2_cols, "uwTime", "time", "timestamp")
+    cell_c = _ci_col(l2_cols, "logicCellId", "cell_key", "cellId")
     sur_c = _ci_col(l2_cols, "suRank")
     shr_c = _ci_col(l2_cols, "schRank", "schedRank")
     sum_c = _ci_col(l2_cols, "cw0SuMcs")
@@ -384,6 +402,7 @@ def extract_l2_537_user_series(
     tti_expr = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)" if tti_c else "file_row_id"
     date_expr = f"CAST({sql_ident(date_c)} AS VARCHAR)" if date_c else "NULL"
     time_expr = f"CAST({sql_ident(time_c)} AS VARCHAR)" if time_c else "NULL"
+    cell_expr = f"COALESCE(NULLIF(TRIM(CAST({sql_ident(cell_c)} AS VARCHAR)), ''), 'default_cell')" if cell_c else "'default_cell'"
     sur_expr = f"TRY_CAST({sql_ident(sur_c)} AS DOUBLE)" if sur_c else "NULL"
     shr_expr = f"TRY_CAST({sql_ident(shr_c)} AS DOUBLE)" if shr_c else "NULL"
     sum_expr = f"TRY_CAST({sql_ident(sum_c)} AS DOUBLE)" if sum_c else "NULL"
@@ -398,7 +417,8 @@ def extract_l2_537_user_series(
             {sur_expr} AS su_rank,
             {shr_expr} AS sch_rank,
             {sum_expr} AS cw0_su_mcs,
-            {shm_expr} AS tb0_sch_mcs
+            {shm_expr} AS tb0_sch_mcs,
+            {cell_expr} AS cell_k
         FROM v_l2_537_valid
         WHERE dataset_id = '{ds_lit}'
           AND TRIM(CAST({aq} AS VARCHAR)) = '{ambr_lit}'
@@ -407,38 +427,75 @@ def extract_l2_537_user_series(
         """
     ).fetchall()
 
+    parsed_rows: list[tuple[int, str, str, int, Any]] = []
+    for idx_r, r in enumerate(rows):
+        x_ms, hms = _parse_time_to_epoch_ms(r[1], r[2], fallback_tti=r[0], scs_khz=scs_khz)
+        cell_k = str(r[7] or "default_cell").strip() or "default_cell"
+        tti_val = int(r[0]) if r[0] is not None else idx_r
+        parsed_rows.append((x_ms, hms, cell_k, tti_val, r))
+
+    parsed_rows = _filter_epoch_consistency(parsed_rows)
+    parsed_rows.sort(key=lambda item: (item[0], item[3]))
+
     su_rank_pts: list[list[Any]] = []
     sch_rank_pts: list[list[Any]] = []
     su_mcs_pts: list[list[Any]] = []
     sch_mcs_pts: list[list[Any]] = []
+    by_cell_rank: dict[str, dict[str, list[list[Any]]]] = {}
+    by_cell_mcs: dict[str, dict[str, list[list[Any]]]] = {}
     time_bounds: list[str] = []
 
-    for r in rows:
-        x_ms, hms = _parse_time_to_epoch_ms(r[1], r[2], fallback_tti=r[0], scs_khz=scs_khz)
+    for x_ms, hms, cell_k, _, r in parsed_rows:
         if not time_bounds:
             time_bounds = [hms, hms]
         else:
             time_bounds[1] = hms
+        c_rk = by_cell_rank.setdefault(cell_k, {"suRank": [], "schRank": []})
+        c_mc = by_cell_mcs.setdefault(cell_k, {"cw0SuMcs": [], "tb0SchMcs": []})
         if r[3] is not None:
-            su_rank_pts.append([x_ms, round(float(r[3]), 4)])
+            pt = [x_ms, round(float(r[3]), 4)]
+            su_rank_pts.append(pt)
+            c_rk["suRank"].append(pt)
         if r[4] is not None:
-            sch_rank_pts.append([x_ms, round(float(r[4]), 4)])
+            pt = [x_ms, round(float(r[4]), 4)]
+            sch_rank_pts.append(pt)
+            c_rk["schRank"].append(pt)
         if r[5] is not None:
-            su_mcs_pts.append([x_ms, round(float(r[5]), 4)])
+            pt = [x_ms, round(float(r[5]), 4)]
+            su_mcs_pts.append(pt)
+            c_mc["cw0SuMcs"].append(pt)
         if r[6] is not None:
-            sch_mcs_pts.append([x_ms, round(float(r[6]), 4)])
+            pt = [x_ms, round(float(r[6]), 4)]
+            sch_mcs_pts.append(pt)
+            c_mc["tb0SchMcs"].append(pt)
 
+    cells_sorted = sorted(by_cell_rank.keys())
     return {
         "available": True,
-        "sample_count": len(rows),
+        "sample_count": len(parsed_rows),
         "time_bounds": time_bounds,
+        "cells": cells_sorted,
         "rank_series": {
-            "suRank": _stride_downsample(su_rank_pts, max_points),
-            "schRank": _stride_downsample(sch_rank_pts, max_points),
+            "suRank": _sort_and_downsample(su_rank_pts, max_points),
+            "schRank": _sort_and_downsample(sch_rank_pts, max_points),
         },
         "mcs_series": {
-            "cw0SuMcs": _stride_downsample(su_mcs_pts, max_points),
-            "tb0SchMcs": _stride_downsample(sch_mcs_pts, max_points),
+            "cw0SuMcs": _sort_and_downsample(su_mcs_pts, max_points),
+            "tb0SchMcs": _sort_and_downsample(sch_mcs_pts, max_points),
+        },
+        "rank_series_by_cell": {
+            ck: {
+                "suRank": _sort_and_downsample(by_cell_rank[ck]["suRank"], max_points),
+                "schRank": _sort_and_downsample(by_cell_rank[ck]["schRank"], max_points),
+            }
+            for ck in cells_sorted
+        },
+        "mcs_series_by_cell": {
+            ck: {
+                "cw0SuMcs": _sort_and_downsample(by_cell_mcs[ck]["cw0SuMcs"], max_points),
+                "tb0SchMcs": _sort_and_downsample(by_cell_mcs[ck]["tb0SchMcs"], max_points),
+            }
+            for ck in cells_sorted
         },
     }
 
@@ -454,23 +511,43 @@ def compute_l1_srs_user_summary_and_series(
     scs_khz: int = 30,
     max_points: int = 4000,
 ) -> dict[str, Any]:
-    """步骤 4：根据 AMBR 对应的全部 CRNTI（及时间段）统计 L1 SRS 汇总指标与 3 组时序图数据，
-    并自动在所有 bwpId 切换点或 bwpReConfigFlag==1 处生成竖虚线标记。
+    """步骤 4：根据 AMBR 对应的全部 CRNTI（及时间段）统计 L1 SRS 汇总指标与 3 组按小区区分、按墙钟升序对齐的纯散点时序数据，
+    并按 (小区, CRNTI) 独立检测 bwpId 切换点或 bwpReConfigFlag==1 处生成竖虚线标记。
     """
     crnti_c = _ci_col(l1_cols, "crnti")
     if not crnti_c:
-        return {"available": False, "reason": "L1 SRS 缺少 crnti 列", "summary": {}, "series": {}, "bwp_mark_lines": []}
+        return {
+            "available": False,
+            "reason": "L1 SRS 缺少 crnti 列",
+            "cells": [],
+            "summary": {},
+            "series": {},
+            "series_by_cell": {},
+            "bwp_mark_lines": [],
+            "bwp_mark_lines_by_cell": {},
+        }
 
     crnti_entries = ambr_entry.get("crntis") or []
     crnti_list = [str(c["crnti"]) for c in crnti_entries]
     if not crnti_list:
-        return {"available": False, "reason": "AMBR 未关联到任何 crnti", "summary": {}, "series": {}, "bwp_mark_lines": []}
+        return {
+            "available": False,
+            "reason": "AMBR 未关联到任何 crnti",
+            "cells": [],
+            "summary": {},
+            "series": {},
+            "series_by_cell": {},
+            "bwp_mark_lines": [],
+            "bwp_mark_lines_by_cell": {},
+        }
 
     ds_lit = dataset_id.replace("'", "''")
     cq = sql_ident(crnti_c)
     crnti_in_sql = ", ".join("'" + c.replace("'", "''") + "'" for c in crnti_list)
 
-    # 识别全部需要的 L1 SRS 字段
+    # 识别全部需要的 L1 SRS 字段（含小区键 cell_key / logicCellId）
+    cell_key_c = _ci_col(l1_cols, "cell_key")
+    logic_cell_c = _ci_col(l1_cols, "logicCellId")
     date_c = _ci_col(l1_cols, "uwDate")
     time_c = _ci_col(l1_cols, "uwTime")
     rsrp_c = _ci_col(l1_cols, "usrRsrp")
@@ -493,6 +570,15 @@ def compute_l1_srs_user_summary_and_series(
     def _str(c: str | None) -> str:
         return f"CAST({sql_ident(c)} AS VARCHAR)" if c else "NULL"
 
+    if cell_key_c and logic_cell_c:
+        cell_expr = f"COALESCE(NULLIF(TRIM(CAST({sql_ident(cell_key_c)} AS VARCHAR)), ''), NULLIF(TRIM(CAST({sql_ident(logic_cell_c)} AS VARCHAR)), ''), 'default_cell')"
+    elif cell_key_c:
+        cell_expr = f"COALESCE(NULLIF(TRIM(CAST({sql_ident(cell_key_c)} AS VARCHAR)), ''), 'default_cell')"
+    elif logic_cell_c:
+        cell_expr = f"COALESCE(NULLIF(TRIM(CAST({sql_ident(logic_cell_c)} AS VARCHAR)), ''), 'default_cell')"
+    else:
+        cell_expr = "'default_cell'"
+
     rows = con.execute(
         f"""
         SELECT
@@ -514,7 +600,9 @@ def compute_l1_srs_user_summary_and_series(
             {_num(port_cs[0])} AS port0,
             {_num(port_cs[1])} AS port1,
             {_num(port_cs[2])} AS port2,
-            {_num(port_cs[3])} AS port3
+            {_num(port_cs[3])} AS port3,
+            {cell_expr} AS cell_k,
+            file_row_id
         FROM v_l1_srs_valid
         WHERE dataset_id = '{ds_lit}'
           AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})
@@ -529,6 +617,21 @@ def compute_l1_srs_user_summary_and_series(
         crnti_windows.setdefault(str(ce["crnti"]), []).append(
             (int(ce["start_epoch_ms"]) - 2000, int(ce["end_epoch_ms"]) + 2000)
         )
+
+    # 先解析墙钟 x_ms 并按 (x_ms, radio_slot, file_row_id) 严格时间升序排列，彻底根除多文件/多小区 radio_slot 复位导致的横轴倒跳
+    parsed_l1: list[tuple[int, str, str, int, Any]] = []
+    for r in rows:
+        ck = str(r[0])
+        x_ms, hms = _parse_time_to_epoch_ms(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
+        if ck in shared_set and ck in crnti_windows:
+            if not any(lo <= x_ms <= hi for lo, hi in crnti_windows[ck]):
+                continue
+        cell_k = str(r[19] or "default_cell").strip() or "default_cell"
+        rslot_i = int(r[1]) if r[1] is not None else 0
+        parsed_l1.append((x_ms, hms, cell_k, rslot_i, r))
+
+    parsed_l1 = _filter_epoch_consistency(parsed_l1)
+    parsed_l1.sort(key=lambda item: (item[2], item[0], item[3], int(item[4][20] or 0)))
 
     # 检查数据集流控审计行数决定 coverage_status
     try:
@@ -552,7 +655,7 @@ def compute_l1_srs_user_summary_and_series(
     flag_null = 0
     dtx_excl = 0
 
-    # 时序点容器
+    # 全局与分小区时序点容器
     rho0_pts: list[list[Any]] = []
     rho1_pts: list[list[Any]] = []
     bf0_pts: list[list[Any]] = []
@@ -560,54 +663,76 @@ def compute_l1_srs_user_summary_and_series(
     port_pts: list[list[list[Any]]] = [[], [], [], []]
     flag_pts: list[list[Any]] = []
 
+    cell_buckets: dict[str, dict[str, Any]] = {}
+
+    def _cell_bucket(cell_k: str) -> dict[str, Any]:
+        b = cell_buckets.get(cell_k)
+        if b is None:
+            b = {
+                "rho0": [],
+                "rho1": [],
+                "bf0": [],
+                "bf1": [],
+                "ports": [[], [], [], []],
+                "flag": [],
+                "bwp_marks": [],
+                "seen_marks": set(),
+            }
+            cell_buckets[cell_k] = b
+        return b
+
     bwp_mark_lines: list[dict[str, Any]] = []
-    seen_bwp_marks: set[tuple[int, str]] = set()
-    prev_bwp_by_crnti: dict[str, int] = {}
+    seen_bwp_marks: set[tuple[str, int, str]] = set()
+    prev_bwp_by_cell_crnti: dict[tuple[str, str], int] = {}
     bwp_seen_vals: set[int] = set()
     bwp_switch_cnt = 0
     bwp_reconfig_cnt = 0
     matched_rows = 0
 
-    for r in rows:
+    for x_ms, hms, cell_k, _, r in parsed_l1:
         ck = str(r[0])
-        x_ms, hms = _parse_time_to_epoch_ms(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
-        if ck in shared_set and ck in crnti_windows:
-            if not any(lo <= x_ms <= hi for lo, hi in crnti_windows[ck]):
-                continue
+        cb = _cell_bucket(cell_k)
         matched_rows += 1
 
-        # 1) 检测 bwpId 切换与 bwpReConfigFlag==1 竖虚线
+        # 1) 按 (cell_k, crnti) 独立检测 bwpId 切换与 bwpReConfigFlag==1 竖虚线，杜绝跨小区误判
         bwp_v = int(round(float(r[4]))) if r[4] is not None else None
         if bwp_v is not None:
             bwp_seen_vals.add(bwp_v)
-            if ck in prev_bwp_by_crnti and prev_bwp_by_crnti[ck] != bwp_v:
+            bwp_key = (cell_k, ck)
+            if bwp_key in prev_bwp_by_cell_crnti and prev_bwp_by_cell_crnti[bwp_key] != bwp_v:
                 bwp_switch_cnt += 1
-                mk = (x_ms, "bwp_switch")
-                if mk not in seen_bwp_marks:
-                    seen_bwp_marks.add(mk)
-                    bwp_mark_lines.append(
-                        {
-                            "x_ms": x_ms,
-                            "wall_time": hms,
-                            "kind": "bwp_switch",
-                            "label": f"BWP {prev_bwp_by_crnti[ck]}→{bwp_v}",
-                        }
-                    )
-            prev_bwp_by_crnti[ck] = bwp_v
+                mk_c = (x_ms, "bwp_switch")
+                if mk_c not in cb["seen_marks"]:
+                    cb["seen_marks"].add(mk_c)
+                    ml_obj = {
+                        "x_ms": x_ms,
+                        "wall_time": hms,
+                        "kind": "bwp_switch",
+                        "label": f"BWP {prev_bwp_by_cell_crnti[bwp_key]}→{bwp_v}",
+                        "cell_key": cell_k,
+                    }
+                    cb["bwp_marks"].append(ml_obj)
+                    if (cell_k, x_ms, "bwp_switch") not in seen_bwp_marks:
+                        seen_bwp_marks.add((cell_k, x_ms, "bwp_switch"))
+                        bwp_mark_lines.append(ml_obj)
+            prev_bwp_by_cell_crnti[bwp_key] = bwp_v
 
         if r[5] is not None and int(round(float(r[5]))) == 1:
             bwp_reconfig_cnt += 1
-            mk = (x_ms, "bwp_reconfig")
-            if mk not in seen_bwp_marks:
-                seen_bwp_marks.add(mk)
-                bwp_mark_lines.append(
-                    {
-                        "x_ms": x_ms,
-                        "wall_time": hms,
-                        "kind": "bwp_reconfig",
-                        "label": "bwpReConfig=1",
-                    }
-                )
+            mk_c = (x_ms, "bwp_reconfig")
+            if mk_c not in cb["seen_marks"]:
+                cb["seen_marks"].add(mk_c)
+                ml_obj = {
+                    "x_ms": x_ms,
+                    "wall_time": hms,
+                    "kind": "bwp_reconfig",
+                    "label": "bwpReConfig=1",
+                    "cell_key": cell_k,
+                }
+                cb["bwp_marks"].append(ml_obj)
+                if (cell_k, x_ms, "bwp_reconfig") not in seen_bwp_marks:
+                    seen_bwp_marks.add((cell_k, x_ms, "bwp_reconfig"))
+                    bwp_mark_lines.append(ml_obj)
 
         # 2) 特性标志位统计（遵循 DTX 排除规范）
         is_dtx = r[6] is not None and float(r[6]) != 0.0
@@ -625,7 +750,9 @@ def compute_l1_srs_user_summary_and_series(
                 flag_null += 1
 
         if flag_c and r[7] is not None:
-            flag_pts.append([x_ms, round(float(r[7]), 3)])
+            fpt = [x_ms, round(float(r[7]), 3)]
+            flag_pts.append(fpt)
+            cb["flag"].append(fpt)
 
         # 3) 4.1 核心均值统计（usrRsrp, preSinr, srsUeNiDb）
         if r[8] is not None:
@@ -639,21 +766,29 @@ def compute_l1_srs_user_summary_and_series(
         if r[11] is not None:
             v0 = round(float(r[11]) / 32767.0, 5)
             rho0_vals.append(v0)
-            rho0_pts.append([x_ms, v0])
+            pt = [x_ms, v0]
+            rho0_pts.append(pt)
+            cb["rho0"].append(pt)
         if r[12] is not None:
             v1 = round(float(r[12]) / 32767.0, 5)
             rho1_vals.append(v1)
-            rho1_pts.append([x_ms, v1])
+            pt = [x_ms, v1]
+            rho1_pts.append(pt)
+            cb["rho1"].append(pt)
 
         # 5) 4.3 instBfSinrGain[0], instBfSinrGain[1]
         if r[13] is not None:
             g0 = round(float(r[13]), 4)
             bf0_vals.append(g0)
-            bf0_pts.append([x_ms, g0])
+            pt = [x_ms, g0]
+            bf0_pts.append(pt)
+            cb["bf0"].append(pt)
         if r[14] is not None:
             g1 = round(float(r[14]), 4)
             bf1_vals.append(g1)
-            bf1_pts.append([x_ms, g1])
+            pt = [x_ms, g1]
+            bf1_pts.append(pt)
+            cb["bf1"].append(pt)
 
         # 6) 4.4 portFreqRsrpUser[0..3]
         for p_idx in range(4):
@@ -661,7 +796,9 @@ def compute_l1_srs_user_summary_and_series(
             if pv is not None:
                 fp = round(float(pv), 4)
                 port_vals[p_idx].append(fp)
-                port_pts[p_idx].append([x_ms, fp])
+                pt = [x_ms, fp]
+                port_pts[p_idx].append(pt)
+                cb["ports"][p_idx].append(pt)
 
     def _mean(arr: list[float]) -> float | None:
         return round(sum(arr) / len(arr), 4) if arr else None
@@ -674,9 +811,12 @@ def compute_l1_srs_user_summary_and_series(
 
     eval_rows = flag_on + flag_off + flag_null
     act_pct = round(flag_on / eval_rows * 100.0, 2) if (flag_c and eval_rows > 0) else None
+    cells_sorted = sorted(cell_buckets.keys())
 
     summary = {
         "matched_srs_rows": matched_rows,
+        "cells": cells_sorted,
+        "cell_count": len(cells_sorted),
         "coverage_status": cov_status,
         "feature_flag_field": flag_c or feature_flag_field,
         "feature_flag_available": bool(flag_c),
@@ -704,31 +844,59 @@ def compute_l1_srs_user_summary_and_series(
         "bwp_values": sorted(bwp_seen_vals),
     }
 
-    flag_ds = _stride_downsample(flag_pts, max_points) if flag_pts else []
+    flag_ds = _sort_and_downsample(flag_pts, max_points) if flag_pts else []
+    series_by_cell: dict[str, Any] = {}
+    bwp_marks_by_cell: dict[str, list[dict[str, Any]]] = {}
+    for cell_k in cells_sorted:
+        cb = cell_buckets[cell_k]
+        c_flag_ds = _sort_and_downsample(cb["flag"], max_points) if cb["flag"] else []
+        series_by_cell[cell_k] = {
+            "cheReliaRho_norm": {
+                "cheReliaRho[0]/32767": _sort_and_downsample(cb["rho0"], max_points),
+                "cheReliaRho[1]/32767": _sort_and_downsample(cb["rho1"], max_points),
+                "feature_flag": c_flag_ds,
+            },
+            "instBfSinrGain": {
+                "instBfSinrGain[0]": _sort_and_downsample(cb["bf0"], max_points),
+                "instBfSinrGain[1]": _sort_and_downsample(cb["bf1"], max_points),
+                "feature_flag": c_flag_ds,
+            },
+            "portFreqRsrpUser": {
+                "portFreqRsrpUser[0]": _sort_and_downsample(cb["ports"][0], max_points),
+                "portFreqRsrpUser[1]": _sort_and_downsample(cb["ports"][1], max_points),
+                "portFreqRsrpUser[2]": _sort_and_downsample(cb["ports"][2], max_points),
+                "portFreqRsrpUser[3]": _sort_and_downsample(cb["ports"][3], max_points),
+                "feature_flag": c_flag_ds,
+            },
+        }
+        bwp_marks_by_cell[cell_k] = sorted(cb["bwp_marks"], key=lambda m: m["x_ms"])[:40]
 
     return {
         "available": True,
+        "cells": cells_sorted,
         "summary": summary,
-        "bwp_mark_lines": bwp_mark_lines[:40],
+        "bwp_mark_lines": sorted(bwp_mark_lines, key=lambda m: m["x_ms"])[:40],
+        "bwp_mark_lines_by_cell": bwp_marks_by_cell,
         "series": {
             "cheReliaRho_norm": {
-                "cheReliaRho[0]/32767": _stride_downsample(rho0_pts, max_points),
-                "cheReliaRho[1]/32767": _stride_downsample(rho1_pts, max_points),
+                "cheReliaRho[0]/32767": _sort_and_downsample(rho0_pts, max_points),
+                "cheReliaRho[1]/32767": _sort_and_downsample(rho1_pts, max_points),
                 "feature_flag": flag_ds,
             },
             "instBfSinrGain": {
-                "instBfSinrGain[0]": _stride_downsample(bf0_pts, max_points),
-                "instBfSinrGain[1]": _stride_downsample(bf1_pts, max_points),
+                "instBfSinrGain[0]": _sort_and_downsample(bf0_pts, max_points),
+                "instBfSinrGain[1]": _sort_and_downsample(bf1_pts, max_points),
                 "feature_flag": flag_ds,
             },
             "portFreqRsrpUser": {
-                "portFreqRsrpUser[0]": _stride_downsample(port_pts[0], max_points),
-                "portFreqRsrpUser[1]": _stride_downsample(port_pts[1], max_points),
-                "portFreqRsrpUser[2]": _stride_downsample(port_pts[2], max_points),
-                "portFreqRsrpUser[3]": _stride_downsample(port_pts[3], max_points),
+                "portFreqRsrpUser[0]": _sort_and_downsample(port_pts[0], max_points),
+                "portFreqRsrpUser[1]": _sort_and_downsample(port_pts[1], max_points),
+                "portFreqRsrpUser[2]": _sort_and_downsample(port_pts[2], max_points),
+                "portFreqRsrpUser[3]": _sort_and_downsample(port_pts[3], max_points),
                 "feature_flag": flag_ds,
             },
         },
+        "series_by_cell": series_by_cell,
     }
 
 

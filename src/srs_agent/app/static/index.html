@@ -1703,6 +1703,7 @@ function renderChartFromSpec(spec) {
         name: s.name,
         type: "line",
         step: "end",
+        connectNulls: false,
         xAxisIndex: gi,
         yAxisIndex: nCells + gi,
         showSymbol: false,
@@ -1713,6 +1714,7 @@ function renderChartFromSpec(spec) {
       } : (isLine ? {
         name: s.name,
         type: "line",
+        connectNulls: false,
         xAxisIndex: gi,
         yAxisIndex: gi,
         showSymbol: data.length <= 60,
@@ -1726,7 +1728,7 @@ function renderChartFromSpec(spec) {
         yAxisIndex: gi,
         large: s.large,
         symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-        symbolSize: s.channel_role === "normal" ? 6 : 10,
+        symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : 6) : 10,
         itemStyle: isSent ? { color: "#e54865" } : (s.channel_role === "extreme" ? { color: "#f59e0b" } : undefined),
         data: data
       });

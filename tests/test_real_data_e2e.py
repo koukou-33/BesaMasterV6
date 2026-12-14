@@ -1351,7 +1351,8 @@ def test_joint_l2_537_l1_srs_5step_ambr_ab_workflow(tmp_path: Path) -> None:
             assert "bwp_switch" in ml_kinds
             assert "bwp_reconfig" in ml_kinds
             roles = {s.channel_role for s in spec.series}
-            assert "line_metric" in roles
+            assert "normal" in roles
+            assert "line_metric" not in roles
             assert "flag_overlay" in roles
 
     # 步骤 5：A/B 相同 AMBR 拉齐验证

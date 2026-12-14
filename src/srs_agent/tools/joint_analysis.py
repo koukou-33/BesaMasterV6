@@ -302,87 +302,145 @@ def run_joint_ambr_analysis(
             d_lbl = labels.get(d_id, d_id)
             ds_obj = per_ds_results[d_id]
             l2s = (ds_obj.get("l2_series_per_ambr") or {}).get(ambr_key) or {}
-            rs = l2s.get("rank_series") or {}
-            ms = l2s.get("mcs_series") or {}
-            facets_rank.append(
-                {
-                    "facet_label": f"{d_lbl} · AMBR {ambr_key}",
-                    "y_axis_name": f"Rank ({d_lbl})",
-                    "series": [
-                        {"name": f"suRank ({d_lbl})" if is_pair else "suRank", "data": rs.get("suRank") or [], "role": "line_metric"},
-                        {"name": f"schRank ({d_lbl})" if is_pair else "schRank", "data": rs.get("schRank") or [], "role": "line_metric"},
-                    ],
-                    "mark_lines": [],
-                }
-            )
-            facets_mcs.append(
-                {
-                    "facet_label": f"{d_lbl} · AMBR {ambr_key}",
-                    "y_axis_name": f"MCS ({d_lbl})",
-                    "series": [
-                        {"name": f"cw0SuMcs ({d_lbl})" if is_pair else "cw0SuMcs", "data": ms.get("cw0SuMcs") or [], "role": "line_metric"},
-                        {"name": f"tb0SchMcs ({d_lbl})" if is_pair else "tb0SchMcs", "data": ms.get("tb0SchMcs") or [], "role": "line_metric"},
-                    ],
-                    "mark_lines": [],
-                }
-            )
+            l2_cells = [c for c in (l2s.get("cells") or []) if c]
+            l2_rank_by_cell = l2s.get("rank_series_by_cell") or {}
+            l2_mcs_by_cell = l2s.get("mcs_series_by_cell") or {}
+            if len(l2_cells) > 1:
+                for ck in l2_cells[:4]:
+                    rs_c = l2_rank_by_cell.get(ck) or {}
+                    ms_c = l2_mcs_by_cell.get(ck) or {}
+                    f_lbl = f"{d_lbl} · 小区 {ck} · AMBR {ambr_key}"
+                    s_sfx = f" ({d_lbl}/小区{ck})" if is_pair else f" (小区{ck})"
+                    facets_rank.append(
+                        {
+                            "facet_label": f_lbl,
+                            "y_axis_name": f"Rank (小区{ck})",
+                            "series": [
+                                {"name": f"suRank{s_sfx}", "data": rs_c.get("suRank") or [], "role": "normal"},
+                                {"name": f"schRank{s_sfx}", "data": rs_c.get("schRank") or [], "role": "normal"},
+                            ],
+                            "mark_lines": [],
+                        }
+                    )
+                    facets_mcs.append(
+                        {
+                            "facet_label": f_lbl,
+                            "y_axis_name": f"MCS (小区{ck})",
+                            "series": [
+                                {"name": f"cw0SuMcs{s_sfx}", "data": ms_c.get("cw0SuMcs") or [], "role": "normal"},
+                                {"name": f"tb0SchMcs{s_sfx}", "data": ms_c.get("tb0SchMcs") or [], "role": "normal"},
+                            ],
+                            "mark_lines": [],
+                        }
+                    )
+            else:
+                rs = l2s.get("rank_series") or {}
+                ms = l2s.get("mcs_series") or {}
+                c_tag = f" · 小区 {l2_cells[0]}" if (len(l2_cells) == 1 and l2_cells[0] != "default_cell") else ""
+                facets_rank.append(
+                    {
+                        "facet_label": f"{d_lbl}{c_tag} · AMBR {ambr_key}",
+                        "y_axis_name": f"Rank ({d_lbl})",
+                        "series": [
+                            {"name": f"suRank ({d_lbl})" if is_pair else "suRank", "data": rs.get("suRank") or [], "role": "normal"},
+                            {"name": f"schRank ({d_lbl})" if is_pair else "schRank", "data": rs.get("schRank") or [], "role": "normal"},
+                        ],
+                        "mark_lines": [],
+                    }
+                )
+                facets_mcs.append(
+                    {
+                        "facet_label": f"{d_lbl}{c_tag} · AMBR {ambr_key}",
+                        "y_axis_name": f"MCS ({d_lbl})",
+                        "series": [
+                            {"name": f"cw0SuMcs ({d_lbl})" if is_pair else "cw0SuMcs", "data": ms.get("cw0SuMcs") or [], "role": "normal"},
+                            {"name": f"tb0SchMcs ({d_lbl})" if is_pair else "tb0SchMcs", "data": ms.get("tb0SchMcs") or [], "role": "normal"},
+                        ],
+                        "mark_lines": [],
+                    }
+                )
 
             l1_obj = (ds_obj.get("l1_per_ambr") or {}).get(ambr_key) or {}
-            l1s = l1_obj.get("series") or {}
-            bwp_mls = l1_obj.get("bwp_mark_lines") or []
+            l1_cells = [c for c in (l1_obj.get("cells") or []) if c]
+            l1_by_cell = l1_obj.get("series_by_cell") or {}
+            bwp_by_cell = l1_obj.get("bwp_mark_lines_by_cell") or {}
             flag_name = (l1_obj.get("summary") or {}).get("feature_flag_field") or feature_flag_field
 
-            rho_s = l1s.get("cheReliaRho_norm") or {}
-            rho_list = [
-                {"name": f"cheReliaRho[0]/32767 ({d_lbl})" if is_pair else "cheReliaRho[0]/32767", "data": rho_s.get("cheReliaRho[0]/32767") or [], "role": "line_metric"},
-                {"name": f"cheReliaRho[1]/32767 ({d_lbl})" if is_pair else "cheReliaRho[1]/32767", "data": rho_s.get("cheReliaRho[1]/32767") or [], "role": "line_metric"},
-            ]
-            if rho_s.get("feature_flag"):
-                rho_list.append({"name": f"{flag_name} ({d_lbl})" if is_pair else flag_name, "data": rho_s["feature_flag"], "role": "flag_overlay"})
-            facets_rho.append(
-                {
-                    "facet_label": f"{d_lbl} · AMBR {ambr_key}",
-                    "y_axis_name": f"ρ/32767 ({d_lbl})",
-                    "series": rho_list,
-                    "mark_lines": bwp_mls,
-                }
-            )
+            def _append_l1_facets(f_lbl: str, y_sfx: str, s_sfx: str, l1s_map: dict[str, Any], mls: list[dict[str, Any]]) -> None:
+                rho_s = l1s_map.get("cheReliaRho_norm") or {}
+                rho_list = [
+                    {"name": f"cheReliaRho[0]/32767{s_sfx}", "data": rho_s.get("cheReliaRho[0]/32767") or [], "role": "normal"},
+                    {"name": f"cheReliaRho[1]/32767{s_sfx}", "data": rho_s.get("cheReliaRho[1]/32767") or [], "role": "normal"},
+                ]
+                if rho_s.get("feature_flag"):
+                    rho_list.append({"name": f"{flag_name}{s_sfx}", "data": rho_s["feature_flag"], "role": "flag_overlay"})
+                facets_rho.append(
+                    {
+                        "facet_label": f_lbl,
+                        "y_axis_name": f"ρ/32767 ({y_sfx})",
+                        "series": rho_list,
+                        "mark_lines": mls,
+                    }
+                )
 
-            bf_s = l1s.get("instBfSinrGain") or {}
-            bf_list = [
-                {"name": f"instBfSinrGain[0] ({d_lbl})" if is_pair else "instBfSinrGain[0]", "data": bf_s.get("instBfSinrGain[0]") or [], "role": "line_metric"},
-                {"name": f"instBfSinrGain[1] ({d_lbl})" if is_pair else "instBfSinrGain[1]", "data": bf_s.get("instBfSinrGain[1]") or [], "role": "line_metric"},
-            ]
-            if bf_s.get("feature_flag"):
-                bf_list.append({"name": f"{flag_name} ({d_lbl})" if is_pair else flag_name, "data": bf_s["feature_flag"], "role": "flag_overlay"})
-            facets_bf.append(
-                {
-                    "facet_label": f"{d_lbl} · AMBR {ambr_key}",
-                    "y_axis_name": f"BF Gain dB ({d_lbl})",
-                    "series": bf_list,
-                    "mark_lines": bwp_mls,
-                }
-            )
+                bf_s = l1s_map.get("instBfSinrGain") or {}
+                bf_list = [
+                    {"name": f"instBfSinrGain[0]{s_sfx}", "data": bf_s.get("instBfSinrGain[0]") or [], "role": "normal"},
+                    {"name": f"instBfSinrGain[1]{s_sfx}", "data": bf_s.get("instBfSinrGain[1]") or [], "role": "normal"},
+                ]
+                if bf_s.get("feature_flag"):
+                    bf_list.append({"name": f"{flag_name}{s_sfx}", "data": bf_s["feature_flag"], "role": "flag_overlay"})
+                facets_bf.append(
+                    {
+                        "facet_label": f_lbl,
+                        "y_axis_name": f"BF Gain dB ({y_sfx})",
+                        "series": bf_list,
+                        "mark_lines": mls,
+                    }
+                )
 
-            pt_s = l1s.get("portFreqRsrpUser") or {}
-            pt_list = [
-                {
-                    "name": f"portFreqRsrpUser[{i}] ({d_lbl})" if is_pair else f"portFreqRsrpUser[{i}]",
-                    "data": pt_s.get(f"portFreqRsrpUser[{i}]") or [],
-                    "role": "line_metric",
-                }
-                for i in range(4)
-            ]
-            if pt_s.get("feature_flag"):
-                pt_list.append({"name": f"{flag_name} ({d_lbl})" if is_pair else flag_name, "data": pt_s["feature_flag"], "role": "flag_overlay"})
-            facets_port.append(
-                {
-                    "facet_label": f"{d_lbl} · AMBR {ambr_key}",
-                    "y_axis_name": f"Port RSRP dBm ({d_lbl})",
-                    "series": pt_list,
-                    "mark_lines": bwp_mls,
-                }
-            )
+                pt_s = l1s_map.get("portFreqRsrpUser") or {}
+                pt_list = [
+                    {
+                        "name": f"portFreqRsrpUser[{i}]{s_sfx}",
+                        "data": pt_s.get(f"portFreqRsrpUser[{i}]") or [],
+                        "role": "normal",
+                    }
+                    for i in range(4)
+                ]
+                if pt_s.get("feature_flag"):
+                    pt_list.append({"name": f"{flag_name}{s_sfx}", "data": pt_s["feature_flag"], "role": "flag_overlay"})
+                facets_port.append(
+                    {
+                        "facet_label": f_lbl,
+                        "y_axis_name": f"Port RSRP dBm ({y_sfx})",
+                        "series": pt_list,
+                        "mark_lines": mls,
+                    }
+                )
+
+            if len(l1_cells) > 1:
+                for ck in l1_cells[:4]:
+                    c_map = l1_by_cell.get(ck) or {}
+                    c_mls = bwp_by_cell.get(ck) or []
+                    _append_l1_facets(
+                        f"{d_lbl} · 小区 {ck} · AMBR {ambr_key}",
+                        f"{d_lbl}/小区{ck}" if is_pair else f"小区{ck}",
+                        f" ({d_lbl}/小区{ck})" if is_pair else f" (小区{ck})",
+                        c_map,
+                        c_mls,
+                    )
+            else:
+                l1s = l1_obj.get("series") or {}
+                bwp_mls = l1_obj.get("bwp_mark_lines") or []
+                c_tag = f" · 小区 {l1_cells[0]}" if (len(l1_cells) == 1 and l1_cells[0] != "default_cell") else ""
+                _append_l1_facets(
+                    f"{d_lbl}{c_tag} · AMBR {ambr_key}",
+                    d_lbl,
+                    f" ({d_lbl})" if is_pair else "",
+                    l1s,
+                    bwp_mls,
+                )
 
         per_ambr_entries: list[dict[str, Any]] = []
         for tag, ttl, sub, fcs in (

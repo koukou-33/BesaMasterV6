@@ -483,15 +483,15 @@ def build_joint_timeseries_chart_spec(
     drill_level: DrillLevel = DrillLevel.SEGMENT,
     coverage_status: str = "complete",
 ) -> ChartSpec:
-    """构建 L2 537 / L1 SRS 联合分析多曲线时序图（横轴 HH:MM:SS epoch_ms，支持特性标志位右轴阶梯叠加、
-    bwpId 切换 / bwpReConfigFlag=1 竖虚线，以及 A/B 两组并列子图拉齐对比）。
+    """构建 L2 537 / L1 SRS 联合分析多面板纯散点时序图（横轴 HH:MM:SS epoch_ms，默认纯散点杜绝跨断块/跨小区飞线，
+    支持特性标志位右轴阶梯叠加、bwpId 切换 / bwpReConfigFlag=1 竖虚线，以及分小区与 A/B 两组并列子图拉齐对比）。
 
     每个 facet 格式：
       {
-        "facet_label": "AMBR 1000 · Arm A",
+        "facet_label": "AMBR 1000 · 小区 101_0 · Arm A",
         "y_axis_name": "Rank (Arm A)",
         "series": [
-          {"name": "suRank", "data": [[x_ms, y], ...], "role": "line_metric"},
+          {"name": "suRank", "data": [[x_ms, y], ...], "role": "normal"},
           {"name": "codeUsrSpfFlag", "data": [[x_ms, 0/1], ...], "role": "flag_overlay"},
         ],
         "mark_lines": [{"x_ms": ..., "kind": "bwp_switch"|"bwp_reconfig", "label": "BWP 0→1"}],
@@ -513,18 +513,29 @@ def build_joint_timeseries_chart_spec(
             }
         )
         for s_idx, s_cfg in enumerate(fc.get("series") or []):
-            pts = s_cfg.get("data") or []
-            if not pts:
+            raw_pts = s_cfg.get("data") or []
+            if not raw_pts:
                 continue
-            role = str(s_cfg.get("role") or "line_metric")
+            pts = sorted(raw_pts, key=lambda p: p[0])
+            role = str(s_cfg.get("role") or "normal")
+            if role == "flag_overlay" and len(pts) > 1:
+                # 特性标志位右轴阶梯覆层在 >30s 断档处主动插入 null 断开，绝不跨空白时段拉长横线
+                gapped: list[list[Any]] = [pts[0]]
+                for prev_p, cur_p in zip(pts, pts[1:]):
+                    if isinstance(prev_p[0], (int, float)) and isinstance(cur_p[0], (int, float)):
+                        if (cur_p[0] - prev_p[0]) > 30_000:
+                            gapped.append([prev_p[0] + 1, None])
+                    gapped.append(cur_p)
+                pts = gapped
+            is_scatter = role in ("normal", "extreme", "sentinel_top")
             all_series.append(
                 ChartSeriesSpec(
                     series_id=f"joint_g{g_idx}_s{s_idx}_{s_cfg.get('name', 'metric')}",
                     name=str(s_cfg.get("name") or f"series_{s_idx}"),
                     grid_index=g_idx,
                     channel_role=role,  # type: ignore[arg-type]
-                    symbol="none" if len(pts) > 80 else "circle",
-                    large=False,
+                    symbol="circle" if is_scatter else ("none" if len(pts) > 80 else "circle"),
+                    large=bool(is_scatter and len(pts) > 500),
                     data=pts,
                 )
             )
