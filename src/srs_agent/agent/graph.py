@@ -515,11 +515,17 @@ class SRSOrchestrator:
                         g.supporting_artifact_ids.append(causal_chart_art.artifact_id)
                     continue
                 if ev == EvidenceType.JOINT_L1_L2_ANALYSIS:
+                    joint_focus = (
+                        "feature_activation"
+                        if ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT
+                        else "full"
+                    )
                     art, extra_arts = run_joint_ambr_analysis(
                         self.rt,
                         dataset_ids=target_ds_ids,
                         mounts=ctx.mounts,
                         scope=ctx.scope,
+                        focus_mode=joint_focus,
                     )
                 elif ev == EvidenceType.METRIC_COUPLING:
                     art, extra_arts, c_ctx = self._dispatch_metric_coupling_step(
@@ -1448,9 +1454,9 @@ class SRSOrchestrator:
                     )
                 )
                 claim_index[(a.artifact_id, mp)] = cid
-                if len(claims) >= 400:
+                if len(claims) >= 900:
                     break
-            if len(claims) >= 400:
+            if len(claims) >= 900:
                 break
 
         # 提取任意产物携带的数据集实际覆盖时间范围，用于时间过滤 0 命中或未识别时间告警时提供参照
@@ -1526,19 +1532,198 @@ class SRSOrchestrator:
         if joint_art is not None:
             jd = joint_art.summary_dict or {}
             n_charts = len(jd.get("generated_chart_artifact_ids") or [])
+            flag_col_j = str(jd.get("feature_flag_field") or "codeUsrSpfFlag")
 
             def _jc(mp: str) -> str | None:
                 cid = claim_index.get((joint_art.artifact_id, mp))
                 return f"{{{{claim:{cid}}}}}" if cid else None
 
+            def _sort_ambr_num(keys_it: Any) -> list[str]:
+                def _k(v: Any) -> tuple[int, float, str]:
+                    s = str(v).strip()
+                    try:
+                        return (0, float(s), s)
+                    except ValueError:
+                        return (1, 0.0, s)
+
+                return sorted((str(x).strip() for x in (keys_it or [])), key=_k)
+
+            def _fmt_ambr_tags(aks: list[str]) -> str:
+                return "、".join(f"`AMBR={a}`" for a in aks)
+
+            def _build_unmatched_l1_notes(ds_dict_in: dict[str, Any]) -> list[str]:
+                notes: list[str] = []
+                for did_u, dobj_u in ds_dict_in.items():
+                    d_lbl_u = dobj_u.get("label") or did_u
+                    ca_u = dobj_u.get("l1_coverage_audit") or {}
+                    no_match_list = ca_u.get("no_srs_match_ambrs") or []
+                    all_null_list = ca_u.get("flag_all_null_ambrs") or []
+                    c_no_m = _jc(f"$.datasets.{did_u}.l1_coverage_audit.no_srs_match_count")
+                    c_all_n = _jc(f"$.datasets.{did_u}.l1_coverage_audit.flag_all_null_count")
+                    if no_match_list:
+                        cnt_txt = c_no_m or f"{len(no_match_list)} 个AMBR"
+                        notes.append(
+                            f"- 「{d_lbl_u}」有 {cnt_txt} 在 L1 SRS 跟踪中**无匹配样本**，无法计算 `{flag_col_j}` 生效比例：{_fmt_ambr_tags(no_match_list)}"
+                        )
+                    if all_null_list:
+                        cnt_txt = c_all_n or f"{len(all_null_list)} 个AMBR"
+                        notes.append(
+                            f"- 「{d_lbl_u}」有 {cnt_txt} 虽匹配到 SRS 行，但 `{flag_col_j}` **非空有效样本为 0（全 NULL 或全 DTX）**，无法计算非空生效比例：{_fmt_ambr_tags(all_null_list)}"
+                        )
+                return notes
+
             if not jd.get("available"):
                 tpl = f"{unparsed_warn_prefix}{prefix}当前会话缺少 L2 537 跟踪数据，请先挂载 537 CSV 后执行联合分析。"
+            elif jd.get("focus_mode") == "feature_activation" or ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT:
+                # V-42：按 AMBR 拆解特性生效比例专向报告（主口径=非空有效样本，杜绝 NULL 稀释，全量列出所有 AMBR 并显式声明无 SRS 匹配样本）
+                ds_dict = jd.get("datasets") or {}
+                sections: list[str] = []
+
+                if jd.get("mode") == "ab_aligned" and jd.get("ab_comparison"):
+                    ab = jd["ab_comparison"]
+                    common = _sort_ambr_num(ab.get("common_ambrs") or [])
+                    la, lb = ab.get("label_a") or "Arm A", ab.get("label_b") or "Arm B"
+                    ds_keys_ab = list(ds_dict.keys())
+                    did_a = ds_keys_ab[0] if len(ds_keys_ab) >= 1 else ""
+                    did_b = ds_keys_ab[1] if len(ds_keys_ab) >= 2 else ""
+                    if common:
+                        tbl_lines = [
+                            f"**共有 AMBR 跨组 `{flag_col_j}` 非空有效生效比例对比（{la} vs {lb}）**",
+                            f"| AMBR | {la} 非空生效比例 | {la} ON/非空 (NULL) | {lb} 非空生效比例 | {lb} ON/非空 (NULL) | 跨组变化 Δ |",
+                            "| --- | --- | --- | --- | --- | --- |",
+                        ]
+                        for ak in common:
+                            ca_val = _jc(f"$.datasets.{did_a}.l1_summary.{ak}.feature_activation_ratio_pct")
+                            cb_val = _jc(f"$.datasets.{did_b}.l1_summary.{ak}.feature_activation_ratio_pct")
+                            c_delta = _jc(f"$.ab_comparison.per_ambr.{ak}.l1_diffs.feature_activation_ratio_pct.delta")
+                            sa_obj = ((ds_dict.get(did_a) or {}).get("l1_summary") or {}).get(ak) or {}
+                            sb_obj = ((ds_dict.get(did_b) or {}).get("l1_summary") or {}).get(ak) or {}
+
+                            def _fmt_arm_cell(did_x: str, s_obj: dict[str, Any], c_pct: str | None) -> tuple[str, str]:
+                                st_x = str(s_obj.get("l1_match_status") or "no_srs_match")
+                                if st_x == "no_srs_match":
+                                    return "无SRS匹配", "无SRS匹配样本"
+                                if st_x == "matched_flag_all_null":
+                                    c_n_x = _jc(f"$.datasets.{did_x}.l1_summary.{ak}.feature_null_cnt")
+                                    return "标志位全空", f"NULL={c_n_x}" if c_n_x else "全NULL/全DTX"
+                                c_on_x = _jc(f"$.datasets.{did_x}.l1_summary.{ak}.feature_on_cnt")
+                                c_nn_x = _jc(f"$.datasets.{did_x}.l1_summary.{ak}.feature_non_null_cnt")
+                                c_nl_x = _jc(f"$.datasets.{did_x}.l1_summary.{ak}.feature_null_cnt")
+                                c_np_x = _jc(f"$.datasets.{did_x}.l1_summary.{ak}.feature_null_ratio_pct")
+                                cnt_s = f"{c_on_x}/{c_nn_x}" if (c_on_x and c_nn_x) else "—"
+                                if int(s_obj.get("feature_null_cnt") or 0) > 0 and c_nl_x:
+                                    np_s = f", 占{c_np_x}" if c_np_x else ""
+                                    cnt_s += f" (NULL={c_nl_x}{np_s})"
+                                return (c_pct or "—"), cnt_s
+
+                            pa_txt, da_txt = _fmt_arm_cell(did_a, sa_obj, ca_val)
+                            pb_txt, db_txt = _fmt_arm_cell(did_b, sb_obj, cb_val)
+                            tbl_lines.append(f"| AMBR={ak} | {pa_txt} | {da_txt} | {pb_txt} | {db_txt} | {c_delta or '—'} |")
+                        sections.append("\n".join(tbl_lines))
+
+                for did, dobj in ds_dict.items():
+                    d_lbl = dobj.get("label") or did
+                    ca = dobj.get("l1_coverage_audit") or {}
+                    c_tot = _jc(f"$.datasets.{did}.l1_coverage_audit.total_ambr_count")
+                    c_ok = _jc(f"$.datasets.{did}.l1_coverage_audit.matched_with_flag_count")
+                    c_an = _jc(f"$.datasets.{did}.l1_coverage_audit.flag_all_null_count")
+                    c_nm = _jc(f"$.datasets.{did}.l1_coverage_audit.no_srs_match_count")
+
+                    all_ambrs = _sort_ambr_num(((dobj.get("ambr_mapping") or {}).get("ambrs") or {}).keys())
+                    l1_sum_map = dobj.get("l1_summary") or {}
+                    ambr_map_raw = (dobj.get("ambr_mapping") or {}).get("ambrs") or {}
+
+                    ov_parts = []
+                    if c_tot:
+                        ov_parts.append(f"共识别 {c_tot} AMBR")
+                    if c_ok:
+                        ov_parts.append(f"具备有效非空标志位 {c_ok}")
+                    if c_an and int(ca.get("flag_all_null_count") or 0) > 0:
+                        ov_parts.append(f"SRS匹配但标志位全空 {c_an}")
+                    if c_nm:
+                        ov_parts.append(f"L1 SRS 无匹配样本 {c_nm}")
+
+                    ds_lines = [
+                        f"**数据集「{d_lbl}」各 AMBR `{flag_col_j}` 生效比例明细**（{'；'.join(ov_parts)}）",
+                        "| AMBR | SRS 匹配行 | 非空有效行 (ON / OFF) | NULL 空行 (占比) | 非空生效比例（主口径） | 含空参考比例 | 匹配状态 |",
+                        "| --- | --- | --- | --- | --- | --- | --- |",
+                    ]
+                    for ak in all_ambrs:
+                        sa = l1_sum_map.get(ak) or {}
+                        st = str(sa.get("l1_match_status") or "no_srs_match")
+                        c_srs_r = _jc(f"$.datasets.{did}.l1_summary.{ak}.matched_srs_rows")
+                        c_nn = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_non_null_cnt")
+                        c_on = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_on_cnt")
+                        c_off = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_off_cnt")
+                        c_nl = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_null_cnt")
+                        c_np = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_null_ratio_pct")
+                        c_act = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_activation_ratio_pct")
+                        c_incl = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_activation_ratio_incl_null_pct")
+
+                        if st == "no_srs_match":
+                            ds_lines.append(
+                                f"| AMBR={ak} | {c_srs_r or '0 条'} | — | — | **—** | — | 无 SRS 匹配样本 |"
+                            )
+                        elif st == "matched_flag_all_null":
+                            nl_cell = f"{c_nl} ({c_np})" if (c_nl and c_np) else (c_nl or "全空")
+                            ds_lines.append(
+                                f"| AMBR={ak} | {c_srs_r or '—'} | 0 条 | {nl_cell} | **—** | {c_incl or '—'} | 标志位全空(NULL)/全DTX |"
+                            )
+                        elif st == "flag_col_missing":
+                            ds_lines.append(
+                                f"| AMBR={ak} | {c_srs_r or '—'} | — | — | **—** | — | 缺少标志位列 |"
+                            )
+                        else:
+                            nn_cell = f"{c_nn}（ON={c_on} / OFF={c_off}）" if (c_nn and c_on and c_off) else (c_nn or "—")
+                            nl_cell = f"{c_nl} ({c_np})" if (c_nl and c_np) else (c_nl or "0 条")
+                            st_txt = "正常（已剔除NULL）" if int(sa.get("feature_null_cnt") or 0) > 0 else "正常"
+                            ds_lines.append(
+                                f"| AMBR={ak} | {c_srs_r or '—'} | {nn_cell} | {nl_cell} | **{c_act or '—'}** | {c_incl or '—'} | {st_txt} |"
+                            )
+                    sections.append("\n".join(ds_lines))
+
+                    # 显式声明无 SRS 匹配样本的 AMBR 及其关联 CRNTI
+                    no_match_aks = ca.get("no_srs_match_ambrs") or []
+                    all_null_aks = ca.get("flag_all_null_ambrs") or []
+                    decl_lines: list[str] = []
+                    if no_match_aks:
+                        item_descs: list[str] = []
+                        for ak_nm in no_match_aks:
+                            crntis_nm = (ambr_map_raw.get(ak_nm) or {}).get("crnti_list") or []
+                            c_tags = "、".join(f"CRNTI={c}" for c in crntis_nm[:4])
+                            if len(crntis_nm) > 4:
+                                c_tags += "等"
+                            item_descs.append(f"`AMBR={ak_nm}`（{c_tags or '无CRNTI'}）")
+                        decl_lines.append(
+                            f"- **L1 SRS 无匹配样本（共 {c_nm or f'{len(no_match_aks)} 个AMBR'}）**："
+                            + "；".join(item_descs)
+                            + f" —— 上述 AMBR 在 537 跟踪中存在，但其关联 CRNTI 在 L1 SRS 有效跟踪中无任何匹配记录，因此无法计算 `{flag_col_j}` 生效比例。"
+                        )
+                    if all_null_aks:
+                        decl_lines.append(
+                            f"- **SRS 匹配但标志位全空/全 DTX（共 {c_an or f'{len(all_null_aks)} 个AMBR'}）**："
+                            + _fmt_ambr_tags(all_null_aks)
+                            + f" —— 虽匹配到 SRS 行，但 `{flag_col_j}` 非空有效样本为 0，按非空口径不报 0% 以避免 NULL 稀释误导。"
+                        )
+                    if decl_lines:
+                        sections.append(f"**「{d_lbl}」未匹配 / 标志位全空 AMBR 显式声明**\n" + "\n".join(decl_lines))
+
+                tpl = (
+                    f"{unparsed_warn_prefix}{prefix}已完成按 AMBR 拆解的 `{flag_col_j}` 特性生效比例审计"
+                    f"（主口径 = **非空有效样本生效比例 = ON / 非空有效样本**，已剔除 DTX 与 `NULL` 空值，杜绝 NULL 稀释；"
+                    f"同时保留含空全量参考比例供核对，并全量覆盖所有 AMBR 与无 SRS 匹配声明，产出 {n_charts} 张专向对比图）：\n\n"
+                    + "\n\n".join(sections)
+                )
             elif jd.get("mode") == "ab_aligned" and jd.get("ab_comparison"):
                 ab = jd["ab_comparison"]
-                common = ab.get("common_ambrs") or []
+                common = _sort_ambr_num(ab.get("common_ambrs") or [])
                 la, lb = ab.get("label_a") or "Arm A", ab.get("label_b") or "Arm B"
+                ds_dict = jd.get("datasets") or {}
+                ds_keys_ab = list(ds_dict.keys())
+                did_a = ds_keys_ab[0] if len(ds_keys_ab) >= 1 else ""
+                did_b = ds_keys_ab[1] if len(ds_keys_ab) >= 2 else ""
                 ambr_blocks: list[str] = []
-                for ak in common[:5]:
+                for ak in common[:10]:
                     c_se_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.a")
                     c_se_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.b")
                     c_se_rel = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.rel_pct")
@@ -1575,8 +1760,21 @@ class SRSOrchestrator:
                         l2_segs.append(f"均值 tb0SchMcs {c_mcs_a} → {c_mcs_b}")
 
                     l1_segs: list[str] = []
+                    sa_cur = ((ds_dict.get(did_a) or {}).get("l1_summary") or {}).get(ak) or {}
+                    sb_cur = ((ds_dict.get(did_b) or {}).get("l1_summary") or {}).get(ak) or {}
                     if c_act_a and c_act_b:
-                        l1_segs.append(f"特性生效比例 {c_act_a}% → {c_act_b}%")
+                        null_hint = ""
+                        if int(sa_cur.get("feature_null_cnt") or 0) > 0 or int(sb_cur.get("feature_null_cnt") or 0) > 0:
+                            null_hint = "（非空有效口径，已剔除NULL）"
+                        l1_segs.append(f"特性生效比例 {c_act_a}% → {c_act_b}%{null_hint}")
+                    else:
+                        st_a = str(sa_cur.get("l1_match_status") or "no_srs_match")
+                        st_b = str(sb_cur.get("l1_match_status") or "no_srs_match")
+                        if st_a != "matched_with_flag" or st_b != "matched_with_flag":
+                            l1_segs.append(
+                                f"特性生效比例（{la}: {c_act_a + '%' if c_act_a else ('无SRS匹配' if st_a == 'no_srs_match' else '标志位全空')} / "
+                                f"{lb}: {c_act_b + '%' if c_act_b else ('无SRS匹配' if st_b == 'no_srs_match' else '标志位全空')}）"
+                            )
                     if c_rsrp_a and c_rsrp_b:
                         l1_segs.append(f"均值 usrRsrp {c_rsrp_a} → {c_rsrp_b} dBm")
                     if c_sinr_a and c_sinr_b:
@@ -1593,6 +1791,10 @@ class SRSOrchestrator:
                         lines_a.append("- **L1 SRS 测量**：" + "；".join(l1_segs))
                     ambr_blocks.append("\n".join(lines_a))
 
+                unmatched_notes = _build_unmatched_l1_notes(ds_dict)
+                if unmatched_notes:
+                    ambr_blocks.append("**L1 SRS 匹配覆盖声明**\n" + "\n".join(unmatched_notes))
+
                 if ambr_blocks:
                     tpl = (
                         f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 5 步联合对照分析"
@@ -1606,14 +1808,16 @@ class SRSOrchestrator:
                 ds_blocks_j: list[str] = []
                 for did, dobj in ds_dict.items():
                     d_lbl = dobj.get("label") or did
-                    ambrs = sorted((dobj.get("l2_kpis") or {}).keys())
-                    for ak in ambrs[:5]:
+                    ambrs = _sort_ambr_num(((dobj.get("ambr_mapping") or {}).get("ambrs") or {}).keys() or (dobj.get("l2_kpis") or {}).keys())
+                    l1_sum_map = dobj.get("l1_summary") or {}
+                    for ak in ambrs[:10]:
                         c_se = _jc(f"$.datasets.{did}.l2_kpis.{ak}.spectral_efficiency")
                         c_srs = _jc(f"$.datasets.{did}.l2_kpis.{ak}.srs_weight_ratio_pct")
                         c_pmi = _jc(f"$.datasets.{did}.l2_kpis.{ak}.pmi_weight_ratio_pct")
                         c_ol = _jc(f"$.datasets.{did}.l2_kpis.{ak}.openloop_weight_ratio_pct")
                         c_su = _jc(f"$.datasets.{did}.l2_kpis.{ak}.su_ratio_pct")
                         c_act = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_activation_ratio_pct")
+                        c_nl = _jc(f"$.datasets.{did}.l1_summary.{ak}.feature_null_cnt")
                         c_rsrp = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_usrRsrp")
                         c_sinr = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_preSinr")
                         c_ni = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_srsUeNiDb")
@@ -1626,14 +1830,26 @@ class SRSOrchestrator:
                         if c_su:
                             l2_s.append(f"SU占比 {c_su}")
                         l1_s: list[str] = []
+                        sa_cur = l1_sum_map.get(ak) or {}
+                        st_cur = str(sa_cur.get("l1_match_status") or "no_srs_match")
                         if c_act:
-                            l1_s.append(f"特性生效比例 {c_act}")
+                            nl_hint = f"（非空口径，已剔除 NULL {c_nl}）" if (int(sa_cur.get("feature_null_cnt") or 0) > 0 and c_nl) else "（非空口径）"
+                            l1_s.append(f"特性生效比例 {c_act}{nl_hint}")
+                        elif st_cur == "no_srs_match":
+                            l1_s.append("特性生效比例：无 L1 SRS 匹配样本")
+                        elif st_cur == "matched_flag_all_null":
+                            l1_s.append("特性生效比例：标志位全空(NULL)/全DTX 无法计算")
                         if c_rsrp and c_sinr and c_ni:
                             l1_s.append(f"均值 usrRsrp={c_rsrp}、preSinr={c_sinr}、srsUeNiDb={c_ni}")
                         b_lines = [f"**「{d_lbl}」AMBR={ak}**", "- **L2 537 调度**：" + "；".join(l2_s)]
                         if l1_s:
                             b_lines.append("- **L1 SRS 测量**：" + "；".join(l1_s))
                         ds_blocks_j.append("\n".join(b_lines))
+
+                unmatched_notes = _build_unmatched_l1_notes(ds_dict)
+                if unmatched_notes:
+                    ds_blocks_j.append("**L1 SRS 匹配覆盖声明**\n" + "\n".join(unmatched_notes))
+
                 tpl = (
                     f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 联合分析"
                     f"（步骤 1~4，筛选 `schErrCode=0x0` & `DRB`，产出 {n_charts} 张标准时序图，含 `bwpId` 切换与 `bwpReConfigFlag=1` 竖虚线）：\n\n"

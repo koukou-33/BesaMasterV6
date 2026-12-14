@@ -551,6 +551,26 @@
      - `index.html` 与 `chart_html.py` 实现 3 面板同量纲交互渲染：顶栏全宽展示 L1+L2 核心指标跨组变化幅度（`%` / `pp` / `dB`，悬停展示精确 `A → B` 与 `Δ`）；左下展示 `0~100%` 比例类指标（特性生效%、SRS/PMI/开环权占比%、SU占比%、`ρ[0]×100%`）A/B 并列分组柱图；右下展示调度与增益指标（谱效、Rank、MCS、`preSinr`、`BF Gain[0]`）A/B 并列分组柱图，窄屏自动竖向堆叠。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_v41_joint_shared_y_axis_and_group_metric_compare_chart`、`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 与 Node.js ECharts 选项执行校验全通过。
 
+---
+
+### V-42：按 AMBR 询问特性生效比例时的意图硬锁、消除 NULL 稀释与无 SRS 匹配 AMBR 显式声明
+- **实测问题**：
+  - 在 L1/L2 联合分析会话中，用户因小区级生效比例低而追问「每个ambr的生效比例怎么样」，出现三类异常：
+    1. **意图被默认改判/回答主体偏离**：跨层路由与 LLM 护栏未对“按 AMBR 查特性生效比例”硬锁 `FEATURE_AUDIT` 专向模式，回答主体仍被 L2 537 谱效/权值占比占满，生效比例退化为 L1 附注；
+    2. **生效比例被 NULL 严重稀释**：`joint_l1_l2.py` 误将 `eval_rows = flag_on + flag_off + flag_null` 作为分母（含 `NULL` 空行），导致含空值 AMBR 的生效比例被压低、全空 AMBR 被误报为 `0%`；
+    3. **无 SRS 匹配 AMBR 静默消失**：7 个在 L1 SRS 中无匹配样本的 AMBR 因 `[:5]` 截断及 `if c_act:` 空值跳过逻辑，既未展示比例也未给出任何无匹配声明。
+- **修改方案**：
+  1. **消除 NULL 稀释 + 全量 L1 匹配状态追踪（`src/srs_agent/data/joint_l1_l2.py`）**：
+     - 统一与 `FEATURE_AUDIT` 口径对齐：`feature_activation_ratio_pct = ON / (ON + OFF + OTHER)`（非空有效样本主口径，绝不被 `NULL` 稀释；非空为 0 时返回 `None` 而非 `0%`），同时保留 `feature_activation_ratio_incl_null_pct`、`feature_non_null_cnt`、`feature_null_cnt`、`feature_null_ratio_pct` 供透明核对；
+     - 为每个 AMBR 明确记录 `raw_crnti_srs_rows`、`time_window_filtered_rows`、`l1_match_status`（`matched_with_flag` / `matched_flag_all_null` / `no_srs_match` / `flag_col_missing`）与 `l1_unmatched_reason`，并在 `compare_joint_ambr_ab` 中透出 `l1_activation_audit`。
+  2. **意图路由硬锁（`src/srs_agent/agent/intent_router.py`）**：
+     - 识别 `is_ambr_feature_focus`（挂载 L2 537 + 提及 `ambr`/`537` + 具备特性生效审计信号或上下文 + 未提及谱效/权值占比等 L2 调度 KPI），后置硬护栏强制锁定 `primary_intent = FEATURE_AUDIT`（`ambr_feature_audit_lock`），严禁 LLM 或跨层路由改判为普通 `AB_COMPARISON`/`METRIC_OBSERVE`；多数据集会话自动绑定全部参算组。
+  3. **专向模式、覆盖审计与全 AMBR 生效比例图（`src/srs_agent/tools/joint_analysis.py`、`chart_spec.py`、`graph.py`、`chart_html.py`、`index.html`）**：
+     - `run_joint_ambr_analysis` 新增 `focus_mode="feature_activation"` 与数据集级 `l1_coverage_audit`（统计并向 `limitations` 披露所有 `no_srs_match` 与 `flag_all_null` AMBR），并优先注册全部 AMBR 生效断言（`graph.py` 断言预算提升至 900）；
+     - 新增 `build_joint_ambr_activation_chart_spec()`（`ambr_feature_activation` 柱状图，覆盖全量 AMBR，虚线标注无 SRS 匹配/标志位全空项），前后端同步渲染；
+     - `graph.py` 为 `feature_activation` 模式生成聚焦按 AMBR 生效比例的全量 Markdown 明细表与未匹配 AMBR（含关联 CRNTI）显式声明段；常规 `full` 模式也同步标注非空口径、NULL 剔除数及无 SRS 匹配覆盖声明；工作台右侧联合面板同步新增 L1 SRS 覆盖审计告警条与非空/未匹配提示。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v42_per_ambr_feature_activation_no_null_dilution_and_unmatched_declaration`、`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 与 Node.js ECharts 选项执行校验全通过。
+
 
 
 

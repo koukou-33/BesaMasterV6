@@ -739,6 +739,166 @@ def test_v41_joint_shared_y_axis_and_group_metric_compare_chart() -> None:
     assert "joint_group_compare" in html_g and "620px" in html_g
 
 
+def test_v42_per_ambr_feature_activation_no_null_dilution_and_unmatched_declaration(tmp_path: Path) -> None:
+    """V-42 回归：复现“每个ambr的生效比例怎么样”三大实测缺陷并验证全链路修复：
+    1) 意图硬锁 FEATURE_AUDIT（即使 live LLM 试图改判为 AB_COMPARISON / METRIC_OBSERVE），回答主体聚焦生效比例而非谱效/权值占比；
+    2) 生效比例按非空有效样本 ON/(ON+OFF+OTHER) 计算，绝不被 NULL 稀释；全 NULL 返回 None 并标注全空而非 0%；
+    3) 7 个在 SRS 中无匹配样本的 AMBR 全量列出且显式声明“无 SRS 匹配样本”，绝不静默丢弃或截断。
+    """
+    from srs_agent.agent.graph import SRSOrchestrator
+    from srs_agent.agent.intent_router import parse_intent_two_stage
+    from srs_agent.config import load_settings
+    from srs_agent.data.etl_l2_537 import attach_l2_537_to_dataset
+    from srs_agent.data.etl_srs import ingest_dataset
+    from srs_agent.reporting.chart_html import render_chart_html
+    from srs_agent.schemas import ChartSpec, PrimaryIntent, SessionDatasetMount
+    from srs_agent.tools.registry import ToolRuntime
+
+    # 构造 10 个 AMBR：
+    # - AMBR=100 (CRNTI 1001): 10 行 SRS -> 2 ON, 2 OFF, 6 NULL -> 非空主口径=50.0%（绝非被NULL稀释的20.0%！）
+    # - AMBR=200 (CRNTI 2001): 4 行 SRS -> 全 NULL -> 非空主口径=None（标志位全空，绝非 0%！）
+    # - AMBR=300 (CRNTI 3001): 4 行 SRS -> 3 ON, 1 OFF, 0 NULL -> 非空主口径=75.0%
+    # - AMBR=401..407 (CRNTI 4010..4070): 7 个 AMBR 在 SRS 中无任何匹配样本
+    l2_lines = [
+        "uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs",
+        "2026/05/26,10:00:01,100,5,101,100,1001,0x0,DRB,1000,50,SRS,SU,2,2,18,18",
+        "2026/05/26,10:00:02,120,6,101,200,2001,0x0,DRB,1000,50,SRS,SU,2,2,18,18",
+        "2026/05/26,10:00:03,140,7,101,300,3001,0x0,DRB,1000,50,SRS,SU,2,2,18,18",
+    ]
+    for idx, ambr_v in enumerate(range(401, 408), start=1):
+        l2_lines.append(
+            f"2026/05/26,10:00:{10 + idx:02d},{200 + idx * 20},{10 + idx},101,{ambr_v},{ambr_v * 10},0x0,DRB,1000,50,PMI,SU,2,2,16,16"
+        )
+
+    l1_lines = [
+        "uwDate,uwTime,frmNum,slotNum,logicCellId,crnti,bwpId,bwpReConfigFlag,resourceDtxStatus,codeUsrSpfFlag,usrRsrp,preSinr,srsUeNiDb",
+        # AMBR=100: 2 ON, 2 OFF, 6 NULL
+        "2026/05/26,10:00:01,5,0,101,1001,0,0,0,1,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,1,101,1001,0,0,0,1,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,2,101,1001,0,0,0,0,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,3,101,1001,0,0,0,0,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,4,101,1001,0,0,0,,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,5,101,1001,0,0,0,,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,6,101,1001,0,0,0,,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,7,101,1001,0,0,0,,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,8,101,1001,0,0,0,,-95.0,10.0,-115.0",
+        "2026/05/26,10:00:01,5,9,101,1001,0,0,0,,-95.0,10.0,-115.0",
+        # AMBR=200: 4 NULL (全空)
+        "2026/05/26,10:00:02,6,0,101,2001,0,0,0,,-94.0,11.0,-115.0",
+        "2026/05/26,10:00:02,6,1,101,2001,0,0,0,,-94.0,11.0,-115.0",
+        "2026/05/26,10:00:02,6,2,101,2001,0,0,0,,-94.0,11.0,-115.0",
+        "2026/05/26,10:00:02,6,3,101,2001,0,0,0,,-94.0,11.0,-115.0",
+        # AMBR=300: 3 ON, 1 OFF, 0 NULL
+        "2026/05/26,10:00:03,7,0,101,3001,0,0,0,1,-93.0,12.0,-114.0",
+        "2026/05/26,10:00:03,7,1,101,3001,0,0,0,1,-93.0,12.0,-114.0",
+        "2026/05/26,10:00:03,7,2,101,3001,0,0,0,1,-93.0,12.0,-114.0",
+        "2026/05/26,10:00:03,7,3,101,3001,0,0,0,0,-93.0,12.0,-114.0",
+    ]
+
+    l1_csv = tmp_path / "l1_v42.csv"
+    l2_csv = tmp_path / "l2_v42.csv"
+    l1_csv.write_text("\n".join(l1_lines), encoding="utf-8")
+    l2_csv.write_text("\n".join(l2_lines), encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws_v42")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(l1_csv)], settings=settings, db=rt.db, dataset_id="ds_v42", display_name="V42实测组")
+    attach_l2_537_to_dataset([str(l2_csv)], settings=settings, db=rt.db, dataset_id=ds.dataset_id)
+    ds_refreshed = rt.db.get_dataset(ds.dataset_id)
+    assert ds_refreshed is not None
+
+    sess = rt.db.create_session("V42 AMBR生效比例实测")
+    mount = SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE", display_label="V42实测组")
+    rt.db.mount_dataset(mount)
+
+    # 1. 即使 live LLM 试图将“每个ambr的生效比例怎么样”错误改判为 METRIC_OBSERVE 或 AB_COMPARISON，硬护栏必须锁定 FEATURE_AUDIT
+    class _MisbehavingLLM:
+        is_live = True
+
+        def __init__(self, bad_intent: str) -> None:
+            self.bad_intent = bad_intent
+
+        def chat_json(self, **kwargs):
+            return {"primary_intent": self.bad_intent, "confidence": 0.99}
+
+    orch = SRSOrchestrator(rt, llm_client=None)
+    for q_test, bad_i in (
+        ("每个ambr的生效比例怎么样", "METRIC_OBSERVE"),
+        ("每个ambr的生效比例怎么样", "AB_COMPARISON"),
+        ("对比每个ambr的生效比例", "AB_COMPARISON"),
+    ):
+        parsed = parse_intent_two_stage(
+            q_test,
+            datasets=[ds_refreshed],
+            mounts=[mount],
+            playbooks=orch.playbooks,
+            llm_client=_MisbehavingLLM(bad_i),  # type: ignore[arg-type]
+            catalog=rt.catalog,
+        )
+        assert parsed.primary_intent == PrimaryIntent.FEATURE_AUDIT
+        assert parsed.matched_playbook_id == "cross_layer_l1_l2_v1"
+        assert parsed.guardrail_override_reason
+        if q_test == "对比每个ambr的生效比例":
+            assert "ambr_feature_audit_lock" in parsed.guardrail_override_reason
+
+    # 2. 端到端执行 Orchestrator：验证零幻觉 CONCLUSIVE、非空口径无 NULL 稀释、7 个无匹配 AMBR 显式声明与专向柱状图
+    turn = orch.run_turn(session_id=sess.session_id, question="每个ambr的生效比例怎么样")
+    assert turn["status"] == "COMPLETED", turn
+    assert turn["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    assert turn["report"]["output_mode"] == "CONCLUSIVE", turn["report"]
+
+    joint_arts = [a for a in turn["artifacts"] if a["evidence_type"] == "joint_l1_l2_analysis"]
+    assert len(joint_arts) == 1
+    joint_rec = rt.load_artifact(joint_arts[0]["artifact_id"])
+    assert joint_rec is not None
+    sd = joint_rec.summary_dict
+    assert sd["focus_mode"] == "feature_activation"
+
+    l1_map = sd["datasets"][ds.dataset_id]["l1_summary"]
+    # AMBR=100：2 ON / 4 非空 = 50.0%（绝非被 6 条 NULL 稀释后的 20.0%！）
+    assert l1_map["100"]["feature_activation_ratio_pct"] == 50.0
+    assert l1_map["100"]["feature_activation_ratio_incl_null_pct"] == 20.0
+    assert l1_map["100"]["feature_null_cnt"] == 6
+    assert l1_map["100"]["feature_null_ratio_pct"] == 60.0
+    assert l1_map["100"]["l1_match_status"] == "matched_with_flag"
+    # AMBR=200：全 NULL -> None，严禁报 0%
+    assert l1_map["200"]["feature_activation_ratio_pct"] is None
+    assert l1_map["200"]["l1_match_status"] == "matched_flag_all_null"
+    # AMBR=300：75.0%
+    assert l1_map["300"]["feature_activation_ratio_pct"] == 75.0
+    # 7 个无 SRS 匹配 AMBR (401..407)
+    cov = sd["datasets"][ds.dataset_id]["l1_coverage_audit"]
+    assert cov["total_ambr_count"] == 10
+    assert cov["matched_with_flag_count"] == 2
+    assert cov["flag_all_null_count"] == 1
+    assert cov["no_srs_match_count"] == 7
+    assert cov["no_srs_match_ambrs"] == [str(x) for x in range(401, 408)]
+
+    ans = turn["report"]["direct_answer"]
+    assert "非空有效样本生效比例" in ans
+    assert "L2 537 调度" not in ans  # 主体聚焦生效比例，未被谱效/权值占比劫持
+    assert "50%" in ans or "50.0%" in ans
+    assert "75%" in ans or "75.0%" in ans
+    assert "标志位全空" in ans
+    assert "无 SRS 匹配样本" in ans
+    for ak_nm in range(401, 408):
+        assert f"AMBR={ak_nm}" in ans
+
+    # 专向柱状图覆盖全部 10 个 AMBR 并可离线渲染
+    bar_arts = [a for a in turn["artifacts"] if a["evidence_type"] == "bar_chart"]
+    assert len(bar_arts) == 1
+    bar_rec = rt.load_artifact(bar_arts[0]["artifact_id"])
+    assert bar_rec is not None
+    assert bar_rec.summary_dict["chart_tag"] == "ambr_feature_activation"
+    raw_spec = rt.load_chart_spec(bar_arts[0]["artifact_id"])
+    assert raw_spec is not None
+    spec = ChartSpec.model_validate(raw_spec)
+    assert spec.children_breakdown["mode"] == "joint_ambr_activation"
+    assert len(spec.children_breakdown["items"]) == 10
+    html_act = render_chart_html(spec)
+    assert "joint_ambr_activation" in html_act and "520px" in html_act
+
+
 
 
 

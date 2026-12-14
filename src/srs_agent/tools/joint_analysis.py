@@ -14,6 +14,7 @@ from ..data.joint_l1_l2 import (
     extract_l2_537_user_series,
 )
 from ..reporting.chart_spec import (
+    build_joint_ambr_activation_chart_spec,
     build_joint_group_metric_compare_chart_spec,
     build_joint_timeseries_chart_spec,
 )
@@ -49,26 +50,32 @@ def run_joint_ambr_analysis(
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
     max_ambr_charts: int = 30,
+    focus_mode: str = "full",
 ) -> tuple[ToolArtifact, list[ToolArtifact]]:
     """执行固化 5 步 L2 537 + L1 SRS 联合分析：
-    - 单数据集：输出步骤 1~4（AMBR↔CRNTI 映射、L2 KPI、L2 双图 + L1 汇总与 3 组带 BWP 竖虚线时序图）；
-    - 双数据集（A/B）：额外执行步骤 5，按相同 AMBR 拉齐 A/B 两组 KPI 差值表与 5 组并列分面对比图。
+    - focus_mode='full'：输出步骤 1~4（单组）或步骤 1~5（A/B 双组）全量 KPI 与标准拉齐对比图；
+    - focus_mode='feature_activation'：专向按 AMBR 统计特性生效比例（非空有效口径，不被 NULL 稀释），
+      全量列出所有 AMBR 并显式披露无 L1 SRS 匹配样本或标志位全空的 AMBR，产出全 AMBR 生效比例对比图。
     返回 (主统计产物 ToolArtifact, 图表产物列表 list[ToolArtifact])。
     """
     t0 = time.perf_counter()
+    eff_focus = "feature_activation" if focus_mode == "feature_activation" else "full"
+    op_name = "joint_ambr_feature_activation" if eff_focus == "feature_activation" else "joint_ambr_5step"
     qfp = compute_query_fingerprint(
         {
             "tool": "joint_analysis",
-            "op": "joint_ambr_5step",
+            "op": op_name,
             "ds": list(dataset_ids),
             "feature_flag": feature_flag_field,
             "target_ambrs": sorted(target_ambrs) if target_ambrs else [],
             "scope": scope.model_dump() if scope else {},
+            "focus_mode": eff_focus,
         }
     )
 
     labels = rt.get_dataset_labels(dataset_ids, mounts)
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+    activation_claims: dict[str, ClaimableMetric] = {}
     claims: dict[str, ClaimableMetric] = {}
     limitations: list[str] = []
     chart_artifacts: list[ToolArtifact] = []
@@ -93,14 +100,14 @@ def run_joint_ambr_analysis(
             limitations.append("当前会话/数据集未挂载 L2 537 跟踪数据，无法执行基于 537 AMBR 的联合分析步骤 1~3。")
             art = rt.register_artifact(
                 tool_name="joint_analysis",
-                op="joint_ambr_5step",
+                op=op_name,
                 evidence_type=EvidenceType.JOINT_L1_L2_ANALYSIS,
                 grain=DrillLevel.SEGMENT,
                 coverage_status="unknown",
                 query_fingerprint=qfp,
                 semantic_fingerprint=compute_semantic_fingerprint(
                     tool_name="joint_analysis",
-                    op="joint_ambr_5step",
+                    op=op_name,
                     dataset_ids=dataset_ids,
                     metrics=["ambr", "spectral_efficiency"],
                     evidence_type=EvidenceType.JOINT_L1_L2_ANALYSIS,
@@ -109,7 +116,13 @@ def run_joint_ambr_analysis(
                 ),
                 row_count=0,
                 brief_highlights="未检测到 L2 537 跟踪数据，请先通过 attach-l2 挂载 537 CSV",
-                summary_dict={"available": False, "has_l1": has_l1, "has_l2": False, "dataset_labels": labels},
+                summary_dict={
+                    "available": False,
+                    "focus_mode": eff_focus,
+                    "has_l1": has_l1,
+                    "has_l2": False,
+                    "dataset_labels": labels,
+                },
                 claimable_metrics={},
                 limitations=limitations,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -126,16 +139,22 @@ def run_joint_ambr_analysis(
             ambrs_dict = mapping.get("ambrs") or {}
             shared_set = set(mapping.get("shared_crntis_across_ambrs") or [])
 
-            sel_ambrs = sorted(ambrs_dict.keys())
+            sel_ambrs = _sort_ambr_keys(ambrs_dict.keys())
             if target_ambrs:
                 t_set = {str(x).strip() for x in target_ambrs}
                 sel_ambrs = [a for a in sel_ambrs if a in t_set]
 
             l2_series_per_ambr: dict[str, Any] = {}
             l1_per_ambr: dict[str, Any] = {}
+            l1_matched_with_flag: list[str] = []
+            l1_flag_all_null: list[str] = []
+            l1_no_srs_match: list[str] = []
+            unmatched_reasons: dict[str, str] = {}
+
             for ak in sel_ambrs:
-                l2_series_per_ambr[ak] = extract_l2_537_user_series(con, did, ak, l2_cols)
-                row_count += int(l2_series_per_ambr[ak].get("sample_count") or 0)
+                if eff_focus != "feature_activation":
+                    l2_series_per_ambr[ak] = extract_l2_537_user_series(con, did, ak, l2_cols)
+                    row_count += int(l2_series_per_ambr[ak].get("sample_count") or 0)
                 if has_l1:
                     l1_per_ambr[ak] = compute_l1_srs_user_summary_and_series(
                         con,
@@ -145,19 +164,72 @@ def run_joint_ambr_analysis(
                         feature_flag_field=feature_flag_field,
                         shared_crntis=shared_set,
                     )
-                    row_count += int((l1_per_ambr[ak].get("summary") or {}).get("matched_srs_rows") or 0)
+                    sa_cur = l1_per_ambr[ak].get("summary") or {}
+                    row_count += int(sa_cur.get("matched_srs_rows") or 0)
+                    st = str(sa_cur.get("l1_match_status") or "no_srs_match")
+                    if st == "matched_with_flag":
+                        l1_matched_with_flag.append(ak)
+                    elif st == "matched_flag_all_null":
+                        l1_flag_all_null.append(ak)
+                        if sa_cur.get("l1_unmatched_reason"):
+                            unmatched_reasons[ak] = str(sa_cur["l1_unmatched_reason"])
+                    else:
+                        l1_no_srs_match.append(ak)
+                        if sa_cur.get("l1_unmatched_reason"):
+                            unmatched_reasons[ak] = str(sa_cur["l1_unmatched_reason"])
+                else:
+                    l1_no_srs_match.append(ak)
+                    unmatched_reasons[ak] = "当前数据集未挂载 L1 SRS 跟踪数据"
+
+            l1_cov_audit = {
+                "total_ambr_count": len(sel_ambrs),
+                "matched_with_flag_count": len(l1_matched_with_flag),
+                "matched_with_flag_ambrs": l1_matched_with_flag,
+                "flag_all_null_count": len(l1_flag_all_null),
+                "flag_all_null_ambrs": l1_flag_all_null,
+                "no_srs_match_count": len(l1_no_srs_match),
+                "no_srs_match_ambrs": l1_no_srs_match,
+                "per_ambr_unmatched_reasons": unmatched_reasons,
+            }
+
+            d_lbl = labels.get(did, did)
+            if has_l1 and l1_no_srs_match:
+                limitations.append(
+                    f"数据集「{d_lbl}」共有 {len(l1_no_srs_match)} 个 AMBR（{', '.join(l1_no_srs_match)}）"
+                    f"在 L1 SRS 有效跟踪中无匹配样本，无法计算 {feature_flag_field} 生效比例。"
+                )
+            if has_l1 and l1_flag_all_null:
+                limitations.append(
+                    f"数据集「{d_lbl}」共有 {len(l1_flag_all_null)} 个 AMBR（{', '.join(l1_flag_all_null)}）"
+                    f"虽匹配到 L1 SRS 行，但 {feature_flag_field} 非空有效样本为 0（全 NULL 或全 DTX），无法计算非空生效比例。"
+                )
 
             per_ds_results[did] = {
                 "dataset_id": did,
-                "label": labels.get(did, did),
+                "label": d_lbl,
                 "ambr_mapping": mapping,
                 "l2_kpis": kpis,
                 "l2_series_per_ambr": l2_series_per_ambr,
                 "l1_per_ambr": l1_per_ambr,
+                "l1_coverage_audit": l1_cov_audit,
             }
 
+            # 注册数据集级 L1 覆盖审计计数断言
+            for ck_name, ck_lbl in (
+                ("total_ambr_count", "AMBR 总数"),
+                ("matched_with_flag_count", "具备有效非空标志位 AMBR 数"),
+                ("flag_all_null_count", "SRS匹配但标志位全空 AMBR 数"),
+                ("no_srs_match_count", "L1 SRS 无匹配样本 AMBR 数"),
+            ):
+                activation_claims[f"$.datasets.{did}.l1_coverage_audit.{ck_name}"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.l1_coverage_audit.{ck_name}",
+                    value=l1_cov_audit[ck_name],
+                    unit="个",
+                    label=f"{d_lbl} {ck_lbl}",
+                    is_exact_ratio=False,
+                )
+
             # 注册单数据集内每个 AMBR 的核心 L2 + L1 可核验断言
-            d_lbl = labels.get(did, did)
             for ak in sel_ambrs:
                 ka = (kpis.get("per_ambr") or {}).get(ak) or {}
                 for mk, unit, mlbl in (
@@ -182,7 +254,26 @@ def run_joint_ambr_analysis(
                         )
                 sa = (l1_per_ambr.get(ak) or {}).get("summary") or {}
                 for mk, unit, mlbl in (
-                    ("feature_activation_ratio_pct", "%", f"{feature_flag_field} 生效比例"),
+                    ("feature_activation_ratio_pct", "%", f"{feature_flag_field} 非空有效生效比例"),
+                    ("feature_activation_ratio_incl_null_pct", "%", f"{feature_flag_field} 含空全量参考比例"),
+                    ("feature_null_ratio_pct", "%", f"{feature_flag_field} 为空(NULL)占比"),
+                    ("matched_srs_rows", "条", "匹配 L1 SRS 行数"),
+                    ("feature_non_null_cnt", "条", f"{feature_flag_field} 非空有效行数"),
+                    ("feature_on_cnt", "条", f"{feature_flag_field} 生效(ON)行数"),
+                    ("feature_off_cnt", "条", f"{feature_flag_field} 未生效(OFF)行数"),
+                    ("feature_null_cnt", "条", f"{feature_flag_field} 为空(NULL)行数"),
+                    ("dtx_excluded_cnt", "条", "DTX 剔除行数"),
+                ):
+                    if sa.get(mk) is not None:
+                        activation_claims[f"$.datasets.{did}.l1_summary.{ak}.{mk}"] = ClaimableMetric(
+                            metric_path=f"$.datasets.{did}.l1_summary.{ak}.{mk}",
+                            value=sa[mk],
+                            unit=unit,
+                            label=f"{d_lbl} AMBR={ak} {mlbl}",
+                            is_exact_ratio=False,
+                            coverage_status=str(sa.get("coverage_status") or "complete"),
+                        )
+                for mk, unit, mlbl in (
                     ("mean_usrRsrp", "dBm", "均值 usrRsrp"),
                     ("mean_preSinr", "dB", "均值 preSinr"),
                     ("mean_srsUeNiDb", "dBm", "均值 srsUeNiDb"),
@@ -218,21 +309,34 @@ def run_joint_ambr_analysis(
                     f"{labels.get(did_b, did_b)} 独有: {ab_comparison['only_in_b']}），严禁跨不同用户强行拉齐。"
                 )
             ab_claims: dict[str, ClaimableMetric] = {}
+            ab_act_claims: dict[str, ClaimableMetric] = {}
             for ak in ab_comparison["common_ambrs"]:
                 cmp_item = ab_comparison["per_ambr"][ak]
                 for group_k, src_map in (("l2_diffs", cmp_item["l2_diffs"]), ("l1_diffs", cmp_item["l1_diffs"])):
                     for mk, dv in src_map.items():
                         for sub_k in ("a", "b", "delta", "rel_pct"):
                             if dv.get(sub_k) is not None:
-                                unit = "%" if sub_k == "rel_pct" else ""
-                                ab_claims[f"$.ab_comparison.per_ambr.{ak}.{group_k}.{mk}.{sub_k}"] = ClaimableMetric(
+                                unit = "%" if sub_k == "rel_pct" else ("pp" if (mk == "feature_activation_ratio_pct" and sub_k == "delta") else "")
+                                cm_obj = ClaimableMetric(
                                     metric_path=f"$.ab_comparison.per_ambr.{ak}.{group_k}.{mk}.{sub_k}",
                                     value=dv[sub_k],
                                     unit=unit,
                                     label=f"AMBR={ak} {dv['label']} ({sub_k})",
                                     is_exact_ratio=False,
                                 )
-            claims = {**ab_claims, **claims}
+                                if mk == "feature_activation_ratio_pct":
+                                    ab_act_claims[cm_obj.metric_path] = cm_obj
+                                else:
+                                    ab_claims[cm_obj.metric_path] = cm_obj
+            if eff_focus == "feature_activation":
+                claims = {**ab_act_claims, **activation_claims, **ab_claims, **claims}
+            else:
+                claims = {**ab_claims, **ab_act_claims, **claims, **activation_claims}
+        else:
+            if eff_focus == "feature_activation":
+                claims = {**activation_claims, **claims}
+            else:
+                claims = {**claims, **activation_claims}
 
     # ---------- 生成固化 5 组标准时序图表（单组单面板 / A-B 双组上下拉齐分面） ----------
     def _register_joint_chart(
@@ -543,6 +647,125 @@ def run_joint_ambr_analysis(
         ab_comparison["common_ambrs"] = _sort_ambr_keys(ab_comparison.get("common_ambrs") or [])
         ab_comparison["only_in_a"] = _sort_ambr_keys(ab_comparison.get("only_in_a") or [])
         ab_comparison["only_in_b"] = _sort_ambr_keys(ab_comparison.get("only_in_b") or [])
+
+    if eff_focus == "feature_activation":
+        # V-42：专向生成全量 AMBR 特性生效比例柱状图（覆盖全部 AMBR，显式呈现非空生效比例、NULL 占比与无 SRS 匹配状态）
+        active_dids = dataset_ids[:2] if is_ab_mode else [dataset_ids[0]]
+        arm_lbls = [labels.get(d, d) for d in active_dids]
+        all_ambr_union: set[str] = set()
+        for d in active_dids:
+            all_ambr_union.update(((per_ds_results[d].get("ambr_mapping") or {}).get("ambrs") or {}).keys())
+        ordered_ambrs = _sort_ambr_keys(all_ambr_union)
+        if target_ambrs:
+            t_set = {str(x).strip() for x in target_ambrs}
+            ordered_ambrs = [a for a in ordered_ambrs if a in t_set]
+
+        act_items: list[dict[str, Any]] = []
+        for ak in ordered_ambrs:
+            arm_entries: list[dict[str, Any]] = []
+            for d, dlbl in zip(active_dids, arm_lbls):
+                ambr_exists = ak in (((per_ds_results[d].get("ambr_mapping") or {}).get("ambrs") or {}))
+                sa = ((per_ds_results[d].get("l1_per_ambr") or {}).get(ak) or {}).get("summary") or {}
+                if not ambr_exists:
+                    arm_entries.append(
+                        {
+                            "dataset_label": dlbl,
+                            "non_null_pct": None,
+                            "incl_null_pct": None,
+                            "null_pct": None,
+                            "on_cnt": 0,
+                            "off_cnt": 0,
+                            "non_null_cnt": 0,
+                            "null_cnt": 0,
+                            "matched_srs_rows": 0,
+                            "status": "ambr_absent",
+                            "unmatched_reason": f"数据集「{dlbl}」537 跟踪中无该 AMBR",
+                        }
+                    )
+                else:
+                    arm_entries.append(
+                        {
+                            "dataset_label": dlbl,
+                            "non_null_pct": sa.get("feature_activation_ratio_pct"),
+                            "incl_null_pct": sa.get("feature_activation_ratio_incl_null_pct"),
+                            "null_pct": sa.get("feature_null_ratio_pct"),
+                            "on_cnt": int(sa.get("feature_on_cnt") or 0),
+                            "off_cnt": int(sa.get("feature_off_cnt") or 0),
+                            "non_null_cnt": int(sa.get("feature_non_null_cnt") or 0),
+                            "null_cnt": int(sa.get("feature_null_cnt") or 0),
+                            "matched_srs_rows": int(sa.get("matched_srs_rows") or 0),
+                            "status": str(sa.get("l1_match_status") or "no_srs_match"),
+                            "unmatched_reason": sa.get("l1_unmatched_reason"),
+                        }
+                    )
+            act_items.append({"ambr": ak, "arms": arm_entries})
+
+        if act_items:
+            a_title = (
+                f"各 AMBR {feature_flag_field} 非空有效生效比例对比（{' vs '.join(arm_lbls)}）"
+                if len(arm_lbls) >= 2
+                else f"各 AMBR {feature_flag_field} 非空有效生效比例分布（{arm_lbls[0]}）"
+            )
+            a_sub = (
+                f"主口径 = ON / 非空有效样本（已剔除 DTX 与 NULL 空值，不被 NULL 稀释）；"
+                f"共覆盖 {len(act_items)} 个 AMBR，无 SRS 匹配或标志位全空 AMBR 已显式标出"
+            )
+            a_spec = build_joint_ambr_activation_chart_spec(
+                artifact_id="pending",
+                title=a_title,
+                subtitle=a_sub,
+                feature_flag_field=feature_flag_field,
+                arm_labels=arm_lbls,
+                items=act_items,
+                dataset_labels=labels,
+                drill_level=DrillLevel.SEGMENT,
+                coverage_status="complete",
+            )
+            a_tag = "ambr_feature_activation"
+            a_qfp = compute_query_fingerprint(
+                {"tool": "joint_analysis_chart", "tag": a_tag, "ds": list(active_dids), "flag": feature_flag_field}
+            )
+            a_art = rt.register_artifact(
+                tool_name="joint_analysis",
+                op=f"chart_{a_tag}",
+                evidence_type=EvidenceType.BAR_CHART,
+                grain=DrillLevel.SEGMENT,
+                coverage_status="complete",
+                query_fingerprint=a_qfp,
+                semantic_fingerprint=compute_semantic_fingerprint(
+                    tool_name="joint_analysis",
+                    op=f"chart_{a_tag}",
+                    dataset_ids=active_dids,
+                    metrics=[feature_flag_field, "ambr"],
+                    evidence_type=EvidenceType.BAR_CHART,
+                    drill_level=DrillLevel.SEGMENT,
+                    scope=scope,
+                ),
+                row_count=len(act_items),
+                brief_highlights=f"已生成全量 {len(act_items)} 个 AMBR 的 {feature_flag_field} 非空有效生效比例对比图（含无 SRS 匹配/全空标注）",
+                summary_dict={
+                    "chart_tag": a_tag,
+                    "ambr": "ALL",
+                    "title": a_title,
+                    "mark_line_count": 0,
+                    "series_count": len(arm_lbls),
+                    "points": len(act_items),
+                },
+                chart_spec=a_spec,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+            chart_artifacts.append(a_art)
+            chart_artifacts_by_ambr["ALL"] = [
+                {
+                    "artifact_id": a_art.artifact_id,
+                    "ambr": "ALL",
+                    "chart_tag": a_tag,
+                    "title": a_title,
+                    "brief_highlights": a_art.brief_highlights,
+                    "evidence_type": a_art.evidence_type.value,
+                }
+            ]
+    elif is_ab_mode and ab_comparison:
         target_chart_ambrs = ab_comparison["common_ambrs"]
         if target_ambrs:
             t_set = {str(x).strip() for x in target_ambrs}
@@ -567,10 +790,20 @@ def run_joint_ambr_analysis(
             "ambr_mapping": obj["ambr_mapping"],
             "l2_kpis": (obj.get("l2_kpis") or {}).get("per_ambr") or {},
             "l1_summary": {ak: (v.get("summary") or {}) for ak, v in (obj.get("l1_per_ambr") or {}).items()},
+            "l1_coverage_audit": obj.get("l1_coverage_audit") or {},
             "bwp_mark_counts": {ak: len(v.get("bwp_mark_lines") or []) for ak, v in (obj.get("l1_per_ambr") or {}).items()},
         }
 
-    if is_ab_mode and ab_comparison:
+    if eff_focus == "feature_activation":
+        cov_bits: list[str] = []
+        for did, dobj in compact_datasets.items():
+            ca = dobj.get("l1_coverage_audit") or {}
+            cov_bits.append(
+                f"{dobj['label']}: 共 {ca.get('total_ambr_count', 0)} 个 AMBR"
+                f"（有效非空 {ca.get('matched_with_flag_count', 0)}、标志位全空 {ca.get('flag_all_null_count', 0)}、无SRS匹配 {ca.get('no_srs_match_count', 0)}）"
+            )
+        hl = f"已完成按 AMBR 拆解的 {feature_flag_field} 特性生效比例审计（非空有效口径，不受 NULL 稀释）：" + "；".join(cov_bits)
+    elif is_ab_mode and ab_comparison:
         hl = (
             f"已完成 A/B 两组 L2 537 + L1 SRS 基于 AMBR 拉齐的 5 步联合对照分析："
             f"拉齐共有 AMBR {len(ab_comparison['common_ambrs'])} 个（{', '.join(ab_comparison['common_ambrs'][:5])}），"
@@ -586,16 +819,16 @@ def run_joint_ambr_analysis(
 
     summary_art = rt.register_artifact(
         tool_name="joint_analysis",
-        op="joint_ambr_5step",
+        op=op_name,
         evidence_type=EvidenceType.JOINT_L1_L2_ANALYSIS,
         grain=DrillLevel.SEGMENT,
         coverage_status="complete",
         query_fingerprint=qfp,
         semantic_fingerprint=compute_semantic_fingerprint(
             tool_name="joint_analysis",
-            op="joint_ambr_5step",
+            op=op_name,
             dataset_ids=dataset_ids,
-            metrics=["ambr", "spectral_efficiency", feature_flag_field],
+            metrics=["ambr", feature_flag_field] if eff_focus == "feature_activation" else ["ambr", "spectral_efficiency", feature_flag_field],
             evidence_type=EvidenceType.JOINT_L1_L2_ANALYSIS,
             drill_level=DrillLevel.SEGMENT,
             scope=scope,
@@ -604,6 +837,7 @@ def run_joint_ambr_analysis(
         brief_highlights=hl,
         summary_dict={
             "available": True,
+            "focus_mode": eff_focus,
             "mode": "ab_aligned" if is_ab_mode else "single_dataset",
             "premise": "对比测试中用户 AMBR 保持不变；单次测试内一个 AMBR 可能对应多个 CRNTI",
             "l2_filter": "schErrCode==0x0 AND schType==DRB",

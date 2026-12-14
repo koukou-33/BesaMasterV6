@@ -789,6 +789,65 @@ def build_joint_group_metric_compare_chart_spec(
     )
 
 
+def build_joint_ambr_activation_chart_spec(
+    *,
+    artifact_id: str,
+    title: str,
+    subtitle: str,
+    feature_flag_field: str,
+    arm_labels: list[str],
+    items: list[dict[str, Any]],
+    dataset_labels: dict[str, str] | None = None,
+    drill_level: DrillLevel = DrillLevel.SEGMENT,
+    coverage_status: str = "complete",
+) -> ChartSpec:
+    """V-42：构建全量 AMBR 特性生效比例专向对比图（主口径=非空有效样本生效比例，显式标出 NULL 占比与无 SRS 匹配 AMBR）。"""
+    first_arm_data = []
+    for it in items:
+        arms = it.get("arms") or []
+        a0 = arms[0] if arms else {}
+        first_arm_data.append(
+            {
+                "name": f"AMBR {it['ambr']}",
+                "value": a0.get("non_null_pct") if a0.get("non_null_pct") is not None else 0.0,
+                "status": a0.get("status") or "no_srs_match",
+                "pct": a0.get("non_null_pct"),
+            }
+        )
+
+    return ChartSpec(
+        artifact_id=artifact_id,
+        chart_type=ChartType.BAR,
+        title=title,
+        subtitle=subtitle,
+        drill_level=drill_level,
+        coverage_status=coverage_status,  # type: ignore[arg-type]
+        dataset_labels=dataset_labels or {},
+        x_axis_name="AMBR 用户",
+        y_axes=[
+            {"name": f"{feature_flag_field} 非空有效生效比例 (%)", "grid_index": 0, "min": 0.0, "max": 100.0},
+        ],
+        facet_cells=["按 AMBR 特性生效比例（非空有效口径）"],
+        series=[
+            ChartSeriesSpec(
+                series_id="ambr_activation_primary",
+                name=f"{arm_labels[0]} 非空生效比例 (%)" if arm_labels else "非空生效比例 (%)",
+                grid_index=0,
+                channel_role="bar_rank",
+                symbol="none",
+                large=False,
+                data=first_arm_data,
+            )
+        ],
+        children_breakdown={
+            "mode": "joint_ambr_activation",
+            "feature_flag_field": feature_flag_field,
+            "arm_labels": arm_labels,
+            "items": items,
+        },
+    )
+
+
 _DID_PATTERN_LABELS: dict[str, str] = {
     "cell_exclusive_jump": "单小区独有跳变",
     "common_drift_threshold_gap": "同漂移/基线差",

@@ -520,7 +520,25 @@ def compute_l1_srs_user_summary_and_series(
             "available": False,
             "reason": "L1 SRS 缺少 crnti 列",
             "cells": [],
-            "summary": {},
+            "summary": {
+                "matched_srs_rows": 0,
+                "raw_crnti_srs_rows": 0,
+                "time_window_filtered_rows": 0,
+                "feature_flag_field": feature_flag_field,
+                "feature_flag_available": False,
+                "feature_on_cnt": 0,
+                "feature_off_cnt": 0,
+                "feature_other_cnt": 0,
+                "feature_null_cnt": 0,
+                "feature_non_null_cnt": 0,
+                "dtx_excluded_cnt": 0,
+                "feature_evaluated_rows": 0,
+                "feature_activation_ratio_pct": None,
+                "feature_activation_ratio_incl_null_pct": None,
+                "feature_null_ratio_pct": None,
+                "l1_match_status": "no_srs_match",
+                "l1_unmatched_reason": "L1 SRS 数据缺少 crnti 列，无法按 CRNTI 关联该 AMBR",
+            },
             "series": {},
             "series_by_cell": {},
             "bwp_mark_lines": [],
@@ -534,7 +552,25 @@ def compute_l1_srs_user_summary_and_series(
             "available": False,
             "reason": "AMBR 未关联到任何 crnti",
             "cells": [],
-            "summary": {},
+            "summary": {
+                "matched_srs_rows": 0,
+                "raw_crnti_srs_rows": 0,
+                "time_window_filtered_rows": 0,
+                "feature_flag_field": feature_flag_field,
+                "feature_flag_available": False,
+                "feature_on_cnt": 0,
+                "feature_off_cnt": 0,
+                "feature_other_cnt": 0,
+                "feature_null_cnt": 0,
+                "feature_non_null_cnt": 0,
+                "dtx_excluded_cnt": 0,
+                "feature_evaluated_rows": 0,
+                "feature_activation_ratio_pct": None,
+                "feature_activation_ratio_incl_null_pct": None,
+                "feature_null_ratio_pct": None,
+                "l1_match_status": "no_srs_match",
+                "l1_unmatched_reason": "537 跟踪中该 AMBR 未关联到有效 crnti",
+            },
             "series": {},
             "series_by_cell": {},
             "bwp_mark_lines": [],
@@ -619,12 +655,15 @@ def compute_l1_srs_user_summary_and_series(
         )
 
     # 先解析墙钟 x_ms 并按 (x_ms, radio_slot, file_row_id) 严格时间升序排列，彻底根除多文件/多小区 radio_slot 复位导致的横轴倒跳
+    raw_crnti_srs_rows = len(rows)
+    time_window_filtered_rows = 0
     parsed_l1: list[tuple[int, str, str, int, Any]] = []
     for r in rows:
         ck = str(r[0])
         x_ms, hms = _parse_time_to_epoch_ms(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
         if ck in shared_set and ck in crnti_windows:
             if not any(lo <= x_ms <= hi for lo, hi in crnti_windows[ck]):
+                time_window_filtered_rows += 1
                 continue
         cell_k = str(r[19] or "default_cell").strip() or "default_cell"
         rslot_i = int(r[1]) if r[1] is not None else 0
@@ -652,6 +691,7 @@ def compute_l1_srs_user_summary_and_series(
 
     flag_on = 0
     flag_off = 0
+    flag_other = 0
     flag_null = 0
     dtx_excl = 0
 
@@ -734,7 +774,7 @@ def compute_l1_srs_user_summary_and_series(
                     seen_bwp_marks.add((cell_k, x_ms, "bwp_reconfig"))
                     bwp_mark_lines.append(ml_obj)
 
-        # 2) 特性标志位统计（遵循 DTX 排除规范）
+        # 2) 特性标志位统计（遵循 DTX 排除规范；严格区分 ON/OFF/OTHER/NULL，防止 NULL 稀释生效比例）
         is_dtx = r[6] is not None and float(r[6]) != 0.0
         if is_dtx:
             dtx_excl += 1
@@ -746,6 +786,8 @@ def compute_l1_srs_user_summary_and_series(
                     flag_on += 1
                 elif float(r[7]) == 0.0:
                     flag_off += 1
+                else:
+                    flag_other += 1
             else:
                 flag_null += 1
 
@@ -809,12 +851,45 @@ def compute_l1_srs_user_summary_and_series(
         lin = sum(10.0 ** (v / 10.0) for v in arr) / len(arr)
         return round(10.0 * math.log10(max(lin, 1e-18)), 4)
 
-    eval_rows = flag_on + flag_off + flag_null
-    act_pct = round(flag_on / eval_rows * 100.0, 2) if (flag_c and eval_rows > 0) else None
+    # V-42: 主口径严格按非空有效样本 (ON + OFF + OTHER) 计算生效比例，杜绝 NULL 空行稀释分母；
+    # 同时保留含空全量参考比例与 NULL 占比供核对，并明确输出 L1 SRS 匹配状态与未匹配原因。
+    non_null_rows = flag_on + flag_off + flag_other
+    eval_rows = non_null_rows + flag_null
+    act_pct = round(flag_on / non_null_rows * 100.0, 2) if (flag_c and non_null_rows > 0) else None
+    act_pct_incl_null = round(flag_on / eval_rows * 100.0, 2) if (flag_c and eval_rows > 0) else None
+    null_ratio_pct = round(flag_null / eval_rows * 100.0, 2) if eval_rows > 0 else None
+
+    crnti_preview = ", ".join(crnti_list[:5]) + (f" 等共{len(crnti_list)}个" if len(crnti_list) > 5 else "")
+    if matched_rows == 0:
+        l1_match_status = "no_srs_match"
+        if raw_crnti_srs_rows > 0 and time_window_filtered_rows > 0:
+            l1_unmatched_reason = (
+                f"关联 CRNTI ({crnti_preview}) 在 SRS 中有 {raw_crnti_srs_rows} 行，"
+                f"但均不在该 AMBR 537 活跃时间窗内（已防串户过滤 {time_window_filtered_rows} 行）"
+            )
+        else:
+            l1_unmatched_reason = f"关联 CRNTI ({crnti_preview}) 在 L1 SRS 有效跟踪中无任何匹配样本"
+    elif not flag_c:
+        l1_match_status = "flag_col_missing"
+        l1_unmatched_reason = f"L1 SRS 缺少特性标志位列 {feature_flag_field}"
+    elif non_null_rows == 0:
+        l1_match_status = "matched_flag_all_null"
+        if eval_rows == 0:
+            l1_unmatched_reason = f"匹配 {matched_rows} 行 SRS，但全部被 DTX 剔除（{dtx_excl} 行），非空有效样本为 0"
+        else:
+            l1_unmatched_reason = (
+                f"匹配 {matched_rows} 行 SRS（去 DTX 后 {eval_rows} 行），但 {flag_c} 全为空(NULL={flag_null})，无法计算非空生效比例"
+            )
+    else:
+        l1_match_status = "matched_with_flag"
+        l1_unmatched_reason = None
+
     cells_sorted = sorted(cell_buckets.keys())
 
     summary = {
         "matched_srs_rows": matched_rows,
+        "raw_crnti_srs_rows": raw_crnti_srs_rows,
+        "time_window_filtered_rows": time_window_filtered_rows,
         "cells": cells_sorted,
         "cell_count": len(cells_sorted),
         "coverage_status": cov_status,
@@ -822,10 +897,16 @@ def compute_l1_srs_user_summary_and_series(
         "feature_flag_available": bool(flag_c),
         "feature_on_cnt": flag_on,
         "feature_off_cnt": flag_off,
+        "feature_other_cnt": flag_other,
         "feature_null_cnt": flag_null,
+        "feature_non_null_cnt": non_null_rows,
         "dtx_excluded_cnt": dtx_excl,
         "feature_evaluated_rows": eval_rows,
         "feature_activation_ratio_pct": act_pct,
+        "feature_activation_ratio_incl_null_pct": act_pct_incl_null,
+        "feature_null_ratio_pct": null_ratio_pct,
+        "l1_match_status": l1_match_status,
+        "l1_unmatched_reason": l1_unmatched_reason,
         "mean_usrRsrp": _mean(rsrp_vals),
         "linear_mean_usrRsrp": _lin_mean_db(rsrp_vals),
         "mean_preSinr": _mean(sinr_vals),
@@ -1006,6 +1087,32 @@ def compare_joint_ambr_ab(
             "crntis_b": ((ds_b.get("ambr_mapping") or {}).get("ambrs", {}).get(ambr) or {}).get("crnti_list", []),
             "l2_diffs": l2_diffs,
             "l1_diffs": l1_diffs,
+            "l1_activation_audit": {
+                "a": {
+                    "matched_srs_rows": int(sa.get("matched_srs_rows") or 0),
+                    "feature_on_cnt": int(sa.get("feature_on_cnt") or 0),
+                    "feature_off_cnt": int(sa.get("feature_off_cnt") or 0),
+                    "feature_non_null_cnt": int(sa.get("feature_non_null_cnt") or 0),
+                    "feature_null_cnt": int(sa.get("feature_null_cnt") or 0),
+                    "feature_null_ratio_pct": sa.get("feature_null_ratio_pct"),
+                    "feature_activation_ratio_pct": sa.get("feature_activation_ratio_pct"),
+                    "feature_activation_ratio_incl_null_pct": sa.get("feature_activation_ratio_incl_null_pct"),
+                    "l1_match_status": sa.get("l1_match_status") or "no_srs_match",
+                    "l1_unmatched_reason": sa.get("l1_unmatched_reason"),
+                },
+                "b": {
+                    "matched_srs_rows": int(sb.get("matched_srs_rows") or 0),
+                    "feature_on_cnt": int(sb.get("feature_on_cnt") or 0),
+                    "feature_off_cnt": int(sb.get("feature_off_cnt") or 0),
+                    "feature_non_null_cnt": int(sb.get("feature_non_null_cnt") or 0),
+                    "feature_null_cnt": int(sb.get("feature_null_cnt") or 0),
+                    "feature_null_ratio_pct": sb.get("feature_null_ratio_pct"),
+                    "feature_activation_ratio_pct": sb.get("feature_activation_ratio_pct"),
+                    "feature_activation_ratio_incl_null_pct": sb.get("feature_activation_ratio_incl_null_pct"),
+                    "l1_match_status": sb.get("l1_match_status") or "no_srs_match",
+                    "l1_unmatched_reason": sb.get("l1_unmatched_reason"),
+                },
+            },
             "env_alignment_notes": env_notes,
             "gain_chain_notes": gain_notes,
         }

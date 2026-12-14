@@ -662,7 +662,8 @@ const JOINT_CHART_SHORT = {
   l1_rho: "图3 · L1 cheReliaRho",
   l1_bfgain: "图4 · L1 BF Gain",
   l1_port_rsrp: "图5 · L1 Port RSRP",
-  ab_metric_change: "图6 · 同指标跨组变化"
+  ab_metric_change: "图6 · 同指标跨组变化",
+  ambr_feature_activation: "全AMBR特性生效对比"
 };
 
 function getJointChartKind(art) {
@@ -673,6 +674,7 @@ function getJointChartKind(art) {
   if (tag.startsWith("l1_bfgain")) return "l1_bfgain";
   if (tag.startsWith("l1_port_rsrp")) return "l1_port_rsrp";
   if (tag.startsWith("ab_metric_change")) return "ab_metric_change";
+  if (tag.startsWith("ambr_feature_activation")) return "ambr_feature_activation";
   const hl = String((art && (art.title || art.brief_highlights)) || "");
   if (/suRank|schRank|调度流数/i.test(hl)) return "l2_rank";
   if (/cw0SuMcs|tb0SchMcs|MCS/i.test(hl)) return "l2_mcs";
@@ -680,6 +682,7 @@ function getJointChartKind(art) {
   if (/instBfSinrGain|赋形增益/i.test(hl)) return "l1_bfgain";
   if (/portFreqRsrpUser|分端口/i.test(hl)) return "l1_port_rsrp";
   if (/同指标跨组变化|跨组变化/i.test(hl)) return "ab_metric_change";
+  if (/非空有效生效比例|各\s*AMBR.*生效比例/i.test(hl)) return "ambr_feature_activation";
   return null;
 }
 
@@ -747,12 +750,16 @@ function getAvailableJointAmbrs(summary) {
 
 function getJointChartsForAmbr(ambrKey) {
   const ak = ambrKey != null ? String(ambrKey).trim() : "";
-  if (!ak) return [];
   const byAmbr = activeJointSummary && activeJointSummary.chart_artifacts_by_ambr;
-  if (byAmbr && Array.isArray(byAmbr[ak]) && byAmbr[ak].length > 0) {
+  if (ak && byAmbr && Array.isArray(byAmbr[ak]) && byAmbr[ak].length > 0) {
     return byAmbr[ak];
   }
-  return activeJointChartArts.filter(a => extractAmbrFromHighlight(a) === ak);
+  const matched = ak ? activeJointChartArts.filter(a => extractAmbrFromHighlight(a) === ak) : [];
+  if (matched.length > 0) return matched;
+  if (byAmbr && Array.isArray(byAmbr["ALL"]) && byAmbr["ALL"].length > 0) {
+    return byAmbr["ALL"];
+  }
+  return [];
 }
 
 function stepJointAmbr(delta) {
@@ -989,12 +996,21 @@ function renderJointDashboard() {
 
     const cmp = (ab.per_ambr || {})[ak];
     if (cmp) {
+      const actAud = cmp.l1_activation_audit || {};
+      const actA = actAud.a || {};
+      const actB = actAud.b || {};
+      let actUnitHint = "% (非空口径)";
+      if (actA.l1_match_status === "no_srs_match" || actB.l1_match_status === "no_srs_match") {
+        actUnitHint = "含无SRS匹配侧";
+      } else if ((actA.feature_null_cnt || 0) > 0 || (actB.feature_null_cnt || 0) > 0) {
+        actUnitHint = `% · 剔除NULL ${actA.feature_null_cnt || 0}/${actB.feature_null_cnt || 0}`;
+      }
       const kpiCards = [
         { label: "L2 谱效", unit: "Byte/RB", d: cmp.l2_diffs.spectral_efficiency, dec: 2 },
         { label: "SRS 权占比", unit: "%", d: cmp.l2_diffs.srs_weight_ratio_pct, dec: 1 },
         { label: "均值 schRank", unit: "", d: cmp.l2_diffs.mean_schRank, dec: 2 },
         { label: "均值 tb0SchMcs", unit: "", d: cmp.l2_diffs.mean_tb0SchMcs, dec: 2 },
-        { label: "特性生效比例", unit: "%", d: cmp.l1_diffs.feature_activation_ratio_pct, dec: 1 },
+        { label: "特性生效比例(非空)", unit: actUnitHint, d: cmp.l1_diffs.feature_activation_ratio_pct, dec: 1 },
         { label: "L1 赋形增益[0]", unit: "dB", d: cmp.l1_diffs.mean_instBfSinrGain_0, dec: 2 }
       ];
       html += '<div class="joint-kpi-grid">' + kpiCards.map(c => {
@@ -1016,6 +1032,20 @@ function renderJointDashboard() {
       // 步骤 1：双侧 AMBR <-> 多 CRNTI 分段映射
       const dA = s.datasets[dsKeys[0]] || {};
       const dB = s.datasets[dsKeys[1]] || {};
+      const l1WarnLines = [];
+      [dA, dB].forEach(dobj => {
+        const ca = dobj && dobj.l1_coverage_audit;
+        if (!ca) return;
+        if ((ca.no_srs_match_count || 0) > 0) {
+          l1WarnLines.push(`${dobj.label} 有 ${ca.no_srs_match_count} 个 AMBR 在 L1 SRS 无匹配样本：${(ca.no_srs_match_ambrs || []).join(", ")}`);
+        }
+        if ((ca.flag_all_null_count || 0) > 0) {
+          l1WarnLines.push(`${dobj.label} 有 ${ca.flag_all_null_count} 个 AMBR 标志位全空(NULL)/全DTX：${(ca.flag_all_null_ambrs || []).join(", ")}`);
+        }
+      });
+      if (l1WarnLines.length) {
+        html += `<div class="joint-unmatched-note">L1 SRS 覆盖审计声明：${escapeHtml(l1WarnLines.join("；"))}</div>`;
+      }
       const renderArmCrnti = (lbl, dobj) => {
         const entry = ((dobj.ambr_mapping || {}).ambrs || {})[ak];
         if (!entry) return `<div class="joint-arm-col"><div class="joint-arm-hd"><span>${escapeHtml(lbl)}</span><span>无映射</span></div></div>`;
@@ -1120,12 +1150,34 @@ function renderJointDashboard() {
     const kpi = (dobj.l2_kpis || {})[ak] || {};
     const l1s = (dobj.l1_summary || {})[ak] || {};
     const mapEntry = ((dobj.ambr_mapping || {}).ambrs || {})[ak] || {};
+    const caSingle = dobj.l1_coverage_audit || {};
+    const sWarnParts = [];
+    if ((caSingle.no_srs_match_count || 0) > 0) {
+      sWarnParts.push(`共 ${caSingle.no_srs_match_count} 个 AMBR 在 L1 SRS 无匹配样本：${(caSingle.no_srs_match_ambrs || []).join(", ")}`);
+    }
+    if ((caSingle.flag_all_null_count || 0) > 0) {
+      sWarnParts.push(`共 ${caSingle.flag_all_null_count} 个 AMBR 标志位全空(NULL)/全DTX：${(caSingle.flag_all_null_ambrs || []).join(", ")}`);
+    }
+    if (sWarnParts.length) {
+      html += `<div class="joint-unmatched-note">L1 SRS 覆盖审计声明：${escapeHtml(sWarnParts.join("；"))}</div>`;
+    }
+    let singleActVal = fmtJointNum(l1s.feature_activation_ratio_pct, 1);
+    let singleActUnit = "% (非空口径)";
+    if (l1s.l1_match_status === "no_srs_match") {
+      singleActVal = "无SRS匹配";
+      singleActUnit = "L1 SRS 无匹配样本";
+    } else if (l1s.l1_match_status === "matched_flag_all_null") {
+      singleActVal = "全空";
+      singleActUnit = `NULL=${l1s.feature_null_cnt || 0} 条`;
+    } else if ((l1s.feature_null_cnt || 0) > 0) {
+      singleActUnit = `% · 已剔除NULL ${l1s.feature_null_cnt}条`;
+    }
     const singleCards = [
       { label: "L2 谱效", val: fmtJointNum(kpi.spectral_efficiency, 2), unit: "Byte/RB" },
       { label: "SRS 权占比", val: fmtJointNum(kpi.srs_weight_ratio_pct, 1), unit: "%" },
       { label: "PMI / 开环占比", val: `${fmtJointNum(kpi.pmi_weight_ratio_pct, 1)} / ${fmtJointNum(kpi.openloop_weight_ratio_pct, 1)}`, unit: "%" },
       { label: "SU / MU 占比", val: `${fmtJointNum(kpi.su_ratio_pct, 1)} / ${fmtJointNum(kpi.mu_ratio_pct, 1)}`, unit: "%" },
-      { label: "特性生效比例", val: fmtJointNum(l1s.feature_activation_ratio_pct, 1), unit: "%" },
+      { label: "特性生效比例(非空)", val: singleActVal, unit: singleActUnit },
       { label: "均值 RSRP / SINR", val: `${fmtJointNum(l1s.mean_usrRsrp, 1)} / ${fmtJointNum(l1s.mean_preSinr, 1)}`, unit: "dBm / dB" }
     ];
     html += '<div class="joint-kpi-grid">' + singleCards.map(c => `
@@ -1952,6 +2004,89 @@ function renderChartFromSpec(spec) {
       { name: la, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: { color: colA, borderRadius: [3, 3, 0, 0] }, data: perfItems.map(x => x.a) },
       { name: lb, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: { color: colB, borderRadius: [3, 3, 0, 0] }, data: perfItems.map(x => x.b) }
     ];
+  } else if (spec.children_breakdown && spec.children_breakdown.mode === "joint_ambr_activation") {
+    const cb = spec.children_breakdown;
+    const items = cb.items || [];
+    const armLabels = cb.arm_labels || ["当前数据集"];
+    const flagName = cb.feature_flag_field || "codeUsrSpfFlag";
+    const palette = light ? ["#0284c7", "#7c3aed", "#059669", "#d97706"] : ["#22d3ee", "#a78bfa", "#34d399", "#fbbf24"];
+    const statusLabel = (st) => st === "no_srs_match" ? "无SRS匹配" : (st === "matched_flag_all_null" ? "标志位全空" : (st === "ambr_absent" ? "该组无AMBR" : "—"));
+    opt.tooltip = {
+      trigger: "axis",
+      axisPointer: { type: "shadow" },
+      backgroundColor: light ? "#ffffff" : "#111c2c",
+      borderColor: light ? "#cbd5e1" : "#283c56",
+      textStyle: { color: titleColor, fontSize: 12 },
+      formatter: (params) => {
+        const arr = Array.isArray(params) ? params : [params];
+        if (!arr.length) return "";
+        const idx = arr[0].dataIndex;
+        const it = items[idx];
+        if (!it) return "";
+        const lines = [`<b>AMBR=${escapeHtml(it.ambr)}</b>（${escapeHtml(flagName)} 非空有效口径）`];
+        (it.arms || []).forEach((arm, ai) => {
+          const lbl = arm.dataset_label || armLabels[ai] || `组${ai + 1}`;
+          if (arm.status === "matched_with_flag") {
+            const nlStr = arm.null_cnt > 0 ? `，NULL=${arm.null_cnt}条(${arm.null_pct ?? 0}%)，含空参考=${arm.incl_null_pct ?? "—"}%` : "，NULL=0条";
+            lines.push(`${escapeHtml(lbl)}: <b>${arm.non_null_pct}%</b>（ON=${arm.on_cnt}/非空=${arm.non_null_cnt}${nlStr}）`);
+          } else {
+            lines.push(`${escapeHtml(lbl)}: <b style="color:#d97706;">${statusLabel(arm.status)}</b>（${escapeHtml(arm.unmatched_reason || "无有效样本")}）`);
+          }
+        });
+        return lines.join("<br/>");
+      }
+    };
+    opt.legend = {
+      top: isNarrow ? 34 : 50,
+      left: 14,
+      data: armLabels,
+      textStyle: { fontSize: 11.5, color: subColor }
+    };
+    opt.grid = { left: 58, right: 20, top: isNarrow ? 74 : 90, bottom: items.length > 8 ? 64 : 44 };
+    opt.xAxis = {
+      type: "category",
+      data: items.map(it => `AMBR ${it.ambr}`),
+      axisLine: { lineStyle: { color: sliderBorder } },
+      axisLabel: { color: subColor, fontSize: 10.5, rotate: items.length > 8 ? 28 : 0 }
+    };
+    opt.yAxis = {
+      type: "value",
+      min: 0,
+      max: 100,
+      name: "非空有效生效比例 (%)",
+      nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
+      axisLabel: { color: subColor, fontSize: 10.5 },
+      splitLine: { lineStyle: { color: gridLine } }
+    };
+    opt.series = armLabels.map((lbl, ai) => ({
+      name: lbl,
+      type: "bar",
+      barMaxWidth: armLabels.length > 1 ? 22 : 34,
+      data: items.map(it => {
+        const arm = (it.arms || [])[ai] || {};
+        const valid = arm.status === "matched_with_flag" && arm.non_null_pct != null;
+        return {
+          value: valid ? arm.non_null_pct : 0,
+          _valid: valid,
+          _status: arm.status || "no_srs_match",
+          itemStyle: valid
+            ? { color: palette[ai % palette.length], borderRadius: [3, 3, 0, 0] }
+            : { color: "rgba(245,158,11,0.20)", borderColor: "#f59e0b", borderWidth: 1, borderType: "dashed" }
+        };
+      }),
+      label: {
+        show: true,
+        position: "top",
+        fontSize: 10,
+        color: titleColor,
+        formatter: (p) => {
+          const d = p && p.data;
+          if (!d) return "";
+          if (!d._valid) return statusLabel(d._status);
+          return `${Number(d.value).toFixed(1)}%`;
+        }
+      }
+    }));
   } else {
     const s0 = spec.series[0]?.data || [];
     const maxLen = s0.reduce((m, x) => Math.max(m, String(x.name || x.key || "").length), 6);

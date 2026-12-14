@@ -658,6 +658,79 @@ function buildEChartsOption(spec, containerEl) {{
       {{ name: la, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: {{ color: colA }}, data: perfItems.map(x => x.a) }},
       {{ name: lb, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: {{ color: colB }}, data: perfItems.map(x => x.b) }}
     ];
+  }} else if (spec.children_breakdown && spec.children_breakdown.mode === "joint_ambr_activation") {{
+    const cb = spec.children_breakdown;
+    const items = cb.items || [];
+    const armLabels = cb.arm_labels || ["当前数据集"];
+    const flagName = cb.feature_flag_field || "codeUsrSpfFlag";
+    const palette = ["#22d3ee", "#a78bfa", "#34d399", "#fbbf24"];
+    const statusLabel = (st) => st === "no_srs_match" ? "无SRS匹配" : (st === "matched_flag_all_null" ? "标志位全空" : (st === "ambr_absent" ? "该组无AMBR" : "—"));
+    option.tooltip = {{
+      trigger: "axis",
+      axisPointer: {{ type: "shadow" }},
+      formatter: (params) => {{
+        const arr = Array.isArray(params) ? params : [params];
+        if (!arr.length) return "";
+        const idx = arr[0].dataIndex;
+        const it = items[idx];
+        if (!it) return "";
+        const lines = [`<b>AMBR=${{it.ambr}}</b>（${{flagName}} 非空有效口径）`];
+        (it.arms || []).forEach((arm, ai) => {{
+          const lbl = arm.dataset_label || armLabels[ai] || `组${{ai + 1}}`;
+          if (arm.status === "matched_with_flag") {{
+            const nlStr = arm.null_cnt > 0 ? `，NULL=${{arm.null_cnt}}条(${{arm.null_pct ?? 0}}%)，含空参考=${{arm.incl_null_pct ?? "—"}}%` : "，NULL=0条";
+            lines.push(`${{lbl}}: <b>${{arm.non_null_pct}}%</b>（ON=${{arm.on_cnt}}/非空=${{arm.non_null_cnt}}${{nlStr}}）`);
+          }} else {{
+            lines.push(`${{lbl}}: <b style="color:#fbbf24;">${{statusLabel(arm.status)}}</b>（${{arm.unmatched_reason || "无有效样本"}}）`);
+          }}
+        }});
+        return lines.join("<br/>");
+      }}
+    }};
+    option.legend = {{ top: 48, left: 16, data: armLabels, textStyle: {{ fontSize: 11, color: "#94a3b8" }} }};
+    option.grid = {{ left: 60, right: 24, top: 88, bottom: items.length > 8 ? 64 : 44 }};
+    option.xAxis = {{
+      type: "category",
+      data: items.map(it => `AMBR ${{it.ambr}}`),
+      axisLabel: {{ fontSize: 10.5, rotate: items.length > 8 ? 28 : 0 }}
+    }};
+    option.yAxis = {{
+      type: "value",
+      min: 0,
+      max: 100,
+      name: "非空有效生效比例 (%)",
+      nameTextStyle: {{ fontSize: 11, color: "#38bdf8" }}
+    }};
+    option.series = armLabels.map((lbl, ai) => ({{
+      name: lbl,
+      type: "bar",
+      barMaxWidth: armLabels.length > 1 ? 22 : 34,
+      data: items.map(it => {{
+        const arm = (it.arms || [])[ai] || {{}};
+        const valid = arm.status === "matched_with_flag" && arm.non_null_pct != null;
+        return {{
+          value: valid ? arm.non_null_pct : 0,
+          _valid: valid,
+          _status: arm.status || "no_srs_match",
+          _nullCnt: arm.null_cnt || 0,
+          itemStyle: valid
+            ? {{ color: palette[ai % palette.length], borderRadius: [3, 3, 0, 0] }}
+            : {{ color: "rgba(251,191,36,0.22)", borderColor: "#f59e0b", borderWidth: 1, borderType: "dashed" }}
+        }};
+      }}),
+      label: {{
+        show: true,
+        position: "top",
+        fontSize: 10,
+        color: "#e2e8f0",
+        formatter: (p) => {{
+          const d = p && p.data;
+          if (!d) return "";
+          if (!d._valid) return statusLabel(d._status);
+          return `${{Number(d.value).toFixed(1)}}%`;
+        }}
+      }}
+    }}));
   }} else {{
     const cats = spec.series[0]?.data || [];
     const maxLen = cats.reduce((m, c) => Math.max(m, String(c.name || c.key || "").length), 6);
@@ -723,6 +796,8 @@ def _compute_chart_container_css(spec: ChartSpec) -> tuple[str, str]:
         return "min-height:100vh;", f"height:{height_px}px; min-height:{height_px}px;"
     if cb.get("mode") == "joint_group_compare":
         return "min-height:100vh;", "height:620px; min-height:620px;"
+    if cb.get("mode") == "joint_ambr_activation":
+        return "min-height:100vh;", "height:520px; min-height:520px;"
     return "height:100vh;", "flex:1; min-height:420px;"
 
 

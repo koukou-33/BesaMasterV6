@@ -50,8 +50,14 @@ _MULTI_DATASET_AB_RE = re.compile(
 _AB_VERB_RE = re.compile(r"(对比|对照)", re.IGNORECASE)
 _MULTI_BENCHMARK_RE = re.compile(r"(批量|排行|多份|10\s*份|横向对比)", re.IGNORECASE)
 _FEATURE_AUDIT_RE = re.compile(
-    r"(SPF|codeUsrSpfFlag|srsSpfSwitch|3D/4D|生效情况|生效比例|生效占比|生效次数|生效统计|生效状态|特性生效"
-    r"|未生效|不生效|OFF\s*原因|生效原因|为什么\s*OFF|开关.*生效)",
+    r"(SPF|codeUsrSpfFlag|srsSpfSwitch|3D/4D|生效情况|生效比例|生效占比|生效率|生效次数|生效统计|生效状态|特性生效"
+    r"|未生效|不生效|OFF\s*原因|生效原因|为什么\s*OFF|开关.*生效"
+    r"|(?:每个|各个|按|不同|各)\s*ambr.{0,8}生效)",
+    re.IGNORECASE,
+)
+_JOINT_L2_KPI_RE = re.compile(
+    r"(谱效|权值占比|SRS权占比|PMI权占比|开环权占比|SU占比|MU占比|SU和MU"
+    r"|suRank|schRank|cw0SuMcs|tb0SchMcs|cheReliaRho|instBfSinrGain|portFreqRsrpUser|联合分析|5步|五步)",
     re.IGNORECASE,
 )
 _CAUSAL_DEEP_DIVE_RE = re.compile(
@@ -519,7 +525,7 @@ def parse_intent_two_stage(
                 "从以下 10 类标准意图中选择 primary_intent 并返回 JSON: "
                 '{"primary_intent": "...", "confidence": 0.9}。\n'
                 "重要规则（严格遵守）：\n"
-                "1) FEATURE_AUDIT：凡询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 3D/4D 特性生效情况、未生效原因、生效/未生效占比、开关是否生效或为什么 OFF（包括在 SPF 上下文追问“未生效原因和占比”），必须返回 FEATURE_AUDIT，严禁误判为 METRIC_OBSERVE 或 DATA_AUDIT。\n"
+                "1) FEATURE_AUDIT：凡询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 3D/4D 特性生效情况、生效比例（含按 AMBR 统计每个 AMBR 的生效比例）、未生效原因、生效/未生效占比、开关是否生效或为什么 OFF（包括在 SPF 上下文追问“未生效原因和占比”或“按 AMBR 看”），必须返回 FEATURE_AUDIT，严禁误判为 METRIC_OBSERVE、DATA_AUDIT 或普通 AB_COMPARISON。\n"
                 "2) METRIC_COUPLING：凡询问指标之间的联动、同步、相关性、耦合，或在某突变时间点追问“有没有什么指标跟随一起变化、可能是什么引起的”（1-to-N 全指标伴随联动扫描），必须返回 METRIC_COUPLING，严禁退回 ANOMALY_DIAGNOSE 或 METRIC_OBSERVE。\n"
                 "3) DATA_AUDIT：凡询问字段盘点（有哪些字段）、流控丢包/过滤行数、坏行或数据质量体检，必须返回 DATA_AUDIT，严禁降级为 METRIC_OBSERVE。\n"
                 "4) AB_COMPARISON 仅用于对比 2 份及以上不同数据集（如优化前后、开关前后、A组与B组）；"
@@ -546,6 +552,12 @@ def parse_intent_two_stage(
         if primary != new_intent:
             override_reasons.append(f"{primary.value}->{new_intent.value}({reason})")
             primary = new_intent
+
+    has_l2_mounted = any(
+        "l2_537" in (ds_map[did].source_types or [])
+        for did in enabled_ids
+        if did in ds_map
+    )
 
     # ---------- 后置硬护栏（全部在 LLM 返回后强制执行，绝不允许 LLM 绕过！） ----------
     # 1) 严禁 LLM 在无 record_id / 框选 / 原始行回查信号时误改判为 MICRO_DRILLDOWN
@@ -577,9 +589,19 @@ def parse_intent_two_stage(
     if _MULTI_BENCHMARK_RE.search(q) and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT):
         _override_primary(PrimaryIntent.MULTI_BENCHMARK, "multi_benchmark_keyword_lock")
 
-    # 4) FEATURE_AUDIT 双向护栏（充分尊重上下文继承，杜绝打回追问“未生效原因和占比”）
-    has_feature_signal = bool(_FEATURE_AUDIT_RE.search(q)) or (is_feature_ctx and bool(_FOLLOWUP_FEATURE_RE.search(q)) and not explicit_metrics)
-    if has_feature_signal and primary not in (
+    # 4) FEATURE_AUDIT 双向护栏（含 V-42 按 AMBR 专向询问生效比例硬锁，杜绝被默认改判为谱效/权值占比或普通 AB_COMPARISON）
+    has_feature_signal = bool(_FEATURE_AUDIT_RE.search(q)) or (
+        is_feature_ctx and bool(_FOLLOWUP_FEATURE_RE.search(q) or re.search(r"ambr|537", q, re.IGNORECASE)) and not explicit_metrics
+    )
+    is_ambr_feature_focus = (
+        has_l2_mounted
+        and bool(re.search(r"ambr|537", q, re.IGNORECASE))
+        and has_feature_signal
+        and not bool(_JOINT_L2_KPI_RE.search(q))
+    )
+    if is_ambr_feature_focus:
+        _override_primary(PrimaryIntent.FEATURE_AUDIT, "ambr_feature_audit_lock")
+    elif has_feature_signal and primary not in (
         PrimaryIntent.FEATURE_AUDIT,
         PrimaryIntent.AB_COMPARISON,
         PrimaryIntent.MULTI_BENCHMARK,
@@ -655,11 +677,6 @@ def parse_intent_two_stage(
         secondary.append(PrimaryIntent.FEATURE_AUDIT)
 
     # L2 537 + L1 SRS 基于 AMBR 的联合分析路由（当启用数据集中包含 l2_537 且命中联合分析/537/AMBR/谱效/权值占比信号时）
-    has_l2_mounted = any(
-        "l2_537" in (ds_map[did].source_types or [])
-        for did in enabled_ids
-        if did in ds_map
-    )
     is_joint_l1_l2_query = bool(
         re.search(
             r"(537|ambr|联合分析|跨层|谱效|权值占比|SRS权占比|PMI权占比|开环权占比|SU占比|MU占比|SU和MU"
@@ -673,13 +690,18 @@ def parse_intent_two_stage(
         PrimaryIntent.MICRO_DRILLDOWN,
         PrimaryIntent.EXPLORATORY_OR_OOS,
     ):
-        if len(enabled_ids) >= 2 and re.search(r"对比|对照|拉齐|两组|A/B|优化前后|开关前后", q, re.IGNORECASE):
+        # V-42：若用户专向询问“每个 AMBR 的生效比例/生效情况”，严格保留 primary=FEATURE_AUDIT，严禁默认改判为常规谱效/权值占比联合对比
+        if (
+            not is_ambr_feature_focus
+            and len(enabled_ids) >= 2
+            and re.search(r"对比|对照|拉齐|两组|A/B|优化前后|开关前后", q, re.IGNORECASE)
+        ):
             primary = PrimaryIntent.AB_COMPARISON
             secondary = []
         spec = playbooks.get_intent_spec(primary)
         depth = spec.get("default_depth", "DIAGNOSE")
         pb_id = "cross_layer_l1_l2_v1"
-        card = "PAIR_AB" if primary == PrimaryIntent.AB_COMPARISON else "SINGLE"
+        card = "PAIR_AB" if (primary == PrimaryIntent.AB_COMPARISON or (is_ambr_feature_focus and len(enabled_ids) >= 2)) else "SINGLE"
     else:
         spec = playbooks.get_intent_spec(primary)
         depth = spec.get("default_depth", "OBSERVE")
@@ -750,7 +772,19 @@ def parse_intent_two_stage(
                 if ds and ds.display_name.lower() in q_low:
                     matched = m.dataset_id
                     break
-        bindings = {"SINGLE": matched or enabled_ids[0]} if enabled_ids else {}
+        if matched is not None:
+            bindings = {"SINGLE": matched}
+        elif is_ambr_feature_focus and len(enabled_ids) >= 2:
+            arm_a = next((m.dataset_id for m in enabled_mounts if m.role_arm == "A"), None)
+            arm_b = next((m.dataset_id for m in enabled_mounts if m.role_arm == "B"), None)
+            if arm_a and arm_b:
+                bindings = {"A": arm_a, "B": arm_b}
+            elif len(enabled_ids) == 2:
+                bindings = {"A": enabled_ids[0], "B": enabled_ids[1]}
+            else:
+                bindings = {f"D{i+1}": did for i, did in enumerate(enabled_ids)}
+        else:
+            bindings = {"SINGLE": enabled_ids[0]} if enabled_ids else {}
 
     return IntentParseResult(
         primary_intent=primary,
