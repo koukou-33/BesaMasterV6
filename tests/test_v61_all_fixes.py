@@ -572,3 +572,20 @@ def test_v38_joint_multi_ambr_layout_and_chart_switching(tmp_path: Path) -> None
     assert "/api/datasets/upload-jobs" in html
 
 
+def test_v39_local_folder_picker_no_bubbling_hijack() -> None:
+    import re
+
+    html = (Path(__file__).resolve().parents[1] / "src" / "srs_agent" / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    m = re.search(r'<div class="upload-zone"[^>]*>[\s\S]*?</div>\s*(?=<input)', html)
+    assert m is not None, "upload-zone block should precede sibling file/folder inputs"
+    zone_html = m.group(0)
+    # 关键根因防护：.upload-zone 不得再绑定 localFileInput.click()，且 localDirInput 不得嵌套在 .upload-zone 内
+    assert "localFileInput" not in zone_html
+    assert "localDirInput" not in zone_html
+    assert 'onclick="openLocalFilePicker(event)"' in zone_html
+    assert 'onclick="openLocalFolderPicker(event)"' in zone_html
+    assert '<input id="localDirInput" type="file" webkitdirectory directory multiple' in html
+    assert "function openLocalFolderPicker(" in html
+
+
+

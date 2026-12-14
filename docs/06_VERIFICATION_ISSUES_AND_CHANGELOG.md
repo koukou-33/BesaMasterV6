@@ -510,6 +510,18 @@
      - 彻底移除静默回退到 AMBR #1 图表的缺陷：优先查 `summary.chart_artifacts_by_ambr[ambrKey]`，缺失时自动调用 `POST /api/joint-analysis`（`target_ambrs=[ambrKey]`）按需生成并缓存；引入 `chartLoadSeq` 消除快速切换异步竞态；切换 AMBR 时保持当前图表类型 Tab（如保持在 `图3 · L1 cheReliaRho`）；无图时保留 `#jointAmbrSelect` 可见。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_v38_joint_multi_ambr_layout_and_chart_switching`、`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 与 Node.js JS 语法/行为验证全部通过。
 
+---
+
+### V-39：修复“选择本地文件夹”与“选择本地文件”效果无差别的 DOM 事件冒泡劫持缺陷
+- **实测问题**：在“本地文件上传”页签点击“选择本地文件夹（自动筛选）”按钮时，弹出的仍是普通文件选择框，效果与“选择本地文件”完全一致。
+- **根因定位**：`src/srs_agent/app/static/index.html` 中，隐藏的 `<input id="localDirInput" webkitdirectory ...>` 被嵌套在 `<div class="upload-zone" onclick="document.getElementById('localFileInput').click()">` 内部（位于 `.upload-actions` 之外）。点击文件夹按钮调用 `localDirInput.click()` 时，合成的 `click` 事件沿 DOM 向上冒泡到 `.upload-zone`，立即二次触发 `localFileInput.click()`，将目录选择器覆盖/劫持为普通文件选择器。
+- **修改方案**：
+  1. 将 `<input id="localFileInput">` 与 `<input id="localDirInput">` 移出 `.upload-zone` 作为兄弟节点，并移除 `.upload-zone` 上劫持性的 `onclick="document.getElementById('localFileInput').click()"`；
+  2. 新增独立函数 `openLocalFilePicker(ev)` / `openLocalFolderPicker(ev)`（阻止冒泡、清空 `inp.value` 确保重复选同一目录可触发 `onchange`、显式保证 `webkitdirectory = true`）及 `clearSelectedUploadFiles()`；
+  3. 同步更新 `_configureModalForMode()` 文案与 `onLocalFolderChanged()` 展示（区分文件夹/文件图标、展示子目录相对路径、空目录无 CSV 时给出黄色警告、多文件列表限高滚动）。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v39_local_folder_picker_no_bubbling_hijack` 与 Node.js 全量语法检查通过。
+
+
 
 
 

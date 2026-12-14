@@ -191,18 +191,18 @@
         </div>
 
         <div id="paneUpload" style="display:none;flex-direction:column;gap:8px;">
-          <div class="upload-zone" onclick="document.getElementById('localFileInput').click()">
-            <div style="font-size:var(--text-body);color:var(--accent);font-weight:600;" id="uploadZoneTitle">点击选择本地文件或整个文件夹（支持 NR_SRS* 与 Dest_T537* 自动分流）</div>
+          <div class="upload-zone" style="cursor:default;">
+            <div style="font-size:var(--text-body);color:var(--accent);font-weight:600;" id="uploadZoneTitle">选择本地文件或整个文件夹（支持 NR_SRS* 与 Dest_T537* 自动分流）</div>
             <div style="font-size:var(--text-sm);color:var(--text-muted);margin-top:4px;" id="uploadZoneSub">文件名以 NR_SRS 开头走 SRS 管道，以 Dest_T537 开头走 L2 537 流式管道</div>
-            <div class="upload-actions" onclick="event.stopPropagation()">
-              <button type="button" class="subtle-btn" onclick="document.getElementById('localFileInput').click()">选择本地文件（多选）</button>
-              <button type="button" class="subtle-btn" style="color:var(--accent);border-color:color-mix(in srgb, var(--accent) 45%, transparent);" onclick="document.getElementById('localDirInput').click()">选择本地文件夹（自动筛选）</button>
+            <div class="upload-actions">
+              <button type="button" id="btnPickLocalFiles" class="subtle-btn" onclick="openLocalFilePicker(event)">📄 选择本地文件（多选）</button>
+              <button type="button" id="btnPickLocalFolder" class="subtle-btn" style="color:var(--accent);border-color:color-mix(in srgb, var(--accent) 45%, transparent);" onclick="openLocalFolderPicker(event)">📁 选择本地文件夹（自动筛选）</button>
             </div>
-            <input id="localFileInput" type="file" multiple accept=".csv,.zip,.gz,.tsv,.txt" style="display:none;" onchange="onLocalFilesChanged(this.files)" />
-            <input id="localDirInput" type="file" webkitdirectory directory multiple style="display:none;" onchange="onLocalFolderChanged(this.files)" />
           </div>
+          <input id="localFileInput" type="file" multiple accept=".csv,.zip,.gz,.tsv,.txt" style="display:none;" onchange="onLocalFilesChanged(this.files)" />
+          <input id="localDirInput" type="file" webkitdirectory directory multiple style="display:none;" onchange="onLocalFolderChanged(this.files)" />
           <div id="uploadSummaryHint" style="font-size:12px;color:var(--text-muted);display:none;"></div>
-          <div class="selected-list" id="uploadPills"></div>
+          <div class="selected-list" id="uploadPills" style="max-height:140px;overflow-y:auto;"></div>
         </div>
 
         <label id="impAutoMountWrap" style="font-size:var(--text-sm);display:flex;align-items:center;gap:7px;color:var(--text-secondary);cursor:pointer;">
@@ -1947,11 +1947,11 @@ function _configureModalForMode() {
   document.getElementById("impMetaRow").style.gridTemplateColumns = isL2 ? "160px" : "1fr 140px";
   document.getElementById("impAutoMountWrap").style.display = isL2 ? "none" : "flex";
   document.getElementById("uploadZoneTitle").textContent = isL2
-    ? "点击选择本地 L2 537 .csv 文件（支持多选，16MB 分片直写）"
-    : "点击选择本地 .csv / .zip / .gz 文件（支持 SRS 与 537 混合多选）";
+    ? "选择本地 L2 537 文件或文件夹（支持 Dest_T537* 自动筛选，16MB 分片直写）"
+    : "选择本地文件或整个文件夹（支持 NR_SRS* 与 Dest_T537* 自动分流）";
   document.getElementById("uploadZoneSub").textContent = isL2
     ? "自动走 L2 537 极速单趟流式入库通道，支持实时进度条与断线续传"
-    : "按表头毫秒级自动区分 L1 SRS 与 L2 537，各自走专用高性能入库管道";
+    : "文件名以 NR_SRS 开头走 SRS 管道，以 Dest_T537 开头走 L2 537 流式管道（选文件夹将递归筛选目标 CSV）";
   if (!activeImportJobId && !activeUploadState.active) {
     document.getElementById("impSubmitBtn").textContent = isL2 ? "挂载 537 数据" : "开始导入";
   }
@@ -2113,35 +2113,85 @@ function renderSelectedPills() {
   }).join("");
 }
 
-function renderUploadPills(summaryText = "") {
+let selectedUploadMode = "files";
+let selectedUploadFolderName = "";
+
+function openLocalFilePicker(ev) {
+  if (ev) ev.stopPropagation();
+  const inp = document.getElementById("localFileInput");
+  if (!inp) return;
+  inp.value = "";
+  inp.click();
+}
+
+function openLocalFolderPicker(ev) {
+  if (ev) ev.stopPropagation();
+  const inp = document.getElementById("localDirInput");
+  if (!inp) return;
+  inp.value = "";
+  inp.webkitdirectory = true;
+  inp.setAttribute("webkitdirectory", "");
+  inp.click();
+}
+
+function clearSelectedUploadFiles() {
+  selectedUploadFiles = [];
+  selectedUploadMode = "files";
+  selectedUploadFolderName = "";
+  const fi = document.getElementById("localFileInput");
+  const di = document.getElementById("localDirInput");
+  if (fi) fi.value = "";
+  if (di) di.value = "";
+  renderUploadPills("");
+}
+
+function renderUploadPills(summaryText = "", isWarn = false) {
   const hint = document.getElementById("uploadSummaryHint");
   if (hint) {
     if (summaryText) {
-      hint.style.display = "block";
-      hint.textContent = summaryText;
+      hint.style.display = "flex";
+      hint.style.alignItems = "center";
+      hint.style.justifyContent = "space-between";
+      hint.style.gap = "8px";
+      hint.style.color = isWarn ? "var(--status-warn)" : "var(--text-secondary)";
+      const clearBtn = selectedUploadFiles.length
+        ? `<a style="color:var(--status-warn);cursor:pointer;white-space:nowrap;flex-shrink:0;" onclick="clearSelectedUploadFiles()">清空重选</a>`
+        : "";
+      hint.innerHTML = `<span>${escapeHtml(summaryText)}</span>${clearBtn}`;
     } else {
       hint.style.display = "none";
-      hint.textContent = "";
+      hint.innerHTML = "";
     }
   }
   document.getElementById("uploadPills").innerHTML = selectedUploadFiles.map(f => {
     const badge = renderRouteBadge(classifyFilenameRoute(f.name));
-    return `<span class="selected-item" title="${escapeHtml(f.webkitRelativePath || f.name)}">📄 ${escapeHtml(f.name)} (${formatBytes(f.size)}) ${badge}</span>`;
+    const rel = f.webkitRelativePath || f.name;
+    const displayLabel = selectedUploadMode === "folder" && rel.includes("/")
+      ? rel.split("/").slice(1).join("/")
+      : f.name;
+    return `<span class="selected-item" title="${escapeHtml(rel)}">📄 ${escapeHtml(displayLabel)} (${formatBytes(f.size)}) ${badge}</span>`;
   }).join("");
 }
 
 function onLocalFilesChanged(fileList) {
+  selectedUploadMode = "files";
+  selectedUploadFolderName = "";
   selectedUploadFiles = Array.from(fileList || []);
   const srsCnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l1_srs").length;
   const l2Cnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l2_537").length;
   const msg = selectedUploadFiles.length
-    ? `已选择 ${selectedUploadFiles.length} 份文件（按文件名前缀命中：${srsCnt} 份 NR_SRS / ${l2Cnt} 份 Dest_T537）`
+    ? `📄 已选择 ${selectedUploadFiles.length} 份文件（按文件名前缀命中：${srsCnt} 份 NR_SRS / ${l2Cnt} 份 Dest_T537）`
     : "";
   renderUploadPills(msg);
 }
 
 function onLocalFolderChanged(fileList) {
   const all = Array.from(fileList || []);
+  if (!all.length) {
+    renderUploadPills("未从所选文件夹读取到任何文件（空目录或浏览器取消）", true);
+    return;
+  }
+  selectedUploadMode = "folder";
   const isL2Only = Boolean(attachL2TargetDatasetId);
   const csvs = all.filter(f => /\.csv$/i.test(f.name) && !/^sys_info/i.test(f.name) && !/_temp\.csv$/i.test(f.name));
   const matched = csvs.filter(f => {
@@ -2151,6 +2201,7 @@ function onLocalFolderChanged(fileList) {
   });
   selectedUploadFiles = matched.length ? matched : csvs;
   const folderName = (all[0]?.webkitRelativePath || "").split("/")[0] || "本地文件夹";
+  selectedUploadFolderName = folderName;
   const dispEl = document.getElementById("impDisplayName");
   if (!isL2Only && dispEl && !dispEl.value.trim() && folderName) {
     dispEl.value = folderName;
@@ -2158,8 +2209,15 @@ function onLocalFolderChanged(fileList) {
   const srsCnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l1_srs").length;
   const l2Cnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l2_537").length;
   const skipped = all.length - selectedUploadFiles.length;
+  if (!selectedUploadFiles.length) {
+    renderUploadPills(
+      `📁 文件夹「${folderName}」共扫描 ${all.length} 份文件，未找到可导入的 CSV 文件`,
+      true
+    );
+    return;
+  }
   renderUploadPills(
-    `已从文件夹「${folderName}」筛选 ${selectedUploadFiles.length} 份目标 CSV（${srsCnt} 份 NR_SRS + ${l2Cnt} 份 Dest_T537，已自动跳过 ${skipped} 份无关文件）`
+    `📁 文件夹「${folderName}」已自动筛选 ${selectedUploadFiles.length} 份目标 CSV（${srsCnt} 份 NR_SRS + ${l2Cnt} 份 Dest_T537，跳过 ${skipped} 份无关文件）`
   );
 }
 
