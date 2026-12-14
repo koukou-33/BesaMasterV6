@@ -571,6 +571,23 @@
      - `graph.py` 为 `feature_activation` 模式生成聚焦按 AMBR 生效比例的全量 Markdown 明细表与未匹配 AMBR（含关联 CRNTI）显式声明段；常规 `full` 模式也同步标注非空口径、NULL 剔除数及无 SRS 匹配覆盖声明；工作台右侧联合面板同步新增 L1 SRS 覆盖审计告警条与非空/未匹配提示。
 - **回归用例**：`tests/test_v61_all_fixes.py::test_v42_per_ambr_feature_activation_no_null_dilution_and_unmatched_declaration`、`tests/test_real_data_e2e.py::test_joint_l2_537_l1_srs_5step_ambr_ab_workflow` 与 Node.js ECharts 选项执行校验全通过。
 
+---
+
+### V-43：升级 `l1_srs/README.md` 字段字典填写规范与黄金范例（赋能外部 Code Agent + 消除契约错配）
+- **背景与问题**：
+  - 用户在实际验证中使用外部独立 Code Agent 结合基带源码更新 `knowledge_assets/field_catalog/l1_srs/v1.yaml`；
+  - 审查旧版 `knowledge_assets/field_catalog/l1_srs/README.md` 发现多处契约错配与语义引导不足：
+    1. `sentinels.kind` 错写为 `UNMEASURED/OVERFLOW/DISABLED`（实际应为 `UNMEASURABLE/INVALID_INIT/NOT_APPLICABLE`），且错教 Code Agent 写 `verified: true`（与 `crystallizer.py` 审入规范冲突）；
+    2. `array_families` 错写 `max_len/valid_len_ref`（实际为 `length/storage`），遗漏 `BF_GAIN` 与 `DIAGNOSTIC_ARRAY` 且未提醒单数 `note:` 会被 `validator.py` 拦截；
+    3. 缺少非物理列（`bfUpdataTime`、`chipUeId`、`tlv*_len`、`*Cnt`）判定与反例，以及“绝对位置 vs 相对差值”防望文生义范例（如 `srsMaxTmDelay` 末径绝对位置 vs 时延扩展）。
+- **修改内容**：
+  - 全面重写升级 `knowledge_assets/field_catalog/l1_srs/README.md`（未改动 `v1.yaml` 及 Python 代码）：
+    1. 100% 对齐 `validator.py` / `schemas.py` / `_concepts.yaml` 静态白名单（13 个 `dtype` 含无符号整型、10 个 `data_level`、16 个 `physical_role`、3 个 `sentinels.kind`、复数 `notes:`、`array_families.length/storage`）；
+    2. 新增“物理量 vs 非物理元数据”一票判定决策表及 3 组正例 + 3 组高危反例（统一 `aliases: []` 与 `[NON_PHYSICAL_METADATA]` 前缀），从源头阻断 T3 因果误吸与身份泄露；
+    3. 新增“源码实证五问”与 4 段式结构化 `notes` 模板（`【物理口径】/【关联字段】/【异常线索】/【易混淆提醒】`），重写 `taValue`、`srsMaxTmDelay`（显式区分末径位置 vs 时延扩展）、`usrRsrp`、`codeUsrSpfFlag`、`isRsrp` 与 `/api/crystallize` 示范补丁；
+    4. 新增 `aliases` 防串台 5 条红线与 `srs-agent validate` / 别名查重提交前自检清单。
+- **验证**：`srs-agent validate` 100% 通过，文档内全部 YAML/JSON 示范块均脚本验证 100% 命中 `validator.py` 白名单。
+
 
 
 
