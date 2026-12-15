@@ -33,9 +33,11 @@ from ..schemas import (
     SessionWorkingMemory,
 )
 from .memory import (
+    find_matching_archived_plan,
     is_orthogonal_topic_switch,
     normalize_incoming_fact,
     should_converge_to_narrow_scope,
+    should_force_archived_plan_reactivation,
 )
 from .offline_planner import (
     build_default_rf_verification_metrics,
@@ -297,10 +299,10 @@ def interpret_input_online_or_offline(
         "核心规则（严格遵守）：\n"
         "1) DECLARATIVE_FACT & SUPPLEMENT_FACTS：当用户输入无线背景事实（如 '101是4.9G小区，302是2.6G小区'、共站拓扑、终端形态）且 m2_active_plan 存在时，"
         "必须提取 facts_to_upsert（小区号对齐 known_cells）、置 utterance_kind='DECLARATIVE_FACT'、plan_action='SUPPLEMENT_FACTS'，严禁清空既有时间窗或退化为 METRIC_OBSERVE！\n"
-        "2) INIT_OR_SWITCH_PLAN（正交话题切换）：当用户切换到与 m2_active_plan 正交的全新诊断域（例如正在查 TA 突变/因果深挖，突然改问 '这份数据的spf生效情况怎么样' 或数据体检），"
-        "且未要求关联旧计划时，必须返回 plan_action='INIT_OR_SWITCH_PLAN'（绝不可返回 DEEPEN_INVESTIGATION 泄漏旧局部时间窗）。\n"
+        "2) INIT_OR_SWITCH_PLAN（正交话题切换 / 历史归档计划重激活）：① 当用户切换到与 m2_active_plan 正交的全新诊断域（如正在查 TA 突变，改问 '这份数据的spf生效情况怎么样'）时返回 INIT_OR_SWITCH_PLAN；"
+        "② 当用户明确回切/重激活 m3_archived_plans 中的历史计划（如 '回到刚才SFN 151的TA突变，如果101改成3.5G小区呢'、'切回之前的...'），必须返回 plan_action='INIT_OR_SWITCH_PLAN' 并填写对应的 target_plan_id（且 linked_plan_ids=[]），严禁返回 CROSS_PLAN_CORRELATE！\n"
         "3) NARROW_SCOPE（从全局观测收窄至局部定位）：当 m2_active_plan.stage == 'OBSERVE' 且原无局部时间窗，而本轮首次指定具体局部时间段（如 '01:34:54~01:34:56内是否存在突变'）定位异常时，必须返回 plan_action='NARROW_SCOPE'。\n"
-        "4) CROSS_PLAN_CORRELATE：当用户要求把当前调查计划与 m3_archived_plans 中的历史计划关联综合分析时，置 plan_action='CROSS_PLAN_CORRELATE' 并填入 linked_plan_ids。\n"
+        "4) CROSS_PLAN_CORRELATE：仅当用户明确要求把当前活跃计划 m2_active_plan 与 m3_archived_plans 联合关联分析（如 '结合刚才SPF和前面SFN 151一起关联分析有什么关系'）时才返回 CROSS_PLAN_CORRELATE 并填入 linked_plan_ids；单纯回切历史问题（'回到刚才...'）不可使用 CROSS_PLAN_CORRELATE。\n"
         "5) FEATURE_AUDIT：询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 按 AMBR 生效比例或未生效原因时必须返回 FEATURE_AUDIT。\n"
         "6) METRIC_COUPLING：询问指标间联动/相关性/同步趋势，或追问某突变时间点伴随变化指标与成因时必须返回 METRIC_COUPLING。\n"
         "7) AB_COMPARISON 仅用于对比 2 份不同数据集（A/B 组）；已挂载 >=3 份数据集且询问横向对比/多份基准时必须返回 MULTI_BENCHMARK；单数据集内部比较不同小区（如 101 vs 302）严禁返回 AB_COMPARISON。\n"
@@ -379,12 +381,16 @@ def interpret_input_online_or_offline(
         if llm_res.get("target_plan_id")
         else offline_interp.target_plan_id
     )
-    reactivated_focus = None
+    matched_archived_plan = None
     if target_plan_id:
         for ap in memory.archived_plans:
             if ap.plan_id == target_plan_id:
-                reactivated_focus = ap.focus
+                matched_archived_plan = ap
                 break
+    if matched_archived_plan is None and memory.archived_plans:
+        matched_archived_plan = find_matching_archived_plan(memory, offline_interp)
+
+    reactivated_focus = matched_archived_plan.focus if (matched_archived_plan is not None and target_plan_id) else None
 
     linked_ids = list(offline_interp.linked_plan_ids)
     if isinstance(llm_res.get("linked_plan_ids"), list):
@@ -395,6 +401,25 @@ def interpret_input_online_or_offline(
     if linked_ids and eff_action not in (PlanAction.CROSS_PLAN_CORRELATE, PlanAction.INIT_OR_SWITCH_PLAN):
         if offline_interp.plan_action == PlanAction.CROSS_PLAN_CORRELATE:
             eff_action = PlanAction.CROSS_PLAN_CORRELATE
+
+    extra_overrides: list[str] = []
+
+    # LIVE-07 确定性后置护栏：显式回切/重激活历史归档计划（如 MT02 T6 '回到刚才SFN 151的TA突变，如果101改成3.5G小区呢'）
+    # 必须收敛为 INIT_OR_SWITCH_PLAN 重激活归档计划并恢复其完整焦点时间窗，严禁误走 CROSS_PLAN_CORRELATE 沿用空时间窗！
+    if should_force_archived_plan_reactivation(
+        memory,
+        eff_action,
+        q,
+        matched_archived=matched_archived_plan,
+    ):
+        assert matched_archived_plan is not None
+        extra_overrides.append(
+            f"plan_action:{eff_action.value}->INIT_OR_SWITCH_PLAN(archived_plan_reactivation_lock)"
+        )
+        eff_action = PlanAction.INIT_OR_SWITCH_PLAN
+        target_plan_id = matched_archived_plan.plan_id
+        reactivated_focus = matched_archived_plan.focus
+        linked_ids = []
 
     # 通过 RL-5 后置双向意图与数据集基数硬护栏
     guarded_intent = enforce_rl5_post_intent_and_cardinality_guardrails(
@@ -410,8 +435,6 @@ def interpret_input_online_or_offline(
         plan_action=eff_action,
         reactivated_plan_focus=reactivated_focus,
     )
-
-    extra_overrides: list[str] = []
 
     # 若 LLM 未给出 plan_action（如仅返回 primary_intent 的测试桩），按护栏纠偏后的最终意图同步计算 plan_action
     if raw_action_str not in valid_actions and eff_action not in (
@@ -472,10 +495,16 @@ def interpret_input_online_or_offline(
             if dms and dms not in delta_metrics:
                 delta_metrics.append(dms)
     for rf_m in build_default_rf_verification_metrics(merged_facts):
-        if rf_m not in delta_metrics and eff_action == PlanAction.SUPPLEMENT_FACTS:
+        if rf_m not in delta_metrics and (
+            eff_action == PlanAction.SUPPLEMENT_FACTS or reactivated_focus is not None
+        ):
             delta_metrics.append(rf_m)
 
-    proposed_stage = infer_stage_for_action_and_intent(eff_action, guarded_intent.primary_intent)
+    proposed_stage = (
+        InvestigationStage.HYPOTHESIS_REFINEMENT
+        if (reactivated_focus is not None and merged_facts)
+        else infer_stage_for_action_and_intent(eff_action, guarded_intent.primary_intent)
+    )
     raw_trs = guarded_intent.time_range_source
     focus_trs = "inherited_plan" if raw_trs == "inherited_turn" else raw_trs
     if focus_trs not in ("explicit", "event_anchor", "inherited_plan", "brush", "none"):
@@ -495,7 +524,12 @@ def interpret_input_online_or_offline(
             ),
             "resolved_event_anchor": (
                 offline_interp.focus_updates.resolved_event_anchor
-                if (eff_action != PlanAction.INIT_OR_SWITCH_PLAN or pre_ctx["resolved_event_anchor"] is not None)
+                or (reactivated_focus.event_anchor if reactivated_focus is not None else None)
+                if (
+                    eff_action != PlanAction.INIT_OR_SWITCH_PLAN
+                    or pre_ctx["resolved_event_anchor"] is not None
+                    or reactivated_focus is not None
+                )
                 else None
             ),
         }

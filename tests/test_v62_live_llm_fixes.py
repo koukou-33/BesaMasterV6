@@ -400,3 +400,112 @@ def test_live06_mt01_t2_converges_observe_to_localize_narrow_scope(tmp_path: Pat
         f"MT01 T2 必须收敛至 LOCALIZE 而非跳过，实际: {mem_t2.active_plan.focus.stage}"
     )
     assert mem_t2.active_plan.focus.wall_time_range == ("01:34:54", "01:34:56")
+
+
+# =====================================================================
+# LIVE-07: MT02 T6 归档计划显式回切禁止被 LLM 误判为 CROSS_PLAN_CORRELATE（sfn=151 / wtr=None 矛盾态根治）
+# =====================================================================
+
+
+def test_live07_mt02_t6_reactivation_blocks_spurious_cross_plan_correlate(tmp_path: Path) -> None:
+    """复现真实 DeepSeek 在 MT02 T6 误判 plan_action=CROSS_PLAN_CORRELATE，验证强制重激活 SFN 151 计划并完整恢复 wall_time_range；
+    同时验证紧随其后的 MT03 T7 真实跨计划关联问句仍正常走 CROSS_PLAN_CORRELATE。
+    """
+    csv_path = _write_dual_freq_ta_and_spf_csv(tmp_path / "NR_SRS_live07.csv", include_delay_col=True)
+    settings = load_settings(workspace_dir=tmp_path / "ws_live07")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_path)], settings=settings, db=rt.db, dataset_id="ds_l07", display_name="Live07数据")
+
+    sess = rt.db.create_session("MT02_T6归档重激活防误判")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    # 1. T1 -> T4 建立 SFN 151 TA 突变 + 4.9G/2.6G 双频计划，T5 正交切换至全量 SPF 计划
+    orch_seed = SRSOrchestrator(rt)
+    orch_seed.run_turn(session_id=sess.session_id, question="这个用户的ta变化怎么样")
+    orch_seed.run_turn(
+        session_id=sess.session_id,
+        question="01:34:54～01:34:56内是否存在一个小区的ta突变，另外一个小区没有的现象，是怎么变化的",
+    )
+    orch_seed.run_turn(
+        session_id=sess.session_id,
+        question="Sfn 151这次突变有什么关联指标一起变化了吗能说明什么问题",
+    )
+    orch_seed.run_turn(session_id=sess.session_id, question="101是4.9G小区，302是2.6G小区")
+
+    mem_t4 = rt.db.load_session_working_memory(sess.session_id)
+    assert mem_t4.active_plan is not None
+    ta_plan_id = mem_t4.active_plan.plan_id
+    ta_wtr = mem_t4.active_plan.focus.wall_time_range
+    assert ta_wtr is not None, "T4 应保留 SFN 151 局部时间窗"
+
+    orch_seed.run_turn(session_id=sess.session_id, question="这份数据的spf生效情况怎么样")
+    orch_seed.close()
+
+    mem_t5 = rt.db.load_session_working_memory(sess.session_id)
+    assert mem_t5.active_plan is not None
+    spf_plan_id = mem_t5.active_plan.plan_id
+    assert spf_plan_id != ta_plan_id
+    assert mem_t5.active_plan.focus.wall_time_range is None
+    assert any(p.plan_id == ta_plan_id for p in mem_t5.archived_plans)
+
+    # 2. T6 模拟真实 DeepSeek 将 "回到刚才SFN 151的TA突变，如果101改成3.5G小区呢" 误判为 CROSS_PLAN_CORRELATE
+    class _MisclassifyingReactivationLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+            if "意图路由器" in system_prompt or "语义路由" in system_prompt:
+                if "关联分析" in user_prompt:
+                    return {
+                        "utterance_kind": "QUESTION",
+                        "plan_action": "CROSS_PLAN_CORRELATE",
+                        "primary_intent": "METRIC_COUPLING",
+                        "linked_plan_ids": [spf_plan_id],
+                        "confidence": 0.95,
+                    }
+                return {
+                    "utterance_kind": "MIXED_FACT_AND_QUESTION",
+                    "plan_action": "CROSS_PLAN_CORRELATE",  # DeepSeek 真实在线误判！
+                    "primary_intent": "METRIC_COUPLING",
+                    "target_plan_id": None,
+                    "linked_plan_ids": [ta_plan_id],
+                    "confidence": 0.94,
+                }
+            return {}
+
+    orch_live = SRSOrchestrator(rt, llm_client=_MisclassifyingReactivationLLM())  # type: ignore[arg-type]
+    r_t6 = orch_live.run_turn(
+        session_id=sess.session_id,
+        question="回到刚才SFN 151的TA突变，如果101改成3.5G小区呢",
+    )
+
+    assert r_t6["status"] == "COMPLETED"
+    assert r_t6["plan_action"] == "INIT_OR_SWITCH_PLAN", (
+        f"T6 必须纠偏为 INIT_OR_SWITCH_PLAN 重激活归档计划，实际: {r_t6['plan_action']}"
+    )
+    mem_t6 = rt.db.load_session_working_memory(sess.session_id)
+    assert mem_t6.active_plan is not None
+    assert mem_t6.active_plan.plan_id == ta_plan_id, "必须重新激活原 SFN 151 TA 计划而非停留在 SPF 计划"
+    assert mem_t6.active_plan.focus.event_anchor is not None
+    assert mem_t6.active_plan.focus.event_anchor.sfn == 151
+    assert mem_t6.active_plan.focus.wall_time_range == ta_wtr, (
+        f"重激活后不得出现 sfn=151 但 wall_time_range=None 矛盾态！期望 {ta_wtr}，实际 {mem_t6.active_plan.focus.wall_time_range}"
+    )
+    assert mem_t6.active_plan.linked_plan_ids == [], "非关联回切轮不应挂载误判的 linked_plan_ids"
+    assert any(p.plan_id == spf_plan_id for p in mem_t6.archived_plans), "原 SPF 计划应无损移入归档"
+    # 确认 4.9G -> 3.5G 纠偏链成立
+    active_vals = {f.value for f in mem_t6.background.active_facts()}
+    superseded_vals = {f.value for f in mem_t6.background.domain_facts if f.status == "SUPERSEDED"}
+    assert "3.5GHz" in active_vals and "4.9GHz" in superseded_vals
+
+    # 3. 负向保护（MT03 T7）：显式跨计划关联问句仍正常走 CROSS_PLAN_CORRELATE，不被误伤为回切
+    r_t7 = orch_live.run_turn(
+        session_id=sess.session_id,
+        question="结合刚才SPF生效审计和前面SFN 151的TA突变一起关联分析一下有什么关系",
+    )
+    orch_live.close()
+    assert r_t7["status"] == "COMPLETED"
+    assert r_t7["plan_action"] == "CROSS_PLAN_CORRELATE"
+    mem_t7 = rt.db.load_session_working_memory(sess.session_id)
+    assert mem_t7.active_plan is not None
+    assert spf_plan_id in mem_t7.active_plan.linked_plan_ids
+

@@ -45,7 +45,8 @@
 | **V-45** | 2026-12-14 | 双层结论输出契约（`chat_summary` 精简直答 + 右栏 `gemini-frontend-design` 详尽报告） | 中栏对话区与右栏证据报告区此前共用长篇 `direct_answer`，阅读密度失衡；在 `FinalReport` 新增独立经过零幻觉核验的精简 `chat_summary`（无破折号、严格短于 `direct_answer`/`rendered_markdown`，LLM 违规时可单独安全回退而不丢弃合规主报告），同步打磨工作台双层阅读体验 | `372430e`+ | 已实现并回归通过 |
 | **V-46** | 2026-12-15 | **BesaMaster v6.2 架构升级**：四层持久化工作记忆、多计划与跨计划关联、LangGraph 5 节点环图 Harness（Tier-1 增量复用 + Verifier 自修复）、双模异步 SSE 与工作台记忆条 | 根治多轮对话补充射频背景（如 T4 `101是4.9G，302是2.6G`）丢失 `SFN 151` 焦点退化回全局统计、话题切换串味与伪静态 SSE 三大痛点：落地 4 层 `SessionWorkingMemory`（M1 `superseded_by` 纠错链 + M2 单调 `FocusFrame`/`HypothesisLedger` + M3 归档重激活与 `CROSS_PLAN_CORRELATE`）、双 SQLite 隔离 LangGraph 5 节点有状态环图（Tier-0/Tier-1 `REUSE_PLUS_DELTA` 产物复用 + Closure Gate 回环补证 + RF 频段豁免 Verifier `<=2` 轮自修复）、`TurnExecutionHub` 双模（`sync`/`async`）256 帧 `Last-Event-ID` 实时 11 事件 SSE、工作台发丝线 `#contextPlanStrip` 与 `eval-multiturn`（`MT01`~`MT07`）评测门禁 | 当前提交 | 已实现并回归通过 |
 | **V-47** | 2026-12-15 | **专家红队对抗、5G NR 无线物理边界、严格 Msgpack 与超宽表入库加固**（`BUG-01~15`、`RISK-16`、`PERF-17`） | 完成全栈红队与无线边界专项排查与闭环加固：SafeSQL 单趟有限状态词法器 + DuckDB 原生 C++ `json_serialize_sql` AST 白名单 + 单语句引擎门禁（`BUG-01~02`）；SFN 回绕微乱序单调高水位与跨午夜日期滞后容错（`BUG-03~04`）；全仓 4 处 `POW(10, ...)` 物理量程防 `32767` 溢出与数组族线性功率均值泛化（`BUG-05~06`）；L2+L1 全量 C-RNTI 活跃时间窗防串户与 Rank>4 双码字 `tb0+tb1` 谱效（`BUG-07~08`）；Verifier 堵死 `ms/s`、计数词、`×100` 非百分比与小量纲容差 4 类绕过并同步模板断言化（`BUG-09~12`）；`SemanticDedupGuard` 区间 IoU 平移窗放行（`BUG-13`）；RL-3 OOS L1/L2 锚点防误杀与边界声明（`BUG-14`）；SSE 环形缓冲溢出 `resync_required` 缺口帧与工作台异步自愈（`BUG-15`）；`LANGGRAPH_STRICT_MSGPACK=true` 零告警 JSON 化状态与白名单反序列化（`RISK-16`）；4,000 列超宽稀疏 CSV 8–9× 极速入库优化（`PERF-17`） | `316ddb8` / `cfe9341` | 已修复并回归通过 |
-| **V-48** | 2026-12-15 | **真实 LLM（DeepSeek-Chat）在线评测 6 项生产级缺陷闭环修复**（`LIVE-01~06`） | 根治真实在线大模型直连评测暴露的 6 项生产级问题：正交诊断域切换（如 TA → SPF `FEATURE_AUDIT`）强制 `INIT_OR_SWITCH_PLAN` 归档旧计划并清空泄漏的局部 25s 时间窗（`LIVE-01`）；加固 RL-5 后置护栏，3 份数据横向对比强锁 `MULTI_BENCHMARK` 不卡 HITL、含控制指令与指标观测追问强锁 `METRIC_OBSERVE` 不丢图（`LIVE-02`）；统一 `extract_cell_display_id()` 同时兼容 ETL `{logicCellId}_{l2PhyCellInst}` 与旧桩 `{inst}_{logicCell}` 消除 `1=4.9GHz` 展示反转（`LIVE-03`）；`_render_claim_placeholders()` 折叠尾随重复单位并保护中文复合词与英文前缀（`LIVE-04`）；Verify-Repair 升级为差量精简载荷与单层局部修复，大幅削减修复轮 Token 并收紧首轮零裸数字 Prompt（`LIVE-05`）；全局 `OBSERVE` 首次引入局部时间窗强制收敛至 `NARROW_SCOPE` / `LOCALIZE`（`LIVE-06`） | 当前提交 | 已修复并回归通过 |
+| **V-48** | 2026-12-15 | **真实 LLM（DeepSeek-Chat）在线评测 6 项生产级缺陷闭环修复**（`LIVE-01~06`） | 根治真实在线大模型直连评测暴露的 6 项生产级问题：正交诊断域切换（如 TA → SPF `FEATURE_AUDIT`）强制 `INIT_OR_SWITCH_PLAN` 归档旧计划并清空泄漏的局部 25s 时间窗（`LIVE-01`）；加固 RL-5 后置护栏，3 份数据横向对比强锁 `MULTI_BENCHMARK` 不卡 HITL、含控制指令与指标观测追问强锁 `METRIC_OBSERVE` 不丢图（`LIVE-02`）；统一 `extract_cell_display_id()` 同时兼容 ETL `{logicCellId}_{l2PhyCellInst}` 与旧桩 `{inst}_{logicCell}` 消除 `1=4.9GHz` 展示反转（`LIVE-03`）；`_render_claim_placeholders()` 折叠尾随重复单位并保护中文复合词与英文前缀（`LIVE-04`）；Verify-Repair 升级为差量精简载荷与单层局部修复，大幅削减修复轮 Token 并收紧首轮零裸数字 Prompt（`LIVE-05`）；全局 `OBSERVE` 首次引入局部时间窗强制收敛至 `NARROW_SCOPE` / `LOCALIZE`（`LIVE-06`） | `e4a3ac2` | 已修复并回归通过 |
+| **V-49** | 2026-12-15 | **MT02 T6 归档重激活防 `CROSS_PLAN_CORRELATE` 误判与焦点时间窗一致性加固**（`LIVE-07`） | 真实 DeepSeek 复测 MT02 T6（`"回到刚才SFN 151的TA突变，如果101改成3.5G小区呢"`）将显式回切误判为 `CROSS_PLAN_CORRELATE`，导致停留在 SPF 计划沿用 `wall_time_range=None` 形成 `sfn=151` 与 `wtr=None` 矛盾态；新增 `should_force_archived_plan_reactivation()` 在在线解释器与记忆归约器双层强锁回切重激活至 `INIT_OR_SWITCH_PLAN`（恢复原 `wall_time_range` 与 `event_anchor` 并清空误判 `linked_plan_ids`），同时明晰在线 Prompt 边界并保持 MT03 真实跨计划关联不受影响 | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -732,5 +733,20 @@
      - **修复**：新增 `should_converge_to_narrow_scope()` 并在 `input_interpreter.py` 与 `memory.py` 双重强制生效——当活跃计划处于全局 `OBSERVE`（无局部时间/时隙窗）且本轮首次引入显式局部时间/时隙窗进行异常定位或观测时，自动将 `DEEPEN_INVESTIGATION` 收敛为 `PlanAction.NARROW_SCOPE` / `InvestigationStage.LOCALIZE`。
 - **回归测试套件**：
   - 新增 `tests/test_v62_live_llm_fixes.py`（6 项高保真 Mock LLM 端到端与单测用例，精确复现 `LIVE-01`~`LIVE-06` 全部真实 DeepSeek 故障场景与负向防误杀边界）。
+
+---
+
+### V-49：MT02 T6 归档重激活防 `CROSS_PLAN_CORRELATE` 误判与焦点时间窗一致性加固（`LIVE-07`）
+- **复现现象**：
+  - 接入真实 `deepseek-chat` 复测官方多轮 `MT02`：T5（`"这份数据的spf生效情况怎么样"`）已正确触发 `INIT_OR_SWITCH_PLAN` 归档 SFN 151 TA 计划并清空 SPF 计划 `wall_time_range=None`；但 T6（`"回到刚才SFN 151的TA突变，如果101改成3.5G小区呢"`）时，DeepSeek 将 `plan_action` 误判为 `CROSS_PLAN_CORRELATE`，系统虽锁定 `sfn=151` 并完成 `4.9G → 3.5G` 纠偏，却停留在当前 SPF 计划并沿用 `wall_time_range=None`，出现 `sfn=151` 与 `wtr=None` 矛盾态，导致 `FocusRetentionRate` 降至 `0.75`。
+- **根因定位**：
+  1. 在线解释器 `sys_prompt` 规则 2 未显式强调“回切/重激活历史归档计划必须走 `INIT_OR_SWITCH_PLAN` + `target_plan_id` 而非 `CROSS_PLAN_CORRELATE`”；
+  2. `input_interpreter.py` 与 `memory.py::apply_interpretation_to_memory()` 缺少对“显式回切词（`回到刚才`/`切回`/`返回刚才`）或无跨计划关联词且未提及当前活跃计划的归档命中”的确定性后置锁，放任 `CROSS_PLAN_CORRELATE` 留在 SPF 空时间窗计划内执行。
+- **修复方案**：
+  1. **确定性归档重激活护栏（`agent/memory.py`、`agent/input_interpreter.py`）**：新增 `should_force_archived_plan_reactivation()`，当匹配到归档计划且命中显式回切词（无跨计划关联词），或 LLM 返回 `CROSS_PLAN_CORRELATE` 但问句无跨计划关联词且与当前活跃计划匹配分为 0 时，在 RL-5 之前与 `apply_interpretation_to_memory()` 内部双层强制收敛为 `PlanAction.INIT_OR_SWITCH_PLAN`、`target_plan_id = matched_archived.plan_id`、`linked_plan_ids = []`，无损重激活原 TA 计划并完整恢复 `wall_time_range` 与 `event_anchor`；
+  2. **锚点-时间窗强不变量与在线 Prompt 边界清晰化**：在归档重激活路径强制兜底 `event_anchor != None` 时由 `expanded_wall_time_range` 自动回填 `wall_time_range` 杜绝 `(sfn, wtr=None)` 矛盾态；同步更新在线解释器 `sys_prompt` 规则 2 与规则 4，明确区分回切重激活（`INIT_OR_SWITCH_PLAN`）与联合关联分析（`CROSS_PLAN_CORRELATE`），保持 `MT03` 真实跨计划关联 100% 不受影响。
+- **回归测试**：
+  - 在 `tests/test_v62_live_llm_fixes.py` 新增 `test_live07_mt02_t6_reactivation_blocks_spurious_cross_plan_correlate`（同时覆盖 MT02 T6 误判纠偏 + `4.9G → 3.5G` 纠偏链 + MT03 T7 真实 `CROSS_PLAN_CORRELATE` 负向保护）。
+
 
 

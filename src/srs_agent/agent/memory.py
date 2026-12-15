@@ -1072,6 +1072,45 @@ def should_converge_to_narrow_scope(
     )
 
 
+_EXPLICIT_SWITCH_BACK_RE = re.compile(
+    r"(回到(?:刚才|之前|前面|原来|早先|上一)|切回(?:刚才|之前|前面|原来)|返回(?:刚才|之前|前面|原来)|继续看(?:刚才|之前|前面)|再回到)",
+    re.IGNORECASE,
+)
+
+
+def should_force_archived_plan_reactivation(
+    memory: SessionWorkingMemory,
+    plan_action: PlanAction,
+    raw_question: str,
+    *,
+    matched_archived: InvestigationPlan | None,
+) -> bool:
+    """判定本轮是否应强制重激活归档计划（如 MT02 T6 '回到刚才SFN 151的TA突变，如果101改成3.5G小区呢'），
+    防止 LLM 将显式回切误判为 CROSS_PLAN_CORRELATE / DEEPEN_INVESTIGATION 导致沿用当前计划空时间窗。
+    """
+    if matched_archived is None or memory.active_plan is None:
+        return False
+    if matched_archived.plan_id == memory.active_plan.plan_id:
+        return False
+    if plan_action == PlanAction.INIT_OR_SWITCH_PLAN:
+        return False
+
+    q = (raw_question or "").strip()
+    has_correlate_cue = bool(_CROSS_PLAN_CUE_MEMORY_RE.search(q))
+    has_switch_back_cue = bool(_EXPLICIT_SWITCH_BACK_RE.search(q))
+
+    # 1) 显式回切/返回指令（回到刚才 / 切回 / 返回刚才）且无跨计划关联词 -> 必须重激活归档计划
+    if has_switch_back_cue and not has_correlate_cue:
+        return True
+
+    # 2) LLM 判成 CROSS_PLAN_CORRELATE，但问句既无跨计划关联词，也未提及当前活跃计划主题，仅命中归档计划 -> 纠偏为归档重激活
+    if plan_action == PlanAction.CROSS_PLAN_CORRELATE and not has_correlate_cue:
+        if _score_plan_reference_match(memory.active_plan, q, None) == 0:
+            return True
+
+    return False
+
+
 def apply_interpretation_to_memory(
     memory: SessionWorkingMemory,
     interp: InputInterpretationResult,
@@ -1163,9 +1202,24 @@ def apply_interpretation_to_memory(
         eff_action = PlanAction.NARROW_SCOPE
         fu = fu.model_copy(update={"proposed_stage": InvestigationStage.LOCALIZE})
 
+    # LIVE-07 纵深兜底：显式回切/重激活归档计划严禁误走 CROSS_PLAN_CORRELATE / DEEPEN_INVESTIGATION 沿用旧活跃计划空窗口
     matching_archived_on_switch: InvestigationPlan | None = None
+    forced_archived_reactivation = False
+    if eff_action != PlanAction.INIT_OR_SWITCH_PLAN and memory.archived_plans:
+        cand_archived = find_matching_archived_plan(memory, interp)
+        if should_force_archived_plan_reactivation(
+            memory,
+            eff_action,
+            interp.raw_question,
+            matched_archived=cand_archived,
+        ):
+            eff_action = PlanAction.INIT_OR_SWITCH_PLAN
+            matching_archived_on_switch = cand_archived
+            forced_archived_reactivation = True
+
     if eff_action == PlanAction.INIT_OR_SWITCH_PLAN:
-        matching_archived_on_switch = find_matching_archived_plan(memory, interp)
+        if matching_archived_on_switch is None:
+            matching_archived_on_switch = find_matching_archived_plan(memory, interp)
         if (
             matching_archived_on_switch is None
             and memory.active_plan is not None
@@ -1220,6 +1274,17 @@ def apply_interpretation_to_memory(
                     [m for m in fu.target_metrics_add if m not in reactivated.focus.target_metrics],
                 )
             _enforce_scope_non_null_lock(old_snap, reactivated.focus)
+            # 强不变量：已锁定事件锚点绝不允许出现 sfn!=None 但 wall_time_range==None 的矛盾态
+            if (
+                reactivated.focus.wall_time_range is None
+                and reactivated.focus.event_anchor is not None
+            ):
+                exp_wtr = reactivated.focus.event_anchor.expanded_wall_time_range
+                if exp_wtr is None and reactivated.focus.event_anchor.wall_time:
+                    exp_wtr = expand_event_wall_time_window(reactivated.focus.event_anchor.wall_time)
+                if exp_wtr is not None:
+                    reactivated.focus.wall_time_range = exp_wtr
+                    reactivated.focus.time_range_source = "event_anchor"
             memory.active_plan = reactivated
             _ensure_stage_plan_step(
                 reactivated,
@@ -1528,17 +1593,18 @@ def apply_interpretation_to_memory(
     if memory.active_plan is not None and memory.archived_plans:
         if eff_action != PlanAction.CROSS_PLAN_CORRELATE:
             if eff_action == PlanAction.INIT_OR_SWITCH_PLAN:
-                # 显式切换轮仅合并调用方显式传入的 linked_plan_ids（排除自身）
-                valid_archived = {p.plan_id for p in memory.archived_plans}
-                explicit_links = [
-                    pid
-                    for pid in interp.linked_plan_ids
-                    if pid in valid_archived and pid != memory.active_plan.plan_id
-                ]
-                if explicit_links:
-                    memory.active_plan.linked_plan_ids = _merge_unique_strs(
-                        memory.active_plan.linked_plan_ids, explicit_links
-                    )
+                # 显式切换轮仅合并调用方显式传入的 linked_plan_ids（排除自身；纠偏强制重激活时不继承误判的关联指针）
+                if not forced_archived_reactivation:
+                    valid_archived = {p.plan_id for p in memory.archived_plans}
+                    explicit_links = [
+                        pid
+                        for pid in interp.linked_plan_ids
+                        if pid in valid_archived and pid != memory.active_plan.plan_id
+                    ]
+                    if explicit_links:
+                        memory.active_plan.linked_plan_ids = _merge_unique_strs(
+                            memory.active_plan.linked_plan_ids, explicit_links
+                        )
             else:
                 implicit_links = _match_archived_plans_for_correlation(
                     memory,
