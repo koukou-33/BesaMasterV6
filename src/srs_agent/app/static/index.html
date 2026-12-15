@@ -74,8 +74,46 @@
     <section class="pane chat-col" aria-label="智能诊断对话">
       <div class="pane-hd">
         <h2 class="pane-title" id="curSessionTitle">请选择或新建诊断会话</h2>
-        <span class="pane-sub" id="mountedSummary">0 份已挂载</span>
+        <div class="chat-hd-meta">
+          <button type="button" class="link-action" id="headerAddFactBtn" hidden onclick="openPreAddFactStrip()" title="提问前预先记录频段、共站或测试对象背景事实">+ 记录背景事实</button>
+          <span class="pane-sub" id="mountedSummary">0 份已挂载</span>
+        </div>
       </div>
+
+      <!-- 会话工作记忆与活跃调查计划通栏发丝线条（无焦点且无背景事实时自动隐藏） -->
+      <div class="context-plan-strip" id="contextPlanStrip" hidden aria-label="当前调查焦点与已记录背景">
+        <div class="cps-row" id="cpsFocusRow">
+          <div class="cps-focus-text">
+            <span class="cps-label">焦点</span>
+            <span class="cps-focus-val" id="cpsFocusSummary">全局观测</span>
+            <span class="cps-linked-note" id="cpsLinkedPlansNote" hidden></span>
+          </div>
+          <div class="cps-actions">
+            <select id="cpsPlanSelect" class="cps-plan-select" hidden onchange="handlePlanSelectChange(this.value)" aria-label="切换会话调查计划"></select>
+            <button type="button" class="link-action" id="cpsNewPlanBtn" hidden onclick="createNewSessionPlan()" title="归档当前调查计划并开启新主线（保留已记录背景事实）">+ 新建计划</button>
+            <button type="button" class="link-action" id="cpsResetFocusBtn" hidden onclick="resetSessionFocus()" title="清空局部时间窗与事件锚点，保留已记录背景事实">重置焦点</button>
+          </div>
+        </div>
+
+        <div class="cps-row" id="cpsFactsRow">
+          <div class="cps-facts-wrap">
+            <span class="cps-label">背景事实</span>
+            <div class="cps-facts-list" id="cpsFactsList"></div>
+            <form class="cps-fact-form" id="cpsFactForm" hidden onsubmit="submitInlineFact(event)">
+              <input id="cpsFactInput" type="text" placeholder="如 101=4.9G 或 101与302共站同覆盖" aria-label="输入背景事实" onkeydown="if(event.key==='Escape'){ event.preventDefault(); closeInlineFactForm(); }" />
+              <button type="submit" class="link-action" id="cpsFactSaveBtn">保存</button>
+              <button type="button" class="link-action cps-muted-action" onclick="closeInlineFactForm()">取消</button>
+            </form>
+          </div>
+          <button type="button" class="link-action" id="cpsAddFactBtn" onclick="openInlineFactForm()">+ 补充背景</button>
+        </div>
+
+        <details class="plan-drawer" id="cpsPlanDrawer" hidden>
+          <summary class="plan-drawer-summary" id="cpsPlanSummary">调查计划与因果假设账本</summary>
+          <div class="plan-drawer-body" id="cpsPlanDrawerBody"></div>
+        </details>
+      </div>
+
       <div class="pane-bd" id="turnStream"></div>
       <div class="composer-quickbar" id="jointQuickBar">
         <span id="jointQuickHint">已检测到 L2 537 + L1 SRS 挂载，可直接发起固化 5 步联合对照分析</span>
@@ -295,6 +333,7 @@ function renderMarkdownSafe(md, opts = {}) {
   const lines = String(md).replace(/\r\n/g, "\n").split("\n");
   let html = "";
   let ulDepth = 0; // 0 = none, 1 = top ul, 2 = nested ul
+  let inOl = false;
   let inTable = false;
   let tableHeaderHtml = "";
   let tableRows = [];
@@ -308,10 +347,17 @@ function renderMarkdownSafe(md, opts = {}) {
     }
   };
 
+  const closeOl = () => {
+    if (inOl) {
+      html += "</ol>";
+      inOl = false;
+    }
+  };
+
   const flushTable = () => {
     if (!inTable) return;
     const tbl = `<div class="table-wrap"><table><thead><tr>${tableHeaderHtml}</tr></thead><tbody>${tableRows.join("")}</tbody></table></div>`;
-    if (editorial && inClaimsSection && tableRows.length > 10) {
+    if (editorial && inClaimsSection && tableRows.length > 5) {
       html += `<details class="claims-accordion"><summary>查看全部 ${tableRows.length} 条经核验的证据链断言明细</summary>${tbl}</details>`;
     } else {
       html += tbl;
@@ -324,6 +370,7 @@ function renderMarkdownSafe(md, opts = {}) {
   const closeConclusionIfOpen = () => {
     if (inConclusionBlock) {
       closeUlTo(0);
+      closeOl();
       flushTable();
       html += "</div>";
       inConclusionBlock = false;
@@ -332,6 +379,7 @@ function renderMarkdownSafe(md, opts = {}) {
 
   const closeAllBlocks = () => {
     closeUlTo(0);
+    closeOl();
     flushTable();
   };
 
@@ -368,6 +416,7 @@ function renderMarkdownSafe(md, opts = {}) {
     }
     if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
       closeUlTo(0);
+      closeOl();
       const cells = trimmed.slice(1, -1).split("|").map(c => c.trim());
       if (cells.every(c => /^:?-{2,}:?$/.test(c))) continue;
       if (!inTable) {
@@ -382,6 +431,7 @@ function renderMarkdownSafe(md, opts = {}) {
     const subBulletMatch = raw.match(/^\s{2,}[-*]\s+(.*)$/);
     if (subBulletMatch) {
       flushTable();
+      closeOl();
       if (ulDepth === 0) {
         html += "<ul><li>";
         ulDepth = 1;
@@ -396,12 +446,24 @@ function renderMarkdownSafe(md, opts = {}) {
     }
     if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
       flushTable();
+      closeOl();
       if (ulDepth === 2) closeUlTo(1);
       if (ulDepth === 0) {
         html += "<ul>";
         ulDepth = 1;
       }
       html += `<li>${inline(trimmed.slice(2))}</li>`;
+      continue;
+    }
+    const olMatch = trimmed.match(/^(\d+)\.\s+(.*)$/);
+    if (olMatch) {
+      flushTable();
+      closeUlTo(0);
+      if (!inOl) {
+        html += "<ol>";
+        inOl = true;
+      }
+      html += `<li>${inline(olMatch[2])}</li>`;
       continue;
     }
     closeAllBlocks();
@@ -497,8 +559,14 @@ async function refreshAll() {
   renderSidebar();
   scheduleIngestingSync();
   syncBackgroundImports();
-  if (activeSessionId) await loadTurns();
-  else {
+  if (activeSessionId) {
+    await Promise.all([loadTurns(), loadSessionMemory(activeSessionId)]);
+  } else {
+    abortLocalStreamView();
+    sessionMemoryState = null;
+    forceShowFactStrip = false;
+    editingFactId = null;
+    renderContextPlanStrip(null);
     document.getElementById("turnStream").innerHTML = "";
     resetJointPanel();
     resetChartPanel("请先在左侧新建或选择一个诊断会话");
@@ -623,9 +691,16 @@ function runQuickJointAnalysis() {
 }
 
 async function selectSession(sid) {
+  if (sid !== activeSessionId) {
+    forceShowFactStrip = false;
+    editingFactId = null;
+    if (activeTurnSessionId && activeTurnSessionId !== sid) {
+      abortLocalStreamView();
+    }
+  }
   activeSessionId = sid;
   renderSidebar();
-  await loadTurns();
+  await Promise.all([loadTurns(), loadSessionMemory(sid)]);
 }
 
 async function newSession() {
@@ -1229,7 +1304,13 @@ function resetChartPanel(emptyMsg, opts) {
 async function displayTurn(turn, idx, seq) {
   activeTurnIdx = idx;
   document.querySelectorAll("#turnStream .turn-entry").forEach((el, i) => {
-    el.classList.toggle("active", i === idx);
+    const isAct = i === idx;
+    el.classList.toggle("active", isAct);
+    const linkEl = el.querySelector(".turn-report-link");
+    if (linkEl) {
+      linkEl.textContent = isAct ? "右侧已同步详尽报告" : "右侧查看详尽报告 →";
+      linkEl.setAttribute("aria-current", isAct ? "true" : "false");
+    }
   });
   resetJointPanel();
   if (!turn) {
@@ -1302,9 +1383,592 @@ async function switchTurnChart(aid, btnEl) {
   await renderChartArtifact(aid, turnLoadSeq, myChartSeq);
 }
 
+/* ---------------- v6.2 Session Working Memory & Context Plan Strip ---------------- */
+let sessionMemoryState = null;
+let memLoadSeq = 0;
+let editingFactId = null;
+let forceShowFactStrip = false;
+let activeEventSource = null;
+let activeStreamingTurnId = null;
+let activeStreamingCancelUrl = null;
+let cancelFallbackTimer = null;
+
+const MEM_STAGE_LABELS = {
+  OBSERVE: "全局观测",
+  LOCALIZE: "局部定位",
+  CAUSAL_DEEP_DIVE: "因果深挖",
+  HYPOTHESIS_REFINEMENT: "假设精炼"
+};
+
+function truncateText(s, maxLen = 28) {
+  const str = String(s || "").trim();
+  if (str.length <= maxLen) return str;
+  return str.slice(0, Math.max(1, maxLen - 1)) + "…";
+}
+
+function getMemoryBackground(mem) {
+  if (!mem || typeof mem !== "object") return {};
+  return mem.background_memory || mem.background || {};
+}
+
+function isFactActive(f) {
+  if (!f || typeof f !== "object") return false;
+  if (typeof f.active === "boolean") return f.active;
+  if (typeof f.status === "string") return f.status.toUpperCase() === "ACTIVE";
+  return !f.superseded_by;
+}
+
+function formatFactLabel(f) {
+  if (!f) return "";
+  if (typeof f.display_text === "string" && f.display_text.trim()) return f.display_text.trim();
+  if (typeof f.raw_text === "string" && f.raw_text.trim()) return f.raw_text.trim();
+  if (typeof f.raw_statement === "string" && f.raw_statement.trim()) return f.raw_statement.trim();
+  const rawSubj = String(f.subject || f.entity_id || f.entity_key || f.fact_key || "").trim();
+  const shortSubj = rawSubj.includes("_") && /^\d+_\d+$/.test(rawSubj)
+    ? rawSubj.split("_").pop()
+    : (rawSubj.includes(":") ? (rawSubj.split(":")[1] || rawSubj) : rawSubj);
+  const unit = f.unit && !String(f.value ?? "").endsWith(String(f.unit)) ? String(f.unit) : "";
+  const valStr = f.value != null ? `${f.value}${unit}` : "";
+  if (shortSubj && valStr) return `${shortSubj}=${valStr}`;
+  if (f.attribute && valStr) return `${f.attribute}=${valStr}`;
+  return valStr || shortSubj || "已记录背景";
+}
+
+function getEditableFactText(f) {
+  if (!f) return "";
+  return String(f.raw_text || f.raw_statement || f.display_text || formatFactLabel(f) || "").trim();
+}
+
+function hasAnyMemoryContent(mem) {
+  if (!mem || typeof mem !== "object") return false;
+  const bg = getMemoryBackground(mem);
+  const facts = (bg.domain_facts || []).filter(isFactActive);
+  const notes = (bg.metric_definitions || []).filter(n => !n.status || n.status === "ACTIVE");
+  const plan = mem.active_plan || null;
+  const focus = plan?.focus || {};
+  const hasPlan = Boolean(
+    plan && (
+      plan.plan_id ||
+      plan.title ||
+      plan.problem_statement ||
+      (Array.isArray(focus.target_metrics) && focus.target_metrics.length) ||
+      focus.wall_time_range ||
+      focus.slot_range ||
+      focus.rb_range ||
+      focus.event_anchor ||
+      (Array.isArray(plan.plan_steps) && plan.plan_steps.length) ||
+      (Array.isArray(plan.hypothesis_ledger) && plan.hypothesis_ledger.length)
+    )
+  );
+  const archived = Array.isArray(mem.archived_plans) ? mem.archived_plans : [];
+  return Boolean(facts.length > 0 || notes.length > 0 || hasPlan || archived.length > 0);
+}
+
+async function loadSessionMemory(sid = activeSessionId) {
+  const mySeq = ++memLoadSeq;
+  if (!sid) {
+    sessionMemoryState = null;
+    renderContextPlanStrip(null);
+    return null;
+  }
+  try {
+    const r = await fetch(`/api/sessions/${encodeURIComponent(sid)}/memory`, {
+      headers: { "Accept": "application/json" }
+    });
+    if (mySeq !== memLoadSeq || sid !== activeSessionId) return sessionMemoryState;
+    if (r.status === 404) {
+      sessionMemoryState = null;
+      renderContextPlanStrip(null);
+      return null;
+    }
+    if (!r.ok) {
+      renderContextPlanStrip(sessionMemoryState);
+      return sessionMemoryState;
+    }
+    const data = await r.json();
+    if (mySeq !== memLoadSeq || sid !== activeSessionId) return sessionMemoryState;
+    sessionMemoryState = data || null;
+    renderContextPlanStrip(sessionMemoryState);
+    return sessionMemoryState;
+  } catch (_) {
+    if (mySeq === memLoadSeq && sid === activeSessionId) {
+      renderContextPlanStrip(sessionMemoryState);
+    }
+    return null;
+  }
+}
+
+function formatHypothesisConfidence(h) {
+  const raw = h?.confidence ?? h?.confidence_score;
+  if (raw === null || raw === undefined || raw === "" || Number.isNaN(Number(raw))) return "";
+  const num = Number(raw);
+  const pct = num <= 1 && num >= 0 ? Math.round(num * 100) : Math.round(num);
+  return `${pct}%`;
+}
+
+function formatHypothesisVerdict(stRaw) {
+  const st = String(stRaw || "OPEN").toUpperCase();
+  if (st === "CONFIRMED") return { code: "CONFIRMED", cls: "verdict-confirmed", rowCls: "is-confirmed" };
+  if (st === "PLAUSIBLE") return { code: "PLAUSIBLE", cls: "verdict-plausible", rowCls: "is-plausible" };
+  if (st === "FALSIFIED") return { code: "FALSIFIED", cls: "verdict-falsified", rowCls: "is-falsified" };
+  if (st === "INSUFFICIENT_DATA") return { code: "INSUFFICIENT_DATA", cls: "verdict-muted", rowCls: "is-pending" };
+  return { code: st, cls: "verdict-open", rowCls: "is-open" };
+}
+
+function formatPlanStepStatus(stRaw) {
+  const st = String(stRaw || "PENDING").toUpperCase();
+  if (st === "COMPLETED" || st === "DONE" || st === "VERIFIED") {
+    return { mark: "✓", cls: "status-ok", rowCls: "is-done", done: true };
+  }
+  if (st === "SKIPPED_REUSED" || st === "REUSED") {
+    return { mark: "↺", cls: "ctx-note", rowCls: "is-done", done: true };
+  }
+  if (st === "IN_PROGRESS" || st === "RUNNING") {
+    return { mark: "→", cls: "ctx-note", rowCls: "is-running", done: false };
+  }
+  if (st === "BLOCKED") {
+    return { mark: "!", cls: "status-warn", rowCls: "is-blocked", done: false };
+  }
+  return { mark: "·", cls: "", rowCls: "is-pending", done: false };
+}
+
+function renderContextPlanStrip(mem) {
+  const strip = document.getElementById("contextPlanStrip");
+  const headerAddBtn = document.getElementById("headerAddFactBtn");
+  if (!strip) return;
+
+  if (!activeSessionId) {
+    strip.hidden = true;
+    if (headerAddBtn) headerAddBtn.hidden = true;
+    return;
+  }
+
+  const bg = getMemoryBackground(mem);
+  const facts = (bg.domain_facts || []).filter(isFactActive);
+  const metricNotes = (bg.metric_definitions || []).filter(n => !n.status || n.status === "ACTIVE");
+  const plan = mem?.active_plan || null;
+  const archived = Array.isArray(mem?.archived_plans) ? mem.archived_plans : [];
+  const focus = plan?.focus || {};
+  const showStrip = Boolean(forceShowFactStrip || hasAnyMemoryContent(mem));
+
+  strip.hidden = !showStrip;
+  if (headerAddBtn) headerAddBtn.hidden = showStrip;
+  if (!showStrip) return;
+
+  // 1. Active Focus Line
+  const stageKey = String(focus.stage || (plan ? "OBSERVE" : "")).toUpperCase();
+  const focusParts = [];
+  if (MEM_STAGE_LABELS[stageKey]) focusParts.push(MEM_STAGE_LABELS[stageKey]);
+  if (Array.isArray(focus.target_metrics) && focus.target_metrics.length) {
+    const shown = focus.target_metrics.slice(0, 3).join("/");
+    const extra = focus.target_metrics.length > 3 ? ` +${focus.target_metrics.length - 3}` : "";
+    focusParts.push(shown + extra);
+  }
+  if (Array.isArray(focus.target_cells) && focus.target_cells.length) {
+    focusParts.push(`小区 ${focus.target_cells.join(", ")}`);
+  }
+  if (Array.isArray(focus.wall_time_range) && (focus.wall_time_range[0] || focus.wall_time_range[1])) {
+    focusParts.push(`${focus.wall_time_range[0] || "起点"}~${focus.wall_time_range[1] || "终点"}`);
+  } else if (typeof focus.wall_time_range === "string" && focus.wall_time_range.trim()) {
+    focusParts.push(focus.wall_time_range.trim());
+  } else if (Array.isArray(focus.slot_range) && focus.slot_range.length >= 2) {
+    focusParts.push(`slot ${focus.slot_range[0]}~${focus.slot_range[1]}`);
+  }
+  if (Array.isArray(focus.rb_range) && focus.rb_range.length >= 2) {
+    focusParts.push(`RB ${focus.rb_range[0]}~${focus.rb_range[1]}`);
+  }
+  if (focus.event_anchor) {
+    if (typeof focus.event_anchor === "string") {
+      focusParts.push(focus.event_anchor);
+    } else if (focus.event_anchor.sfn != null) {
+      const cellSuffix = focus.event_anchor.cell_key ? ` (${focus.event_anchor.cell_key})` : "";
+      focusParts.push(`SFN ${focus.event_anchor.sfn}${cellSuffix}`);
+    } else if (focus.event_anchor.wall_time) {
+      focusParts.push(`锚点 ${focus.event_anchor.wall_time}`);
+    }
+  }
+
+  const fallbackFocus = plan
+    ? truncateText(plan.title || plan.problem_statement || plan.root_question || "全局观测", 44)
+    : "全局观测";
+  document.getElementById("cpsFocusSummary").textContent = focusParts.join(" · ") || fallbackFocus;
+
+  const linkedIds = Array.isArray(plan?.linked_plan_ids) ? plan.linked_plan_ids.filter(Boolean) : [];
+  const linkedEl = document.getElementById("cpsLinkedPlansNote");
+  if (linkedEl) {
+    if (linkedIds.length > 0) {
+      const linkedTitles = linkedIds.map(pid => {
+        const hit = archived.find(a => a.plan_id === pid);
+        return hit ? (hit.title || hit.problem_statement || hit.plan_id) : pid;
+      });
+      linkedEl.hidden = false;
+      linkedEl.textContent = `· 关联计划 ${linkedIds.length} 项`;
+      linkedEl.title = `跨计划关联证据: ${linkedTitles.join("；")}`;
+    } else {
+      linkedEl.hidden = true;
+      linkedEl.textContent = "";
+      linkedEl.title = "";
+    }
+  }
+
+  const planSel = document.getElementById("cpsPlanSelect");
+  const newPlanBtn = document.getElementById("cpsNewPlanBtn");
+  if (planSel) {
+    if (archived.length > 0) {
+      const opts = [];
+      if (plan && plan.plan_id) {
+        const curLbl = truncateText(plan.title || plan.problem_statement || plan.root_question || plan.plan_id, 24);
+        opts.push(`<option value="${escapeHtml(plan.plan_id)}" selected>当前: ${escapeHtml(curLbl)}</option>`);
+      } else {
+        opts.push('<option value="__none__" selected>当前: 待新建调查计划</option>');
+      }
+      archived.forEach(ap => {
+        const apStage = MEM_STAGE_LABELS[String(ap.stage || ap.focus?.stage || "").toUpperCase()] || "";
+        const apMetrics = (ap.target_metrics || ap.focus?.target_metrics || []).slice(0, 2).join("/");
+        const apTitle = truncateText(ap.title || ap.problem_statement || ap.root_question || ap.plan_id, 22);
+        const sub = [apMetrics, apStage].filter(Boolean).join(" · ");
+        opts.push(`<option value="${escapeHtml(ap.plan_id)}">历史: ${escapeHtml(apTitle)}${sub ? ` (${escapeHtml(sub)})` : ""}</option>`);
+      });
+      opts.push('<option value="__new_plan__">+ 新建计划</option>');
+      planSel.innerHTML = opts.join("");
+      planSel.hidden = false;
+      if (newPlanBtn) newPlanBtn.hidden = true;
+    } else {
+      planSel.hidden = true;
+      if (newPlanBtn) newPlanBtn.hidden = !Boolean(plan && plan.plan_id);
+    }
+  }
+
+  const hasScopedFocus = Boolean(
+    (Array.isArray(focus.wall_time_range) && (focus.wall_time_range[0] || focus.wall_time_range[1])) ||
+    (typeof focus.wall_time_range === "string" && focus.wall_time_range.trim()) ||
+    focus.slot_range ||
+    focus.rb_range ||
+    focus.event_anchor ||
+    (Array.isArray(focus.target_cells) && focus.target_cells.length) ||
+    (stageKey && stageKey !== "OBSERVE")
+  );
+  const resetBtn = document.getElementById("cpsResetFocusBtn");
+  if (resetBtn) resetBtn.hidden = !hasScopedFocus;
+
+  // 2. Background Facts Line
+  const listEl = document.getElementById("cpsFactsList");
+  const formEl = document.getElementById("cpsFactForm");
+  const formOpen = Boolean(formEl && !formEl.hidden);
+  if (listEl) {
+    const factChips = facts.map(f => {
+      const lbl = formatFactLabel(f);
+      const fid = String(f.fact_id || "");
+      return `<span class="cps-fact-ctl">` +
+        `<button type="button" class="cps-fact-edit-btn" data-fact-id="${escapeHtml(fid)}" onclick="startEditFact(this.dataset.factId)" title="点击修改该背景事实">${escapeHtml(lbl)}</button>` +
+        `<button type="button" class="cps-fact-del-btn" data-fact-id="${escapeHtml(fid)}" onclick="deleteMemoryFact(this.dataset.factId)" title="移除该背景事实" aria-label="移除背景事实">×</button>` +
+        `</span>`;
+    });
+    const noteChips = metricNotes.map(n => {
+      const txt = n.metric_name ? `${n.metric_name}: ${truncateText(n.content, 24)}` : truncateText(n.content, 28);
+      return `<span class="cps-empty-note" title="${escapeHtml(n.content || "")}">${escapeHtml(txt)}</span>`;
+    });
+    const combined = [...factChips, ...noteChips];
+    if (combined.length) {
+      listEl.innerHTML = combined.join("");
+    } else if (formOpen) {
+      listEl.innerHTML = "";
+    } else {
+      listEl.innerHTML = '<span class="cps-empty-note">暂未声明特定频段、共站或测试对象背景</span>';
+    }
+  }
+
+  // 3. Collapsible Plan Steps & Hypothesis Ledger Drawer
+  const drawer = document.getElementById("cpsPlanDrawer");
+  const summaryEl = document.getElementById("cpsPlanSummary");
+  const bodyEl = document.getElementById("cpsPlanDrawerBody");
+  if (!drawer || !summaryEl || !bodyEl) return;
+
+  const steps = Array.isArray(plan?.plan_steps) ? plan.plan_steps : [];
+  const hyps = Array.isArray(plan?.hypothesis_ledger) ? plan.hypothesis_ledger : [];
+  const linkedPlans = archived.filter(ap => linkedIds.includes(ap.plan_id));
+
+  if (!steps.length && !hyps.length && !linkedPlans.length) {
+    drawer.hidden = true;
+    return;
+  }
+
+  const wasOpen = drawer.open;
+  drawer.hidden = false;
+  drawer.open = wasOpen;
+
+  const doneCnt = steps.filter(s => formatPlanStepStatus(s.status).done).length;
+  const sumParts = [];
+  if (steps.length) sumParts.push(`计划步骤 ${doneCnt}/${steps.length}`);
+  if (hyps.length) {
+    let cCnt = 0, pCnt = 0, fCnt = 0;
+    hyps.forEach(h => {
+      const st = String(h.status || "OPEN").toUpperCase();
+      if (st === "CONFIRMED") cCnt++;
+      else if (st === "PLAUSIBLE") pCnt++;
+      else if (st === "FALSIFIED") fCnt++;
+    });
+    sumParts.push(`假设 CONFIRMED ${cCnt} · PLAUSIBLE ${pCnt} · FALSIFIED ${fCnt}`);
+  }
+  if (linkedPlans.length) sumParts.push(`关联计划 ${linkedPlans.length}`);
+  summaryEl.textContent = sumParts.join("  ·  ") || "调查计划与因果假设账本";
+
+  let colsHtml = "";
+  if (steps.length) {
+    const rowsHtml = steps.map(s => {
+      const st = formatPlanStepStatus(s.status);
+      const reusedCnt = Array.isArray(s.reused_artifact_ids) ? s.reused_artifact_ids.length : 0;
+      const prodCnt = Array.isArray(s.produced_artifact_ids) ? s.produced_artifact_ids.length : (s.artifact_id ? 1 : 0);
+      const artNote = reusedCnt > 0
+        ? `复用 ${reusedCnt}`
+        : (prodCnt > 0 ? `产物 ${prodCnt}` : "");
+      return `
+        <li class="plan-step-row ${st.rowCls}">
+          <span class="plan-step-main">
+            <span class="plan-step-mark ${st.cls}">${st.mark}</span>
+            <span>${escapeHtml(s.title || s.description || s.step_id || "诊断步骤")}</span>
+          </span>
+          ${artNote ? `<span class="plan-step-art">${escapeHtml(artNote)}</span>` : ""}
+        </li>
+      `;
+    }).join("");
+    colsHtml += `
+      <div class="plan-sub-col">
+        <div class="plan-sub-hd">调查步骤清单 (${doneCnt}/${steps.length})</div>
+        <ul class="plan-step-list">${rowsHtml}</ul>
+      </div>
+    `;
+  }
+
+  if (hyps.length) {
+    const hypRowsHtml = hyps.map(h => {
+      const vd = formatHypothesisVerdict(h.status);
+      const confTxt = formatHypothesisConfidence(h);
+      const staleNote = h.is_stale ? " (待刷新)" : "";
+      return `
+        <li class="plan-hyp-row ${vd.rowCls}">
+          <span class="plan-hyp-main">${escapeHtml((h.title || h.hypothesis_id || "候选假设") + staleNote)}</span>
+          <span class="plan-hyp-meta">
+            <span class="${vd.cls}">${escapeHtml(vd.code)}</span>
+            ${confTxt ? `<span>${escapeHtml(confTxt)}</span>` : ""}
+          </span>
+        </li>
+      `;
+    }).join("");
+    colsHtml += `
+      <div class="plan-sub-col">
+        <div class="plan-sub-hd">因果假设账本 (${hyps.length})</div>
+        <ul class="plan-hyp-list">${hypRowsHtml}</ul>
+      </div>
+    `;
+  }
+
+  if (linkedPlans.length) {
+    const linkedTxt = linkedPlans.map(lp => {
+      const t = lp.title || lp.problem_statement || lp.plan_id;
+      const dg = lp.conclusion_digest ? `（${truncateText(lp.conclusion_digest, 48)}）` : "";
+      return `${t}${dg}`;
+    }).join("；");
+    colsHtml += `<div class="plan-linked-row">跨计划关联主线：${escapeHtml(linkedTxt)}</div>`;
+  }
+
+  bodyEl.innerHTML = colsHtml;
+}
+
+function openPreAddFactStrip() {
+  if (!activeSessionId) return alert("请先在左侧新建或选择诊断会话");
+  forceShowFactStrip = true;
+  renderContextPlanStrip(sessionMemoryState);
+  openInlineFactForm();
+}
+
+function openInlineFactForm(prefillText = "", factId = null) {
+  if (!activeSessionId) return alert("请先在左侧新建或选择诊断会话");
+  editingFactId = factId || null;
+  forceShowFactStrip = true;
+  const strip = document.getElementById("contextPlanStrip");
+  const headerAddBtn = document.getElementById("headerAddFactBtn");
+  const formEl = document.getElementById("cpsFactForm");
+  const addBtn = document.getElementById("cpsAddFactBtn");
+  const inp = document.getElementById("cpsFactInput");
+  const saveBtn = document.getElementById("cpsFactSaveBtn");
+  if (strip) strip.hidden = false;
+  if (headerAddBtn) headerAddBtn.hidden = true;
+  if (formEl) formEl.hidden = false;
+  if (addBtn) addBtn.hidden = true;
+  if (saveBtn) saveBtn.textContent = editingFactId ? "更新" : "保存";
+  renderContextPlanStrip(sessionMemoryState);
+  if (inp) {
+    inp.value = prefillText || "";
+    inp.focus();
+    const len = inp.value.length;
+    inp.setSelectionRange(len, len);
+  }
+}
+
+function closeInlineFactForm() {
+  editingFactId = null;
+  const formEl = document.getElementById("cpsFactForm");
+  const addBtn = document.getElementById("cpsAddFactBtn");
+  const inp = document.getElementById("cpsFactInput");
+  const saveBtn = document.getElementById("cpsFactSaveBtn");
+  if (inp) inp.value = "";
+  if (formEl) formEl.hidden = true;
+  if (addBtn) addBtn.hidden = false;
+  if (saveBtn) saveBtn.textContent = "保存";
+  if (!hasAnyMemoryContent(sessionMemoryState)) {
+    forceShowFactStrip = false;
+  }
+  renderContextPlanStrip(sessionMemoryState);
+}
+
+function startEditFact(factId) {
+  if (!factId) return;
+  const bg = getMemoryBackground(sessionMemoryState);
+  const hit = (bg.domain_facts || []).find(f => String(f.fact_id) === String(factId));
+  openInlineFactForm(hit ? getEditableFactText(hit) : "", factId);
+}
+
+async function patchSessionMemoryFact({ op, fact_id = null, raw_text = "", category = "ENTITY_PROFILE" }) {
+  const sid = activeSessionId;
+  if (!sid) return alert("请先创建或选择诊断会话");
+  const url = `/api/sessions/${encodeURIComponent(sid)}/memory/facts`;
+  const payload = { op };
+  if (fact_id) payload.fact_id = fact_id;
+  if (raw_text) payload.raw_text = raw_text;
+  if (category) payload.category = category;
+
+  let r = await fetch(url, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+
+  if (r.status === 422) {
+    const mappedOp = op === "add" ? "upsert" : (op === "update" ? "edit" : (op === "delete" ? "retract" : op));
+    const item = { op: mappedOp, raw_text: raw_text || "" };
+    if (fact_id) item.fact_id = fact_id;
+    if (category) item.category = category;
+    r = await fetch(url, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mutations: [item] })
+    });
+  }
+
+  if (!r.ok) {
+    const txt = await r.text();
+    let detail = txt;
+    try { const j = JSON.parse(txt); detail = j.detail || txt; } catch (_) {}
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+
+  const data = await r.json();
+  const nextMem = (data && (data.background_memory || data.background || data.active_plan !== undefined))
+    ? data
+    : (data && data.memory ? data.memory : null);
+  if (nextMem) {
+    sessionMemoryState = nextMem;
+    renderContextPlanStrip(sessionMemoryState);
+  } else {
+    await loadSessionMemory(sid);
+  }
+}
+
+async function submitInlineFact(ev) {
+  if (ev) ev.preventDefault();
+  const inp = document.getElementById("cpsFactInput");
+  const saveBtn = document.getElementById("cpsFactSaveBtn");
+  const raw = (inp ? inp.value : "").trim();
+  if (!raw) return;
+  const targetFactId = editingFactId;
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    await patchSessionMemoryFact({
+      op: targetFactId ? "update" : "add",
+      fact_id: targetFactId || null,
+      raw_text: raw,
+      category: "ENTITY_PROFILE"
+    });
+    closeInlineFactForm();
+  } catch (err) {
+    alert(`保存背景事实失败：${err.message}`);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+async function deleteMemoryFact(factId) {
+  if (!factId) return;
+  try {
+    await patchSessionMemoryFact({ op: "delete", fact_id: factId });
+    if (editingFactId && String(editingFactId) === String(factId)) {
+      closeInlineFactForm();
+    }
+  } catch (err) {
+    alert(`移除背景事实失败：${err.message}`);
+  }
+}
+
+const retractMemoryFact = deleteMemoryFact;
+
+async function postSessionPlanReset(action, targetPlanId = null) {
+  const sid = activeSessionId;
+  if (!sid) return;
+  const bodyObj = { action };
+  if (targetPlanId) bodyObj.target_plan_id = targetPlanId;
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(sid)}/plan/reset`, {
+      method: "POST",
+      body: JSON.stringify(bodyObj)
+    });
+    const nextMem = (data && (data.background_memory || data.background || data.active_plan !== undefined))
+      ? data
+      : (data && data.memory ? data.memory : null);
+    if (nextMem) {
+      sessionMemoryState = nextMem;
+      renderContextPlanStrip(sessionMemoryState);
+    } else {
+      await loadSessionMemory(sid);
+    }
+  } catch (err) {
+    alert(`调查计划操作失败：${err.message}`);
+    await loadSessionMemory(sid);
+  }
+}
+
+async function resetSessionFocus() {
+  await postSessionPlanReset("reset_focus");
+}
+
+async function createNewSessionPlan() {
+  await postSessionPlanReset("new_plan");
+}
+
+async function switchArchivedPlan(planId) {
+  if (!planId) return;
+  if (planId === "__new_plan__") {
+    await postSessionPlanReset("new_plan");
+    return;
+  }
+  const curId = sessionMemoryState?.active_plan?.plan_id || "";
+  if (planId === "__none__" || planId === curId) return;
+  await postSessionPlanReset("switch_plan", planId);
+}
+
+async function handlePlanSelectChange(val) {
+  await switchArchivedPlan(val);
+}
+
+/* ---------------- Turn Status, Inline HITL & Dual-Layer Stream Rendering ---------------- */
 function statusLabel(st) {
   if (st === "COMPLETED") return { text: "已完成", cls: "status-ok" };
+  if (st === "COMPLETED_FACT_ONLY") return { text: "事实与边界", cls: "status-warn" };
+  if (st === "PARTIAL_BUDGET") return { text: "预算收敛", cls: "status-warn" };
   if (st === "WAITING_HITL") return { text: "待确认", cls: "status-warn" };
+  if (st === "RUNNING") return { text: "实时诊断中", cls: "ctx-note" };
+  if (st === "CANCELLED") return { text: "已停止", cls: "status-warn" };
+  if (st === "FAILED") return { text: "执行异常", cls: "status-err" };
   return { text: st || "边界说明", cls: "status-warn" };
 }
 
@@ -1314,6 +1978,83 @@ function toggleTurnExpand(ev, btnEl) {
   if (!wrap) return;
   const clamped = wrap.classList.toggle("is-clamped");
   btnEl.textContent = clamped ? "展开完整结论" : "收起";
+}
+
+function normalizeHitlOptions(hitlSrc) {
+  const rawOpts = Array.isArray(hitlSrc?.options) ? hitlSrc.options : [];
+  if (!rawOpts.length) {
+    return [
+      { id: "confirm_all", label: "按当前全部已启用数据集继续分析", description: "" },
+      { id: "cancel", label: "取消本轮分析", description: "" }
+    ];
+  }
+  return rawOpts.map((o, idx) => {
+    if (typeof o === "string") {
+      return { id: o, label: o, description: "", slot_range: null, rb_range: null };
+    }
+    const id = String(o.id || o.choice || o.user_choice || o.value || `opt_${idx + 1}`);
+    const label = String(o.label || o.title || o.text || id);
+    const description = String(o.description || o.hint || "");
+    return {
+      id,
+      label,
+      description,
+      slot_range: Array.isArray(o.slot_range) ? o.slot_range : null,
+      rb_range: Array.isArray(o.rb_range) ? o.rb_range : null
+    };
+  });
+}
+
+function renderHitlBlockHtml(analysisId, hitlSrc) {
+  const promptTxt = String(
+    hitlSrc?.hitl_prompt ||
+    hitlSrc?.ambiguity_reason ||
+    hitlSrc?.message ||
+    "检测到分析口径存在歧义，请选择继续方式："
+  );
+  const options = normalizeHitlOptions(hitlSrc);
+  const aid = String(analysisId || hitlSrc?.analysis_id || "");
+  const optsHtml = options.map(opt => {
+    const isCancel = opt.id === "cancel" || /取消/.test(opt.label);
+    const slotAttr = opt.slot_range ? ` data-slot-range="${escapeHtml(JSON.stringify(opt.slot_range))}"` : "";
+    const rbAttr = opt.rb_range ? ` data-rb-range="${escapeHtml(JSON.stringify(opt.rb_range))}"` : "";
+    return `
+      <button
+        type="button"
+        class="turn-hitl-opt ${isCancel ? "is-cancel-opt" : ""}"
+        data-analysis-id="${escapeHtml(aid)}"
+        data-choice-id="${escapeHtml(opt.id)}"${slotAttr}${rbAttr}
+        onclick="handleHitlOptionClick(event, this)"
+      >
+        <span class="turn-hitl-opt-main">
+          <span>${escapeHtml(opt.label)}</span>
+          ${opt.description ? `<span class="turn-hitl-opt-sub">${escapeHtml(opt.description)}</span>` : ""}
+        </span>
+        <span class="turn-hitl-opt-arrow" aria-hidden="true">${isCancel ? "×" : "→"}</span>
+      </button>
+    `;
+  }).join("");
+
+  return `
+    <div class="turn-hitl-block" onclick="event.stopPropagation()">
+      <div class="turn-hitl-prompt">${renderMarkdownSafe(promptTxt)}</div>
+      <div class="turn-hitl-options">${optsHtml}</div>
+    </div>
+  `;
+}
+
+function renderStepTrailHtml(steps) {
+  if (!Array.isArray(steps) || !steps.length) return "";
+  return steps.map((s, idx) => {
+    const isLast = idx === steps.length - 1;
+    let cls = "turn-step-node is-done";
+    if (isLast && !s.completed) {
+      cls = s.kind === "repair" ? "turn-step-node is-repair" : "turn-step-node is-current";
+    } else if (s.kind === "repair") {
+      cls = "turn-step-node is-repair-done";
+    }
+    return `<span class="${cls}">${escapeHtml(s.label)}</span>`;
+  }).join('<span class="turn-step-arrow" aria-hidden="true">→</span>');
 }
 
 async function loadTurns() {
@@ -1341,25 +2082,61 @@ async function loadTurns() {
       const pi = t.parsed_intent || {};
       const st = statusLabel(t.status);
       const metricsTxt = (pi.target_metrics || []).join(", ");
-      const ansText = t.report?.direct_answer || t.checkpoint?.hitl_prompt || "";
-      const isLongAns = ansText.length > 260 || (ansText.match(/\n/g) || []).length >= 5;
+      const isHitl = t.status === "WAITING_HITL";
+      const isRunning = t.status === "RUNNING";
+      const rawSummary = typeof t.report?.chat_summary === "string" ? t.report.chat_summary.trim() : "";
+      const hasChatSummary = rawSummary.length > 0;
+      const ansText = hasChatSummary
+        ? rawSummary
+        : (t.report?.direct_answer || t.error_message || t.checkpoint?.hitl_prompt || "");
+      const isLongAns = !hasChatSummary && !isHitl && (ansText.length > 260 || (ansText.match(/\n/g) || []).length >= 5);
+      const hasDetailedReport = Boolean(t.report?.rendered_markdown || t.report?.direct_answer);
+      const isActive = idx === turns.length - 1;
       const metaItems = [`<span class="${st.cls}">${st.text}</span>`];
       if (pi.primary_intent) metaItems.push(`<span>${escapeHtml(pi.primary_intent)}</span>`);
       if (metricsTxt) metaItems.push(`<span>指标 ${escapeHtml(metricsTxt)}</span>`);
-      if (pi.inherited_from_context) metaItems.push('<span class="ctx-note">延续上下文</span>');
+      if (pi.inherited_from_context || t.plan_action === "DEEPEN_INVESTIGATION" || t.plan_action === "SUPPLEMENT_FACTS") {
+        metaItems.push('<span class="ctx-note">延续上下文</span>');
+      }
+      if (t.plan_action === "CROSS_PLAN_CORRELATE") metaItems.push('<span class="ctx-note">跨计划关联</span>');
       if (pi.detected_time_range) metaItems.push('<span class="ctx-note">时间过滤</span>');
+
+      const entryClasses = ["turn-entry"];
+      if (isActive) entryClasses.push("active");
+      if (isRunning) entryClasses.push("is-streaming");
+      if (t.status === "FAILED") entryClasses.push("error-entry");
+      if (t.status === "CANCELLED") entryClasses.push("cancelled-entry");
+
+      let bodyHtml = "";
+      if (isHitl) {
+        bodyHtml = renderHitlBlockHtml(t.analysis_id, t.checkpoint || t);
+      } else if (isRunning && !ansText) {
+        bodyHtml = `<div class="turn-step-line">${renderStepTrailHtml([{ label: "诊断任务执行中", kind: "normal" }])}</div>`;
+      } else {
+        const wrapCls = hasChatSummary
+          ? "turn-a-wrap is-summary"
+          : `turn-a-wrap${isLongAns ? " is-clamped" : ""}`;
+        bodyHtml = `
+          <div class="${wrapCls}">
+            <div class="turn-a-md">${renderMarkdownSafe(ansText)}</div>
+            ${isLongAns ? '<button type="button" class="turn-expand-btn" onclick="toggleTurnExpand(event, this)">展开完整结论</button>' : ""}
+          </div>
+        `;
+      }
+
+      const reportLinkHtml = hasDetailedReport
+        ? `<button type="button" class="turn-report-link" aria-current="${isActive ? "true" : "false"}" onclick="focusTurnReport(event, ${idx})">${isActive ? "右侧已同步详尽报告" : "右侧查看详尽报告 →"}</button>`
+        : "";
       return `
-        <article class="turn-entry ${idx === turns.length - 1 ? 'active' : ''}" onclick="showTurnReport(${idx})">
+        <article class="${entryClasses.join(" ")}" data-analysis-id="${escapeHtml(t.analysis_id || "")}" onclick="showTurnReport(${idx})">
           <div class="turn-q-block">
             <span class="turn-q-marker">问</span>
             <div class="turn-q">${escapeHtml(t.question)}</div>
           </div>
-          <div class="turn-a-wrap ${isLongAns ? 'is-clamped' : ''}">
-            <div class="turn-a-md">${renderMarkdownSafe(ansText)}</div>
-            ${isLongAns ? '<button class="turn-expand-btn" onclick="toggleTurnExpand(event, this)">展开完整结论</button>' : ''}
-          </div>
+          ${bodyHtml}
           <div class="turn-meta">
-            ${metaItems.join('<span class="turn-meta-sep">·</span>')}
+            <div class="turn-meta-info">${metaItems.join('<span class="turn-meta-sep">·</span>')}</div>
+            ${reportLinkHtml}
           </div>
         </article>
       `;
@@ -1372,76 +2149,658 @@ async function loadTurns() {
   await displayTurn(lastIdx >= 0 ? turns[lastIdx] : null, lastIdx, mySeq);
 }
 
-async function showTurnReport(idx) {
-  const mySeq = ++turnLoadSeq;
-  const t = (window._lastTurns || [])[idx];
-  await displayTurn(t || null, idx, mySeq);
+let reportPulseTimer = null;
+
+function pulseReportFocus() {
+  const stage = document.getElementById("reportStage");
+  if (!stage) return;
+  if (reportPulseTimer) {
+    clearTimeout(reportPulseTimer);
+    reportPulseTimer = null;
+  }
+  stage.classList.remove("report-focus-pulse");
+  void stage.offsetWidth;
+  stage.classList.add("report-focus-pulse");
+  reportPulseTimer = setTimeout(() => {
+    stage.classList.remove("report-focus-pulse");
+    reportPulseTimer = null;
+  }, 760);
 }
 
+function revealRightReportPane() {
+  if (currentLayoutMode === "chart") {
+    setRightLayout("both");
+  }
+  if (activeReportMode === "raw") {
+    setReportMode("rich");
+  }
+  const reducedMotion = Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const scrollTarget = activeReportMode === "joint"
+    ? document.getElementById("jointPanel")
+    : document.getElementById("reportRich");
+  if (scrollTarget) {
+    scrollTarget.scrollTo({ top: 0, behavior: reducedMotion ? "auto" : "smooth" });
+  }
+  if (window.innerWidth <= 860) {
+    const stage = document.getElementById("reportStage");
+    if (stage) stage.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
+  }
+  pulseReportFocus();
+}
+
+async function showTurnReport(idx, opts = {}) {
+  const t = (window._lastTurns || [])[idx];
+  if (opts && opts.revealReport && idx === activeTurnIdx && t) {
+    revealRightReportPane();
+    return;
+  }
+  const mySeq = ++turnLoadSeq;
+  await displayTurn(t || null, idx, mySeq);
+  if (mySeq !== turnLoadSeq) return;
+  if (opts && opts.revealReport) {
+    revealRightReportPane();
+  }
+}
+
+async function focusTurnReport(ev, idx) {
+  if (ev) ev.stopPropagation();
+  await showTurnReport(idx, { revealReport: true });
+}
+
+/* ---------------- v6.2 Live 11-Event SSE Turn Runner, Pre-Render Chart & HITL Resume ---------------- */
 let activeTurnController = null;
 let activeTurnSessionId = null;
 
+function isTurnBusy() {
+  return Boolean(activeTurnController || activeEventSource || activeStreamingTurnId);
+}
+
+function setStreamingUiBusy(busy) {
+  const sendBtn = document.getElementById("sendBtn");
+  const stopBtn = document.getElementById("stopTurnBtn");
+  if (sendBtn) {
+    sendBtn.disabled = busy;
+    sendBtn.textContent = busy ? "分析中..." : "发送";
+  }
+  if (stopBtn) {
+    stopBtn.style.display = busy ? "inline-flex" : "none";
+    stopBtn.disabled = false;
+    stopBtn.textContent = "停止";
+  }
+}
+
+function abortLocalStreamView() {
+  if (cancelFallbackTimer) {
+    clearTimeout(cancelFallbackTimer);
+    cancelFallbackTimer = null;
+  }
+  if (activeEventSource) {
+    try { activeEventSource.close(); } catch (_) {}
+    activeEventSource = null;
+  }
+  if (activeTurnController) {
+    try { activeTurnController.abort(); } catch (_) {}
+    activeTurnController = null;
+  }
+  activeStreamingTurnId = null;
+  activeStreamingCancelUrl = null;
+  activeTurnSessionId = null;
+  setStreamingUiBusy(false);
+}
+
+function buildStreamingEntryController(articleEl, initialStepLabel = "解析输入与记忆") {
+  const box = document.getElementById("turnStream");
+  const stepEl = articleEl.querySelector(".turn-step-line");
+  const bodySlot = articleEl.querySelector(".turn-stream-slot");
+  const statusEl = articleEl.querySelector(".turn-stream-status");
+  const stopInlineBtn = articleEl.querySelector(".turn-inline-stop");
+
+  const scrollBottom = () => {
+    if (box) box.scrollTop = box.scrollHeight;
+  };
+
+  const steps = initialStepLabel ? [{ label: initialStepLabel, kind: "normal", completed: false }] : [];
+  if (stepEl) stepEl.innerHTML = renderStepTrailHtml(steps);
+
+  return {
+    el: articleEl,
+    analysisId: articleEl.getAttribute("data-analysis-id") || "",
+    setAnalysisId(aid) {
+      this.analysisId = aid || "";
+      articleEl.setAttribute("data-analysis-id", this.analysisId);
+    },
+    pushStep(label, kind = "normal", completed = false) {
+      const clean = String(label || "").trim();
+      if (!clean) return;
+      if (steps.length && steps[steps.length - 1].label === clean) {
+        steps[steps.length - 1].kind = kind;
+        steps[steps.length - 1].completed = completed;
+      } else {
+        if (steps.length) steps[steps.length - 1].completed = true;
+        steps.push({ label: clean, kind, completed });
+      }
+      if (stepEl) {
+        stepEl.hidden = false;
+        stepEl.innerHTML = renderStepTrailHtml(steps);
+      }
+      scrollBottom();
+    },
+    renderHitl(hitlData) {
+      const aid = hitlData?.analysis_id || this.analysisId;
+      if (bodySlot) {
+        bodySlot.hidden = false;
+        bodySlot.innerHTML = renderHitlBlockHtml(aid, hitlData);
+      }
+      if (statusEl) {
+        statusEl.className = "status-warn turn-stream-status";
+        statusEl.textContent = "待确认";
+      }
+      if (stopInlineBtn) stopInlineBtn.hidden = true;
+      if (hitlData?.hitl_prompt) {
+        setReportContent(hitlData.hitl_prompt);
+      }
+      scrollBottom();
+    },
+    renderReportPreview(rep) {
+      if (!rep) return;
+      const summaryTxt = (typeof rep.chat_summary === "string" && rep.chat_summary.trim())
+        ? rep.chat_summary.trim()
+        : (rep.direct_answer || "");
+      if (summaryTxt && bodySlot) {
+        bodySlot.hidden = false;
+        bodySlot.innerHTML = `<div class="turn-a-wrap is-summary"><div class="turn-a-md">${renderMarkdownSafe(summaryTxt)}</div></div>`;
+      }
+      if (rep.rendered_markdown || rep.direct_answer) {
+        setReportContent(rep.rendered_markdown || rep.direct_answer);
+      }
+      if (statusEl) {
+        statusEl.className = "status-ok turn-stream-status";
+        statusEl.textContent = "核验完成";
+      }
+      if (stopInlineBtn) stopInlineBtn.hidden = true;
+      scrollBottom();
+    },
+    renderError(msg, isCancelled = false) {
+      articleEl.classList.remove("is-streaming");
+      articleEl.classList.add(isCancelled ? "cancelled-entry" : "error-entry");
+      if (bodySlot) {
+        bodySlot.hidden = false;
+        const cls = isCancelled ? "status-warn" : "status-err";
+        bodySlot.innerHTML = `<div class="turn-a-wrap"><div class="turn-a-md ${cls}">${renderMarkdownSafe(msg)}</div></div>`;
+      }
+      if (statusEl) {
+        statusEl.className = `${isCancelled ? "status-warn" : "status-err"} turn-stream-status`;
+        statusEl.textContent = isCancelled ? "已停止" : "执行异常";
+      }
+      if (stopInlineBtn) stopInlineBtn.hidden = true;
+      scrollBottom();
+    }
+  };
+}
+
+function createOptimisticStreamingTurn(question) {
+  const box = document.getElementById("turnStream");
+  if (box.querySelector(".empty-chat")) {
+    box.innerHTML = "";
+  }
+  box.querySelectorAll(".turn-entry.active").forEach(el => {
+    el.classList.remove("active");
+    const linkEl = el.querySelector(".turn-report-link");
+    if (linkEl) {
+      linkEl.textContent = "右侧查看详尽报告 →";
+      linkEl.setAttribute("aria-current", "false");
+    }
+  });
+
+  const art = document.createElement("article");
+  art.className = "turn-entry is-streaming active";
+  art.innerHTML = `
+    <div class="turn-q-block">
+      <span class="turn-q-marker">问</span>
+      <div class="turn-q">${escapeHtml(question)}</div>
+    </div>
+    <div class="turn-step-line"></div>
+    <div class="turn-stream-slot" hidden></div>
+    <div class="turn-meta">
+      <div class="turn-meta-info">
+        <span class="ctx-note turn-stream-status">实时诊断中</span>
+      </div>
+      <button type="button" class="turn-inline-stop" onclick="event.stopPropagation(); cancelActiveTurn();">停止</button>
+    </div>
+  `;
+  box.appendChild(art);
+  box.scrollTop = box.scrollHeight;
+  return buildStreamingEntryController(art, "解析输入与记忆");
+}
+
+function convertTurnEntryToStreaming(articleEl, questionFallback, initialStep = "已确认口径，恢复诊断执行") {
+  if (!articleEl) return createOptimisticStreamingTurn(questionFallback || "继续诊断分析");
+  const qText = articleEl.querySelector(".turn-q")?.textContent || questionFallback || "";
+  const aid = articleEl.getAttribute("data-analysis-id") || "";
+  articleEl.className = "turn-entry is-streaming active";
+  articleEl.removeAttribute("onclick");
+  articleEl.innerHTML = `
+    <div class="turn-q-block">
+      <span class="turn-q-marker">问</span>
+      <div class="turn-q">${escapeHtml(qText)}</div>
+    </div>
+    <div class="turn-step-line"></div>
+    <div class="turn-stream-slot" hidden></div>
+    <div class="turn-meta">
+      <div class="turn-meta-info">
+        <span class="ctx-note turn-stream-status">实时诊断中</span>
+      </div>
+      <button type="button" class="turn-inline-stop" onclick="event.stopPropagation(); cancelActiveTurn();">停止</button>
+    </div>
+  `;
+  const bundle = buildStreamingEntryController(articleEl, initialStep);
+  if (aid) bundle.setAnalysisId(aid);
+  return bundle;
+}
+
+function appendTransientNoticeEntry(question, msg, kind = "cancelled") {
+  const box = document.getElementById("turnStream");
+  if (!box) return;
+  if (box.querySelector(".empty-chat")) box.innerHTML = "";
+  const isCancel = kind === "cancelled" || kind === "drift";
+  const div = document.createElement("article");
+  div.className = `turn-entry ${isCancel ? "cancelled-entry" : "error-entry"}`;
+  div.innerHTML = `
+    <div class="turn-q-block">
+      <span class="turn-q-marker">问</span>
+      <div class="turn-q">${escapeHtml(question)}</div>
+    </div>
+    <div class="turn-a-wrap">
+      <div class="turn-a-md ${isCancel ? "status-warn" : "status-err"}">${renderMarkdownSafe(msg)}</div>
+    </div>
+    <div class="turn-meta">
+      <div class="turn-meta-info">
+        <span class="${isCancel ? "status-warn" : "status-err"}">${kind === "drift" ? "挂载变更拦截" : (isCancel ? "已停止" : "请求异常")}</span>
+      </div>
+    </div>
+  `;
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+}
+
+function mapPlannerDecisionStep(d) {
+  if (d?.ui_step_label) return d.ui_step_label;
+  const mode = String(d?.decision_mode || "").toUpperCase();
+  const reusedCnt = Array.isArray(d?.reused_artifact_ids) ? d.reused_artifact_ids.length : 0;
+  if (mode === "REUSE_ONLY") return reusedCnt > 0 ? `零重算复用既有产物 (${reusedCnt} 项)` : "零重算复用既有产物";
+  if (mode === "REUSE_PLUS_DELTA" || mode === "DELTA_QUERY") return "Tier-1 复用产物与增量补证";
+  if (mode === "DISPATCH_TOOLS") return "规划并调度证据工具";
+  if (mode === "REQUEST_HITL") return "请求口径澄清确认";
+  if (mode === "FINISH") return "汇总证据进入核验";
+  return "规划诊断步骤";
+}
+
+function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
+  return new Promise((resolve) => {
+    let finalized = false;
+    let terminalError = null;
+    const streamedCharts = [];
+    const es = new EventSource(`/api/turns/${encodeURIComponent(analysisId)}/events`);
+    activeEventSource = es;
+
+    const safeParse = (raw) => {
+      try { return JSON.parse(raw || "{}"); } catch (_) { return {}; }
+    };
+
+    const finalizeStream = async () => {
+      if (finalized) return;
+      finalized = true;
+      if (cancelFallbackTimer) {
+        clearTimeout(cancelFallbackTimer);
+        cancelFallbackTimer = null;
+      }
+      try { es.close(); } catch (_) {}
+      if (activeEventSource === es) activeEventSource = null;
+      activeStreamingTurnId = null;
+      activeStreamingCancelUrl = null;
+      activeTurnController = null;
+      activeTurnSessionId = null;
+      setStreamingUiBusy(false);
+
+      if (sessionId === activeSessionId) {
+        await Promise.all([loadTurns(), loadSessionMemory(sessionId)]);
+        if (terminalError) {
+          const persisted = (window._lastTurns || []).some(t => t.analysis_id === analysisId);
+          const isCancel = terminalError.status === "CANCELLED";
+          const isDrift = terminalError.status === "MOUNT_DRIFT_DETECTED";
+          const msg = terminalError.message || (isCancel ? "用户已停止本次诊断分析。" : "诊断执行中止，会话记忆已完整保留。");
+          if (!persisted) {
+            appendTransientNoticeEntry(questionText || "本轮诊断请求", msg, isDrift ? "drift" : (isCancel ? "cancelled" : "error"));
+            setReportContent(isCancel ? `**已停止本次诊断分析**：${msg}` : `**诊断未完成**：${msg}`);
+          }
+        }
+      }
+      resolve();
+    };
+
+    es.addEventListener("status", (e) => {
+      const d = safeParse(e.data);
+      if (d.ui_step_label) entryBundle.pushStep(d.ui_step_label);
+    });
+
+    es.addEventListener("memory_updated", (e) => {
+      const d = safeParse(e.data);
+      const digest = Array.isArray(d.active_facts_digest) && d.active_facts_digest.length
+        ? ` (${d.active_facts_digest.slice(0, 3).join(", ")})`
+        : "";
+      entryBundle.pushStep(d.ui_step_label || `更新背景事实${digest}`);
+      if (d.memory && sessionId === activeSessionId) {
+        sessionMemoryState = d.memory;
+        renderContextPlanStrip(sessionMemoryState);
+      } else if (sessionId === activeSessionId) {
+        loadSessionMemory(sessionId);
+      }
+    });
+
+    es.addEventListener("plan_updated", (e) => {
+      const d = safeParse(e.data);
+      if (d.ui_step_label) {
+        entryBundle.pushStep(d.ui_step_label);
+      } else if (d.plan_action === "CROSS_PLAN_CORRELATE") {
+        entryBundle.pushStep("关联历史调查计划");
+      } else if (d.plan_action === "SUPPLEMENT_FACTS") {
+        entryBundle.pushStep("融合背景事实与当前焦点");
+      }
+      if (sessionId === activeSessionId) {
+        if (d.ui_focus_summary) {
+          const strip = document.getElementById("contextPlanStrip");
+          const sumEl = document.getElementById("cpsFocusSummary");
+          if (strip) strip.hidden = false;
+          if (sumEl) sumEl.textContent = d.ui_focus_summary;
+        }
+        if (d.memory) {
+          sessionMemoryState = d.memory;
+          renderContextPlanStrip(sessionMemoryState);
+        } else {
+          loadSessionMemory(sessionId);
+        }
+      }
+    });
+
+    es.addEventListener("planner_decision", (e) => {
+      const d = safeParse(e.data);
+      entryBundle.pushStep(mapPlannerDecisionStep(d));
+    });
+
+    es.addEventListener("tool_started", (e) => {
+      const d = safeParse(e.data);
+      const fallback = d.tool_name ? `执行 ${d.tool_name}${d.op ? ` · ${d.op}` : ""}` : "采集数据证据";
+      entryBundle.pushStep(d.ui_step_label || fallback);
+    });
+
+    es.addEventListener("artifact_ready", (e) => {
+      const d = safeParse(e.data);
+      if (d.ui_step_label) {
+        entryBundle.pushStep(d.ui_step_label);
+      } else if (d.cache_hit && d.tool_name) {
+        entryBundle.pushStep(`命中缓存产物 (${d.tool_name})`);
+      }
+      const hasChart = Boolean(d.chart_spec_path || d.has_chart_spec);
+      if (hasChart && d.artifact_id && sessionId === activeSessionId) {
+        if (!streamedCharts.some(c => c.artifact_id === d.artifact_id)) {
+          streamedCharts.push({
+            artifact_id: d.artifact_id,
+            evidence_type: d.evidence_type || "chart",
+            title: d.title || "",
+            brief_highlights: d.brief_highlights || "",
+            chart_tag: d.chart_tag || "",
+            ambr: d.ambr
+          });
+        }
+        const tabsEl = document.getElementById("chartTabs");
+        const isFirstChart = streamedCharts.length === 1;
+        const isNonJointRefinement = !getJointChartKind(d);
+        const activeAid = (isFirstChart || isNonJointRefinement) ? d.artifact_id : (currentChartAid || streamedCharts[0].artifact_id);
+        if (tabsEl) {
+          if (streamedCharts.length > 1) {
+            tabsEl.innerHTML = '<div class="seg-group">' + streamedCharts.map((a, ci) =>
+              `<button class="${a.artifact_id === activeAid ? "active-btn" : ""}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(shortJointChartLabel(a, ci))}</button>`
+            ).join("") + "</div>";
+          } else {
+            tabsEl.innerHTML = "";
+          }
+        }
+        if (isFirstChart || isNonJointRefinement) {
+          const myChartSeq = ++chartLoadSeq;
+          renderChartArtifact(d.artifact_id, turnLoadSeq, myChartSeq);
+        }
+      }
+    });
+
+    es.addEventListener("gate_loopback", (e) => {
+      const d = safeParse(e.data);
+      const roundStr = d.loop_round ? ` (${d.loop_round}/${d.max_gate_loops || 2})` : "";
+      entryBundle.pushStep(d.ui_step_label || `门禁回环补证${roundStr}`, "repair");
+    });
+
+    es.addEventListener("verifier_repair", (e) => {
+      const d = safeParse(e.data);
+      const attStr = d.attempt ? ` (${d.attempt}/${d.max_repairs || 2})` : "";
+      entryBundle.pushStep(d.ui_step_label || `核验自修复${attStr}`, "repair");
+    });
+
+    es.addEventListener("hitl_interrupt", (e) => {
+      const d = safeParse(e.data);
+      entryBundle.pushStep("等待分析口径确认", "repair");
+      entryBundle.renderHitl(d);
+      setStreamingUiBusy(false);
+    });
+
+    const onReportEvent = (e) => {
+      const d = safeParse(e.data);
+      const rep = d.report || ((d.rendered_markdown || d.direct_answer || d.chat_summary) ? d : null);
+      entryBundle.pushStep(d.ui_step_label || "零幻觉核验通过", "normal", true);
+      if (rep && sessionId === activeSessionId) {
+        entryBundle.renderReportPreview(rep);
+      }
+    };
+    es.addEventListener("report_ready", onReportEvent);
+    es.addEventListener("report", onReportEvent);
+
+    es.addEventListener("turn_error", (e) => {
+      const d = safeParse(e.data);
+      terminalError = d;
+      const isCancel = d.status === "CANCELLED";
+      const msg = d.message || (isCancel ? "用户已主动停止当前诊断分析。" : `执行异常 (${d.error_code || d.status || "FAILED"})`);
+      entryBundle.pushStep(isCancel ? "已停止执行" : "执行中断", "repair", true);
+      entryBundle.renderError(msg, isCancel);
+      if (sessionId === activeSessionId) {
+        setReportContent(isCancel ? `**已停止本次诊断分析**：${msg}` : `**诊断执行异常**：${msg}`);
+      }
+    });
+
+    es.addEventListener("done", finalizeStream);
+    es.onerror = finalizeStream;
+  });
+}
+
 async function cancelActiveTurn() {
   const sid = activeTurnSessionId || activeSessionId;
+  const tid = activeStreamingTurnId;
+  const customCancelUrl = activeStreamingCancelUrl;
   const stopBtn = document.getElementById("stopTurnBtn");
   if (stopBtn) { stopBtn.disabled = true; stopBtn.textContent = "停止中..."; }
+  document.querySelectorAll(".turn-inline-stop").forEach(b => {
+    b.disabled = true;
+    b.textContent = "停止中...";
+  });
+
   if (activeTurnController) {
     try { activeTurnController.abort(); } catch (_) {}
   }
+
+  if (activeEventSource && !cancelFallbackTimer) {
+    const esSnap = activeEventSource;
+    cancelFallbackTimer = setTimeout(async () => {
+      cancelFallbackTimer = null;
+      if (activeEventSource === esSnap) {
+        abortLocalStreamView();
+        if (sid && sid === activeSessionId) {
+          await Promise.all([loadTurns(), loadSessionMemory(sid)]);
+        }
+      }
+    }, 4000);
+  }
+
+  let cancelledAny = false;
   if (sid) {
     try {
-      await api(`/api/sessions/${encodeURIComponent(sid)}/cancel-turn`, { method: "POST" });
+      const r = await api(`/api/sessions/${encodeURIComponent(sid)}/cancel-turn`, { method: "POST" });
+      if (r && (r.cancelled_count > 0 || r.cancelled)) cancelledAny = true;
     } catch (_) {}
+  }
+  if (!cancelledAny && customCancelUrl) {
+    try { await api(customCancelUrl, { method: "POST" }); } catch (_) {}
+  } else if (!cancelledAny && tid) {
+    try { await fetch(`/api/turns/${encodeURIComponent(tid)}/cancel`, { method: "POST" }); } catch (_) {}
   }
 }
 
 async function sendQuestion(customQ, customScope) {
   if (!activeSessionId) return alert("请先创建会话");
-  if (activeTurnController) return;
+  if (isTurnBusy()) return;
   const inputEl = document.getElementById("qInput");
-  const sendBtn = document.getElementById("sendBtn");
-  const stopBtn = document.getElementById("stopTurnBtn");
   const q = (customQ != null ? customQ : inputEl.value).trim();
   if (!q) return;
   if (customQ == null) { inputEl.value = ""; autoGrowInput(inputEl); }
   const payload = { question: q };
   if (customScope) payload.scope = customScope;
 
+  const sid = activeSessionId;
   activeTurnController = new AbortController();
-  activeTurnSessionId = activeSessionId;
-  sendBtn.disabled = true;
-  sendBtn.textContent = "分析中...";
-  if (stopBtn) { stopBtn.style.display = "inline-flex"; stopBtn.disabled = false; stopBtn.textContent = "停止"; }
-  setReportContent(`正在分析「${q}」，请稍候（可点击“停止”随时中断）...`);
+  activeTurnSessionId = sid;
+  setStreamingUiBusy(true);
+  const entryBundle = createOptimisticStreamingTurn(q);
+  setReportContent(`正在分析「${q}」，实时推理与证据采集中（可点击“停止”随时中断）...`);
+
   try {
-    const res = await api(`/api/sessions/${activeSessionId}/turns`, {
+    const res = await api(`/api/sessions/${encodeURIComponent(sid)}/turns?mode=async`, {
       method: "POST",
       body: JSON.stringify(payload),
       signal: activeTurnController.signal
     });
-    if (res && res.status === "CANCELLED") {
-      setReportContent(`**已停止本次诊断分析**：${res.message || "用户主动取消"}`);
-    } else {
-      await loadTurns();
+
+    if (res && res.status === "RUNNING" && res.analysis_id) {
+      activeTurnController = null;
+      activeStreamingTurnId = res.analysis_id;
+      activeStreamingCancelUrl = res.cancel_url || null;
+      entryBundle.setAnalysisId(res.analysis_id);
+      await consumeTurnSSE(res.analysis_id, sid, entryBundle, q);
+      return;
     }
-  } catch (err) {
-    if (err.name === "AbortError") {
-      setReportContent("**已停止本次诊断分析**：后台 DuckDB 查询与推理流程已中断。");
-    } else {
-      setReportContent(`**请求失败**：${err.message}`);
-      const box = document.getElementById("turnStream");
-      const errDiv = document.createElement("article");
-      errDiv.className = "turn-entry error-entry";
-      errDiv.innerHTML = `<div class="turn-q">${escapeHtml(q)}</div><div class="turn-a status-err">${escapeHtml(err.message)}</div>`;
-      box.appendChild(errDiv);
-      box.scrollTop = box.scrollHeight;
-    }
-  } finally {
+
+    // 向后兼容同步返回模式 (COMPLETED / COMPLETED_FACT_ONLY / PARTIAL_BUDGET / WAITING_HITL / CANCELLED)
     activeTurnController = null;
     activeTurnSessionId = null;
-    sendBtn.disabled = false;
-    sendBtn.textContent = "发送";
-    if (stopBtn) { stopBtn.style.display = "none"; stopBtn.disabled = false; stopBtn.textContent = "停止"; }
+    setStreamingUiBusy(false);
+
+    if (res && res.status === "CANCELLED") {
+      const msg = res.message || "用户主动取消";
+      await Promise.all([loadTurns(), loadSessionMemory(sid)]);
+      const persisted = res.analysis_id && (window._lastTurns || []).some(t => t.analysis_id === res.analysis_id);
+      if (!persisted) appendTransientNoticeEntry(q, msg, "cancelled");
+      setReportContent(`**已停止本次诊断分析**：${msg}`);
+    } else {
+      await Promise.all([loadTurns(), loadSessionMemory(sid)]);
+    }
+  } catch (err) {
+    activeTurnController = null;
+    activeTurnSessionId = null;
+    setStreamingUiBusy(false);
+    if (err.name === "AbortError") {
+      const msg = "后台 DuckDB 查询与推理流程已中断。";
+      entryBundle.renderError(msg, true);
+      setReportContent(`**已停止本次诊断分析**：${msg}`);
+      await loadSessionMemory(sid);
+    } else {
+      entryBundle.renderError(err.message, false);
+      setReportContent(`**请求失败**：${err.message}`);
+    }
+  }
+}
+
+async function handleHitlOptionClick(ev, btnEl) {
+  if (ev) ev.stopPropagation();
+  if (!btnEl || isTurnBusy()) return;
+  const analysisId = btnEl.dataset.analysisId;
+  const choiceId = btnEl.dataset.choiceId;
+  if (!analysisId || !choiceId) return;
+
+  let slotRange = null;
+  let rbRange = null;
+  if (btnEl.dataset.slotRange) {
+    try { slotRange = JSON.parse(btnEl.dataset.slotRange); } catch (_) {}
+  }
+  if (btnEl.dataset.rbRange) {
+    try { rbRange = JSON.parse(btnEl.dataset.rbRange); } catch (_) {}
+  }
+
+  const sid = activeSessionId;
+  const entryEl = btnEl.closest(".turn-entry");
+  const qText = entryEl?.querySelector(".turn-q")?.textContent || "HITL 口径澄清恢复";
+  const isCancelChoice = choiceId === "cancel";
+  const entryBundle = convertTurnEntryToStreaming(
+    entryEl,
+    qText,
+    isCancelChoice ? "正在取消本轮分析" : "已确认口径，恢复诊断执行"
+  );
+
+  activeTurnController = new AbortController();
+  activeTurnSessionId = sid;
+  setStreamingUiBusy(true);
+
+  const reqBody = { user_choice: choiceId };
+  if (slotRange) reqBody.slot_range = slotRange;
+  if (rbRange) reqBody.rb_range = rbRange;
+
+  try {
+    const res = await api(`/api/turns/${encodeURIComponent(analysisId)}/resume?mode=async`, {
+      method: "POST",
+      body: JSON.stringify(reqBody),
+      signal: activeTurnController.signal
+    });
+
+    if (res && res.status === "RUNNING") {
+      const nextAid = res.analysis_id || analysisId;
+      activeTurnController = null;
+      activeStreamingTurnId = nextAid;
+      activeStreamingCancelUrl = res.cancel_url || null;
+      entryBundle.setAnalysisId(nextAid);
+      await consumeTurnSSE(nextAid, sid, entryBundle, qText);
+      return;
+    }
+
+    activeTurnController = null;
+    activeTurnSessionId = null;
+    setStreamingUiBusy(false);
+
+    if (res && res.status === "MOUNT_DRIFT_DETECTED") {
+      const driftMsg = res.message || "挂起期间数据集挂载配置已变更，为防止口径漂移已拦截恢复，请按当前挂载重新提问。";
+      await Promise.all([loadTurns(), loadSessionMemory(sid)]);
+      appendTransientNoticeEntry(qText, driftMsg, "drift");
+      setReportContent(`**数据集挂载变更拦截**：${driftMsg}`);
+      return;
+    }
+
+    await Promise.all([loadTurns(), loadSessionMemory(sid)]);
+  } catch (err) {
+    activeTurnController = null;
+    activeTurnSessionId = null;
+    setStreamingUiBusy(false);
+    if (err.name === "AbortError") {
+      const msg = "恢复执行已被用户主动停止。";
+      entryBundle.renderError(msg, true);
+      setReportContent(`**已停止本次诊断分析**：${msg}`);
+      await loadSessionMemory(sid);
+    } else {
+      entryBundle.renderError(`澄清恢复失败：${err.message}`, false);
+      setReportContent(`**澄清恢复失败**：${err.message}`);
+    }
   }
 }
 

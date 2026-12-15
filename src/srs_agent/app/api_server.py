@@ -8,7 +8,7 @@ import shutil
 import threading
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -19,13 +19,23 @@ from pydantic import BaseModel, Field
 from ..agent.graph import SRSOrchestrator
 from ..cancel import CancellationToken, OperationCancelledError
 from ..config import AppSettings, load_settings
+from ..data.duckdb_session import open_session_duckdb
 from ..data.etl_l2_537 import attach_l2_537_to_dataset
 from ..data.etl_srs import ingest_dataset
 from ..knowledge.crystallizer import aggregate_probe_leaderboard, apply_field_catalog_patch
-from ..schemas import ScopeFilter, SessionDatasetMount, safe_json_dumps
+from ..logging_ctx import mask_sensitive_text
+from ..schemas import (
+    FactCategory,
+    InvestigationPlan,
+    ScopeFilter,
+    SessionDatasetMount,
+    SessionWorkingMemory,
+    safe_json_dumps,
+)
 from ..tools.drilldown_and_sql import run_explain_result
 from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
+from .turn_runner import SSEFrame, SessionTurnBusyError, TurnExecutionHub
 
 
 class DatasetIngestRequest(BaseModel):
@@ -96,12 +106,98 @@ class TurnResumeRequest(BaseModel):
     rb_range: tuple[int, int] | None = None
 
 
+class FactMutationItem(BaseModel):
+    op: Literal["upsert", "edit", "retract", "add", "update", "delete"]
+    fact_id: str | None = None
+    raw_text: str = ""
+    fact_key: str | None = None
+    entity_type: Literal["cell", "ue", "site", "dataset", "metric", "session"] = "cell"
+    entity_id: str | None = None
+    subject: str | None = None
+    attribute: str | None = None
+    value: Any = None
+    unit: str = ""
+    display_text: str = ""
+    category: FactCategory = FactCategory.ENTITY_PROFILE
+
+
+class MemoryFactsPatchRequest(BaseModel):
+    """兼容单条 `{op, fact_id?, raw_text?, ...}` 与批量 `{mutations: [...]}` 两种载荷形态。"""
+
+    mutations: list[FactMutationItem] | None = Field(default=None, max_length=20)
+    op: Literal["upsert", "edit", "retract", "add", "update", "delete"] | None = None
+    fact_id: str | None = None
+    raw_text: str = ""
+    fact_key: str | None = None
+    entity_type: Literal["cell", "ue", "site", "dataset", "metric", "session"] = "cell"
+    entity_id: str | None = None
+    subject: str | None = None
+    attribute: str | None = None
+    value: Any = None
+    unit: str = ""
+    display_text: str = ""
+    category: FactCategory = FactCategory.ENTITY_PROFILE
+
+
+class PlanResetRequest(BaseModel):
+    action: Literal["reset_focus", "new_plan", "switch_plan"] = "reset_focus"
+    target_plan_id: str | None = None
+
+
 class CrystallizePatchRequest(BaseModel):
     source_type: str = "l1_srs"
     field_name: str
     patch: dict[str, Any]
     actor: str = "HUMAN"
     dry_run: bool = False
+
+
+def _serialize_plan_view(plan: InvestigationPlan) -> dict[str, Any]:
+    raw = plan.model_dump(mode="json")
+    raw["stage"] = plan.focus.stage.value
+    raw["primary_intent"] = plan.focus.primary_intent.value
+    raw["target_metrics"] = list(plan.focus.target_metrics)
+    raw["target_cells"] = list(plan.focus.target_cells)
+    raw["title"] = plan.title
+    raw["problem_statement"] = plan.problem_statement
+    raw["status"] = plan.status
+    raw["conclusion_digest"] = plan.conclusion_digest
+    raw["linked_plan_ids"] = list(plan.linked_plan_ids)
+    raw["updated_at"] = plan.updated_at
+    raw["focus"] = plan.focus.model_dump(mode="json")
+    return raw
+
+
+def _serialize_session_memory_view(mem: SessionWorkingMemory) -> dict[str, Any]:
+    mem.background.rebuild_entity_profiles()
+    facts_view: list[dict[str, Any]] = []
+    for f in mem.background.domain_facts:
+        fd = f.model_dump(mode="json")
+        fd["entity_key"] = f"{f.entity_type}:{f.entity_id}"
+        fd["subject"] = f.entity_id
+        fd["raw_text"] = f.raw_statement or f.display_text
+        fd["active"] = f.status == "ACTIVE"
+        facts_view.append(fd)
+
+    bg_view: dict[str, Any] = {
+        "domain_facts": facts_view,
+        "metric_definitions": [n.model_dump(mode="json") for n in mem.background.metric_definitions],
+        "entity_profiles": dict(mem.background.entity_profiles),
+        "scope_constraints": mem.background.scope_constraints.model_dump(mode="json"),
+    }
+    return {
+        "schema_version": mem.schema_version,
+        "session_id": mem.session_id,
+        "memory_version": mem.memory_version,
+        "mount_config_hash": mem.mount_config_hash,
+        "last_valid_turn_id": mem.last_valid_turn_id,
+        "subject_assertion": mem.background.compile_subject_assertion_summary(),
+        "background_memory": bg_view,
+        "background": bg_view,
+        "active_plan": _serialize_plan_view(mem.active_plan) if mem.active_plan is not None else None,
+        "archived_plans": [_serialize_plan_view(p) for p in mem.archived_plans],
+        "updated_at": mem.updated_at,
+    }
 
 
 class _ImportJobStore:
@@ -404,18 +500,20 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     rt = ToolRuntime(cfg)
     rt.db.recover_stale_ingesting_datasets()
+    rt.db.recover_stale_running_turns()
     orchestrator = SRSOrchestrator(rt)
     import_jobs = _ImportJobStore()
     upload_batches = _UploadBatchStore(cfg.workspace_dir / "uploads")
-    active_turns = _ActiveTurnStore()
+    turn_hub = TurnExecutionHub(orchestrator, db=rt.db, logger=rt.logger)
 
-    app = FastAPI(title="5G NR SRS Agent API", version="6.1.0")
+    app = FastAPI(title="5G NR SRS Agent API", version="6.2.0")
     app.state.settings = cfg
     app.state.runtime = rt
     app.state.orchestrator = orchestrator
     app.state.import_jobs = import_jobs
     app.state.upload_batches = upload_batches
-    app.state.active_turns = active_turns
+    app.state.turn_hub = turn_hub
+    app.state.active_turns = turn_hub
 
     static_dir = Path(__file__).parent / "static"
     if static_dir.exists():
@@ -426,7 +524,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         idx = static_dir / "index.html"
         if idx.exists():
             return idx.read_text(encoding="utf-8")
-        return "<h1>5G NR SRS Agent v6.1 API Running</h1>"
+        return "<h1>5G NR SRS Agent v6.2 API Running</h1>"
 
     def _launch_import_job(
         *,
@@ -892,7 +990,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     @app.delete("/api/sessions/{session_id}")
     def delete_session_endpoint(session_id: str) -> dict[str, Any]:
         """删除诊断会话及其历史轮次；若会话中有正在运行的分析任务，先立即中断。"""
-        cancelled_turns = active_turns.cancel_session(session_id, reason="会话已被删除，终止诊断分析")
+        cancelled_turns = turn_hub.cancel_session(session_id, reason="会话已被删除，终止诊断分析")
         if not rt.db.delete_session(session_id):
             raise HTTPException(status_code=404, detail="会话不存在")
         return {"session_id": session_id, "deleted": True, "cancelled_turns": cancelled_turns}
@@ -915,63 +1013,366 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         rt.db.mount_dataset(m)
         return (rt.db.get_session(session_id)).model_dump()  # type: ignore[union-attr]
 
+    # ---------------- v6.2 Working Memory & Investigation Plan APIs ----------------
+    def _discover_session_known_cells(session_id: str) -> list[str]:
+        sess = rt.db.get_session(session_id)
+        if sess is None:
+            return []
+        enabled_ds = [m.dataset_id for m in sess.mounted_datasets if m.enabled]
+        if not enabled_ds:
+            return []
+        try:
+            with open_session_duckdb(rt.db, dataset_ids=enabled_ds, mounts=sess.mounted_datasets) as (con, info):
+                if not info.get("has_l1_srs"):
+                    return []
+                rows = con.execute(
+                    "SELECT DISTINCT cell_key FROM v_l1_srs_valid WHERE cell_key IS NOT NULL ORDER BY cell_key LIMIT 32"
+                ).fetchall()
+                return [str(r[0]) for r in rows if r and r[0]]
+        except Exception:
+            return []
+
+    @app.get("/api/sessions/{session_id}/memory")
+    def get_session_memory(session_id: str) -> dict[str, Any]:
+        """获取会话四层工作记忆快照（M1 BackgroundMemory + M2 ActivePlan + M3 ArchivedPlans）。"""
+        if rt.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        mem = rt.db.load_session_working_memory(session_id)
+        return _serialize_session_memory_view(mem)
+
+    @app.patch("/api/sessions/{session_id}/memory/facts")
+    def patch_session_memory_facts(session_id: str, req: MemoryFactsPatchRequest) -> dict[str, Any]:
+        """手动增/改（superseded_by 纠错链）/撤回背景事实（严禁清空或回归 active_plan.focus）。"""
+        if rt.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        if turn_hub.has_active_turn(session_id):
+            raise HTTPException(status_code=409, detail="当前会话正在执行诊断轮次，请等待完成或先停止分析")
+
+        items: list[FactMutationItem] = []
+        if req.mutations:
+            items = list(req.mutations)
+        elif req.op is not None:
+            items = [
+                FactMutationItem(
+                    op=req.op,
+                    fact_id=req.fact_id,
+                    raw_text=req.raw_text,
+                    fact_key=req.fact_key,
+                    entity_type=req.entity_type,
+                    entity_id=req.entity_id,
+                    subject=req.subject,
+                    attribute=req.attribute,
+                    value=req.value,
+                    unit=req.unit,
+                    display_text=req.display_text,
+                    category=req.category,
+                )
+            ]
+        else:
+            raise HTTPException(status_code=400, detail="请提供 op 或 mutations 列表")
+
+        known_cells = _discover_session_known_cells(session_id)
+        mem: SessionWorkingMemory | None = None
+        try:
+            for item in items:
+                eff_entity_id = item.entity_id if item.entity_id is not None else item.subject
+                mem = rt.db.patch_session_fact(
+                    session_id,
+                    item.op,
+                    fact_id=item.fact_id,
+                    raw_text=item.raw_text,
+                    fact_key=item.fact_key,
+                    entity_type=item.entity_type,
+                    entity_id=eff_entity_id,
+                    attribute=item.attribute,
+                    value=item.value,
+                    unit=item.unit,
+                    display_text=item.display_text,
+                    category=item.category,
+                    known_cells=known_cells,
+                    source="USER_UI_EDIT",
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt.logger.emit(
+            "feedback",
+            "memory_facts_patched",
+            {
+                "session_id": session_id,
+                "actor": "HUMAN_UI",
+                "mutation_count": len(items),
+                "ops": [it.op for it in items],
+            },
+        )
+        final_mem = mem if mem is not None else rt.db.load_session_working_memory(session_id)
+        return _serialize_session_memory_view(final_mem)
+
+    @app.post("/api/sessions/{session_id}/plan/reset")
+    def reset_or_switch_plan(session_id: str, req: PlanResetRequest) -> dict[str, Any]:
+        """显式重置当前焦点（保留 M1 背景事实）、新建调查计划或切换激活 M3 归档计划。"""
+        if rt.db.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        if turn_hub.has_active_turn(session_id):
+            raise HTTPException(status_code=409, detail="当前会话正在执行诊断轮次，请等待完成或先停止分析")
+        try:
+            mem = rt.db.reset_or_switch_session_plan(
+                session_id,
+                action=req.action,
+                target_plan_id=req.target_plan_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt.logger.emit(
+            "feedback",
+            "session_plan_reset",
+            {
+                "session_id": session_id,
+                "actor": "HUMAN_UI",
+                "action": req.action,
+                "target_plan_id": req.target_plan_id,
+            },
+        )
+        return _serialize_session_memory_view(mem)
+
     # ---------------- Turns, SSE & HITL Resume ----------------
     @app.get("/api/sessions/{session_id}/turns")
     def get_session_turns(session_id: str) -> list[dict[str, Any]]:
         return rt.db.list_turns(session_id)
 
-    @app.post("/api/sessions/{session_id}/turns")
-    def create_turn(session_id: str, req: TurnCreateRequest) -> dict[str, Any]:
-        tok = active_turns.register(session_id)
+    @app.post("/api/sessions/{session_id}/turns", response_model=None)
+    def create_turn(
+        session_id: str,
+        req: TurnCreateRequest,
+        mode: Literal["sync", "async"] = Query(default="sync"),
+    ) -> dict[str, Any] | JSONResponse:
+        turn_hub._orch = app.state.orchestrator
         try:
-            return orchestrator.run_turn(
+            if mode == "async":
+                launch_payload = turn_hub.start_turn_async(
+                    session_id=session_id,
+                    question=req.question,
+                    scope_override=req.scope,
+                    parent_analysis_id=req.parent_analysis_id,
+                )
+                return JSONResponse(status_code=202, content=launch_payload)
+            return turn_hub.run_turn_sync(
                 session_id=session_id,
                 question=req.question,
                 scope_override=req.scope,
                 parent_analysis_id=req.parent_analysis_id,
-                cancel_token=tok,
             )
-        except OperationCancelledError as exc:
-            return {"status": "CANCELLED", "session_id": session_id, "message": exc.reason}
+        except SessionTurnBusyError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"当前会话已有正在运行的诊断轮次 ({exc.active_analysis_id})",
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
-            if tok.is_cancelled():
-                return {"status": "CANCELLED", "session_id": session_id, "message": tok.reason}
-            raise HTTPException(status_code=500, detail=f"诊断执行异常: {exc}") from exc
-        finally:
-            active_turns.unregister(session_id, tok)
+            raise HTTPException(
+                status_code=500,
+                detail=f"诊断执行异常: {mask_sensitive_text(str(exc))}",
+            ) from exc
 
     @app.post("/api/sessions/{session_id}/cancel-turn")
     def cancel_session_turn(session_id: str) -> dict[str, Any]:
         """立即停止当前会话正在运行的诊断分析任务（同步触发 DuckDB 原生 con.interrupt()）。"""
-        cnt = active_turns.cancel_session(session_id)
-        return {"session_id": session_id, "cancelled_count": cnt}
+        cnt = turn_hub.cancel_session(session_id)
+        return {"session_id": session_id, "cancelled_count": cnt, "cancelled": cnt > 0}
+
+    @app.post("/api/turns/{analysis_id}/cancel")
+    def cancel_turn_by_id(analysis_id: str) -> dict[str, Any]:
+        """按 analysis_id 停止指定运行中的诊断轮次（供异步模式 cancel_url 调用）。"""
+        ok = turn_hub.cancel_turn(analysis_id)
+        return {"analysis_id": analysis_id, "cancelled": ok, "cancelled_count": 1 if ok else 0}
 
     @app.get("/api/turns/{analysis_id}/events")
-    def stream_turn_events(analysis_id: str) -> StreamingResponse:
+    def stream_turn_events(
+        analysis_id: str,
+        request: Request,
+        after_seq: int | None = Query(default=None, ge=0),
+    ) -> StreamingResponse:
+        start_after = 0
+        if after_seq is not None:
+            start_after = int(after_seq)
+        else:
+            raw_last_id = (request.headers.get("last-event-id") or "").strip()
+            if raw_last_id.isdigit():
+                start_after = int(raw_last_id)
+
+        sse_headers = {
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        }
+
+        buf = turn_hub.get_buffer(analysis_id)
+        if buf is not None:
+            def _live_gen():
+                cursor = start_after
+                while True:
+                    frames, is_eof = buf.read_after(cursor, timeout_s=15.0)
+                    if frames:
+                        for f in frames:
+                            yield f.encode()
+                        cursor = frames[-1].seq
+                    elif not is_eof:
+                        yield f": ping {dt.datetime.now(dt.timezone.utc).isoformat()}\n\n"
+                    if is_eof:
+                        break
+
+            return StreamingResponse(_live_gen(), media_type="text/event-stream", headers=sse_headers)
+
         turn = rt.db.get_turn(analysis_id)
         if turn is None:
             raise HTTPException(status_code=404, detail="轮次不存在")
 
-        def _gen():
-            yield f"event: status\ndata: {safe_json_dumps({'analysis_id': analysis_id, 'status': turn['status'], 'intent': turn['parsed_intent']})}\n\n"
-            yield f"event: report\ndata: {safe_json_dumps(turn['report'])}\n\n"
-            yield "event: done\ndata: {}\n\n"
+        def _build_cold_frames() -> list[SSEFrame]:
+            now_ts = dt.datetime.now(dt.timezone.utc).isoformat()
+            sid = str(turn.get("session_id") or "")
+            st = str(turn.get("status") or "COMPLETED")
+            pi = turn.get("parsed_intent") or {}
+            rep = turn.get("report") or {}
+            arts = turn.get("artifacts") or []
+            cp = turn.get("checkpoint") or {}
+            raw_events: list[tuple[str, dict[str, Any]]] = [
+                (
+                    "status",
+                    {
+                        "analysis_id": analysis_id,
+                        "session_id": sid,
+                        "status": st,
+                        "intent": pi,
+                    },
+                )
+            ]
+            if st in ("COMPLETED", "COMPLETED_FACT_ONLY", "PARTIAL_BUDGET"):
+                raw_events.append(
+                    (
+                        "report_ready",
+                        {
+                            "node": "synthesize_and_verify",
+                            "status": st,
+                            "output_mode": str(rep.get("output_mode") or ""),
+                            "stop_reason": str(turn.get("stop_reason") or rep.get("stop_reason") or ""),
+                            "intent": pi,
+                            "report": rep,
+                            "artifacts": arts,
+                            "turn_metrics": rt.db.get_turn_metrics(analysis_id) or {},
+                            "ui_step_label": "零幻觉核验通过",
+                        },
+                    )
+                )
+                raw_events.append(("report", dict(rep) if isinstance(rep, dict) else {}))
+            elif st == "WAITING_HITL":
+                raw_events.append(
+                    (
+                        "hitl_interrupt",
+                        {
+                            "node": "harness_planner",
+                            "status": "WAITING_HITL",
+                            "mount_config_hash": str(turn.get("mount_config_hash") or ""),
+                            "ambiguity_kind": str(pi.get("ambiguity_reason") or "HITL_CLARIFICATION"),
+                            "hitl_prompt": str(
+                                cp.get("hitl_prompt")
+                                or pi.get("ambiguity_reason")
+                                or "请确认诊断分析口径后继续"
+                            ),
+                            "options": list(cp.get("options") or []),
+                        },
+                    )
+                )
+            elif st in ("CANCELLED", "FAILED"):
+                raw_events.append(
+                    (
+                        "turn_error",
+                        {
+                            "node": "turn_runner",
+                            "status": st,
+                            "error_code": str(turn.get("error_code") or st),
+                            "message": str(turn.get("error_message") or turn.get("stop_reason") or st),
+                            "recoverable": True,
+                            "partial_artifact_ids": [
+                                str(a["artifact_id"])
+                                for a in arts
+                                if isinstance(a, dict) and a.get("artifact_id")
+                            ],
+                        },
+                    )
+                )
 
-        return StreamingResponse(_gen(), media_type="text/event-stream")
+            total_ev = len(raw_events) + 1
+            raw_events.append(
+                (
+                    "done",
+                    {
+                        "node": "turn_runner",
+                        "final_status": st,
+                        "total_events": total_ev,
+                    },
+                )
+            )
+            frames: list[SSEFrame] = []
+            for idx, (ev_name, payload) in enumerate(raw_events, start=1):
+                data = {
+                    "seq": idx,
+                    "timestamp": now_ts,
+                    "analysis_id": analysis_id,
+                    "session_id": sid,
+                    "node": str(payload.get("node") or ""),
+                    "step_no": 0,
+                    "elapsed_ms": 0.0,
+                    **payload,
+                }
+                data["seq"] = idx
+                frames.append(SSEFrame(seq=idx, event=ev_name, data=data))
+            return frames
 
-    @app.post("/api/turns/{analysis_id}/resume")
-    def resume_turn(analysis_id: str, req: TurnResumeRequest) -> dict[str, Any]:
+        cold_frames = [f for f in _build_cold_frames() if f.seq > start_after]
+
+        def _cold_gen():
+            for f in cold_frames:
+                yield f.encode()
+
+        return StreamingResponse(_cold_gen(), media_type="text/event-stream", headers=sse_headers)
+
+    @app.post("/api/turns/{analysis_id}/resume", response_model=None)
+    def resume_turn(
+        analysis_id: str,
+        req: TurnResumeRequest,
+        mode: Literal["sync", "async"] = Query(default="sync"),
+    ) -> dict[str, Any] | JSONResponse:
+        turn_hub._orch = app.state.orchestrator
         try:
-            return orchestrator.resume_turn(
+            if mode == "async":
+                payload, status_code = turn_hub.start_resume_async(
+                    analysis_id=analysis_id,
+                    user_choice=req.user_choice,
+                    slot_range=req.slot_range,
+                    rb_range=req.rb_range,
+                )
+                return JSONResponse(status_code=status_code, content=payload)
+            return turn_hub.resume_turn_sync(
                 analysis_id=analysis_id,
                 user_choice=req.user_choice,
                 slot_range=req.slot_range,
                 rb_range=req.rb_range,
             )
+        except SessionTurnBusyError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"当前会话已有正在运行的诊断轮次 ({exc.active_analysis_id})",
+            ) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"恢复执行异常: {mask_sensitive_text(str(exc))}",
+            ) from exc
 
     # ---------------- Artifacts & Direct DuckDB Drilldown ----------------
     @app.get("/api/artifacts/{artifact_id}/spec")

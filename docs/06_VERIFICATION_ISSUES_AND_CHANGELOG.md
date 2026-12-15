@@ -41,7 +41,9 @@
 | **V-31** | 2026-12-10 | 537 数据读取卡住根治：表头自动分流 + 零窗口流式入库 + `+537` 非阻塞分片进度条 | 实测读取 L2 537 CSV 卡住，定位出两层根因：① `+ 导入数据` 默认一律走重型 L1 SRS Pass1/流控/时间对齐流程；② `etl_l2_537` 存在 `ROW_NUMBER() OVER ()` 全表窗口物化、`auto_detect=true` 宽表嗅探与前端同步阻塞上传。全面改为 `<1ms` 表头自动识别分流、`CREATE TEMP SEQUENCE` 单趟流式入库（10 万行仅 ~0.37s），并将 `+537` 升级为后台异步任务 + 16MB 分片上传 + 实时进度条 | `73278db` | 已修复并回归通过 |
 | **V-32** | 2026-12-10 | 全链路取消控制与同类卡滞/残留治理：导入取消、上传中止、停止分析、数据/会话清理与重启自愈 | 针对异常数据导入无法终止及同类长耗时/残留场景，新增 `CancellationToken` + DuckDB 原生 `con.interrupt()` 强中断机制，补齐后台导入/挂载取消（自动清理半成品 Parquet 与僵尸记录）、16MB 分片上传中止清理、诊断轮次“停止”中断、侧栏数据集/会话删除以及服务重启僵尸 `INGESTING` 自愈 | `0a0e07d` | 已修复并回归通过 |
 | **V-33** | 2026-12-10 | 数据导入支持配置文件夹路径与按文件名前缀分流（`NR_SRS*`→SRS、`Dest_T537*`→L2 537） | 工作台导入弹窗新增文件夹路径配置（支持浏览勾选子文件夹、手动输入/粘贴本地或 UNC 文件夹路径点击 `+ 添加此文件夹` 递归入库，以及本地文件夹选择器）；后端优先按文件名前缀确定性分流（`NR_SRS*` 走 L1 SRS 管道，`Dest_T537*` 走 L2 537 流式管道，未命中前缀再回退表头探测），整目录导入自动默认以文件夹名命名并可直接执行 5 步联合分析 | `64dbed5` | 已实现并回归通过 |
-| **V-34** | 2026-12-10 | 数据字段与数组族 `dtype` 白名单扩展支持 `uint8 / uint16 / uint32` | 在 `validator.py` 的标量字段与数组族 `dtype` 白名单及 `etl_srs.py::load_catalog_dtypes()`、`prototypes/etl_benchmark.py` 与 `l1_srs/README.md` 同步新增无符号整型 `uint8 / uint16 / uint32`（及 `uint64 / bool`），ETL 统一安全映射为 DuckDB `BIGINT`（无符号差值运算不溢出） | 当前提交 | 已实现并回归通过 |
+| **V-34** | 2026-12-10 | 数据字段与数组族 `dtype` 白名单扩展支持 `uint8 / uint16 / uint32` | 在 `validator.py` 的标量字段与数组族 `dtype` 白名单及 `etl_srs.py::load_catalog_dtypes()`、`prototypes/etl_benchmark.py` 与 `l1_srs/README.md` 同步新增无符号整型 `uint8 / uint16 / uint32`（及 `uint64 / bool`），ETL 统一安全映射为 DuckDB `BIGINT`（无符号差值运算不溢出） | `64dbed5` | 已实现并回归通过 |
+| **V-45** | 2026-12-14 | 双层结论输出契约（`chat_summary` 精简直答 + 右栏 `gemini-frontend-design` 详尽报告） | 中栏对话区与右栏证据报告区此前共用长篇 `direct_answer`，阅读密度失衡；在 `FinalReport` 新增独立经过零幻觉核验的精简 `chat_summary`（无破折号、严格短于 `direct_answer`/`rendered_markdown`，LLM 违规时可单独安全回退而不丢弃合规主报告），同步打磨工作台双层阅读体验 | `372430e`+ | 已实现并回归通过 |
+| **V-46** | 2026-12-15 | **BesaMaster v6.2 架构升级**：四层持久化工作记忆、多计划与跨计划关联、LangGraph 5 节点环图 Harness（Tier-1 增量复用 + Verifier 自修复）、双模异步 SSE 与工作台记忆条 | 根治多轮对话补充射频背景（如 T4 `101是4.9G，302是2.6G`）丢失 `SFN 151` 焦点退化回全局统计、话题切换串味与伪静态 SSE 三大痛点：落地 4 层 `SessionWorkingMemory`（M1 `superseded_by` 纠错链 + M2 单调 `FocusFrame`/`HypothesisLedger` + M3 归档重激活与 `CROSS_PLAN_CORRELATE`）、双 SQLite 隔离 LangGraph 5 节点有状态环图（Tier-0/Tier-1 `REUSE_PLUS_DELTA` 产物复用 + Closure Gate 回环补证 + RF 频段豁免 Verifier `<=2` 轮自修复）、`TurnExecutionHub` 双模（`sync`/`async`）256 帧 `Last-Event-ID` 实时 11 事件 SSE、工作台发丝线 `#contextPlanStrip` 与 `eval-multiturn`（`MT01`~`MT07`）评测门禁 | 当前提交 | 已实现并回归通过 |
 
 ---
 
@@ -624,10 +626,45 @@
   - 新增 `tests/test_v61_all_fixes.py::test_v44_single_dataset_t1_t2_t3_t4_and_catalog_links` 覆盖 T1~T4 端到端与外部 `v1.yaml` 动态消费闭环；
   - 全仓 `pytest -v` **42/42 全部通过（0 失败）**。
 
+---
 
+### V-45：双层结论输出契约（中栏精简 `chat_summary` + 右栏 `gemini-frontend-design` 详尽核验报告）
+- **实测问题与交互痛点**：
+  - 工作台中栏对话区（`.chat-col`）与右栏证据报告区（`#reportRich`）此前共用同一份长篇 `direct_answer` / `rendered_markdown`，导致多轮连续追问时中栏被大段证据表格与分节标题刷屏，工程师既难以在对话流中一眼扫读核心定性/定量结论，又缺乏右栏深度技术报告的分层层次感。
+- **修改方案**：
+  1. **双层 `FinalReport` 契约与独立零幻觉防线（`schemas.py`、`agent/graph.py`、`reporting/templates_by_intent.py`、`agent/synthesizer.py`）**：
+     - 在 `FinalReport` 中正式引入 `chat_summary: str | None` 字段，覆盖全 10 类意图确定性合成与受控 `{{claim:id}}` LLM 合成（`METRIC_OBSERVE`、`CHANGEPOINT_SCAN`、`FEATURE_AUDIT`、`METRIC_COUPLING`、`AB_COMPARISON`、`DATA_AUDIT`、`SESSION_CONTROL`、`EXPLORATORY_OR_OOS` 及 L1/L2 联合分析 `full`/`feature_activation`）；
+     - 严格执行双轨独立核验：当在线 LLM 返回合规 `report_markdown` 但 `chat_summary` 夹带未授权裸数字或破折号违规时，**保留已通过核验的主报告，仅将 `chat_summary` 安全回退至确定性精简摘要**，兼顾大模型表达质量与 `0.0%` 数值幻觉红线。
+  2. **工作台 `gemini-frontend-design` 排版精炼（`app/static/index.html` + `styles.css`）**：
+     - 中栏对话卡片优先渲染精简 `chat_summary`（无破折号 `—`/`——`、严格短于 `direct_answer` 与 `rendered_markdown`），配以轻量 `右侧查看详尽报告 →` 锚点联动；右栏 `#reportRich` 呈现完整分节证据链、核验断言表与排查建议。
+- **回归用例**：`tests/test_v61_all_fixes.py::test_v45_dual_layer_chat_summary_concise_and_verified` 全分支通过。
 
+---
 
-
-
-
-
+### V-46：BesaMaster v6.2 架构升级 — 四层持久化工作记忆、多计划与跨计划关联、LangGraph 5 节点环图 Harness（Tier-1 增量复用 + Verifier 自修复）、双模异步 SSE 与工作台记忆条
+- **实测痛点与架构根因**：
+  1. **多轮补充射频背景导致焦点退化**：在 `T1（全局 TA）→ T2（01:34:54~01:34:56 单边突变定位）→ T3（SFN 151 伴随指标与因果深挖）→ T4（101是4.9G小区，302是2.6G小区）` 实测链路中，旧版线性拼接记忆将声明式背景陈述误判为新一轮无时间窗的 `METRIC_OBSERVE`，丢失 `SFN 151` 事件锚点与 `01:34:41~01:35:06` 局部窗口并触发冗余全表重算；同时旧版 `verifier.py` 会误拦 `4.9G`/`2.6G`/`101小区` 等合法射频背景或缺少有界自修复闭环；
+  2. **正交话题切换串味与跨主线关联缺失**：同一会话内切换到全时段 SPF 生效审计再回到 `SFN 151` TA 突变（或要求将两条主线联合关联分析）时，缺乏多计划封存唤醒栈与跨计划引用指针；
+  3. **轮次生命周期与伪静态 SSE 缺口**：`RUNNING`/`CANCELLED`/`FAILED` 未完整落库，`/resume` 缺少 `CancellationToken` 绑定，`/events` 仅为事后静态三帧回放，工作台缺少透明可见、可人工增改纠偏的工作记忆交互条。
+- **系统性工程升级方案（v6.2 四批次全栈落地）**：
+  1. **四层持久化工作记忆与多计划/跨计划关联（`schemas.py`、`agent/memory.py`、`data/metadata_db.py`）**：
+     - **Layer M1 `BackgroundMemory`**：实体键控 `DomainFact`（自动对齐 `101 → 101_1 / 1_101` 标准 `cell_key`），修改事实时严格建立 `status="SUPERSEDED"` + `superseded_by=new_fact_id` 审计血缘链，跨计划切换全程保留；
+     - **Layer M2 `ActiveInvestigationPlan` & 硬单调防退化不变量（I1~I5）**：持久化单调 `FocusFrame`（`OBSERVE → LOCALIZE → CAUSAL_DEEP_DIVE → HYPOTHESIS_REFINEMENT`）、`PlanStep` 待办账本、`PersistedHypothesis` 因果假设账本与带 `covered_metrics` 的 `ArtifactIndexEntry`；强制锁定 `DEEPEN_INVESTIGATION` / `SUPPLEMENT_FACTS` 下局部时间窗与 `SFN 151` 锚点绝不退化清空，仅合法业务终态允许提交工作记忆；
+     - **Layer M3 `ArchivedPlans` & `CROSS_PLAN_CORRELATE`**：正交话题切换（如 T5 SPF 审计）时无损冻结原计划为 `PAUSED`，回指历史锚点（如 T6 `回到刚才 SFN 151`）自动三维匹配重激活；支持 `PlanAction.CROSS_PLAN_CORRELATE` 与 `linked_plan_ids` 跨计划联合取证归因；
+     - **双 SQLite 物理隔离与幂等平滑迁移**：业务真值库 `srs_agent.sqlite`（新增 `session_facts`、`investigation_plans` 表及存量 v6.1 会话惰性回填）与图检查点库 `langgraph_checkpoints.sqlite` 物理分离，启动自动执行 `recover_stale_running_turns()`。
+  2. **LangGraph 5 节点有状态环图与 Code-Agent Harness（`agent/{state,redlines,input_interpreter,offline_planner,context_assembler,harness_nodes,synthesizer,intent_router,graph}.py`、`reporting/templates_by_intent.py`）**：
+     - 落地 `interpret_and_update_plan → harness_planner ⇄ execute_tools → closure_gate → synthesize_and_verify` 真实 `StateGraph` + WAL `SqliteSaver`（单轮独立 `thread_id = "{session_id}:{analysis_id}"`，原生 `interrupt()` / `Command(resume=...)` + `mount_config_hash` 防漂移门禁），`SRSOrchestrator` 与 `parse_intent_two_stage` 100% 向后兼容；
+     - **RL-1~RL-6 前后置确定性安全红线 + 在线/离线双轨同构规划** + **4 段式 Token 预算化 `ContextAssembler`** + **保 `tool_call_id` 配对折叠 `fold_and_append_messages`**；
+     - **Tier-0（`REUSE_ONLY`）与 Tier-1（`REUSE_PLUS_DELTA` / `DELTA_QUERY`）跨轮产物复用**：`SUPPLEMENT_FACTS` 轮次零重算加载既有因果/图表主产物，按 `compute_uncovered_verification_metrics` 仅在缺口列存在时于锁定焦点窄窗派发 1 次增量 `compute_stats(SUMMARY)`，否则 `0` 次 DuckDB 扫描直通合成；
+     - **前置变焦感知 `SemanticDedupGuard`（`<0.5x / >2.0x` 放行）+ 三态环路 `evaluate_cyclic_closure_gate`（缺失必查证据自动 `LOOPBACK_TO_PLANNER` 补证）**；
+     - **射频频段/上下文事实复合豁免核验器 + `max_repairs=2` 自修复环（`verifier.py`、`synthesizer.py`）**：精准豁免 `4.9G`/`2.6G`/`3.5G`/`n79`/`101小区` 及活跃 `DomainFact` 同时以 `_STAT_METRIC_UNIT_GUARD_RE` 严堵统计单位伪造；拦截裸数字后自动注入 `VerifierDiagnostic` 驱动最多 2 轮 LLM 自修复，超限无缝回退确定性双层模板；`logging_ctx.py` 基于 `contextvars` 无侵入采集真实 LLM Token 与 RAM 缓存命中指标。
+  3. **Sync/Async 双模 `TurnExecutionHub`、11 类实时 SSE 与工作台发丝线记忆条（`app/{turn_runner,api_server,cli}.py`、`app/static/{index.html,styles.css}`）**：
+     - 新建 `TurnExecutionHub` + 256 帧线程安全 `TurnStreamBuffer`：统一纳管 `/turns?mode=sync|async` 与 `/resume?mode=sync|async`（异步 `<15ms` 返回 `HTTP 202`）、`CancellationToken` 强中断（`CANCELLED` 落盘）、异常脱敏（`FAILED` 落盘）、`Last-Event-ID` 断点续传与冷 SQLite 兼容回放（保留 legacy `event: report` 帧）；
+     - 新增 `GET /api/sessions/{id}/memory`、`PATCH /api/sessions/{id}/memory/facts`（支持单条与批量 `mutations`、`superseded_by` 纠偏链、零焦点回退）、`POST /api/sessions/{id}/plan/reset`（`reset_focus` / `new_plan` / `switch_plan`）；
+     - 工作台遵循 `gemini-frontend-design` 规范新增通栏 1px 发丝线 `#contextPlanStrip`（焦点摘要、关联计划提示、行内背景事实点击编辑/撤回、归档计划切换器、可折叠 `plan_steps` 与 `hypothesis_ledger` 抽屉）、11 事件实时 `.turn-step-line`（`artifact_ready` 抢先渲染 ECharts）与行内 `.turn-hitl-block`；严格锁定 `16px` 根字号（最小 `13px`）、零 `transition: all`、零新增破折号。
+  4. **多轮轨迹与闭环故障注入评测体系（`evals/{multi_turn_golden.jsonl,run_multiturn_eval.py}`、`srs-agent eval-multiturn`）**：
+     - 覆盖 `MT01`（T1→T4 双频 `4.9G/2.6G` 焦点保持与产物复用）、`MT02`（T5 SPF 正交切换归档 + T6 重激活与 `3.5G` `superseded_by` 纠偏）、`MT03`（跨计划联合关联分析）、`MT04`（Closure Gate 缺混杂因子回环自愈）、`MT05`（Verifier 裸数字故障注入 `<=2` 轮自修复与超限回退）、`MT06`（HITL 挂载漂移拦截与记忆保持恢复）、`MT07`（显式 `RESET_SCOPE` 清时间窗保 M1 事实），锁定 `FocusRetentionRate == 1.0`、`FactUtilizationRate == 1.0`、`ArtifactReuseHitRate == 1.0`、`SelfHealingConvergenceRate == 1.0` 与外部对抗复核 `NumericHallucinationRate == 0.0`。
+- **回归与门禁验证**：
+  - `srs-agent validate` 100% 通过；
+  - 单轮黄金集 `evals/run_eval.py` **30/30** 与多轮轨迹集 `evals/run_multiturn_eval.py` **7/7（MT01~MT07）** 全部通过；
+  - 新增 `tests/test_v62_memory_and_plan.py`、`tests/test_v62_oracles_and_verifier.py`、`tests/test_v62_langgraph_harness.py`、`tests/test_v62_sse_and_workbench.py` 与既有全量回归套件 100% 绿灯。

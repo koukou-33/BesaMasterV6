@@ -21,7 +21,7 @@ from ..tools.render_chart import run_render_chart
 
 
 def main(argv: Iterable[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="srs-agent", description="5G NR SRS 基带智能诊断 Agent CLI (v6.1)")
+    parser = argparse.ArgumentParser(prog="srs-agent", description="5G NR SRS 基带智能诊断 Agent CLI (v6.2)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ing = sub.add_parser("ingest", help="极速无损入库 L1 SRS CSV 数据集")
@@ -69,6 +69,10 @@ def main(argv: Iterable[str] | None = None) -> None:
 
     sub.add_parser("validate", help="运行知识资产与 Playbook 静态契约门禁")
 
+    p_mt = sub.add_parser("eval-multiturn", help="运行 v6.2 多轮轨迹与故障注入闭环评测套件 (MT01~MT07)")
+    p_mt.add_argument("--golden", default=None, help="可选：自定义 multi_turn_golden.jsonl 路径")
+    p_mt.add_argument("--details", action="store_true", help="输出逐场景详细断言明细")
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     settings = load_settings()
 
@@ -80,6 +84,31 @@ def main(argv: Iterable[str] | None = None) -> None:
                 print("  -", e)
             sys.exit(1)
         print("知识资产契约校验 100% 通过。")
+        return
+
+    if args.cmd == "eval-multiturn":
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parents[3]
+        eval_script = repo_root / "evals" / "run_multiturn_eval.py"
+        if not eval_script.exists():
+            print(f"未找到多轮评测脚本: {eval_script}", file=sys.stderr)
+            sys.exit(1)
+        spec = importlib.util.spec_from_file_location("srs_run_multiturn_eval", eval_script)
+        if spec is None or spec.loader is None:
+            print(f"无法加载多轮评测模块: {eval_script}", file=sys.stderr)
+            sys.exit(1)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        golden_p = Path(args.golden).resolve() if args.golden else (repo_root / "evals" / "multi_turn_golden.jsonl")
+        report = mod.run_multiturn_eval(golden_path=golden_p)
+        out = report if args.details else {k: v for k, v in report.items() if k != "scenarios"}
+        print(safe_json_dumps(out, indent=2))
+        if not report.get("all_passed"):
+            for sc in report.get("scenarios", []):
+                if not sc.get("passed"):
+                    print(f"FAILED [{sc.get('id')}]: {sc.get('failures')}", file=sys.stderr)
+            sys.exit(1)
         return
 
     rt = ToolRuntime(settings)
