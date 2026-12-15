@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -25,6 +27,76 @@ from ..schemas import (
     ToolArtifact,
     safe_json_dumps,
 )
+
+
+class _TurnCacheHitTracker:
+    """单轮次线程/协程安全的 RAM 查询缓存命中计数器（按 ToolRuntime 实例键隔离，跨 LangGraph copy_context 共享）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits_by_rt: dict[int, int] = {}
+
+    def increment(self, rt_key: int | None = None) -> int:
+        key = 0 if rt_key is None else rt_key
+        with self._lock:
+            nxt = self._hits_by_rt.get(key, 0) + 1
+            self._hits_by_rt[key] = nxt
+            return nxt
+
+    def reset_for(self, rt_key: int | None = None) -> None:
+        with self._lock:
+            if rt_key is None:
+                self._hits_by_rt.clear()
+            else:
+                self._hits_by_rt[rt_key] = 0
+
+    def get_for(self, rt_key: int | None = None) -> int:
+        with self._lock:
+            if rt_key is None:
+                return sum(self._hits_by_rt.values())
+            return self._hits_by_rt.get(rt_key, 0)
+
+
+_CTX_TURN_CACHE_HITS: contextvars.ContextVar[_TurnCacheHitTracker | None] = contextvars.ContextVar(
+    "turn_cache_hits",
+    default=None,
+)
+
+
+class _TurnCacheHitScope:
+    def __init__(
+        self,
+        tracker: _TurnCacheHitTracker,
+        token: contextvars.Token[_TurnCacheHitTracker | None],
+        rt_key: int | None = None,
+    ) -> None:
+        self._tracker = tracker
+        self._token: contextvars.Token[_TurnCacheHitTracker | None] | None = token
+        self._rt_key = rt_key
+
+    def get_hits(self) -> int:
+        return self._tracker.get_for(self._rt_key)
+
+    def __enter__(self) -> _TurnCacheHitScope:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._token is not None:
+            _CTX_TURN_CACHE_HITS.reset(self._token)
+            self._token = None
+
+
+def start_turn_cache_hit_scope() -> _TurnCacheHitScope:
+    """开启独立的 contextvars 轮次级 RAM 缓存命中统计作用域。"""
+    tracker = _TurnCacheHitTracker()
+    token = _CTX_TURN_CACHE_HITS.set(tracker)
+    return _TurnCacheHitScope(tracker, token)
+
+
+def get_turn_cache_hits() -> int:
+    """获取当前 contextvars 轮次作用域内累计的 RAM 缓存命中总数。"""
+    tracker = _CTX_TURN_CACHE_HITS.get()
+    return tracker.get_for(None) if tracker is not None else 0
 
 
 def compute_query_fingerprint(payload: dict[str, Any]) -> str:
@@ -55,6 +127,37 @@ def compute_semantic_fingerprint(
     return hashlib.sha256(safe_json_dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
+def compute_zoom_invariant_semantic_fingerprint(
+    *,
+    tool_name: str,
+    op: str = "",
+    dataset_ids: list[str] | None = None,
+    metrics: list[str] | None = None,
+    evidence_type: EvidenceType | str = "",
+    drill_level: DrillLevel | str = DrillLevel.CELL,
+    scope: ScopeFilter | None = None,
+) -> str:
+    """构造剥离时间缩放维度（slot_range / wall_time_range）的变焦不变量语义指纹，供 SemanticDedupGuard 前置变焦判重。"""
+    entity_scope: dict[str, Any] = {}
+    if scope is not None:
+        dumped = scope.model_dump()
+        dumped.pop("slot_range", None)
+        dumped.pop("wall_time_range", None)
+        entity_scope = dumped
+    ev_val = evidence_type.value if isinstance(evidence_type, EvidenceType) else str(evidence_type)
+    grain_val = drill_level.value if isinstance(drill_level, DrillLevel) else str(drill_level)
+    payload = {
+        "tool": tool_name,
+        "op": op,
+        "ds": sorted(dataset_ids or []),
+        "metrics": sorted(metrics or []),
+        "ev": ev_val,
+        "grain": grain_val,
+        "entity_scope": entity_scope,
+    }
+    return hashlib.sha256(safe_json_dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
 class ToolRuntime:
     """汇聚 Layer 1/2 依赖的共享运行时对象，供 CLI、Agent 与 FastAPI 共同调用。"""
 
@@ -71,6 +174,64 @@ class ToolRuntime:
         self.knowledge_store = HybridKnowledgeStore(self.catalog)
         self.logger = StructuredLogger(settings.logs_dir)
         self._cache: dict[str, ToolArtifact] = {}
+        self._cache_lock = threading.Lock()
+        self._total_cache_hits: int = 0
+
+    @property
+    def total_cache_hits(self) -> int:
+        with self._cache_lock:
+            return self._total_cache_hits
+
+    def reset_turn_cache_hits(self) -> _TurnCacheHitScope:
+        """重置/开启当前执行上下文中针对本 ToolRuntime 的轮次级缓存命中计数。"""
+        prev = _CTX_TURN_CACHE_HITS.get()
+        tracker = _TurnCacheHitTracker()
+        if prev is not None:
+            # 拷贝同一上下文中其他 ToolRuntime 实例的计数，仅重置当前实例
+            with prev._lock:
+                for k, v in prev._hits_by_rt.items():
+                    if k != id(self):
+                        tracker._hits_by_rt[k] = v
+        token = _CTX_TURN_CACHE_HITS.set(tracker)
+        return _TurnCacheHitScope(tracker, token, rt_key=id(self))
+
+    def turn_cache_hit_scope(self) -> _TurnCacheHitScope:
+        """返回可配合 `with rt.turn_cache_hit_scope():` 使用的轮次缓存统计作用域。"""
+        return self.reset_turn_cache_hits()
+
+    def get_turn_cache_hits(self) -> int:
+        """返回当前轮次上下文中本 ToolRuntime 的 RAM query_fingerprint 缓存命中次数。"""
+        tracker = _CTX_TURN_CACHE_HITS.get()
+        if tracker is None:
+            return 0
+        return tracker.get_for(id(self))
+
+    def _record_cache_hit(self, art: ToolArtifact, query_fp: str, *, emit_log: bool = True) -> None:
+        tracker = _CTX_TURN_CACHE_HITS.get()
+        if tracker is None:
+            tracker = _TurnCacheHitTracker()
+            _CTX_TURN_CACHE_HITS.set(tracker)
+        tracker.increment(id(self))
+        with self._cache_lock:
+            self._total_cache_hits += 1
+        if emit_log:
+            self.logger.emit(
+                "tool_exec",
+                "tool_executed",
+                {
+                    "artifact_id": art.artifact_id,
+                    "tool_name": art.tool_name,
+                    "op": str((art.summary_dict or {}).get("op") or art.tool_name),
+                    "evidence_type": art.evidence_type.value,
+                    "query_fingerprint": query_fp,
+                    "latency_ms": 0.0,
+                    "cache_hit": True,
+                    "scanned_rows": 0,
+                    "sql_rejected": False,
+                    "unmapped_fields_queried": [],
+                    "suspected_sentinels_hit": [],
+                },
+            )
 
     def get_dataset_labels(
         self, dataset_ids: list[str], mounts: list[SessionDatasetMount] | None = None
@@ -86,8 +247,26 @@ class ToolRuntime:
                 labels[did] = ds.display_name if ds else did
         return labels
 
-    def get_cached(self, query_fp: str) -> ToolArtifact | None:
-        return self._cache.get(query_fp)
+    def peek_cached(self, query_fp: str) -> ToolArtifact | None:
+        """只读窥探进程内缓存，不递增命中计数。"""
+        with self._cache_lock:
+            return self._cache.get(query_fp)
+
+    def get_cached(self, query_fp: str, *, record_hit: bool = True) -> ToolArtifact | None:
+        with self._cache_lock:
+            art = self._cache.get(query_fp)
+        if art is not None and record_hit:
+            self._record_cache_hit(art, query_fp, emit_log=True)
+        return art
+
+    def get_cached_artifact(self, query_fp: str, *, record_hit: bool = True) -> ToolArtifact | None:
+        """按 query_fingerprint 检索缓存产物并在命中时自动累加当前轮次 cache_hits。"""
+        return self.get_cached(query_fp, record_hit=record_hit)
+
+    def check_or_get_cached(self, query_fp: str) -> tuple[ToolArtifact | None, bool]:
+        """检查并获取缓存产物，返回 `(artifact_or_none, is_cache_hit)` 二元组。"""
+        art = self.get_cached(query_fp, record_hit=True)
+        return art, (art is not None)
 
     def load_artifact(self, artifact_id: str) -> ToolArtifact | None:
         summary_path = self.settings.artifacts_dir / artifact_id / "summary.json"
@@ -165,7 +344,10 @@ class ToolRuntime:
             units=units or {},
         )
         summary_path.write_text(art.model_dump_json(indent=2), encoding="utf-8")
-        self._cache[query_fingerprint] = art
+        with self._cache_lock:
+            self._cache[query_fingerprint] = art
+        if cache_hit:
+            self._record_cache_hit(art, query_fingerprint, emit_log=False)
 
         self.logger.emit(
             "tool_exec",

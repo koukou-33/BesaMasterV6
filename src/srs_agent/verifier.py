@@ -1,14 +1,15 @@
-"""防幻觉双轨核验器（v6.1）
+"""防幻觉双轨核验器（v6.2）
 
 升级要点：
 1. 支持从 ToolArtifact.claimable_metrics（优先）或 summary_dict 简化 JSONPath 精确核验数值、符号、单位与 partial 覆盖门禁；
 2. 主推 `{{claim:c1}}` 结构化占位符确定性回填（0 LLM 重试、100% 零幻觉、0 实体编号误杀）；
-3. 对未使用占位符的自由文本提供“无线实体与协议常量豁免 + 百分比/四舍五入容差匹配”白名单扫描器，
-   彻底消除把 `小区 101 / resourceId=2 / RB 96-143 / 1T4R / 3D / 4D / 32767 / 10:05:12` 误判为幻觉数字的高误杀缺陷。
+3. 对未使用占位符的自由文本提供“无线实体与协议常量豁免 + 百分比/四舍五入容差匹配”白名单扫描器；
+4. [v6.2] 新增射频频段/NR 频段号（4.9G / 2.6GHz / 700M / n41 / n79）、前置实体编号（101小区 / 1_101小区 / 101站）与反欺骗上下文绑定 `domain_facts` 豁免，以及面向 `max_repairs=2` 自修复环的结构化诊断 `diagnose_template_against_claims`。
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import math
 import re
 from typing import Any
@@ -17,11 +18,51 @@ from .schemas import ClaimableMetric, ToolArtifact, VerifiedClaim
 
 _CLAIM_TAG_RE = re.compile(r"\{\{\s*claim:([A-Za-z0-9_\-]+)\s*\}\}")
 
+# [v6.2] 射频频段/3GPP 频段代号与数字前置型中文无线实体标签（严格正负号/词边界防护，绝不盲目豁免 +4.9 或 4.9 dB）
+_RF_BAND_UNIT_ALTS = (
+    r"\d{1,4}(?:\.\d{1,3})?\s*(?:GHz|MHz)"
+    r"|(?:0\.[789]|[1-9](?:\.\d{1,2})?)\s*G"
+    r"|(?:100|160|200|400|700|800|850|900|1800|1900|2100|2300|2600|3500|4900)\s*M"
+    r"|[nNbB](?:1|2|3|5|7|8|12|20|25|28|34|38|39|40|41|66|71|77|78|79|257|258|260|261)"
+)
+_RF_BAND_AND_PREFIX_ENTITY_PATTERNS: list[re.Pattern[str]] = [
+    # (a0) 实体-射频频段/天线形态绑定表达式（覆盖 DomainFact.display_text 与括号标注如 1=4.9GHz / `1`=4.9GHz / 101=4.9GHz / `101`（`4.9GHz`） / 302(2.6G) / 101是4.9G / 101改成3.5G / 101=n79 / 1_101=64T64R）
+    re.compile(
+        rf"(?<![A-Za-z0-9_.+\-])`?(?:\d+_)?\d{{1,6}}`?\s*(?:=|是|为|改成|改为|更正为|调整为|换成|换为|设为|变成|[（(]\s*`?)\s*(?:{_RF_BAND_UNIT_ALTS}|\d{{1,2}}T\d{{1,2}}R)(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    ),
+    # (a) 射频载波频段、常见载波带宽与 3GPP NR/LTE 频段号：
+    #     匹配 4.9G / 2.6G / 3.5G / 2.1G / 0.7G / 700M / 2600M / 4.9 GHz / 2600 MHz / n41 / n78 / n79 / n28 / B3
+    #     负向后行断言 (?<![A-Za-z0-9_.+\-]) 严防误吞带正负号的实测变化量（如 '+4.9'、'-2.6'、'+4.9 dBm'）
+    re.compile(
+        rf"(?<![A-Za-z0-9_.+\-])(?:{_RF_BAND_UNIT_ALTS})(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    ),
+    # (b) 数字前置型中文无线实体标签（补齐仅支持后置“小区 101”的盲区）：
+    #     匹配 101小区 / 302小区 / 1_101小区 / 101号小区 / 101站 / 64TR / 4端口 / 第151帧（不豁免裸“6 帧”以防漏检滞后统计量）
+    re.compile(
+        r"(?<![A-Za-z0-9_.+\-])(?:\d+_)?\d{1,6}\s*(?:号?小区|号?扇区|号?基站|号?站|号?载波|端口|天线|TR)(?![A-Za-z0-9_])"
+        r"|(?<![A-Za-z0-9_.+\-])[1-8]\s*(?:流|层)(?![A-Za-z0-9_])"
+        r"|第\s*\d{1,6}\s*(?:帧|子帧|时隙|符号|轮|步)",
+        re.IGNORECASE,
+    ),
+]
+
+# 严禁通过用户 domain_facts 豁免的实测统计量纲黑名单（凡紧随以下统计单位的数字必须 100% 源自 {{claim:id}}）
+_STAT_UNIT_BODY = r"(?:%|pp|pct|dBm|dBi|dBc|dB|Ts|μs|us|ns|Bytes?/RB|B/RB|bps/Hz|bit/s/Hz|[GMk]?bps|σ|sigma|倍)"
+_STAT_METRIC_UNIT_GUARD_RE = re.compile(rf"^\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_])", re.IGNORECASE)
+_STATISTICAL_CLAIM_UNITS_RE = _STAT_METRIC_UNIT_GUARD_RE
+_CONTAINS_STAT_METRIC_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])[+\-]?\d+(?:\.\d+)?\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
 # 豁免无线协议固定代号、天线形态、时钟时间戳、标识符紧邻编号与已知标准哨兵常量
-_EXEMPT_CONTEXT_PATTERNS = [
-    re.compile(r"\b\d{1,2}T\d{1,2}R\b|\b[1248]R\b", re.IGNORECASE),      # 1T4R, 2T4R, 64T64R, 4R
-    re.compile(r"\b[234]D\b", re.IGNORECASE),                           # 3D, 4D 模型
-    re.compile(r"\b5G\b|\bL[123]\b|\bTLV\s*\d+\b|\b537\b|\b0x[0-9a-fA-F]+\b", re.IGNORECASE),  # 5G, L1/L2/L3, TLV1, 537, 0x0
+_EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
+    *_RF_BAND_AND_PREFIX_ENTITY_PATTERNS,
+    re.compile(r"(?<![0-9.])\b\d{1,2}T\d{1,2}R\b|(?<![0-9.])\b[1248]R\b", re.IGNORECASE),  # 1T4R, 2T4R, 64T64R, 4R
+    re.compile(r"(?<![0-9.])\b[234]D\b", re.IGNORECASE),                 # 3D, 4D 模型
+    re.compile(r"(?<![A-Za-z0-9_.])5G(?![A-Za-z0-9_])|\bL[123]\b|\bTLV\s*\d+\b|\b537\b|\b0x[0-9a-fA-F]+\b", re.IGNORECASE),  # 5G, L1/L2/L3, TLV1, 537, 0x0
     re.compile(r"\b[cC][1-9]\b|\b5\s*[条件步]|\b1\s*[~～\-]\s*[45]\b"),    # c1..c5 / 5 条件 / 5 步 / 1~4 / 1~5
     re.compile(r"\[\d+(?:\.\.\d+)?\]"),                                  # 数组下标 [0], [1], [0..3]
     re.compile(r"/\s*32767\b"),                                          # cheReliaRho/32767 归一化常量
@@ -41,14 +82,221 @@ _EXEMPT_CONTEXT_PATTERNS = [
     re.compile(r"(?<![A-Za-z0-9_])\d+_\d+(?![A-Za-z0-9_])"),            # cell_key 如 1_101 / 2_302
     re.compile(
         r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|AMBR|record_id|slot|SFN|RB|流|层|条件|步|份|突变|变点|次|处|art_|ds_|ana_)"
-        r"\s*[=:：#\[~～\-]*\s*\d+(?:\s*[~～:\-]\s*\d+)?",
+        rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-]\s*\d+)?(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?",
         re.IGNORECASE,
     ),
-    re.compile(r"\d+\s*(?:处|次|条|张|个小区|个变点|个突变|个AMBR|个用户|个[^\s，。；（）]{0,8}指标|项条件)"),
+    re.compile(r"\d+\s*(?:处|次|条|张|个小区|个变点|个突变|个AMBR|个用户|个[^\s，。；（）]{0,8}(?:指标|计划)|项条件)"),
 ]
 
 _KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0, 255.0}
 _NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])([+\-]?\d+(?:\.\d+)?)(%?)(?![A-Za-z0-9_])")
+
+_FACT_SUFFIX_COMPOUND_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-])(\d+(?:\.\d+)?)\s*"
+    r"(km/h|m/s|GHz|MHz|kHz|Hz|G|M|km|公里|千米|cm|厘米|mm|毫米|米|m|kW|千瓦|mW|毫瓦|W|瓦|度|°|TR|端口|天线|振子|通道|号?小区|号?扇区|号?基站|号?站|载波)"
+    r"(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_FACT_PREFIX_COMPOUND_RE = re.compile(
+    r"(PCI|ARFCN|SSB|TAC|gNB|站号|频点|挂高|站高|方位角|下倾角|站距|站间距|车速|时速)"
+    r"\s*[=:：#]?\s*(?<![+\-])(\d+(?:\.\d+)?)(?![A-Za-z0-9_.])",
+    re.IGNORECASE,
+)
+_FACT_CELL_HEIGHT_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-])((?:\d+_)?\d{1,6})\s*(?:天线)?挂高\s*[=:：]?\s*(\d+(?:\.\d+)?)\s*(?:米|m)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_FACT_COSITE_COMPOUND_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-])((?:\d+_)?\d{1,6})\s*(?:与|和|跟)\s*((?:\d+_)?\d{1,6})\s*(共站[^\s，,。；;、「」()（）]{0,12})",
+    re.IGNORECASE,
+)
+_FACT_ENTITY_KV_DISPLAY_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-])((?:\d+_)?\d{1,6})\s*=\s*([^\s，,。；;、「」()（）]{1,24})",
+    re.IGNORECASE,
+)
+_PURE_NUMERIC_RE = re.compile(r"^[+\-]?\d+(?:\.\d+)?$")
+
+
+def _extract_active_domain_fact_strings(
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None,
+) -> list[str]:
+    """统一兼容 `list[str]`、`list[dict]`（BackgroundMemory.domain_facts）与 `DomainFact` 对象列表，自动过滤 SUPERSEDED/失活事实。"""
+    out: list[str] = []
+    for item in domain_fact_texts or []:
+        if isinstance(item, str):
+            if item.strip():
+                out.append(item.strip())
+        elif isinstance(item, dict):
+            if item.get("status", "ACTIVE") != "ACTIVE" or item.get("active") is False:
+                continue
+            parts = [
+                str(item.get("raw_statement") or ""),
+                str(item.get("raw_text") or ""),
+                str(item.get("display_text") or ""),
+            ]
+            attr = str(item.get("attribute") or "").strip()
+            val = str(item.get("value") or "").strip()
+            if attr and val:
+                parts.append(f"{attr}={val}")
+            joined = " ".join(p for p in parts if p).strip()
+            if joined:
+                out.append(joined)
+        elif item is not None:
+            status_val = getattr(item, "status", "ACTIVE")
+            status_str = getattr(status_val, "value", status_val)
+            if str(status_str) != "ACTIVE" or getattr(item, "active", True) is False:
+                continue
+            parts = [
+                str(getattr(item, "raw_statement", "") or ""),
+                str(getattr(item, "raw_text", "") or ""),
+                str(getattr(item, "display_text", "") or ""),
+            ]
+            joined = " ".join(p for p in parts if p).strip()
+            if joined:
+                out.append(joined)
+    return out
+
+
+def build_contextual_domain_fact_patterns(
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None,
+) -> list[re.Pattern[str]]:
+    """从用户活跃 `domain_facts` 构建【数值 + 紧邻物理/实体上下文】复合豁免正则（含统计量纲反欺骗黑名单保护）。
+
+    安全不变量：
+    1. 绝不向全局豁免集注入裸数字（例如用户陈述“101小区挂高30米”，仅豁免物理语境下的“30米/30 m/挂高30”）；
+    2. 凡后接 `_STAT_METRIC_UNIT_GUARD_RE`（`dB` / `dBm` / `%` / `pp` / `Ts` / `Byte/RB` / `Mbps` 等）的统计测量值，
+       无论该数字是否在 `domain_facts` 中出现过，一律拒绝豁免，100% 强制拦截伪造统计断言！
+    """
+    patterns: list[re.Pattern[str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    stat_guard_lookahead = rf"(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+
+    for raw in _extract_active_domain_fact_strings(domain_fact_texts):
+        for mh in _FACT_CELL_HEIGHT_ASSIGN_RE.finditer(raw):
+            cell_s, h_s = mh.group(1), mh.group(2)
+            dedup_key = ("cell_height", cell_s, h_s)
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                patterns.append(
+                    re.compile(
+                        rf"(?<![A-Za-z0-9_.+\-]){re.escape(cell_s)}\s*(?:天线)?挂高\s*[=:：]?\s*{re.escape(h_s)}\s*(?:米|m)(?![A-Za-z0-9_]){stat_guard_lookahead}",
+                        re.IGNORECASE,
+                    )
+                )
+
+        for mc in _FACT_COSITE_COMPOUND_RE.finditer(raw):
+            c1, c2, rel = mc.group(1), mc.group(2), mc.group(3)
+            if _CONTAINS_STAT_METRIC_RE.search(rel):
+                continue
+            dedup_key = ("cosite", f"{c1}_{c2}", rel)
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                patterns.append(
+                    re.compile(
+                        rf"(?<![A-Za-z0-9_.+\-]){re.escape(c1)}\s*(?:与|和|跟)\s*{re.escape(c2)}\s*{re.escape(rel)}{stat_guard_lookahead}",
+                        re.IGNORECASE,
+                    )
+                )
+
+        for mkv in _FACT_ENTITY_KV_DISPLAY_RE.finditer(raw):
+            lhs_id, rhs_val = mkv.group(1), mkv.group(2)
+            # 严禁豁免纯数字右侧（如 1=30）或携带任何统计量纲的右侧（如 1=30dB / 1=30%）
+            if _PURE_NUMERIC_RE.match(rhs_val) or _CONTAINS_STAT_METRIC_RE.search(rhs_val):
+                continue
+            dedup_key = ("entity_kv", lhs_id, rhs_val.lower())
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                patterns.append(
+                    re.compile(
+                        rf"(?<![A-Za-z0-9_.+\-]){re.escape(lhs_id)}\s*=\s*{re.escape(rhs_val)}(?![A-Za-z0-9_]){stat_guard_lookahead}",
+                        re.IGNORECASE,
+                    )
+                )
+
+        for m in _FACT_SUFFIX_COMPOUND_RE.finditer(raw):
+            num_s, unit_s = m.group(1), m.group(2)
+            tail_after_num = raw[m.end(1) :]
+            if _STAT_METRIC_UNIT_GUARD_RE.match(unit_s) or _STAT_METRIC_UNIT_GUARD_RE.match(tail_after_num):
+                continue
+            unit_low = unit_s.lower()
+            if unit_low in ("g", "ghz"):
+                norm_key = "ghz"
+                unit_pat = r"(?:GHz|G)(?![A-Za-z0-9_])"
+            elif unit_low == "mhz" or (unit_s == "M" and float(num_s) >= 50.0):
+                norm_key = "mhz"
+                unit_pat = r"(?:MHz|M)(?![A-Za-z0-9_])"
+            elif unit_low in ("米", "m"):
+                norm_key = "meter"
+                unit_pat = r"(?:米|m)(?![A-Za-z0-9_])"
+            elif unit_low in ("km", "公里", "千米"):
+                norm_key = "km"
+                unit_pat = r"(?:km|公里|千米)(?![A-Za-z0-9_])"
+            elif unit_low in ("w", "瓦"):
+                norm_key = "watt"
+                unit_pat = r"(?:W|瓦)(?![A-Za-z0-9_])"
+            elif unit_low in ("度", "°"):
+                norm_key = "deg"
+                unit_pat = r"(?:度(?![A-Za-z0-9_])|°)"
+            else:
+                norm_key = unit_low
+                unit_pat = re.escape(unit_s) + r"(?![A-Za-z0-9_])"
+
+            dedup_key = ("suffix", num_s, norm_key)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            escaped_num = re.escape(num_s)
+            patterns.append(
+                re.compile(
+                    rf"(?<![A-Za-z0-9_.+\-]){escaped_num}\s*{unit_pat}{stat_guard_lookahead}",
+                    re.IGNORECASE,
+                )
+            )
+
+        for mp in _FACT_PREFIX_COMPOUND_RE.finditer(raw):
+            prefix_kw, num_s = mp.group(1), mp.group(2)
+            tail_after_num = raw[mp.end(2) :]
+            if _STAT_METRIC_UNIT_GUARD_RE.match(tail_after_num):
+                continue
+            dedup_key = ("prefix", prefix_kw.lower(), num_s)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            patterns.append(
+                re.compile(
+                    rf"{re.escape(prefix_kw)}\s*[=:：#]?\s*(?<![+\-]){re.escape(num_s)}(?![A-Za-z0-9_.]){stat_guard_lookahead}",
+                    re.IGNORECASE,
+                )
+            )
+
+    return patterns
+
+
+def _mask_with_spaces(pattern: re.Pattern[str], text: str) -> str:
+    """用等长空白掩码已豁免片段，保持原字符串字符偏移不变且避免跨片段粘连。"""
+    return pattern.sub(lambda m: " " * (m.end() - m.start()), text)
+
+
+def _mask_exempt_regions(
+    text: str,
+    *,
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
+    extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
+) -> str:
+    base = _mask_with_spaces(_CLAIM_TAG_RE, text)
+    chars = list(base)
+    # 基于原始未掩码字符上下文计算所有豁免正则的区间并集，彻底消除模式顺序互相吞噬
+    # （如先掩码 '3.5G' 导致 '101改成3.5G' 或 '1=4.9GHz' 残留左侧小区编号，同时保留最严格的边界/统计量纲防护）
+    all_patterns = [
+        *build_contextual_domain_fact_patterns(domain_fact_texts),
+        *_EXEMPT_CONTEXT_PATTERNS,
+        *(extra_context_patterns or ()),
+    ]
+    for pat in all_patterns:
+        for m in pat.finditer(base):
+            for idx in range(m.start(), m.end()):
+                chars[idx] = " "
+    return "".join(chars)
 
 
 def resolve_simple_jsonpath(data: dict[str, Any], path: str) -> Any:
@@ -152,11 +400,27 @@ def verify_claims_against_artifacts(
     return errors
 
 
+def _render_claim_placeholders(template_or_text: str, claim_map: dict[str, VerifiedClaim]) -> str:
+    def _replace_tag(match: re.Match[str]) -> str:
+        cid = match.group(1)
+        c = claim_map.get(cid)
+        if c is None:
+            return match.group(0)
+        if c.value is None:
+            return "NULL（覆盖受限）"
+        sep = "" if c.unit in ("%", "pp", "") else " "
+        return f"{c.value}{sep}{c.unit}".strip()
+
+    return _CLAIM_TAG_RE.sub(_replace_tag, template_or_text)
+
+
 def render_and_verify_direct_answer(
     template_or_text: str,
     claims: list[VerifiedClaim],
     *,
     extra_exempt_numbers: set[float] | None = None,
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
+    extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
 ) -> tuple[str, list[str]]:
     """渲染 `{{claim:id}}` 占位符，并扫描剩余自由文本中是否夹带未核验统计数字。"""
     errors: list[str] = []
@@ -168,10 +432,12 @@ def render_and_verify_direct_answer(
         if cid not in claim_map:
             errors.append(f"direct_answer 引用了未定义的 claim 标签: {{{{claim:{cid}}}}}")
 
-    # 剥离已受控的 {{claim:id}} 标签及无线实体标识上下文后，扫描裸数字
-    residual = _CLAIM_TAG_RE.sub(" ", template_or_text)
-    for pat in _EXEMPT_CONTEXT_PATTERNS:
-        residual = pat.sub(" ", residual)
+    # 剥离已受控的 {{claim:id}} 标签、无线实体上下文及上下文绑定的 domain_facts 后，扫描裸数字
+    residual = _mask_exempt_regions(
+        template_or_text,
+        domain_fact_texts=domain_fact_texts,
+        extra_context_patterns=extra_context_patterns,
+    )
 
     verified_nums = [float(c.value) for c in claims if isinstance(c.value, (int, float))]
     exempt_set = set(_KNOWN_SENTINEL_CONSTANTS) | (extra_exempt_numbers or set())
@@ -184,15 +450,158 @@ def render_and_verify_direct_answer(
         if not any(_numbers_match(num_val, vn, is_pct_token=is_pct) for vn in verified_nums):
             errors.append(f"direct_answer 夹带未经核验的统计数字: {m.group(0)!r}")
 
-    def _replace_tag(match: re.Match[str]) -> str:
-        cid = match.group(1)
-        c = claim_map.get(cid)
-        if c is None:
-            return match.group(0)
-        if c.value is None:
-            return "NULL（覆盖受限）"
-        sep = "" if c.unit in ("%", "pp", "") else " "
-        return f"{c.value}{sep}{c.unit}".strip()
-
-    rendered = _CLAIM_TAG_RE.sub(_replace_tag, template_or_text)
+    rendered = _render_claim_placeholders(template_or_text, claim_map)
     return rendered, errors
+
+
+def verify_bare_number_free_template(
+    template_text: str,
+    *,
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
+    extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
+    extra_exempt_numbers: set[float] | None = None,
+) -> list[str]:
+    """严格占位符模板扫描：剥离 `{{claim:id}}` 与合法物理/实体豁免语境后，严禁残留任何裸统计数字。"""
+    residual = _mask_exempt_regions(
+        template_text,
+        domain_fact_texts=domain_fact_texts,
+        extra_context_patterns=extra_context_patterns,
+    )
+    exempt_set = set(_KNOWN_SENTINEL_CONSTANTS) | (extra_exempt_numbers or set())
+    errors: list[str] = []
+    for m in _NUMBER_TOKEN_RE.finditer(residual):
+        num_val = float(m.group(1))
+        if num_val in exempt_set:
+            continue
+        errors.append(f"模板夹带未使用 {{{{claim:id}}}} 锚定的裸数字: {m.group(0)!r}")
+    return errors
+
+
+def diagnose_template_against_claims(
+    template_text: str,
+    claims: list[VerifiedClaim],
+    *,
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
+    strict_placeholder_only: bool = True,
+    extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
+    extra_exempt_numbers: set[float] | None = None,
+    target_field: str = "report_markdown",
+) -> dict[str, Any]:
+    """面向 `max_repairs=2` Verify-Repair 自修复环的结构化诊断器。
+
+    返回字典包含：
+    - `is_valid`: bool
+    - `rendered_text`: str
+    - `invalid_claim_tags`: list[str]（未定义占位符标签，如 `["{{claim:c99}}"]`）
+    - `invalid_claim_ids`: list[str]（未定义 claim_id，如 `["c99"]`）
+    - `bare_number_tokens`: list[str]（违规裸数字原文 token，如 `["19.88", "30%"]`）
+    - `errors`: list[str]
+    - `repair_hint`: str（可直接回喂给 LLM 做最小原地替换/删除的中文修复指令）
+    - `diagnostics`: list[dict[str, Any]]（细粒度 `VerifierDiagnostic` 结构列表）
+    """
+    claim_map = {c.claim_id: c for c in claims}
+    valid_ids_preview = ", ".join(f"{{{{claim:{c.claim_id}}}}}" for c in claims[:16]) or "（当前无可用 claim）"
+
+    invalid_claim_tags: list[str] = []
+    invalid_claim_ids: list[str] = []
+    bare_number_tokens: list[str] = []
+    errors: list[str] = []
+    hint_lines: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
+
+    for m in _CLAIM_TAG_RE.finditer(template_text):
+        cid = m.group(1)
+        if cid not in claim_map:
+            tag_str = f"{{{{claim:{cid}}}}}"
+            if tag_str not in invalid_claim_tags:
+                invalid_claim_tags.append(tag_str)
+            if cid not in invalid_claim_ids:
+                invalid_claim_ids.append(cid)
+            snippet = template_text[max(0, m.start() - 18) : min(len(template_text), m.end() + 18)].strip()
+            fix_msg = f"标签 {tag_str} 未定义，请改用已注册的合法占位符（可选：{valid_ids_preview}）或删除该句数值断言。"
+            errors.append(f"引用了未定义的 claim 标签: {tag_str}")
+            hint_lines.append(f"- [未定义标签] {fix_msg}")
+            diagnostics.append(
+                {
+                    "target_field": target_field,
+                    "error_kind": "UNDEFINED_CLAIM_TAG",
+                    "offending_token": tag_str,
+                    "context_snippet": snippet,
+                    "candidate_claims": [f"{{{{claim:{c.claim_id}}}}}" for c in claims[:8]],
+                    "fix_instruction": fix_msg,
+                }
+            )
+
+    residual = _mask_exempt_regions(
+        template_text,
+        domain_fact_texts=domain_fact_texts,
+        extra_context_patterns=extra_context_patterns,
+    )
+    exempt_set = set(_KNOWN_SENTINEL_CONSTANTS) | (extra_exempt_numbers or set())
+
+    for m in _NUMBER_TOKEN_RE.finditer(residual):
+        raw_tok = m.group(0)
+        num_val = float(m.group(1))
+        is_pct = m.group(2) == "%"
+        if num_val in exempt_set:
+            continue
+
+        matched_claims = [
+            c
+            for c in claims
+            if isinstance(c.value, (int, float))
+            and _numbers_match(num_val, float(c.value), is_pct_token=is_pct)
+        ]
+        if not strict_placeholder_only and matched_claims:
+            continue
+
+        bare_number_tokens.append(raw_tok)
+        snippet = template_text[max(0, m.start() - 18) : min(len(template_text), m.end() + 18)].strip()
+        if matched_claims:
+            cand_tags = [f"{{{{claim:{c.claim_id}}}}}" for c in matched_claims[:4]]
+            cand_desc = " / ".join(
+                f"{{{{claim:{c.claim_id}}}}}({c.claim_text}={c.value}{c.unit})" for c in matched_claims[:3]
+            )
+            fix_msg = f"裸数字 {raw_tok!r}（上下文：{snippet!r}）禁止手写，请原地替换为匹配的占位符 {cand_desc}。"
+            err_msg = f"夹带未使用占位符锚定的裸数字: {raw_tok!r}（可替换为 {', '.join(cand_tags)}）"
+        else:
+            cand_tags = []
+            fix_msg = (
+                f"裸数字 {raw_tok!r}（上下文：{snippet!r}）未在任何已核验产物中存在，"
+                f"严禁编造或心算数值，请删除该未授权数字并仅使用合法占位符（可选：{valid_ids_preview}）。"
+            )
+            err_msg = f"夹带未经核验的幻觉裸数字: {raw_tok!r}"
+
+        errors.append(err_msg)
+        hint_lines.append(f"- [裸数字违规] {fix_msg}")
+        diagnostics.append(
+            {
+                "target_field": target_field,
+                "error_kind": "UNVERIFIED_BARE_NUMBER",
+                "offending_token": raw_tok,
+                "context_snippet": snippet,
+                "candidate_claims": cand_tags,
+                "fix_instruction": fix_msg,
+            }
+        )
+
+    is_valid = len(errors) == 0
+    repair_hint = ""
+    if not is_valid:
+        repair_hint = (
+            f"零幻觉核验未通过（共 {len(errors)} 处违规），请在保持报告结构不变的前提下执行最小原地修复：\n"
+            + "\n".join(hint_lines)
+        )
+
+    rendered = _render_claim_placeholders(template_text, claim_map)
+    return {
+        "is_valid": is_valid,
+        "rendered_text": rendered,
+        "invalid_claim_tags": invalid_claim_tags,
+        "invalid_claim_ids": invalid_claim_ids,
+        "bare_number_tokens": bare_number_tokens,
+        "errors": errors,
+        "repair_hint": repair_hint,
+        "diagnostics": diagnostics,
+    }
+

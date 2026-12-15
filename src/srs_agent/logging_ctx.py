@@ -28,6 +28,101 @@ _CTX_DATASET_IDS: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextV
 _CTX_NODE_NAME: contextvars.ContextVar[str] = contextvars.ContextVar("node_name", default="")
 _CTX_STEP_NO: contextvars.ContextVar[int] = contextvars.ContextVar("step_no", default=0)
 
+
+class _TurnLLMUsageTracker:
+    """单轮次线程/协程安全的 LLM 调用与 Token 累加器（可变引用跨越 LangGraph copy_context 子步共享，不同轮次物理隔离）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.llm_calls: int = 0
+        self.llm_tokens_in: int = 0
+        self.llm_tokens_out: int = 0
+
+    def record(self, tokens_in: int = 0, tokens_out: int = 0, *, calls: int = 1) -> None:
+        with self._lock:
+            self.llm_calls += max(0, int(calls))
+            self.llm_tokens_in += max(0, int(tokens_in))
+            self.llm_tokens_out += max(0, int(tokens_out))
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "llm_calls": self.llm_calls,
+                "llm_tokens_in": self.llm_tokens_in,
+                "llm_tokens_out": self.llm_tokens_out,
+            }
+
+
+_CTX_TURN_LLM_USAGE: contextvars.ContextVar[_TurnLLMUsageTracker | None] = contextvars.ContextVar(
+    "turn_llm_usage",
+    default=None,
+)
+
+
+class _LLMUsageScope:
+    """既支持直接调用 `start_turn_llm_usage_scope()` 开启新轮次作用域，也支持 `with start_turn_llm_usage_scope():` 自动还原外层作用域。"""
+
+    def __init__(
+        self,
+        tracker: _TurnLLMUsageTracker,
+        token: contextvars.Token[_TurnLLMUsageTracker | None],
+    ) -> None:
+        self._tracker = tracker
+        self._token: contextvars.Token[_TurnLLMUsageTracker | None] | None = token
+
+    def get_usage(self) -> dict[str, int]:
+        return self._tracker.snapshot()
+
+    def __enter__(self) -> _LLMUsageScope:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if self._token is not None:
+            _CTX_TURN_LLM_USAGE.reset(self._token)
+            self._token = None
+
+
+def start_turn_llm_usage_scope() -> _LLMUsageScope:
+    """开启独立的轮次级 LLM 调用与 Token 计量上下文作用域（重置当前上下文计数为 0）。"""
+    tracker = _TurnLLMUsageTracker()
+    token = _CTX_TURN_LLM_USAGE.set(tracker)
+    return _LLMUsageScope(tracker, token)
+
+
+def reset_turn_llm_usage() -> _LLMUsageScope:
+    """`start_turn_llm_usage_scope` 的语义别名。"""
+    return start_turn_llm_usage_scope()
+
+
+def record_llm_call_usage(tokens_in: int | None = 0, tokens_out: int | None = 0) -> None:
+    """在当前 contextvars 轮次作用域内累加 1 次 LLM 调用及其输入/输出 Token 数。"""
+    tracker = _CTX_TURN_LLM_USAGE.get()
+    if tracker is None:
+        tracker = _TurnLLMUsageTracker()
+        _CTX_TURN_LLM_USAGE.set(tracker)
+    try:
+        t_in = int(tokens_in or 0)
+    except (TypeError, ValueError):
+        t_in = 0
+    try:
+        t_out = int(tokens_out or 0)
+    except (TypeError, ValueError):
+        t_out = 0
+    tracker.record(t_in, t_out, calls=1)
+
+
+# 兼容设计文档 5.1 节简写命名
+record_llm_usage = record_llm_call_usage
+
+
+def get_turn_llm_usage() -> dict[str, int]:
+    """读取当前轮次上下文累计的 `{llm_calls, llm_tokens_in, llm_tokens_out}`。"""
+    tracker = _CTX_TURN_LLM_USAGE.get()
+    if tracker is None:
+        return {"llm_calls": 0, "llm_tokens_in": 0, "llm_tokens_out": 0}
+    return tracker.snapshot()
+
+
 _SENSITIVE_KEY_RE = re.compile(
     r"(?:^|_)(?:password|passwd|pwd|api_key|apikey|secret|token|authorization|smb_pass)(?:$|_)",
     re.IGNORECASE,

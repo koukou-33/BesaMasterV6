@@ -10,6 +10,31 @@ import urllib.request
 from typing import Any
 
 from ..config import AppSettings
+from ..logging_ctx import record_llm_call_usage
+
+
+def _extract_usage_tokens(body: Any) -> tuple[int, int]:
+    """从 OpenAI 兼容响应体安全提取 `(prompt_tokens, completion_tokens)`，缺失或异常格式时优雅回退 0。"""
+    if not isinstance(body, dict):
+        return 0, 0
+    usage = body.get("usage")
+    if isinstance(usage, dict):
+        raw_in = usage.get("prompt_tokens", usage.get("input_tokens", 0))
+        raw_out = usage.get("completion_tokens", usage.get("output_tokens", 0))
+    elif usage is not None:
+        raw_in = getattr(usage, "prompt_tokens", getattr(usage, "input_tokens", 0))
+        raw_out = getattr(usage, "completion_tokens", getattr(usage, "output_tokens", 0))
+    else:
+        return 0, 0
+    try:
+        tokens_in = max(0, int(raw_in or 0))
+    except (TypeError, ValueError):
+        tokens_in = 0
+    try:
+        tokens_out = max(0, int(raw_out or 0))
+    except (TypeError, ValueError):
+        tokens_out = 0
+    return tokens_in, tokens_out
 
 
 class InternalLLMClient:
@@ -60,6 +85,8 @@ class InternalLLMClient:
             try:
                 with urllib.request.urlopen(req, timeout=self.settings.llm_timeout_s) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
+                tokens_in, tokens_out = _extract_usage_tokens(body)
+                record_llm_call_usage(tokens_in, tokens_out)
                 content = body["choices"][0]["message"]["content"]
                 return _extract_json_dict(content)
             except Exception as exc:

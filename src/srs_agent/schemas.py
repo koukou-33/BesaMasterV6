@@ -23,7 +23,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def sanitize_json_value(obj: Any) -> Any:
@@ -502,8 +502,630 @@ class FinalReport(BaseModel):
     stop_reason: str
     direct_answer_template: str | None = None
     direct_answer: str | None = None
+    chat_summary: str | None = None
     verified_claims: list[VerifiedClaim] = Field(default_factory=list)
     boundary_and_gaps: list[str] = Field(default_factory=list)
     code_handoff_payload: CodeHandoffPayload | None = None
     suggested_expert_actions: list[str] = Field(default_factory=list)
     rendered_markdown: str = ""
+
+
+# ============================================================================
+# BesaMaster v6.2: 4-Layer Working Memory & Persistent Investigation Plan Schemas
+# ============================================================================
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def compute_scope_hash(
+    scope: ScopeFilter,
+    dataset_ids: list[str],
+    mount_config_hash: str,
+) -> str:
+    """计算锚定数据集集合、挂载角色指纹与有效过滤条件（含时间窗/小区/哨兵剔除）的确定性作用域哈希。"""
+    canonical_payload = {
+        "datasets": sorted(str(d) for d in dataset_ids),
+        "mount_hash": str(mount_config_hash or ""),
+        "scope": scope.model_dump(mode="json"),
+    }
+    return hashlib.sha256(safe_json_dumps(canonical_payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+class InvestigationStage(str, Enum):
+    """单问题调查计划的四阶单调演进阶段枚举。"""
+
+    OBSERVE = "OBSERVE"                              # 阶段 1：全局/基线分布与趋势摸底
+    LOCALIZE = "LOCALIZE"                            # 阶段 2：异常时段、突变事件点或问题小区/子群定界
+    CAUSAL_DEEP_DIVE = "CAUSAL_DEEP_DIVE"            # 阶段 3：多指标伴随联动、Lead-Lag、DiD 与因果图假设检验
+    HYPOTHESIS_REFINEMENT = "HYPOTHESIS_REFINEMENT"  # 阶段 4：融合外部频段/拓扑/配置背景事实做物理机制印证与收敛
+
+
+STAGE_RANK: dict[InvestigationStage, int] = {
+    InvestigationStage.OBSERVE: 1,
+    InvestigationStage.LOCALIZE: 2,
+    InvestigationStage.CAUSAL_DEEP_DIVE: 3,
+    InvestigationStage.HYPOTHESIS_REFINEMENT: 4,
+}
+
+
+class PlanAction(str, Enum):
+    """每轮用户输入对调查计划的标准状态机转移操作（含跨计划关联 CROSS_PLAN_CORRELATE）。"""
+
+    INIT_OR_SWITCH_PLAN = "INIT_OR_SWITCH_PLAN"      # 开启首个计划、切换至正交新问题，或重激活归档计划
+    NARROW_SCOPE = "NARROW_SCOPE"                    # 在当前主线内收窄时间窗、锁定目标小区/连接段或框选时频区间
+    DEEPEN_INVESTIGATION = "DEEPEN_INVESTIGATION"    # 沿当前焦点继续下钻（追问突变关联指标、物理根因、微观回查）
+    SUPPLEMENT_FACTS = "SUPPLEMENT_FACTS"            # 补充领域背景事实/物理拓扑陈述（如 T4: "101是4.9G，302是2.6G"）
+    RESET_SCOPE = "RESET_SCOPE"                      # 用户显式要求回到全时段/全局视角，解除局部时间窗与事件锚点
+    CROSS_PLAN_CORRELATE = "CROSS_PLAN_CORRELATE"    # 关联归档计划与当前活跃计划进行跨主线联合复盘归因
+
+
+class FactCategory(str, Enum):
+    """Layer M1 会话背景知识分类枚举。"""
+
+    ENTITY_PROFILE = "ENTITY_PROFILE"          # 小区/站点/终端物理属性（如频段 4.9G/2.6G、64T64R、功率配置）
+    SUBJECT_ASSERTION = "SUBJECT_ASSERTION"    # 测试对象同一性前提（如“所有 crnti 均为同一拉网终端重接入”）
+    RADIO_TOPO_ENV = "RADIO_TOPO_ENV"          # 无线拓扑与外场环境（如共站同覆盖、拉远路线、高架遮挡）
+    METRIC_SEMANTIC = "METRIC_SEMANTIC"        # 专家对字段口径或经验门限的补充说明
+    SCOPE_CONSTRAINT = "SCOPE_CONSTRAINT"      # 会话级分析约束（如指定将某异常常数视为哨兵剔除）
+
+
+class HypothesisStatus(str, Enum):
+    """跨轮持久化因果假设状态枚举（兼容 causal_graph.py 并扩展 OPEN 初始态）。"""
+
+    OPEN = "OPEN"                              # 待检验
+    CONFIRMED = "CONFIRMED"                    # 已被量化证据确认
+    PLAUSIBLE = "PLAUSIBLE"                    # 部分证据吻合，待物理背景或增量指标进一步收敛
+    FALSIFIED = "FALSIFIED"                    # 已被表内证据明确证伪排除
+    INSUFFICIENT_DATA = "INSUFFICIENT_DATA"    # 当前挂载数据源缺少关键检验列
+
+
+# ---------------- Layer M1 Models ----------------
+
+
+class DomainFact(BaseModel):
+    """Layer M1 实体键控领域背景事实（支持 superseded_by 纠错审计链，严禁盲目物理覆盖）。"""
+
+    fact_id: str = Field(default_factory=lambda: f"fact_{uuid.uuid4().hex[:8]}")
+    fact_key: str = Field(
+        default="",
+        description="规范化唯一属性键 '{entity_type}:{entity_id}:{attribute}'，如 'cell:1_101:band'",
+    )
+    category: FactCategory = FactCategory.ENTITY_PROFILE
+    entity_type: Literal["cell", "ue", "site", "dataset", "metric", "session"] = "cell"
+    entity_id: str = "global"
+    attribute: str
+    value: str | int | float | bool | dict[str, Any] | list[Any]
+    unit: str = ""
+    display_text: str = Field(
+        default="",
+        description="供工作台 Context & Plan Strip 与 SSE 紧凑展示的短标签（如 '101=4.9GHz'）",
+    )
+    normalized_meta: dict[str, Any] = Field(
+        default_factory=dict,
+        description="结构化物理元数据（如 {'freq_ghz': 4.9, 'nr_band': 'n79'}）",
+    )
+    raw_statement: str = ""
+    physical_implication: str = ""
+    source: Literal["USER_DIALOG", "USER_UI_EDIT", "SESSION_META", "SYSTEM_INFERRED"] = "USER_DIALOG"
+    source_turn_id: str | None = None
+    confirmed_turn_ids: list[str] = Field(default_factory=list)
+    status: Literal["ACTIVE", "SUPERSEDED", "RETRACTED"] = "ACTIVE"
+    superseded_by: str | None = None
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    created_at: str = Field(default_factory=_utc_now_iso)
+    updated_at: str = Field(default_factory=_utc_now_iso)
+
+    @field_validator("value", "normalized_meta", mode="before")
+    @classmethod
+    def _clean_fact_json(cls, v: Any) -> Any:
+        return sanitize_json_value(v)
+
+    @model_validator(mode="after")
+    def _ensure_canonical_fields(self) -> DomainFact:
+        if not self.fact_key.strip():
+            self.fact_key = f"{self.entity_type}:{self.entity_id.strip()}:{self.attribute.strip()}"
+        if not self.display_text.strip():
+            if self.category == FactCategory.SUBJECT_ASSERTION:
+                self.display_text = str(self.raw_statement or self.value)[:36]
+            elif self.entity_type == "cell":
+                short_cell = self.entity_id.split("_")[-1] if "_" in self.entity_id else self.entity_id
+                val_s = f"{self.value}{self.unit}" if self.unit and not str(self.value).endswith(self.unit) else str(self.value)
+                self.display_text = f"{short_cell}={val_s}"
+            else:
+                self.display_text = str(self.raw_statement or f"{self.entity_id}.{self.attribute}={self.value}")[:36]
+        return self
+
+
+class MetricDefinitionNote(BaseModel):
+    """Layer M1 会话内用户/专家补充的指标语义口径或自定义门限备忘。"""
+
+    note_id: str = Field(default_factory=lambda: f"mnote_{uuid.uuid4().hex[:8]}")
+    metric_name: str
+    source_type: str = "l1_srs"
+    note_kind: Literal["UNIT_OR_SCALE_HINT", "CUSTOM_THRESHOLD", "INTERPRETATION_RULE", "SENTINEL_NOTE"] = (
+        "INTERPRETATION_RULE"
+    )
+    content: str
+    structured_params: dict[str, Any] = Field(default_factory=dict)
+    source_turn_id: str | None = None
+    status: Literal["ACTIVE", "SUPERSEDED", "RETRACTED"] = "ACTIVE"
+    superseded_by: str | None = None
+    updated_at: str = Field(default_factory=_utc_now_iso)
+
+    @field_validator("structured_params", mode="before")
+    @classmethod
+    def _clean_params(cls, v: Any) -> Any:
+        return sanitize_json_value(v)
+
+
+class BackgroundMemory(BaseModel):
+    """Layer M1 会话级持久化背景知识库（跨 InvestigationPlan 话题切换全程保留）。"""
+
+    domain_facts: list[DomainFact] = Field(default_factory=list)
+    metric_definitions: list[MetricDefinitionNote] = Field(default_factory=list)
+    entity_profiles: dict[str, dict[str, dict[str, Any]]] = Field(
+        default_factory=dict,
+        description="由 ACTIVE domain_facts 派生编译的快速视图: {entity_type: {entity_id: {attr: val, ...}}}",
+    )
+    scope_constraints: ScopeFilter = Field(
+        default_factory=ScopeFilter,
+        description="会话级全局过滤约束（如 exclude_values 哨兵剔除），与 sessions.active_scope_json 同步",
+    )
+
+    @model_validator(mode="after")
+    def _sync_profiles_on_init(self) -> BackgroundMemory:
+        if self.domain_facts and not self.entity_profiles:
+            self.rebuild_entity_profiles()
+        return self
+
+    def active_facts(self) -> list[DomainFact]:
+        return [f for f in self.domain_facts if f.status == "ACTIVE"]
+
+    def active_metric_notes(self) -> list[MetricDefinitionNote]:
+        return [n for n in self.metric_definitions if n.status == "ACTIVE"]
+
+    def upsert_fact(self, incoming: DomainFact) -> tuple[DomainFact, Literal["INSERTED", "UNCHANGED", "SUPERSEDED"]]:
+        """按 fact_key 执行幂等合并或链式纠错（绝不物理覆盖旧记录）。"""
+        now = _utc_now_iso()
+        canonical_key = incoming.fact_key.strip()
+        superseded_any = False
+        for existing in self.domain_facts:
+            if existing.status == "ACTIVE" and existing.fact_key == canonical_key:
+                if existing.value == incoming.value and existing.unit == incoming.unit:
+                    existing.updated_at = now
+                    if incoming.source_turn_id and incoming.source_turn_id not in existing.confirmed_turn_ids:
+                        existing.confirmed_turn_ids.append(incoming.source_turn_id)
+                    if incoming.normalized_meta:
+                        existing.normalized_meta.update(incoming.normalized_meta)
+                    self.rebuild_entity_profiles()
+                    return existing, "UNCHANGED"
+                existing.status = "SUPERSEDED"
+                existing.superseded_by = incoming.fact_id
+                existing.updated_at = now
+                superseded_any = True
+
+        incoming.status = "ACTIVE"
+        incoming.updated_at = now
+        if incoming.source_turn_id and incoming.source_turn_id not in incoming.confirmed_turn_ids:
+            incoming.confirmed_turn_ids.append(incoming.source_turn_id)
+        self.domain_facts.append(incoming)
+        self.rebuild_entity_profiles()
+        return incoming, ("SUPERSEDED" if superseded_any else "INSERTED")
+
+    def upsert_metric_note(
+        self, incoming: MetricDefinitionNote
+    ) -> tuple[MetricDefinitionNote, Literal["INSERTED", "UNCHANGED", "SUPERSEDED"]]:
+        """按 (metric_name, source_type, note_kind) 执行指标口径备忘的幂等合并或链式纠错。"""
+        now = _utc_now_iso()
+        superseded_any = False
+        for existing in self.metric_definitions:
+            if (
+                existing.status == "ACTIVE"
+                and existing.metric_name == incoming.metric_name
+                and existing.source_type == incoming.source_type
+                and existing.note_kind == incoming.note_kind
+            ):
+                if existing.content == incoming.content and existing.structured_params == incoming.structured_params:
+                    existing.updated_at = now
+                    return existing, "UNCHANGED"
+                existing.status = "SUPERSEDED"
+                existing.superseded_by = incoming.note_id
+                existing.updated_at = now
+                superseded_any = True
+        incoming.status = "ACTIVE"
+        incoming.updated_at = now
+        self.metric_definitions.append(incoming)
+        return incoming, ("SUPERSEDED" if superseded_any else "INSERTED")
+
+    def retract_fact(self, fact_id: str) -> bool:
+        for f in self.domain_facts:
+            if f.fact_id == fact_id and f.status == "ACTIVE":
+                f.status = "RETRACTED"
+                f.updated_at = _utc_now_iso()
+                self.rebuild_entity_profiles()
+                return True
+        return False
+
+    def rebuild_entity_profiles(self) -> dict[str, dict[str, dict[str, Any]]]:
+        profiles: dict[str, dict[str, dict[str, Any]]] = {}
+        for f in self.active_facts():
+            ent_bucket = profiles.setdefault(f.entity_type, {}).setdefault(f.entity_id, {})
+            val_s = f"{f.value}{f.unit}" if f.unit and not str(f.value).endswith(f.unit) else f.value
+            ent_bucket[f.attribute] = val_s
+            for mk, mv in f.normalized_meta.items():
+                ent_bucket[mk] = mv
+        self.entity_profiles = profiles
+        return profiles
+
+    def compile_subject_assertion_summary(self) -> str | None:
+        """向后兼容投影：将 ACTIVE 领域事实编译为紧凑单行摘要，同步回 sessions.subject_assertion。"""
+        active = self.active_facts()
+        if not active:
+            return None
+        return "；".join(f.display_text or str(f.raw_statement or f.value) for f in active)
+
+
+# ---------------- Layer M2 & M3 Models ----------------
+
+
+class EventAnchor(BaseModel):
+    """持久化突变/异常事件锚点（消除每轮重读磁盘 summary.json 的开销）。"""
+
+    event_id: str = Field(default_factory=lambda: f"ev_{uuid.uuid4().hex[:8]}")
+    source_turn_id: str | None = None
+    source_artifact_id: str | None = None
+    metric: str
+    cell_key: str | None = None
+    peer_cell: str | None = None
+    wall_time: str | None = None
+    sfn: int | None = None
+    radio_slot: int | None = None
+    event_frame_seq: int | None = None
+    value_before: float | int | None = None
+    value_after: float | int | None = None
+    step_delta: float | int | None = None
+    pattern: str | None = None
+    significance_score: float = 0.0
+    expanded_wall_time_range: tuple[str | None, str | None] | None = None
+
+
+class FocusFrame(BaseModel):
+    """Layer M2 当前调查计划的单调焦点帧（受防退化不变量 I1/I2 严格保护）。"""
+
+    stage: InvestigationStage = InvestigationStage.OBSERVE
+    primary_intent: PrimaryIntent = PrimaryIntent.METRIC_OBSERVE
+    secondary_intents: list[PrimaryIntent] = Field(default_factory=list)
+    primary_grain: DrillLevel = DrillLevel.CELL
+    matched_playbook_id: str | None = None
+    target_metrics: list[str] = Field(default_factory=list)
+    co_focus_metrics: list[str] = Field(default_factory=list)
+    target_cells: list[str] = Field(default_factory=list)
+    primary_cell: str | None = None
+    peer_cell: str | None = None
+    wall_time_range: tuple[str | None, str | None] | None = None
+    time_range_source: Literal["explicit", "event_anchor", "inherited_plan", "brush", "none"] = "none"
+    slot_range: tuple[int, int] | None = None
+    rb_range: tuple[int, int] | None = None
+    event_anchor: EventAnchor | None = None
+    known_events: list[EventAnchor] = Field(default_factory=list)
+
+    def to_effective_scope(self, global_constraints: ScopeFilter) -> ScopeFilter:
+        """将 M1 会话级全局约束（如哨兵剔除）与 M2 当前焦点帧合并为工具执行态 ScopeFilter。"""
+        scope_dict = global_constraints.model_dump()
+        if self.target_cells and not scope_dict.get("cell_keys"):
+            scope_dict["cell_keys"] = list(self.target_cells)
+        if self.wall_time_range is not None:
+            scope_dict["wall_time_range"] = self.wall_time_range
+        if self.slot_range is not None:
+            scope_dict["slot_range"] = self.slot_range
+        if self.rb_range is not None:
+            scope_dict["rb_range"] = self.rb_range
+        return ScopeFilter.model_validate(scope_dict)
+
+
+class PlanStep(BaseModel):
+    """Layer M2 调查计划中的单步诊断任务项（跨轮持久化的 Todo Ledger）。"""
+
+    step_id: str
+    stage: InvestigationStage
+    title: str
+    required_evidence_types: list[EvidenceType] = Field(default_factory=list)
+    status: Literal["PENDING", "IN_PROGRESS", "COMPLETED", "SKIPPED_REUSED", "BLOCKED"] = "PENDING"
+    produced_artifact_ids: list[str] = Field(default_factory=list)
+    reused_artifact_ids: list[str] = Field(default_factory=list)
+    turn_id: str | None = None
+    notes: str = ""
+
+
+class PersistedHypothesis(BaseModel):
+    """Layer M2 跨轮持久化的因果假设检验条目（衔接 ta_anomaly.yaml 与物理背景印证）。"""
+
+    hypothesis_id: str
+    causal_graph_id: str | None = None
+    title: str
+    mechanism_brief: str = ""
+    status: HypothesisStatus = HypothesisStatus.OPEN
+    confidence_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    supporting_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    falsifying_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    physics_alignment_notes: list[str] = Field(default_factory=list)
+    pending_checks: list[str] = Field(default_factory=list)
+    engineering_next_steps: list[str] = Field(default_factory=list)
+    scope_hash: str = ""
+    mount_config_hash: str = ""
+    is_stale: bool = False
+    last_updated_turn_id: str | None = None
+
+    @field_validator("supporting_evidence", "falsifying_evidence", mode="before")
+    @classmethod
+    def _clean_ev_lists(cls, v: Any) -> Any:
+        cleaned = sanitize_json_value(v)
+        if isinstance(cleaned, list):
+            return [item if isinstance(item, dict) else {"summary": str(item)} for item in cleaned]
+        return cleaned
+
+
+class ArtifactIndexEntry(BaseModel):
+    """Layer M2 轻量级跨轮产物索引项（携带 scope_hash、covered_metrics 与核心可引用指标摘要，支撑 Tier-0/Tier-1 复用判定）。"""
+
+    artifact_id: str
+    turn_id: str = ""
+    created_turn_id: str = ""
+    tool_name: str
+    op: str = ""
+    evidence_type: EvidenceType
+    grain: DrillLevel = DrillLevel.CELL
+    coverage_status: Literal["complete", "partial", "assumed_complete", "unknown"] = "complete"
+    dataset_ids: list[str] = Field(default_factory=list)
+    mount_config_hash: str = ""
+    scope_hash: str = ""
+    query_fingerprint: str = ""
+    semantic_fingerprint: str = ""
+    covered_metrics: list[str] = Field(default_factory=list)
+    metrics_covered: list[str] = Field(default_factory=list)
+    cells_covered: list[str] = Field(default_factory=list)
+    wall_time_range: tuple[str | None, str | None] | None = None
+    row_count: int = 0
+    brief_highlights: str = ""
+    key_metrics_digest: dict[str, float | int | str | None] = Field(default_factory=dict)
+    summary_json_path: str = ""
+    chart_spec_path: str | None = None
+    reusable: bool = True
+    stale_reason: str | None = None
+    created_at: str = Field(default_factory=_utc_now_iso)
+
+    @field_validator("key_metrics_digest", mode="before")
+    @classmethod
+    def _clean_digest(cls, v: Any) -> Any:
+        return sanitize_json_value(v)
+
+    @model_validator(mode="after")
+    def _sync_aliases(self) -> ArtifactIndexEntry:
+        if self.created_turn_id and not self.turn_id:
+            self.turn_id = self.created_turn_id
+        elif self.turn_id and not self.created_turn_id:
+            self.created_turn_id = self.turn_id
+
+        merged_metrics: list[str] = []
+        seen: set[str] = set()
+        for m in list(self.covered_metrics) + list(self.metrics_covered):
+            ms = str(m).strip()
+            if ms and ms not in seen:
+                seen.add(ms)
+                merged_metrics.append(ms)
+        self.covered_metrics = list(merged_metrics)
+        self.metrics_covered = list(merged_metrics)
+        return self
+
+
+class InvestigationPlan(BaseModel):
+    """Layer M2 / M3 单个完整诊断问题的工作计划聚合根（支持跨计划关联 linked_plan_ids 与结论摘要 conclusion_digest）。"""
+
+    plan_id: str = Field(default_factory=lambda: f"plan_{uuid.uuid4().hex[:10]}")
+    session_id: str
+    title: str = ""
+    topic_signature: str = Field(
+        default="",
+        description="归一化话题签名（如 'taValue@1_101,2_302' 或 'feature:SPF'），用于 M3 归档计划自动匹配重激活",
+    )
+    problem_statement: str
+    root_question: str
+    status: Literal["ACTIVE", "PAUSED", "COMPLETED", "ABANDONED"] = "ACTIVE"
+    focus: FocusFrame = Field(default_factory=FocusFrame)
+    plan_steps: list[PlanStep] = Field(default_factory=list)
+    hypothesis_ledger: list[PersistedHypothesis] = Field(default_factory=list)
+    artifact_index: list[ArtifactIndexEntry] = Field(default_factory=list)
+    key_conclusions: list[str] = Field(default_factory=list)
+    conclusion_digest: str = ""
+    linked_plan_ids: list[str] = Field(default_factory=list)
+    turn_ids: list[str] = Field(default_factory=list)
+    created_at_turn_id: str | None = None
+    updated_at_turn_id: str | None = None
+    created_at: str = Field(default_factory=_utc_now_iso)
+    updated_at: str = Field(default_factory=_utc_now_iso)
+
+    @model_validator(mode="after")
+    def _ensure_title(self) -> InvestigationPlan:
+        if not self.title.strip():
+            self.title = (self.problem_statement or self.root_question)[:72]
+        return self
+
+    def find_reusable_artifacts(
+        self,
+        *,
+        scope_hash: str | None = None,
+        mount_config_hash: str | None = None,
+        evidence_types: set[EvidenceType] | None = None,
+        required_metrics: set[str] | None = None,
+    ) -> list[ArtifactIndexEntry]:
+        """按严格作用域与挂载一致性检索可直接零重算复用的历史产物。"""
+        hits: list[ArtifactIndexEntry] = []
+        for entry in self.artifact_index:
+            if not entry.reusable:
+                continue
+            if mount_config_hash is not None and entry.mount_config_hash != mount_config_hash:
+                continue
+            if scope_hash is not None and entry.scope_hash != scope_hash:
+                continue
+            if evidence_types is not None and entry.evidence_type not in evidence_types:
+                continue
+            if required_metrics is not None:
+                covered = set(entry.covered_metrics or entry.metrics_covered)
+                if not required_metrics.issubset(covered):
+                    continue
+            hits.append(entry)
+        return hits
+
+    def covered_metrics_in_scope(
+        self,
+        *,
+        scope_hash: str | None = None,
+        mount_config_hash: str | None = None,
+    ) -> set[str]:
+        """汇总当前有效可复用产物已覆盖的指标集，供 Tier-1 REUSE_PLUS_DELTA 差集计算。"""
+        covered: set[str] = set()
+        for entry in self.find_reusable_artifacts(scope_hash=scope_hash, mount_config_hash=mount_config_hash):
+            covered.update(entry.covered_metrics)
+            covered.update(entry.metrics_covered)
+        return covered
+
+
+class SessionWorkingMemory(BaseModel):
+    """单会话四层工作记忆总容器（M1 BackgroundMemory + M2 ActiveInvestigationPlan + M3 ArchivedPlans）。"""
+
+    schema_version: str = "working_memory.v6.2"
+    session_id: str
+    memory_version: int = 0
+    mount_config_hash: str = ""
+    last_valid_turn_id: str | None = None
+    background: BackgroundMemory = Field(default_factory=BackgroundMemory)
+    active_plan: InvestigationPlan | None = None
+    archived_plans: list[InvestigationPlan] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=_utc_now_iso)
+
+    def mark_mount_drift(self, new_mount_hash: str) -> int:
+        """当参算数据集增减或 role_arm 变更时，保留 M1 背景事实与计划框架，但将旧挂载产物与假设标为 stale（不变量 I4）。"""
+        if not self.mount_config_hash or self.mount_config_hash == new_mount_hash:
+            self.mount_config_hash = new_mount_hash
+            return 0
+        staled = 0
+        plans = ([self.active_plan] if self.active_plan else []) + list(self.archived_plans)
+        for p in plans:
+            for art in p.artifact_index:
+                if art.mount_config_hash != new_mount_hash and art.reusable:
+                    art.reusable = False
+                    art.stale_reason = f"mount_config_changed:{art.mount_config_hash}->{new_mount_hash}"
+                    staled += 1
+            for hyp in p.hypothesis_ledger:
+                if hyp.mount_config_hash and hyp.mount_config_hash != new_mount_hash:
+                    hyp.is_stale = True
+        self.mount_config_hash = new_mount_hash
+        return staled
+
+    def to_legacy_inherited_context(self) -> InheritedSessionContext:
+        """生成 100% 兼容 v6.1 AnalysisContext.inherited_context 的桥接视图（同时填满原空置的假设与产物索引）。"""
+        ap = self.active_plan
+        refuted = [
+            RefutedHypothesis(
+                hypothesis=f"{h.hypothesis_id}: {h.title}",
+                artifact_id=str((h.falsifying_evidence[0].get("artifact_id") if h.falsifying_evidence else "") or ""),
+                evidence_brief=str((h.falsifying_evidence[0].get("summary") if h.falsifying_evidence else "") or ""),
+                scope_hash=h.scope_hash,
+                is_stale=h.is_stale,
+            )
+            for h in (ap.hypothesis_ledger if ap else [])
+            if h.status == HypothesisStatus.FALSIFIED
+        ]
+        avail_arts = [
+            {
+                "artifact_id": a.artifact_id,
+                "evidence_type": a.evidence_type.value,
+                "scope_hash": a.scope_hash,
+                "highlights": a.brief_highlights[:180],
+            }
+            for a in (ap.artifact_index if ap else [])
+            if a.reusable
+        ]
+        known_evs = [e.model_dump() for e in (ap.focus.known_events if ap else [])]
+        return InheritedSessionContext(
+            parent_analysis_id=self.last_valid_turn_id,
+            root_question=ap.root_question if ap else "",
+            subject_assertion=self.background.compile_subject_assertion_summary(),
+            active_metrics=list(ap.focus.target_metrics) if ap else [],
+            active_intent=ap.focus.primary_intent if ap else None,
+            active_time_range=ap.focus.wall_time_range if ap else None,
+            known_events=known_evs,
+            stacked_history=[],
+            inherited_conclusions=list(ap.key_conclusions[-4:]) if ap else [],
+            refuted_hypotheses=refuted,
+            available_artifact_index=avail_arts,
+        )
+
+
+# ---------------- Node 1 Structured Input Interpretation Contract ----------------
+
+
+class FocusDelta(BaseModel):
+    """用户输入解析出的焦点增量（注意：None 代表‘本轮未提及/保持继承’，绝不代表清空！）。"""
+
+    proposed_stage: InvestigationStage | None = None
+    target_metrics_add: list[str] = Field(default_factory=list)
+    target_metrics_replace: list[str] | None = None
+    target_cells: list[str] | None = None
+    primary_cell: str | None = None
+    peer_cell: str | None = None
+    wall_time_range: tuple[str | None, str | None] | None = None
+    time_range_source: Literal["explicit", "event_anchor", "inherited_plan", "brush", "none"] = "none"
+    slot_range: tuple[int, int] | None = None
+    rb_range: tuple[int, int] | None = None
+    resolved_event_anchor: EventAnchor | None = None
+    start_grain: DrillLevel | None = None
+
+
+class InputInterpretationResult(BaseModel):
+    """Node 1 interpret_and_update_plan（在线 LLM 解释器与离线确定性规划器共用）的标准输出契约。"""
+
+    raw_question: str
+    utterance_kind: Literal[
+        "QUESTION",                 # 纯分析提问（如 T1, T2, T3）
+        "DECLARATIVE_FACT",         # 纯背景事实陈述（如 T4: "101是4.9G小区，302是2.6G小区"）
+        "MIXED_FACT_AND_QUESTION",  # 陈述事实同时附带新追问（如 "101是4.9G，那它的路损比302高多少？"）
+        "CONTROL_ONLY",             # 纯会话控制指令（如 "把 taValue=32767 当作哨兵剔除"）
+        "CLARIFICATION_REPLY",      # HITL 澄清恢复回答
+    ] = "QUESTION"
+    plan_action: PlanAction
+    target_plan_id: str | None = Field(
+        default=None,
+        description="当 plan_action == INIT_OR_SWITCH_PLAN 且命中 M3 ArchivedPlans 时指向待重激活的 plan_id",
+    )
+    linked_plan_ids: list[str] = Field(
+        default_factory=list,
+        description="当 plan_action == CROSS_PLAN_CORRELATE 或引用归档计划联合分析时关联的历史 plan_id 列表",
+    )
+    updated_problem_statement: str | None = None
+    facts_to_upsert: list[DomainFact] = Field(default_factory=list)
+    metric_notes_to_upsert: list[MetricDefinitionNote] = Field(default_factory=list)
+    control_actions: list[dict[str, Any]] = Field(default_factory=list)
+    focus_updates: FocusDelta = Field(default_factory=FocusDelta)
+    delta_verification_metrics: list[str] = Field(
+        default_factory=list,
+        description="SUPPLEMENT_FACTS 时如需额外补查 CSV 列予以佐证的目标指标；若既有 ArtifactIndex 已覆盖则为空",
+    )
+    explicit_reset_dims: list[
+        Literal["wall_time_range", "slot_range", "rb_range", "target_cells", "event_anchor", "all"]
+    ] = Field(default_factory=list)
+    candidate_intent: PrimaryIntent | None = None
+    secondary_intents: list[PrimaryIntent] = Field(default_factory=list)
+    dataset_bindings: dict[str, str] = Field(default_factory=dict)
+    time_parse_note: str | None = None
+    unparsed_time_warning: str | None = None
+    needs_clarification: bool = False
+    clarification_prompt: str | None = None
+    clarification_options: list[dict[str, str]] = Field(default_factory=list)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    interpreter_source: Literal["llm", "offline_rule", "pre_redline"] = "llm"
+    redline_overrides: list[str] = Field(default_factory=list)
+    reasoning: str = ""
+

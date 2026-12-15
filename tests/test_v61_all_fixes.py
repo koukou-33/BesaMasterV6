@@ -1155,6 +1155,231 @@ def test_v44_single_dataset_t1_t2_t3_t4_and_catalog_links(tmp_path: Path) -> Non
     assert "已配置定点换算系数" in r4_c["report"]["direct_answer"]
 
 
+def test_v45_dual_layer_chat_summary_concise_and_verified(tmp_path: Path) -> None:
+    """V-45 双层结论契约回归测试：验证全意图分支 chat_summary 简洁、零幻觉核验通过、无破折号且不破坏右侧详尽报告。"""
+    import re
+
+    from srs_agent.agent.graph import SRSOrchestrator
+    from srs_agent.config import load_settings
+    from srs_agent.data.etl_l2_537 import attach_l2_537_to_dataset
+    from srs_agent.data.etl_srs import ingest_dataset
+    from srs_agent.schemas import SessionDatasetMount, VerifiedClaim
+    from srs_agent.tools.registry import ToolRuntime
+
+    def _assert_chat_summary_contract(
+        turn_res: dict,
+        *,
+        expect_conclusive: bool = True,
+        expect_shorter_than_direct: bool = True,
+        expect_numbers: bool = True,
+    ) -> str:
+        rep = turn_res["report"]
+        if expect_conclusive:
+            assert rep["output_mode"] == "CONCLUSIVE", rep
+        cs = rep.get("chat_summary")
+        assert isinstance(cs, str) and len(cs.strip()) >= 12, f"chat_summary 缺失或过短: {cs!r}"
+        assert "{{claim:" not in cs, f"chat_summary 残留未渲染占位符: {cs}"
+        assert "——" not in cs and "—" not in cs, f"chat_summary 不得包含破折号: {cs}"
+        assert len(cs) < len(rep["rendered_markdown"]), (
+            f"chat_summary ({len(cs)}) 应严格短于 rendered_markdown ({len(rep['rendered_markdown'])})"
+        )
+        if expect_shorter_than_direct:
+            assert len(cs) < len(rep["direct_answer"]), (
+                f"chat_summary ({len(cs)}) 应严格短于 direct_answer ({len(rep['direct_answer'])})\n"
+                f"CS:\n{cs}\nDA:\n{rep['direct_answer']}"
+            )
+        if expect_numbers:
+            assert re.search(r"\d", cs), f"chat_summary 应包含真实核验数值: {cs}"
+        # 独立过 verifier 二次核验（0 违规）
+        v_claims = [VerifiedClaim.model_validate(c) for c in rep.get("verified_claims") or []]
+        _, v_errs = render_and_verify_direct_answer(cs, v_claims)
+        assert v_errs == [], f"chat_summary 未通过零幻觉核验: {v_errs}\nCS:\n{cs}"
+        return cs
+
+    # 1) 构造含双小区 TA 突变 + SPF 生效/未生效条件列 + 多指标联动的数据集
+    csv_l1 = tmp_path / "NR_SRS_v45.csv"
+    header = (
+        "uwTtiCnt1,uwDate,uwTime,l2PhyCellInst,domainFlag,frmNum,subFrmNum,slotId,crnti,logicCellId,"
+        "ueLayerNum,selLayerNum,taValue,srsMaxTmDelay,usrRsrp,srsUeNiDb,preSinr,bwpId,bwpReConfigFlag,"
+        "freqUserRbNum,resourceId,symIdx,resourceDtxStatus,srsSpfSwitch,isAiranActInd,codeUsrSpfSw,"
+        "codeUsrSpfFlag,kFactor,dbgAgcGain"
+    )
+    rows = [header]
+    tti = 100
+    for idx in range(40):
+        frm = 120 + idx
+        sec = 10 + (idx // 2)
+        ms = 0 if idx % 2 == 0 else 500
+        wt = f"02:10:{sec:02d}.{ms:03d}"
+        ta_101 = 18 if idx < 24 else 74
+        ds_101 = 22 if idx < 24 else 82
+        rsrp_101 = -88.0 if idx < 24 else -101.0
+        sinr_101 = 17.0 if idx < 24 else 4.0
+        kf_101 = 12.0 if idx < 24 else 2.5
+        agc_101 = 40.0 if idx < 24 else 68.0
+        # 前 24 条 SPF ON，后 16 条因 codeUsrSpfSw=0 未生效 OFF
+        spf_sw = 1 if idx < 24 else 0
+        spf_flag = 1 if idx < 24 else 0
+        rows.append(
+            f"{tti},2026/10/11,{wt},1,0,{frm},6,0,1001,101,2,2,{ta_101},{ds_101},{rsrp_101},-118.0,{sinr_101},"
+            f"0,0,272,0,0,0,1,1,{spf_sw},{spf_flag},{kf_101},{agc_101}"
+        )
+        tti += 1
+        rows.append(
+            f"{tti},2026/10/11,{wt},2,0,{frm},6,0,1001,302,2,2,16,20,-84.0,-118.0,22.0,"
+            f"0,0,272,0,0,0,1,1,1,1,12.0,40.0"
+        )
+        tti += 1
+    csv_l1.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    settings = load_settings(workspace_dir=tmp_path / "ws_v45")
+    rt = ToolRuntime(settings)
+    ds, _ = ingest_dataset([str(csv_l1)], settings=settings, db=rt.db, dataset_id="ds_v45", display_name="V45主测试集")
+    sess = rt.db.create_session("V-45双层结论测试会话")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+    orch = SRSOrchestrator(rt)
+
+    # A) METRIC_OBSERVE
+    r_obs = orch.run_turn(session_id=sess.session_id, question="taValue在各个小区的变化和分布是怎样？")
+    assert r_obs["intent"]["primary_intent"] == "METRIC_OBSERVE"
+    cs_obs = _assert_chat_summary_contract(r_obs)
+    assert "101_1" in cs_obs and "302_2" in cs_obs and "P50=" in cs_obs
+
+    # B) CHANGEPOINT_SCAN (有突变 + 无突变稳定指标)
+    r_cp = orch.run_turn(session_id=sess.session_id, question="taValue在什么时候发生了突变，有几次变化？")
+    assert r_cp["intent"]["primary_intent"] == "ANOMALY_DIAGNOSE"
+    cs_cp = _assert_chat_summary_contract(r_cp)
+    assert "101_1" in cs_cp and ("18" in cs_cp or "74" in cs_cp)
+
+    r_cp_stable = orch.run_turn(session_id=sess.session_id, question="srsUeNiDb在什么时候发生了突变？")
+    cs_cp_stable = _assert_chat_summary_contract(r_cp_stable, expect_shorter_than_direct=False)
+    assert "平稳" in cs_cp_stable
+
+    # C) ACTIVATION_RATIO (SPF 漏斗与未生效原因)
+    r_act = orch.run_turn(session_id=sess.session_id, question="SPF特性的生效比例和未生效原因是什么？")
+    assert r_act["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    cs_act = _assert_chat_summary_contract(r_act)
+    assert "ON" in cs_act and "OFF" in cs_act
+
+    # D) METRIC_COUPLING — 因果深挖 & 双指标配对 + LLM chat_summary 独立核验/回退
+    r_causal = orch.run_turn(
+        session_id=sess.session_id,
+        question="单用户两小区拉远，一个小区TA突变另一小区不变，还有什么指标关键变化，是什么导致了变化？",
+    )
+    assert r_causal["intent"]["primary_intent"] == "METRIC_COUPLING"
+    cs_causal = _assert_chat_summary_contract(r_causal)
+    assert "taValue" in cs_causal
+
+    q_pair = "taValue和srsMaxTmDelay的变化趋势能说明什么？"
+    r_pair = orch.run_turn(session_id=sess.session_id, question=q_pair)
+    assert r_pair["intent"]["primary_intent"] == "METRIC_COUPLING"
+    cs_pair = _assert_chat_summary_contract(r_pair)
+    assert "taValue" in cs_pair and "srsMaxTmDelay" in cs_pair
+
+    # D2) 受控 LLM 返回合规 report_markdown + 含幻觉裸数字的 chat_summary -> 主报告采纳，chat_summary 自动回退至确定性精简摘要！
+    class _BadChatSummaryGoodReportLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            if "意图路由器" in system_prompt:
+                return {"primary_intent": "METRIC_COUPLING", "confidence": 0.96}
+            payload = json.loads(user_prompt)
+            c_rho = payload["overall"]["claims"]["spearman_rho"]
+            return {
+                "report_markdown": (
+                    "**一、字段物理语义与分析前提**\n"
+                    "- `taValue` 刻画上行定时提前量与首径传播时延位置，`srsMaxTmDelay` 刻画最大多径时延扩展末径位置；当前字段字典尚未补齐定点换算系数，以下仅基于原始量纲做趋势与相关性分析。\n\n"
+                    "**二、全局及分小区定量趋势对照**\n"
+                    f"- 全局秩相关为 {{{{claim:{c_rho}}}}}，呈现显著正相关；小区 101_1 随拉远过程同步抬升，而小区 302_2 全程保持平稳，多小区趋势分化明显。\n\n"
+                    "**三、无线物理层综合解读与工程排查建议**\n"
+                    "- 首径与末径同步抬升说明拉远过程中直达径后移且多径散射扩展加剧，建议结合右侧双面板同轴趋势图与覆盖门限进一步定因。"
+                ),
+                "chat_summary": f"**联动结论**：相关系数 {{{{claim:{c_rho}}}}}，臆造物理距离偏移 888.88 米。",
+            }
+
+    orch_bad_cs = SRSOrchestrator(rt, llm_client=_BadChatSummaryGoodReportLLM())  # type: ignore[arg-type]
+    r_pair_fb = orch_bad_cs.run_turn(session_id=sess.session_id, question=q_pair)
+    assert r_pair_fb.get("metadata", {}).get("llm_synthesis_used") is True
+    cs_fb = _assert_chat_summary_contract(r_pair_fb)
+    assert "888.88" not in cs_fb
+
+    # D3) 受控 LLM 返回合规 report_markdown + 合规精简 chat_summary -> 两者同步采纳
+    class _GoodDualLayerLLM:
+        is_live = True
+
+        def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+            if "意图路由器" in system_prompt:
+                return {"primary_intent": "METRIC_COUPLING", "confidence": 0.96}
+            payload = json.loads(user_prompt)
+            c_rho = payload["overall"]["claims"]["spearman_rho"]
+            return {
+                "report_markdown": (
+                    "**一、字段物理语义与分析前提**\n"
+                    "- `taValue` 与 `srsMaxTmDelay` 分别刻画首径定时与最大多径时延。\n\n"
+                    "**二、全局及分小区定量趋势对照**\n"
+                    f"- 全局秩相关为 {{{{claim:{c_rho}}}}}，小区 101_1 同步拉升而小区 302_2 平稳。\n\n"
+                    "**三、无线物理层综合解读**\n"
+                    "- 首径与末径同步抬升说明终端拉远过程中由强直视径转向多径散射主导。"
+                ),
+                "chat_summary": (
+                    f"**双指标联动精简结论**：\n"
+                    f"- 全局 Spearman ρ={{{{claim:{c_rho}}}}}，呈现显著正相关\n"
+                    "- 拉远过程引发多径扩展加剧，分小区明细见右侧报告"
+                ),
+            }
+
+    orch_good_cs = SRSOrchestrator(rt, llm_client=_GoodDualLayerLLM())  # type: ignore[arg-type]
+    r_pair_ok = orch_good_cs.run_turn(session_id=sess.session_id, question=q_pair)
+    assert r_pair_ok.get("metadata", {}).get("llm_synthesis_used") is True
+    cs_ok = _assert_chat_summary_contract(r_pair_ok)
+    assert "双指标联动精简结论" in cs_ok
+
+    # E) DATA_AUDIT & SESSION_CONTROL & EXPLORATORY_OR_OOS
+    r_audit = orch.run_turn(session_id=sess.session_id, question="盘点当前数据集的数据量、字段清单和数据质量")
+    assert r_audit["intent"]["primary_intent"] == "DATA_AUDIT"
+    _assert_chat_summary_contract(r_audit, expect_shorter_than_direct=False)
+
+    r_ctrl = orch.run_turn(session_id=sess.session_id, question="把 -32768 设为 usrRsrp 哨兵")
+    assert r_ctrl["intent"]["primary_intent"] == "SESSION_CONTROL"
+    cs_ctrl = _assert_chat_summary_contract(r_ctrl, expect_shorter_than_direct=False, expect_numbers=False)
+    assert "usrRsrp" in cs_ctrl
+
+    r_oos = orch.run_turn(session_id=sess.session_id, question="请帮我排查核心网 AMF 告警和基站光模块硬件故障")
+    assert r_oos["intent"]["primary_intent"] == "EXPLORATORY_OR_OOS"
+    cs_oos = _assert_chat_summary_contract(
+        r_oos,
+        expect_conclusive=False,
+        expect_shorter_than_direct=False,
+        expect_numbers=False,
+    )
+    assert r_oos["report"]["output_mode"] == "FACT_ONLY_NEED_EXPERT"
+    assert "L1 SRS" in cs_oos
+
+    # F) JOINT_L1_L2_ANALYSIS (feature_activation + full single mode)
+    l2_csv = tmp_path / "l2_v45.csv"
+    l2_lines = [
+        "uwDate,uwTime,tti,frmNum,logicCellId,ambr,crnti,schErrCode,schType,tb0TbByteLength,allocRbNum,weightTypeDlsch,suOrMuFlag,suRank,schRank,cw0SuMcs,tb0SchMcs",
+        "2026/10/11,02:10:10,100,120,101,100,1001,0x0,DRB,1200,50,SRS,SU,2,2,18,18",
+        "2026/10/11,02:10:11,120,122,101,100,1001,0x0,DRB,1400,50,SRS,SU,2,2,19,19",
+        "2026/10/11,02:10:12,140,124,101,200,2002,0x0,DRB,1000,50,PMI,SU,2,2,16,16",
+        "2026/10/11,02:10:13,160,126,101,300,3003,0x0,DRB,1000,50,PMI,SU,2,2,16,16",
+    ]
+    l2_csv.write_text("\n".join(l2_lines) + "\n", encoding="utf-8")
+    attach_l2_537_to_dataset([str(l2_csv)], settings=settings, db=rt.db, dataset_id=ds.dataset_id)
+
+    sess_j = rt.db.create_session("V-45联合分析会话")
+    rt.db.mount_dataset(SessionDatasetMount(session_id=sess_j.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE"))
+
+    r_j_feat = orch.run_turn(session_id=sess_j.session_id, question="每个ambr的生效比例怎么样")
+    assert r_j_feat["intent"]["primary_intent"] == "FEATURE_AUDIT"
+    cs_j_feat = _assert_chat_summary_contract(r_j_feat)
+    assert "AMBR=100" in cs_j_feat
+
+    r_j_full = orch.run_turn(session_id=sess_j.session_id, question="结合537调度日志和L1 SRS做各AMBR联合分析")
+    cs_j_full = _assert_chat_summary_contract(r_j_full)
+    assert "AMBR=100" in cs_j_full
+
+
 
 
 

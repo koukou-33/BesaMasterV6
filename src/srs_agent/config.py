@@ -72,6 +72,10 @@ class AppSettings(BaseModel):
     def sqlite_path(self) -> Path:
         return self.workspace_dir / "srs_agent.sqlite"
 
+    @property
+    def checkpoint_sqlite_path(self) -> Path:
+        return self.sqlite_path.with_name("langgraph_checkpoints.sqlite")
+
     def ensure_dirs(self) -> None:
         for d in (self.workspace_dir, self.parquet_dir, self.artifacts_dir, self.logs_dir, self.tmp_dir):
             d.mkdir(parents=True, exist_ok=True)
