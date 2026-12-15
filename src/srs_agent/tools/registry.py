@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import re
 import threading
 import time
 import uuid
@@ -127,6 +128,57 @@ def compute_semantic_fingerprint(
     return hashlib.sha256(safe_json_dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
+_WALL_HMS_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*$")
+
+
+def _parse_wall_hms_to_seconds(hms: str | None) -> float | None:
+    if not hms:
+        return None
+    m = _WALL_HMS_RE.match(str(hms))
+    if not m:
+        return None
+    hh = int(m.group(1))
+    mm = int(m.group(2))
+    ss = int(m.group(3) or 0)
+    frac = float(f"0.{m.group(4)}") if m.group(4) else 0.0
+    return hh * 3600.0 + mm * 60.0 + ss + frac
+
+
+def extract_scope_time_bounds(scope: ScopeFilter | None) -> tuple[str, float, float] | None:
+    """提取 ScopeFilter 的规范化时间窗区间坐标 (`('slot', lo, hi)` 或 `('wall', t0_s, t1_s)`，含跨午夜回绕)。"""
+    if scope is None:
+        return None
+    if scope.slot_range is not None:
+        s0, s1 = scope.slot_range
+        lo = float(min(int(s0), int(s1)))
+        hi = float(max(int(s0), int(s1)))
+        return ("slot", lo, hi)
+    if scope.wall_time_range is not None:
+        t0 = _parse_wall_hms_to_seconds(scope.wall_time_range[0])
+        t1 = _parse_wall_hms_to_seconds(scope.wall_time_range[1])
+        if t0 is not None and t1 is not None:
+            if t1 < t0:
+                t1 += 86400.0
+            return ("wall", float(t0), float(t1))
+    return None
+
+
+class ZoomInvariantFingerprint(str):
+    """兼容纯 str 的变焦不变量语义指纹（继承 str.__eq__/__hash__），额外携带 window_bounds 供 SemanticDedupGuard 区分平移窗口。"""
+
+    __slots__ = ("window_bounds",)
+    window_bounds: tuple[str, float, float] | None
+
+    def __new__(
+        cls,
+        value: str,
+        window_bounds: tuple[str, float, float] | None = None,
+    ) -> ZoomInvariantFingerprint:
+        obj = super().__new__(cls, value)
+        obj.window_bounds = window_bounds
+        return obj
+
+
 def compute_zoom_invariant_semantic_fingerprint(
     *,
     tool_name: str,
@@ -136,8 +188,8 @@ def compute_zoom_invariant_semantic_fingerprint(
     evidence_type: EvidenceType | str = "",
     drill_level: DrillLevel | str = DrillLevel.CELL,
     scope: ScopeFilter | None = None,
-) -> str:
-    """构造剥离时间缩放维度（slot_range / wall_time_range）的变焦不变量语义指纹，供 SemanticDedupGuard 前置变焦判重。"""
+) -> ZoomInvariantFingerprint:
+    """构造剥离时间缩放维度（slot_range / wall_time_range）的变焦不变量语义指纹，供 SemanticDedupGuard 前置变焦与平移判重。"""
     entity_scope: dict[str, Any] = {}
     if scope is not None:
         dumped = scope.model_dump()
@@ -155,7 +207,8 @@ def compute_zoom_invariant_semantic_fingerprint(
         "grain": grain_val,
         "entity_scope": entity_scope,
     }
-    return hashlib.sha256(safe_json_dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(safe_json_dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return ZoomInvariantFingerprint(digest, window_bounds=extract_scope_time_bounds(scope))
 
 
 class ToolRuntime:

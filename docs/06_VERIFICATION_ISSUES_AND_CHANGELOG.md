@@ -44,6 +44,7 @@
 | **V-34** | 2026-12-10 | 数据字段与数组族 `dtype` 白名单扩展支持 `uint8 / uint16 / uint32` | 在 `validator.py` 的标量字段与数组族 `dtype` 白名单及 `etl_srs.py::load_catalog_dtypes()`、`prototypes/etl_benchmark.py` 与 `l1_srs/README.md` 同步新增无符号整型 `uint8 / uint16 / uint32`（及 `uint64 / bool`），ETL 统一安全映射为 DuckDB `BIGINT`（无符号差值运算不溢出） | `64dbed5` | 已实现并回归通过 |
 | **V-45** | 2026-12-14 | 双层结论输出契约（`chat_summary` 精简直答 + 右栏 `gemini-frontend-design` 详尽报告） | 中栏对话区与右栏证据报告区此前共用长篇 `direct_answer`，阅读密度失衡；在 `FinalReport` 新增独立经过零幻觉核验的精简 `chat_summary`（无破折号、严格短于 `direct_answer`/`rendered_markdown`，LLM 违规时可单独安全回退而不丢弃合规主报告），同步打磨工作台双层阅读体验 | `372430e`+ | 已实现并回归通过 |
 | **V-46** | 2026-12-15 | **BesaMaster v6.2 架构升级**：四层持久化工作记忆、多计划与跨计划关联、LangGraph 5 节点环图 Harness（Tier-1 增量复用 + Verifier 自修复）、双模异步 SSE 与工作台记忆条 | 根治多轮对话补充射频背景（如 T4 `101是4.9G，302是2.6G`）丢失 `SFN 151` 焦点退化回全局统计、话题切换串味与伪静态 SSE 三大痛点：落地 4 层 `SessionWorkingMemory`（M1 `superseded_by` 纠错链 + M2 单调 `FocusFrame`/`HypothesisLedger` + M3 归档重激活与 `CROSS_PLAN_CORRELATE`）、双 SQLite 隔离 LangGraph 5 节点有状态环图（Tier-0/Tier-1 `REUSE_PLUS_DELTA` 产物复用 + Closure Gate 回环补证 + RF 频段豁免 Verifier `<=2` 轮自修复）、`TurnExecutionHub` 双模（`sync`/`async`）256 帧 `Last-Event-ID` 实时 11 事件 SSE、工作台发丝线 `#contextPlanStrip` 与 `eval-multiturn`（`MT01`~`MT07`）评测门禁 | 当前提交 | 已实现并回归通过 |
+| **V-47** | 2026-12-15 | **专家红队对抗、5G NR 无线物理边界、严格 Msgpack 与超宽表入库加固**（`BUG-01~15`、`RISK-16`、`PERF-17`） | 完成全栈红队与无线边界专项排查与闭环加固：SafeSQL 单趟有限状态词法器 + DuckDB 原生 C++ `json_serialize_sql` AST 白名单 + 单语句引擎门禁（`BUG-01~02`）；SFN 回绕微乱序单调高水位与跨午夜日期滞后容错（`BUG-03~04`）；全仓 4 处 `POW(10, ...)` 物理量程防 `32767` 溢出与数组族线性功率均值泛化（`BUG-05~06`）；L2+L1 全量 C-RNTI 活跃时间窗防串户与 Rank>4 双码字 `tb0+tb1` 谱效（`BUG-07~08`）；Verifier 堵死 `ms/s`、计数词、`×100` 非百分比与小量纲容差 4 类绕过并同步模板断言化（`BUG-09~12`）；`SemanticDedupGuard` 区间 IoU 平移窗放行（`BUG-13`）；RL-3 OOS L1/L2 锚点防误杀与边界声明（`BUG-14`）；SSE 环形缓冲溢出 `resync_required` 缺口帧与工作台异步自愈（`BUG-15`）；`LANGGRAPH_STRICT_MSGPACK=true` 零告警 JSON 化状态与白名单反序列化（`RISK-16`）；4,000 列超宽稀疏 CSV 8–9× 极速入库优化（`PERF-17`） | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -668,3 +669,39 @@
   - `srs-agent validate` 100% 通过；
   - 单轮黄金集 `evals/run_eval.py` **30/30** 与多轮轨迹集 `evals/run_multiturn_eval.py` **7/7（MT01~MT07）** 全部通过；
   - 新增 `tests/test_v62_memory_and_plan.py`、`tests/test_v62_oracles_and_verifier.py`、`tests/test_v62_langgraph_harness.py`、`tests/test_v62_sse_and_workbench.py` 与既有全量回归套件 100% 绿灯。
+
+---
+
+### V-47：专家红队对抗、5G NR 无线物理边界、严格 Msgpack 与超宽稀疏表入库加固（`BUG-01~15`、`RISK-16`、`PERF-17`）
+- **专项审计背景**：
+  - 针对 BesaMaster v6.2 开展资深 Agent 安全红队与 5G NR 无线物理层边界专项对抗测试（17 项核心红队/物理边界用例 + 扩展审计发现），集中排查并根治 15 项实锤缺陷（`BUG-01~15`）、1 项 LangGraph 严格检查点反序列化风险（`RISK-16`）与 1 项超宽稀疏 CSV 入库性能瓶颈（`PERF-17`）。
+- **分类修复方案**：
+  1. **SafeSQL 沙箱纵深防线（`BUG-01~02`，`src/srs_agent/safe_sql.py`）**：
+     - **单趟有限状态词法器**：重写 `strip_sql_comments_and_literals()`，单趟正确处理 `'...'`（含 `''` 转义）、`"..."`、PostgreSQL 风格 dollar-quoted `$tag$...$tag$`、`--` 行注释与 DuckDB 嵌套 `/* /* */ */` 块注释，彻底封堵 `'/*'; DROP TABLE ...; -- */'` 与 `$$/*$$; DROP ...; -- $$*/$$` 注释走私漏洞；
+     - **DuckDB 原生 C++ AST 白名单校验**：复用锁定 `SET enable_external_access = false` 的线程局部 `:memory:` 连接调用 `SELECT json_serialize_sql(?)`，零第三方依赖递归审计 `cte_map`、`from_table` 与所有嵌套子查询，阻断逗号隐式 JOIN（`duckdb_tables()`、`information_schema.tables`、`duckdb_memory()`）、文件路径替换扫描（`FROM '/etc/passwd'`）、`SHOW TABLES`/`DESCRIBE` 及 schema 限定/危险系统函数（如 `main.getenv()`），同时保持合法 CTE + `GROUP BY` 查询 `v_l1_srs_valid` 顺畅放行；
+     - **引擎层单语句门禁**：在 `run_sandboxed_sql()` 执行前通过 `con.extract_statements()` 强制断言仅含单条 `SELECT` 语句（避免 DuckDB `con.sql()` 多语句执行逃逸）。
+  2. **5G NR L1 SRS 时空坐标展开鲁棒性（`BUG-03~04`，`src/srs_agent/data/time_align.py`）**：
+     - **SFN 回绕叠加 BBU 微乱序高水位单调跟踪（`BUG-03`）**：为时间展开状态机引入单调高水位（`max_raw_slot` / `max_unwrapped_slot`），在 `1022→1023→0→1023(迟到)→1→2` 场景下准确将迟到帧回落至 `cycle_id - 1` 且不回退高水位（同时以 `cycle_slots - delta_raw <= 500` 保护 5.5s–9.9s 无墙钟静默断档），根治 `+10.24s` 双倍周期跳变；
+     - **跨午夜日期滞后容错（`BUG-04`）**：在切裂 `domain`/`segment` 前，针对近午夜（`23:59:`/`00:00:`）且空口 SFN/slot 严格连续的帧自动校正 `±86400s` 日期翻页滞后/超前，消除 `23:59:59.990 → 00:00:00.000` 误切裂。
+  3. **射频线性功率均值防哨兵溢出与数组族泛化（`BUG-05~06`，`data/metrics.py`、`reporting/chart_spec.py`、`data/joint_l1_l2.py`、`knowledge/catalog.py`、`tools/compute_stats.py`）**：
+     - **全仓 4 处 `POW(10, ...)` / `10.0 ** (...)` 物理量程护栏（`BUG-05`）**：在 `metrics.py`（全局与分小区）、`chart_spec.py::build_heatmap_chart_spec(agg_func="linear_mean")` 与 `joint_l1_l2.py::_lin_mean_db` 统一增加 `isfinite` 与 `[-200.0, 100.0]` dBm 物理量程过滤及 `linear_power_excluded_cnt` 计数，杜绝硬件哨兵 `32767` 触发 float64 溢出（`inf`/`OverflowError`）；
+     - **dBm 数组族泛化识别（`BUG-06`）**：新增 `is_linear_power_field()` 并升级 `KnowledgeCatalog.get_field_unit()` 兼容 `[0..N]` 数组族索引，使 `portFreqRsrpUser[1..3]`、`isRsrp[*]`、`beamLevelRsrp[*]` 等全量 dBm 字段均自动产出线性功率均值。
+  4. **L2 537 + L1 SRS 联合防串户与 Rank>4 双码字谱效（`BUG-07~08`，`data/joint_l1_l2.py`、`data/etl_l2_537.py`、`knowledge_assets/field_catalog/l2_537/v1.yaml`）**：
+     - **全量 C-RNTI 活跃时间窗约束（`BUG-07`）**：移除仅限跨 AMBR 共享 C-RNTI 才过滤时间窗的限制，对所有 C-RNTI 统一按 L2 活跃窗（默认 `±2000ms` 容差，兼容日历墙钟与无日期 ToD 尺度）过滤 L1 SRS，拦截外场未开 537 背景 UE 复用同一 C-RNTI 引发的串户污染；
+     - **Rank>4 双码字吞吐合并（`BUG-08`）**：在 `compute_l2_537_user_kpis` 中合并 `tb0TbByteLength + tb1TbByteLength`（保留双空为 `NULL`、单码字兼容与负哨兵防护），并同步在 `etl_l2_537.py` `_L2_537_BIGINT_COLS` 与 `l2_537/v1.yaml` 登记 `tb1TbByteLength`（及 `cw1SuMcs`/`tb1SchMcs`）。
+  5. **Verifier 零幻觉防线 4 类绕过封堵与模板断言化（`BUG-09~12`，`verifier.py`、`reporting/templates_by_intent.py`、`tools/{compute_stats,analyze_series,joint_analysis,inspect_schema}.py`）**：
+     - 收缩 `ms`/`s` 全局豁免为固定算法常量（`160 ms` 冷却窗 / `[-15s, +10s]`）并将 `ms|s` 纳入 `_STAT_UNIT_BODY`（`BUG-09`）；
+     - 移除 `处/次/条/个变点/...` 宽泛计数词豁免及裸 `变点 N` 前缀豁免，并将确定性模板中的样本数/变点数/伴随指标数/AMBR 数全面切换为 `{{claim:id}}` 核验绑定，同时修复小区事实渲染丢失单位导致的裸数字误报（`BUG-10`）；
+     - 严格限定 `actual * 100.0` 比例换算仅在 `is_pct_token` 且真实单位为 `""` / `"%"` / `"ratio"` 时生效，封堵 `0.5 dB` 放行 `50 dB` 漏洞（`BUG-11`）；
+     - 将固定 `0.06` 容差底板升级为量纲自适应容差（`0.0 → 1e-6`，`<0.1 → max(1e-4, 5%)`，`<1.0 → max(0.006, 2%)`，`>=1.0 → max(0.06, 0.5%)`），拦截 `0.01` 放行 `0.06`（500% 误差）幻觉（`BUG-12`）。
+  6. **防空转平移窗放行、RL-3 混合域防误杀与 SSE 缺口重同步（`BUG-13~15`）**：
+     - **`BUG-13`（`tools/registry.py`、`agent/{gate,state,harness_nodes}.py`）**：`compute_zoom_invariant_semantic_fingerprint()` 返回携带 `window_bounds` 的 `str` 子类 `ZoomInvariantFingerprint`；`SemanticDedupGuard` 引入区间重叠率 `IoU >= 0.5` 与尺度比 `[0.5, 2.0]` 联合判重并持久化 `dedup_bounds_ledger`，平移不相交时间窗正常放行且兼容缩放刷新与 A→B→A 往返防空转；
+     - **`BUG-14`（`agent/redlines.py`、`schemas.py`、`agent/synthesizer.py`）**：新增 `L1_L2_IN_DOMAIN_ANCHOR_RE` 识别真实 L1/L2 可观测指标与锚点（刻意不将裸小区号视为域内锚点，确保 `"101小区光模块和天馈驻波比告警"` 仍被 RL-3 拒答），对 L1 诊断中顺带提及 `RRC 重配` 等域外词的提问予以放行并向 `FinalReport.boundary_and_gaps` 自动追加 `oos_boundary_note` 显式边界声明；
+     - **`BUG-15`（`app/turn_runner.py`、`app/static/index.html`）**：`TurnStreamBuffer.read_after()` 检测到环形缓冲溢出（`oldest_seq > eff_after + 1`）时在返回帧头部插入单调 `resync_required` 合成帧（`seq = oldest_seq - 1`、`gap_detected=True`、`dropped_from/dropped_to/dropped_count`、`reason="RING_BUFFER_OVERFLOW"`），既避免静默丢帧又防止客户端按 `Last-Event-ID` 重连死循环；工作台 `consumeTurnSSE()` 监听 `resync_required` 渲染 `"repair"` 提示并异步触发 `Promise.all([loadTurns(), loadSessionMemory(sessionId)])`，同时保持 SSE 实时流开启至 `done`。
+  7. **LangGraph 严格 Msgpack 零告警序列化与 4,000 列超宽稀疏 CSV 极速入库（`RISK-16`、`PERF-17`）**：
+     - **`RISK-16`（`agent/{harness_nodes,graph,state}.py`）**：全链路写入 `AgentGraphState` 的 `.model_dump(...)` 与 `upsert_artifact_refs()` 统一转为 `mode="json"` 消除 `(str, Enum)` 与 Pydantic 对象残留，同时为 `SqliteSaver` / `MemorySaver` 配置 `JsonPlusSerializer(allowed_msgpack_modules=...)` 兼容存量检查点，在 `LANGGRAPH_STRICT_MSGPACK=true` 严格模式下实现 **0 告警 / 0 阻断**；
+     - **`PERF-17`（`data/{header_norm,etl_srs}.py`）**：将 `header_norm.py` 逐字节非 ASCII 扫描替换为 `not line.isascii()`（30× 提速），并为 `>= 500` 列超宽稀疏 CSV 实现正则融合空列预扫 + 精简列临时 CSV 投影（以及大文件两阶段 Pass 1 拆分），4,000 列稀疏表入库耗时实现 **8–9× 提速**（500 行 `< 2.5s`）且无损保留行数与活跃列结构。
+- **回归测试套件**：
+  - 集成专家红队与无线边界套件 `tests/test_expert_redteam_and_rf_boundaries.py`（17 项核心用例：`test_rf_01`~`07`、`test_agent_01`~`10`）；
+  - 新增扩展边界回归套件 `tests/test_v62_defect_fixes_extra.py`（覆盖 SafeSQL 扩展向量、BUG-05 热力图与联合分析溢出点、BUG-14 裸小区号 OOS 负向测试、RISK-16 严格 Msgpack 多轮零告警、PERF-17 4,000 列稀疏入库基准与 BUG-15 `resync_required` 重同步契约）。
+

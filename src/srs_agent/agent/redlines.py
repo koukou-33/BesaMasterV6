@@ -36,6 +36,15 @@ OOS_RE = re.compile(
     r"(L3\s*信令|RRC\s*重配|核心网|硬件告警|风扇温度|电源模块|天馈驻波比|光模块)",
     re.IGNORECASE,
 )
+L1_L2_IN_DOMAIN_ANCHOR_RE = re.compile(
+    r"(?:taValue|usrRsrp|preSinr|srsUeNiDb|bwpId|bwpReConfigFlag|resourceDtxStatus"
+    r"|codeUsrSpfFlag|srsSpfSwitch|symIdx|isRsrp|portFreqRsrpUser|cheReliaRho"
+    r"|instBfSinrGain|suRank|schRank|cw0SuMcs|tb0SchMcs|tb0TbByteLength"
+    r"|tb1TbByteLength|allocRbNum"
+    r"|(?<![A-Za-z0-9_])(?:SFN|CRNTI|C-RNTI|BWP|SRS|SPF|RSRP|SINR|NI|TA|DTX|AMBR)(?![A-Za-z0-9_])"
+    r"|L1\s*指标|L2\s*(?:指标|537)|BWP\s*重配|时间提前量|底噪|频选|谱效|权值占比|流控|坏行|哨兵)",
+    re.IGNORECASE,
+)
 RECORD_DRILL_RE = re.compile(
     r"(record_id\s*=?\s*\d+|原始行|回查|展开\s*isRsrp|框选)",
     re.IGNORECASE,
@@ -356,14 +365,14 @@ def collect_known_event_dicts(
     if memory is not None:
         if memory.active_plan is not None:
             if memory.active_plan.focus.event_anchor is not None:
-                _push(memory.active_plan.focus.event_anchor.model_dump())
+                _push(memory.active_plan.focus.event_anchor.model_dump(mode="json"))
             for ev in memory.active_plan.focus.known_events:
-                _push(ev.model_dump())
+                _push(ev.model_dump(mode="json"))
         for ap in memory.archived_plans:
             if ap.focus.event_anchor is not None:
-                _push(ap.focus.event_anchor.model_dump())
+                _push(ap.focus.event_anchor.model_dump(mode="json"))
             for ev in ap.focus.known_events:
-                _push(ev.model_dump())
+                _push(ev.model_dump(mode="json"))
 
     if inherited_context is not None:
         for raw_ev in inherited_context.known_events:
@@ -548,7 +557,20 @@ def preparse_pre_llm_redlines(
     control_actions = extract_rl2_control_actions(q, enabled_ids)
     has_brush = bool(scope and (scope.slot_range is not None or scope.rb_range is not None))
     hit_rl1_micro = has_brush or bool(RECORD_DRILL_RE.search(q))
-    hit_rl3_oos = bool(OOS_RE.search(q))
+    oos_matches = [m.group(0) for m in OOS_RE.finditer(q)]
+    has_in_domain = (
+        bool(explicit_metrics)
+        or has_brush
+        or bool(L1_L2_IN_DOMAIN_ANCHOR_RE.search(q))
+    )
+    hit_rl3_oos = bool(oos_matches) and not has_in_domain
+    oos_boundary_note: str | None = None
+    if oos_matches and has_in_domain:
+        oos_terms = "、".join(dict.fromkeys(oos_matches))
+        oos_boundary_note = (
+            f"域外边界说明：问题提及「{oos_terms}」，当前仅基于已挂载 L1 SRS / L2 537 数据进行分析，"
+            "无法直接解码 L3 信令/核心网/硬件告警，相关域外假设请结合网管与信令跟踪核验。"
+        )
     hit_rl2_pure_control = is_pure_session_control(q, control_actions)
 
     return {
@@ -565,6 +587,7 @@ def preparse_pre_llm_redlines(
         "hit_rl1_micro": hit_rl1_micro,
         "hit_rl2_pure_control": hit_rl2_pure_control,
         "hit_rl3_oos": hit_rl3_oos,
+        "oos_boundary_note": oos_boundary_note,
     }
 
 
@@ -634,6 +657,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
     resolved_event_anchor = pre_ctx["resolved_event_anchor"]
     time_parse_note = pre_ctx["time_parse_note"]
     unparsed_time_warning = pre_ctx["unparsed_time_warning"]
+    oos_boundary_note = pre_ctx.get("oos_boundary_note")
 
     eff_inh = inherited_context or (memory.to_legacy_inherited_context() if memory is not None else None)
     active_focus = reactivated_plan_focus or (
@@ -655,6 +679,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
             control_actions=control_actions,
             dataset_bindings={"SINGLE": enabled_ids[0]} if enabled_ids else {},
             confidence=0.98,
+            oos_boundary_note=oos_boundary_note,
         )
 
     # RL-3 Pre-lock: OOS
@@ -698,7 +723,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
             )
         )
         locked_ev = resolved_event_anchor or (
-            active_focus.event_anchor.model_dump() if active_focus.event_anchor is not None else None
+            active_focus.event_anchor.model_dump(mode="json") if active_focus.event_anchor is not None else None
         )
         spec = playbooks.get_intent_spec(locked_primary)
         pb_id = active_focus.matched_playbook_id or spec.get("playbook_id")
@@ -738,6 +763,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
             rule_intent=rule_primary.value,
             llm_raw_intent=llm_raw_intent,
             guardrail_override_reason=None,
+            oos_boundary_note=oos_boundary_note,
         )
 
     target_metrics: list[str] = list(explicit_metrics)
@@ -805,7 +831,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
     # 2) 严禁无控制动作时误改判为 SESSION_CONTROL，或有数据集且非超域问法时误判为 OOS
     if primary == PrimaryIntent.SESSION_CONTROL and not control_actions:
         _override_primary(rule_with_ctx_primary, "no_control_actions")
-    if primary == PrimaryIntent.EXPLORATORY_OR_OOS and enabled_ids and not OOS_RE.search(q):
+    if primary == PrimaryIntent.EXPLORATORY_OR_OOS and enabled_ids and not pre_ctx["hit_rl3_oos"]:
         _override_primary(rule_with_ctx_primary, "non_oos_with_enabled_datasets")
 
     # 3) AB_COMPARISON / MULTI_BENCHMARK 双向防误判（单集内双小区对比 101 vs 302 严禁误触 AB_COMPARISON）
@@ -999,6 +1025,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
             rule_intent=rule_primary.value,
             llm_raw_intent=llm_raw_intent,
             guardrail_override_reason=guardrail_reason,
+            oos_boundary_note=oos_boundary_note,
         )
 
     bindings, ambiguity = _resolve_dataset_bindings(
@@ -1032,6 +1059,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         rule_intent=rule_primary.value,
         llm_raw_intent=llm_raw_intent,
         guardrail_override_reason=guardrail_reason,
+        oos_boundary_note=oos_boundary_note,
     )
 
 
@@ -1187,7 +1215,7 @@ def enforce_rl6_monotonic_focus_lock(
                     "event_anchor" if cur_focus.time_range_source == "event_anchor" else "inherited_turn"
                 )
             if intent.resolved_event_anchor is None and cur_focus.event_anchor is not None:
-                upd["resolved_event_anchor"] = cur_focus.event_anchor.model_dump()
+                upd["resolved_event_anchor"] = cur_focus.event_anchor.model_dump(mode="json")
         if upd:
             intent = intent.model_copy(update=upd)
 

@@ -732,6 +732,9 @@ def run_synthesis_superstep(
     claims, claim_index, boundaries, actual_time_range = extract_claims_and_boundaries(artifacts)
     prefix, unparsed_warn_prefix = _build_prefix_and_warnings(ctx, actual_time_range, boundaries)
 
+    if ctx.intent.oos_boundary_note:
+        boundaries.append(ctx.intent.oos_boundary_note)
+
     if is_frozen and gate_missing_descriptions:
         for desc in gate_missing_descriptions:
             boundaries.append(f"预算/停滞冻结未完缺口：{desc}")

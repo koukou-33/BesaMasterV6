@@ -2483,6 +2483,20 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
       if (d.ui_step_label) entryBundle.pushStep(d.ui_step_label);
     });
 
+    es.addEventListener("resync_required", (e) => {
+      const d = safeParse(e.data);
+      const dropped = Number.isFinite(Number(d.dropped_count)) && Number(d.dropped_count) > 0
+        ? Number(d.dropped_count)
+        : 0;
+      const notice = dropped > 0
+        ? `事件流已重同步（跳过 ${dropped} 帧历史缓冲）`
+        : "事件流已触发状态重同步";
+      entryBundle.pushStep(d.ui_step_label || notice, "repair");
+      if (sessionId === activeSessionId) {
+        Promise.all([loadTurns(), loadSessionMemory(sessionId)]).catch(() => {});
+      }
+    });
+
     es.addEventListener("memory_updated", (e) => {
       const d = safeParse(e.data);
       const digest = Array.isArray(d.active_facts_digest) && d.active_facts_digest.length

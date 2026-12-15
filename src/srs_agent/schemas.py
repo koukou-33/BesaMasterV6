@@ -310,6 +310,7 @@ class IntentParseResult(BaseModel):
     rule_intent: str | None = None
     llm_raw_intent: str | None = None
     guardrail_override_reason: str | None = None
+    oos_boundary_note: str | None = None
 
 
 class AnalysisContext(BaseModel):

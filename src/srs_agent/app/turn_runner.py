@@ -116,14 +116,40 @@ class TurnStreamBuffer:
     def read_after(self, after_seq: int = 0, timeout_s: float = 15.0) -> tuple[list[SSEFrame], bool]:
         """读取序号严格大于 `after_seq` 的增量帧；若尚无新帧且流未关闭则阻塞等待直至唤醒或心跳超时。
 
+        若因有界环形缓冲溢出导致 `after_seq + 1 .. oldest_seq - 1` 帧被驱逐，在返回帧列表头部插入
+        一帧 `resync_required` 缺口告警（`seq = oldest_seq - 1`），通知订阅端同步状态且避免死循环。
+
         返回: `(ready_frames, is_eof)`。
         """
+        eff_after = max(0, int(after_seq))
         with self._cond:
-            ready = [f for f in self._frames if f.seq > after_seq]
+            ready = [f for f in self._frames if f.seq > eff_after]
             if not ready and not self._closed:
                 self._cond.wait(timeout=max(0.01, float(timeout_s)))
-                ready = [f for f in self._frames if f.seq > after_seq]
-            last_read = ready[-1].seq if ready else after_seq
+                ready = [f for f in self._frames if f.seq > eff_after]
+            if self._frames and self._frames[0].seq > eff_after + 1:
+                oldest_seq = self._frames[0].seq
+                gap_seq = oldest_seq - 1
+                gap_frame = SSEFrame(
+                    seq=gap_seq,
+                    event="resync_required",
+                    data={
+                        "seq": gap_seq,
+                        "timestamp": _utc_now_iso(),
+                        "analysis_id": self.analysis_id,
+                        "session_id": self.session_id,
+                        "gap_detected": True,
+                        "after_seq": eff_after,
+                        "dropped_from": eff_after + 1,
+                        "dropped_to": gap_seq,
+                        "dropped_count": oldest_seq - eff_after - 1,
+                        "oldest_available_seq": oldest_seq,
+                        "latest_seq": self._next_seq - 1,
+                        "reason": "RING_BUFFER_OVERFLOW",
+                    },
+                )
+                ready = [gap_frame, *ready]
+            last_read = ready[-1].seq if ready else eff_after
             is_eof = self._closed and not any(f.seq > last_read for f in self._frames)
             return ready, is_eof
 

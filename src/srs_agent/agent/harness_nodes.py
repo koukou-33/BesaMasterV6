@@ -309,7 +309,7 @@ def _build_plan_updated_payload(memory: SessionWorkingMemory, plan_action: str) 
         "plan_id": plan.plan_id,
         "plan_action": plan_action,
         "problem_statement": plan.problem_statement,
-        "focus": plan.focus.model_dump(),
+        "focus": plan.focus.model_dump(mode="json"),
         "linked_plan_ids": list(plan.linked_plan_ids),
         "steps_progress": {
             "completed": done_steps,
@@ -648,7 +648,7 @@ def interpret_and_update_plan_node(
 
     post_active_facts = memory.background.active_facts()
     upserted_facts = [
-        f.model_dump()
+        f.model_dump(mode="json")
         for f in post_active_facts
         if f.fact_id not in pre_active_fact_ids or f.source_turn_id == analysis_id
     ]
@@ -696,7 +696,7 @@ def interpret_and_update_plan_node(
 
     init_changepoints = [intent.resolved_event_anchor] if intent.resolved_event_anchor else []
 
-    rt.logger.emit("agent_trace", "intent_parsed", intent.model_dump())
+    rt.logger.emit("agent_trace", "intent_parsed", intent.model_dump(mode="json"))
     rt.logger.emit(
         "agent_trace",
         "input_interpreted",
@@ -714,17 +714,17 @@ def interpret_and_update_plan_node(
 
     usage = get_turn_llm_usage()
     return {
-        "mounts": [m.model_dump() for m in mounts],
-        "datasets": [d.model_dump() for d in datasets],
+        "mounts": [m.model_dump(mode="json") for m in mounts],
+        "datasets": [d.model_dump(mode="json") for d in datasets],
         "known_cells": known_cells,
         "mount_config_hash": mount_hash,
-        "scope": eff_scope.model_dump(),
-        "working_memory": memory.model_dump(),
+        "scope": eff_scope.model_dump(mode="json"),
+        "working_memory": memory.model_dump(mode="json"),
         "linked_plans": linked_snapshots,
         "plan_action": interp.plan_action.value,
-        "interpretation": interp.model_dump(),
-        "parsed_intent": intent.model_dump(),
-        "goals": [g.model_dump() for g in goals],
+        "interpretation": interp.model_dump(mode="json"),
+        "parsed_intent": intent.model_dump(mode="json"),
+        "goals": [g.model_dump(mode="json") for g in goals],
         "fast_terminal_mode": fast_mode,
         "upserted_facts_in_turn": upserted_facts,
         "superseded_fact_ids_in_turn": superseded_ids,
@@ -795,8 +795,8 @@ def harness_planner_node(
         hitl_payload = {
             "trace_id": state["trace_id"],
             "question": state["question"],
-            "scope": eff_scope.model_dump(),
-            "intent": intent.model_dump(),
+            "scope": eff_scope.model_dump(mode="json"),
+            "intent": intent.model_dump(mode="json"),
             "mount_config_hash": mount_hash,
             "hitl_prompt": hitl_prompt,
             "options": hitl_options,
@@ -806,7 +806,7 @@ def harness_planner_node(
             session_id=state["session_id"],
             parent_analysis_id=state.get("parent_analysis_id"),
             question=state["question"],
-            parsed_intent=intent.model_dump(),
+            parsed_intent=intent.model_dump(mode="json"),
             status="WAITING_HITL",
             stop_reason="HITL_CLARIFICATION_REQUIRED",
             mount_config_hash=mount_hash,
@@ -904,7 +904,7 @@ def harness_planner_node(
             session_id=state["session_id"],
             parent_analysis_id=state.get("parent_analysis_id"),
             question=f"{state['question']} [恢复确认: {user_choice or '框选区间'}]",
-            parsed_intent=intent.model_dump(),
+            parsed_intent=intent.model_dump(mode="json"),
             status="RUNNING",
             mount_config_hash=mount_hash,
             plan_id=memory.active_plan.plan_id if memory.active_plan else None,
@@ -972,20 +972,20 @@ def harness_planner_node(
                 payload={
                     "decision_mode": hook_decision.mode,
                     "reused_artifact_ids": list(hook_decision.reused_artifact_ids),
-                    "planned_calls": [c.model_dump() for c in hook_decision.tool_calls],
+                    "planned_calls": [c.model_dump(mode="json") for c in hook_decision.tool_calls],
                     "reasoning_brief": hook_decision.reasoning_brief,
                     "ui_step_label": hook_decision.ui_step_label or "执行规划指令",
                 },
             )
             ret_hook: dict[str, Any] = {
-                "planner_decision": hook_decision.model_dump(),
+                "planner_decision": hook_decision.model_dump(mode="json"),
                 "planner_rounds": planner_rounds + 1,
                 "reused_artifact_ids": list(dict.fromkeys([*reused_ids, *hook_decision.reused_artifact_ids])),
                 "assembled_context": assembled_ctx.to_state_digest(),
-                "parsed_intent": intent.model_dump(),
-                "scope": eff_scope.model_dump(),
-                "working_memory": memory.model_dump(),
-                "goals": [g.model_dump() for g in goals],
+                "parsed_intent": intent.model_dump(mode="json"),
+                "scope": eff_scope.model_dump(mode="json"),
+                "working_memory": memory.model_dump(mode="json"),
+                "goals": [g.model_dump(mode="json") for g in goals],
                 "hitl_resumed": hitl_resumed,
             }
             if (state.get("gate_outcome") or {}).get("verdict") == "LOOPBACK_TO_PLANNER":
@@ -1326,21 +1326,21 @@ def harness_planner_node(
         payload={
             "decision_mode": decision.mode,
             "reused_artifact_ids": list(decision.reused_artifact_ids),
-            "planned_calls": [c.model_dump() for c in decision.tool_calls],
+            "planned_calls": [c.model_dump(mode="json") for c in decision.tool_calls],
             "reasoning_brief": decision.reasoning_brief,
             "ui_step_label": decision.ui_step_label,
         },
     )
 
     planner_updates: dict[str, Any] = {
-        "planner_decision": decision.model_dump(),
+        "planner_decision": decision.model_dump(mode="json"),
         "planner_rounds": planner_rounds + 1,
         "reused_artifact_ids": list(decision.reused_artifact_ids),
         "assembled_context": assembled_ctx.to_state_digest(),
-        "parsed_intent": intent.model_dump(),
-        "scope": eff_scope.model_dump(),
-        "working_memory": memory.model_dump(),
-        "goals": [g.model_dump() for g in goals],
+        "parsed_intent": intent.model_dump(mode="json"),
+        "scope": eff_scope.model_dump(mode="json"),
+        "working_memory": memory.model_dump(mode="json"),
+        "goals": [g.model_dump(mode="json") for g in goals],
         "hitl_resumed": hitl_resumed,
     }
     if consumed_gate_loopback:
@@ -1790,7 +1790,10 @@ def execute_tools_node(
     goals = [GoalItem.model_validate(g) for g in (state.get("goals") or [])]
     mount_hash = str(state.get("mount_config_hash") or compute_mount_config_hash(mounts))
 
-    dedup = SemanticDedupGuard.from_state(state.get("dedup_ledger"))
+    dedup = SemanticDedupGuard.from_state(
+        state.get("dedup_ledger"),
+        state.get("dedup_bounds_ledger"),
+    )
     steps_taken = int(state.get("steps_taken") or 0)
     stalled_rounds = int(state.get("stalled_rounds") or 0)
     detected_cps = list(state.get("detected_changepoints") or [])
@@ -1828,7 +1831,11 @@ def execute_tools_node(
             scs_khz=scs_khz,
             dataset_total_slots=dataset_total_slots or None,
         )
-        is_dup, dup_reason = dedup.check_and_record(zoom_fp, window_slots=eff_win_slots)
+        is_dup, dup_reason = dedup.check_and_record(
+            zoom_fp,
+            window_slots=eff_win_slots,
+            scope=eff_scope,
+        )
         if is_dup:
             rt.logger.emit(
                 "agent_trace",
@@ -2025,9 +2032,10 @@ def execute_tools_node(
         )
 
     return {
-        "turn_artifacts": new_refs,
+        "turn_artifacts": [r.model_dump(mode="json") for r in new_refs],
         "messages": new_messages,
         "dedup_ledger": dedup.export_state(),
+        "dedup_bounds_ledger": dedup.export_bounds_state(),
         "steps_taken": steps_taken,
         "stalled_rounds": stalled_rounds,
         "cache_hits": rt.get_turn_cache_hits(),
@@ -2035,8 +2043,8 @@ def execute_tools_node(
         "need_spf_off_bar": need_spf_off_bar,
         "causal_context": causal_context,
         "causal_chart_artifact_id": causal_chart_id,
-        "working_memory": memory.model_dump(),
-        "goals": [g.model_dump() for g in goals],
+        "working_memory": memory.model_dump(mode="json"),
+        "goals": [g.model_dump(mode="json") for g in goals],
     }
 
 
@@ -2109,7 +2117,7 @@ def closure_gate_node(
     )
 
     updates: dict[str, Any] = {
-        "gate_outcome": outcome.model_dump(),
+        "gate_outcome": outcome.model_dump(mode="json"),
         "llm_calls_count": usage["llm_calls"],
         "llm_tokens_in": usage["llm_tokens_in"],
         "llm_tokens_out": usage["llm_tokens_out"],
@@ -2195,7 +2203,7 @@ def synthesize_and_verify_node(
         )
         report.rendered_markdown = render_final_report_markdown(report)
         return {
-            "final_report": report.model_dump(),
+            "final_report": report.model_dump(mode="json"),
             "turn_status": "COMPLETED",
         }
 
@@ -2220,7 +2228,7 @@ def synthesize_and_verify_node(
         )
         report.rendered_markdown = render_final_report_markdown(report)
         return {
-            "final_report": report.model_dump(),
+            "final_report": report.model_dump(mode="json"),
             "turn_status": "COMPLETED_FACT_ONLY",
         }
 
@@ -2326,7 +2334,7 @@ def synthesize_and_verify_node(
         final_status = "COMPLETED_FACT_ONLY"
 
     return {
-        "final_report": final_rep.model_dump(),
+        "final_report": final_rep.model_dump(mode="json"),
         "causal_context": step_out["causal_context"],
         "repair_attempts": int(step_out["repair_attempts"]),
         "verifier_diagnostics": [],

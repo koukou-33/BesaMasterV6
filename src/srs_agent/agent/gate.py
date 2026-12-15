@@ -18,7 +18,10 @@ from ..schemas import (
     ScopeFilter,
     ToolArtifact,
 )
-from ..tools.registry import compute_zoom_invariant_semantic_fingerprint
+from ..tools.registry import (
+    compute_zoom_invariant_semantic_fingerprint,
+    extract_scope_time_bounds,
+)
 
 _EVIDENCE_REMEDIATION_HINTS: dict[str, str] = {
     EvidenceType.CONFOUNDER_CHECK.value: "请补调 compute_stats(op='check_confounders') 完成 A/B 混杂因子齐性体检",
@@ -112,16 +115,43 @@ def estimate_effective_window_slots(
 
 
 class SemanticDedupGuard:
-    """双层变焦感知语义指纹判重：
-    - 拦截同指纹近似窗口（`[0.5x, 2.0x]`）空转重试；
+    """双层变焦与区间位置感知语义指纹判重：
+    - 拦截同指纹且区间重叠（IoU >= 0.5）与尺度相近（`[0.5x, 2.0x]`）的空转重试；
+    - 豁免时间起止不相交/低重叠的平移窗口（`IoU < 0.5`，追加记录以同时拦截 A->B->A 往返空转）；
     - 豁免跨量级（`< 0.5x` 局部下钻或 `> 2.0x` 扩展视野，以及全量 ↔ 子窗切换）合法变焦并刷新窗口基准；
-    - 支持 `export_state()` / `from_state()` 无损序列化至 LangGraph `AgentGraphState.dedup_ledger`。
+    - 支持 `export_state()` / `export_bounds_state()` / `from_state(state, bounds_state=None)` 无损序列化至 LangGraph 检查点。
     """
 
-    def __init__(self, initial_state: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        initial_state: dict[str, int] | None = None,
+        initial_bounds: dict[str, list[Any]] | None = None,
+    ) -> None:
         self._seen: dict[str, int] = {
-            str(k): max(0, int(v)) for k, v in (initial_state or {}).items()
+            self._to_key(k): max(0, int(v)) for k, v in (initial_state or {}).items()
         }
+        self._bounds: dict[str, list[tuple[str, float, float, int]]] = {}
+        for k, raw_entries in (initial_bounds or {}).items():
+            key = self._to_key(k)
+            parsed: list[tuple[str, float, float, int]] = []
+            for item in raw_entries or []:
+                if isinstance(item, (list, tuple)) and len(item) >= 4:
+                    ax = str(item[0])
+                    lo, hi = float(item[1]), float(item[2])
+                    if hi < lo:
+                        lo, hi = hi, lo
+                    win = self._norm_window(int(item[3]))
+                    parsed.append((ax, lo, hi, win))
+            if parsed:
+                self._bounds[key] = parsed
+
+    @staticmethod
+    def _to_key(semantic_fingerprint: Any) -> str:
+        return (
+            str.__str__(semantic_fingerprint)
+            if isinstance(semantic_fingerprint, str)
+            else str(semantic_fingerprint)
+        )
 
     @staticmethod
     def _norm_window(window_slots: int | None) -> int:
@@ -129,12 +159,44 @@ class SemanticDedupGuard:
             return 0
         return int(window_slots)
 
-    def is_duplicate(self, semantic_fingerprint: str, window_slots: int | None = None) -> bool:
-        """只读判定是否为重复语义查询（不修改内部判重账本）。"""
-        if semantic_fingerprint not in self._seen:
-            return False
-        prev_win = self._seen[semantic_fingerprint]
-        cur_win = self._norm_window(window_slots)
+    @staticmethod
+    def _norm_bounds(
+        *,
+        window_bounds: tuple[str, float, float] | tuple[float, float] | list[Any] | None = None,
+        scope: ScopeFilter | None = None,
+        semantic_fingerprint: Any = None,
+    ) -> tuple[str, float, float] | None:
+        raw = window_bounds
+        if raw is None and scope is not None:
+            raw = extract_scope_time_bounds(scope)
+        if raw is None and semantic_fingerprint is not None:
+            raw = getattr(semantic_fingerprint, "window_bounds", None)
+        if raw is None:
+            return None
+        if isinstance(raw, (tuple, list)):
+            if len(raw) == 3:
+                ax = str(raw[0])
+                lo, hi = float(raw[1]), float(raw[2])
+                if hi < lo:
+                    lo, hi = hi, lo
+                return (ax, lo, hi)
+            if len(raw) == 2:
+                lo, hi = float(raw[0]), float(raw[1])
+                if hi < lo:
+                    lo, hi = hi, lo
+                return ("slot", lo, hi)
+        return None
+
+    @staticmethod
+    def _interval_iou(lo1: float, hi1: float, lo2: float, hi2: float) -> float:
+        inter = max(0.0, min(hi1, hi2) - max(lo1, lo2))
+        union = max(hi1, hi2) - min(lo1, lo2)
+        if union <= 0.0:
+            return 1.0 if (lo1 == lo2 and hi1 == hi2) else 0.0
+        return inter / union
+
+    @staticmethod
+    def _ratio_is_duplicate(prev_win: int, cur_win: int) -> bool:
         if prev_win > 0 and cur_win > 0:
             if cur_win < prev_win * 0.5 or cur_win > prev_win * 2.0:
                 return False
@@ -144,30 +206,123 @@ class SemanticDedupGuard:
             return False
         return True
 
-    def record(self, semantic_fingerprint: str, window_slots: int | None = None) -> None:
-        """记录或刷新语义指纹对应的等效时隙窗口基准。"""
-        self._seen[semantic_fingerprint] = self._norm_window(window_slots)
+    def is_duplicate(
+        self,
+        semantic_fingerprint: str,
+        window_slots: int | None = None,
+        *,
+        window_bounds: tuple[str, float, float] | tuple[float, float] | list[Any] | None = None,
+        scope: ScopeFilter | None = None,
+    ) -> bool:
+        """只读判定是否为重复语义查询（不修改内部判重账本）。"""
+        fp_key = self._to_key(semantic_fingerprint)
+        if fp_key not in self._seen:
+            return False
+        cur_win = self._norm_window(window_slots)
+        cur_bounds = self._norm_bounds(
+            window_bounds=window_bounds,
+            scope=scope,
+            semantic_fingerprint=semantic_fingerprint,
+        )
+        if cur_bounds is not None:
+            cur_ax, cur_lo, cur_hi = cur_bounds
+            same_axis_entries = [e for e in self._bounds.get(fp_key, []) if e[0] == cur_ax]
+            if same_axis_entries:
+                for _, lo, hi, prev_win in same_axis_entries:
+                    if self._ratio_is_duplicate(prev_win, cur_win) and (
+                        self._interval_iou(cur_lo, cur_hi, lo, hi) >= 0.5
+                    ):
+                        return True
+                return False
+        prev_win = self._seen[fp_key]
+        return self._ratio_is_duplicate(prev_win, cur_win)
+
+    def record(
+        self,
+        semantic_fingerprint: str,
+        window_slots: int | None = None,
+        *,
+        window_bounds: tuple[str, float, float] | tuple[float, float] | list[Any] | None = None,
+        scope: ScopeFilter | None = None,
+    ) -> None:
+        """记录或刷新语义指纹对应的等效时隙窗口与时间区间基准。"""
+        fp_key = self._to_key(semantic_fingerprint)
+        cur_win = self._norm_window(window_slots)
+        self._seen[fp_key] = cur_win
+        cur_bounds = self._norm_bounds(
+            window_bounds=window_bounds,
+            scope=scope,
+            semantic_fingerprint=semantic_fingerprint,
+        )
+        if cur_bounds is not None:
+            cur_ax, cur_lo, cur_hi = cur_bounds
+            new_entry = (cur_ax, cur_lo, cur_hi, cur_win)
+            entries = list(self._bounds.get(fp_key) or [])
+            updated: list[tuple[str, float, float, int]] = []
+            replaced = False
+            for ent in entries:
+                ax, lo, hi, prev_win = ent
+                overlaps = ax == cur_ax and (
+                    min(cur_hi, hi) > max(cur_lo, lo) or (cur_lo == cur_hi == lo == hi)
+                )
+                is_zoom = not self._ratio_is_duplicate(prev_win, cur_win)
+                high_overlap = overlaps and self._interval_iou(cur_lo, cur_hi, lo, hi) >= 0.5
+                if overlaps and (is_zoom or high_overlap):
+                    if not replaced:
+                        updated.append(new_entry)
+                        replaced = True
+                else:
+                    updated.append(ent)
+            if not replaced:
+                updated.append(new_entry)
+            self._bounds[fp_key] = updated
 
     def check_and_record(
-        self, semantic_fingerprint: str, window_slots: int | None = None
+        self,
+        semantic_fingerprint: str,
+        window_slots: int | None = None,
+        *,
+        window_bounds: tuple[str, float, float] | tuple[float, float] | list[Any] | None = None,
+        scope: ScopeFilter | None = None,
     ) -> DedupCheckResult:
         """前置判重并更新账本：
-        - 非重复或命中 `<0.5x / >2.0x` 合法变焦：更新窗口基准，返回 `DedupCheckResult(False, "")`（布尔值为 `False`）；
-        - `[0.5x, 2.0x]` 同尺度重复：保持原窗口基准不变，返回 `DedupCheckResult(True, "REDUNDANT_...")`（布尔值为 `True`）。
+        - 非重复、平移不相交窗口（IoU < 0.5）或命中 `<0.5x / >2.0x` 合法变焦：更新窗口基准，返回 `DedupCheckResult(False, "")`；
+        - `[0.5x, 2.0x]` 同尺度且高重叠（IoU >= 0.5）重复：保持原窗口基准不变，返回 `DedupCheckResult(True, "REDUNDANT_...")`。
         """
-        if not self.is_duplicate(semantic_fingerprint, window_slots=window_slots):
-            self.record(semantic_fingerprint, window_slots=window_slots)
+        if not self.is_duplicate(
+            semantic_fingerprint,
+            window_slots=window_slots,
+            window_bounds=window_bounds,
+            scope=scope,
+        ):
+            self.record(
+                semantic_fingerprint,
+                window_slots=window_slots,
+                window_bounds=window_bounds,
+                scope=scope,
+            )
             return DedupCheckResult(False, "")
-        return DedupCheckResult(True, f"REDUNDANT_SEMANTIC_RETRY(fp={semantic_fingerprint})")
+        return DedupCheckResult(True, f"REDUNDANT_SEMANTIC_RETRY(fp={self._to_key(semantic_fingerprint)})")
 
     def export_state(self) -> dict[str, int]:
         """导出纯 JSON 原生字典供 LangGraph 状态检查点持久化。"""
-        return dict(self._seen)
+        return {self._to_key(k): int(v) for k, v in self._seen.items()}
+
+    def export_bounds_state(self) -> dict[str, list[list[Any]]]:
+        """导出纯 JSON 原生区间坐标账本供 LangGraph 状态检查点持久化。"""
+        return {
+            self._to_key(k): [[ax, float(lo), float(hi), int(w)] for (ax, lo, hi, w) in entries]
+            for k, entries in self._bounds.items()
+        }
 
     @classmethod
-    def from_state(cls, state: dict[str, int] | None = None) -> SemanticDedupGuard:
-        """从 LangGraph `dedup_ledger` 字典恢复判重器实例。"""
-        return cls(initial_state=state)
+    def from_state(
+        cls,
+        state: dict[str, int] | None = None,
+        bounds_state: dict[str, list[Any]] | None = None,
+    ) -> SemanticDedupGuard:
+        """从 LangGraph `dedup_ledger` / `dedup_bounds_ledger` 字典恢复判重器实例。"""
+        return cls(initial_state=state, initial_bounds=bounds_state)
 
 
 class CyclicGateOutcome(BaseModel):

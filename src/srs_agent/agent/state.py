@@ -112,17 +112,17 @@ def fold_and_append_messages(
 
 
 def upsert_artifact_refs(
-    existing: list[ArtifactRef] | None,
-    new_refs: list[ArtifactRef] | None,
-) -> list[ArtifactRef]:
-    """按 artifact_id 保序去重合并轻量产物指针（兼容检查点反序列化后的 dict 或 ArtifactRef）。"""
-    out: list[ArtifactRef] = []
+    existing: list[ArtifactRef | dict[str, Any]] | None,
+    new_refs: list[ArtifactRef | dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """按 artifact_id 保序去重合并轻量产物指针（统一以 JSON 原生 dict 落盘至检查点，兼容 dict 或 ArtifactRef 输入）。"""
+    out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for raw in list(existing or []) + list(new_refs or []):
         ref = raw if isinstance(raw, ArtifactRef) else ArtifactRef.model_validate(raw)
         if ref.artifact_id not in seen:
             seen.add(ref.artifact_id)
-            out.append(ref)
+            out.append(ref.model_dump(mode="json"))
     return out
 
 
@@ -131,10 +131,25 @@ def merge_dedup_ledger(
     updates: dict[str, int] | None,
 ) -> dict[str, int]:
     """合并 zoom_invariant_semantic_fp -> window_slots 判重账本（支持跨 interrupt() 持久化）。"""
-    merged = {str(k): int(v) for k, v in (existing or {}).items()}
+    merged = {str.__str__(k) if isinstance(k, str) else str(k): int(v) for k, v in (existing or {}).items()}
     if updates:
         for k, v in updates.items():
-            merged[str(k)] = int(v)
+            merged[str.__str__(k) if isinstance(k, str) else str(k)] = int(v)
+    return merged
+
+
+def merge_dedup_bounds_ledger(
+    existing: dict[str, list[list[Any]]] | None,
+    updates: dict[str, list[list[Any]]] | None,
+) -> dict[str, list[list[Any]]]:
+    """合并 zoom_invariant_semantic_fp -> [[axis, lo, hi, window_slots], ...] 时间区间判重账本。"""
+    merged: dict[str, list[list[Any]]] = {
+        (str.__str__(k) if isinstance(k, str) else str(k)): [list(item) for item in (v or [])]
+        for k, v in (existing or {}).items()
+    }
+    if updates:
+        for k, v in updates.items():
+            merged[str.__str__(k) if isinstance(k, str) else str(k)] = [list(item) for item in (v or [])]
     return merged
 
 
@@ -176,9 +191,10 @@ class AgentGraphState(TypedDict, total=False):
     planner_decision: dict[str, Any]
     planner_rounds: int
     hitl_resumed: bool
-    turn_artifacts: Annotated[list[ArtifactRef], upsert_artifact_refs]
+    turn_artifacts: Annotated[list[dict[str, Any]], upsert_artifact_refs]
     reused_artifact_ids: list[str]
     dedup_ledger: Annotated[dict[str, int], merge_dedup_ledger]
+    dedup_bounds_ledger: Annotated[dict[str, list[list[Any]]], merge_dedup_bounds_ledger]
     detected_changepoints: list[dict[str, Any]]
     need_spf_off_bar: bool
     causal_chart_artifact_id: str | None

@@ -23,6 +23,7 @@ from typing import Any
 import uuid
 
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
@@ -63,6 +64,24 @@ from .harness_nodes import (
 from .memory import finalize_plan_after_turn
 from .state import AgentGraphState, PlannerDecision, fold_and_append_messages
 
+_ALLOWED_MSGPACK_MODULES: list[tuple[str, str]] = [
+    ("srs_agent.schemas", cls_name)
+    for cls_name in (
+        "ArtifactRef",
+        "EvidenceType",
+        "DrillLevel",
+        "PrimaryIntent",
+        "InvestigationStage",
+        "PlanAction",
+        "FactCategory",
+        "HypothesisStatus",
+        "ComputeStatsOp",
+        "AnalyzeSeriesOp",
+        "ChartType",
+        "DataLevel",
+    )
+]
+
 
 def fold_old_tool_messages(
     messages: list[dict[str, Any]],
@@ -89,6 +108,7 @@ def _create_checkpointer(
     checkpoint_db_path: Path,
 ) -> tuple[Any, sqlite3.Connection | None]:
     """优先启用 WAL 模式 SqliteSaver (langgraph_checkpoints.sqlite)；受限环境优雅降级至 MemorySaver。"""
+    serde = JsonPlusSerializer(allowed_msgpack_modules=_ALLOWED_MSGPACK_MODULES)
     try:
         from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -101,11 +121,11 @@ def _create_checkpointer(
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=30000;")
-        saver = SqliteSaver(conn)
+        saver = SqliteSaver(conn, serde=serde)
         saver.setup()
         return saver, conn
     except Exception:
-        return MemorySaver(), None
+        return MemorySaver(serde=serde), None
 
 
 def build_srs_state_graph(
@@ -243,11 +263,11 @@ def resume_hitl_turn_safely(
     }
     resume_payload = {
         "user_choice": user_choice,
-        "slot_range": slot_range,
-        "rb_range": rb_range,
+        "slot_range": list(slot_range) if slot_range is not None else None,
+        "rb_range": list(rb_range) if rb_range is not None else None,
         "selected_dataset_ids": selected_dataset_ids,
-        "refreshed_mounts": [m.model_dump() for m in sess.mounted_datasets],
-        "refreshed_working_memory": latest_memory.model_dump(),
+        "refreshed_mounts": [m.model_dump(mode="json") for m in sess.mounted_datasets],
+        "refreshed_working_memory": latest_memory.model_dump(mode="json"),
         "resumed_at_monotonic": t0,
     }
 
@@ -270,9 +290,9 @@ def resume_hitl_turn_safely(
                 cp = turn.get("checkpoint") or {}
                 ov_dict = dict(cp.get("scope") or {})
                 if slot_range is not None:
-                    ov_dict["slot_range"] = slot_range
+                    ov_dict["slot_range"] = list(slot_range)
                 if rb_range is not None:
-                    ov_dict["rb_range"] = rb_range
+                    ov_dict["rb_range"] = list(rb_range)
                 fallback_init: AgentGraphState = {
                     "trace_id": str(cp.get("trace_id") or uuid.uuid4().hex[:12]),
                     "session_id": sess.session_id,
@@ -281,7 +301,7 @@ def resume_hitl_turn_safely(
                     "question": str(turn["question"]),
                     "started_at_monotonic": t0,
                     "scope_override": ov_dict or None,
-                    "budget": (budget or BudgetConfig()).model_dump(),
+                    "budget": (budget or BudgetConfig()).model_dump(mode="json"),
                     "hitl_resumed": True,
                 }
                 final_state = compiled_graph.invoke(fallback_init, config=config)
@@ -381,8 +401,8 @@ class SRSOrchestrator:
             "parent_analysis_id": eff_parent_id,
             "question": question,
             "started_at_monotonic": t0,
-            "scope_override": scope_override.model_dump(exclude_defaults=True) if scope_override else None,
-            "budget": self.budget.model_dump(),
+            "scope_override": scope_override.model_dump(mode="json", exclude_defaults=True) if scope_override else None,
+            "budget": self.budget.model_dump(mode="json"),
             "hitl_resumed": False,
         }
 
@@ -543,7 +563,7 @@ class SRSOrchestrator:
         }
         raw_arts = partial_vals.get("turn_artifacts") or []
         partial_art_dicts = [
-            a.model_dump() if isinstance(a, ArtifactRef) else dict(a)
+            a.model_dump(mode="json") if isinstance(a, ArtifactRef) else dict(a)
             for a in raw_arts
         ]
         err_report: dict[str, Any] | None = None
@@ -557,7 +577,7 @@ class SRSOrchestrator:
                 boundary_and_gaps=[f"运行时异常 ({error_code})：{error_message[:200]}"],
             )
             rep.rendered_markdown = render_final_report_markdown(rep)
-            err_report = rep.model_dump()
+            err_report = rep.model_dump(mode="json")
 
         self.rt.db.save_turn(
             analysis_id=analysis_id,
@@ -682,18 +702,18 @@ class SRSOrchestrator:
             self.rt.db.save_session_working_memory(memory, turn_status=turn_status)
 
         plan_id = memory.active_plan.plan_id if memory.active_plan is not None else ""
-        art_dicts = [r.model_dump() for r in effective_refs]
+        art_dicts = [r.model_dump(mode="json") for r in effective_refs]
 
         self.rt.db.save_turn(
             analysis_id=analysis_id,
             session_id=session_id,
             parent_analysis_id=parent_id,
             question=question,
-            parsed_intent=intent.model_dump(),
+            parsed_intent=intent.model_dump(mode="json"),
             status=turn_status,
             stop_reason=report.stop_reason,
             mount_config_hash=mount_hash,
-            report=report.model_dump(),
+            report=report.model_dump(mode="json"),
             artifacts=art_dicts,
             plan_id=plan_id or None,
             plan_action=plan_action,
@@ -750,8 +770,8 @@ class SRSOrchestrator:
                 "status": turn_status,
                 "output_mode": report.output_mode,
                 "stop_reason": report.stop_reason,
-                "intent": intent.model_dump(),
-                "report": report.model_dump(),
+                "intent": intent.model_dump(mode="json"),
+                "report": report.model_dump(mode="json"),
                 "artifacts": art_dicts,
                 "turn_metrics": metrics_payload,
                 "ui_step_label": "零幻觉核验通过",
@@ -799,7 +819,7 @@ class SRSOrchestrator:
             "status": turn_status,
             "analysis_id": analysis_id,
             "intent": intent.model_dump(),
-            "report": report.model_dump(),
+            "report": report.model_dump(mode="json"),
             "artifacts": art_dicts,
             "plan_id": plan_id or None,
             "plan_action": plan_action,
