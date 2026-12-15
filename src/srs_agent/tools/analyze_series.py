@@ -159,6 +159,26 @@ def run_analyze_series(
                     unit="处",
                     label=f"{m} 原始逐帧跳变点总数",
                 )
+                claims["$.changepoint_scan.total_samples"] = ClaimableMetric(
+                    metric_path="$.changepoint_scan.total_samples",
+                    value=int(cp.get("total_samples") or 0),
+                    unit="条",
+                    label=f"{m} 变点扫描有效样本数",
+                )
+                cp["displayed_changepoint_count"] = len(cps)
+                claims["$.changepoint_scan.displayed_changepoint_count"] = ClaimableMetric(
+                    metric_path="$.changepoint_scan.displayed_changepoint_count",
+                    value=len(cps),
+                    unit="处",
+                    label=f"{m} 精选展示代表突变数",
+                )
+                for tb_k, tb_v in (cp.get("time_bucket_summary") or {}).items():
+                    claims[f"$.changepoint_scan.time_bucket_summary.{tb_k}"] = ClaimableMetric(
+                        metric_path=f"$.changepoint_scan.time_bucket_summary.{tb_k}",
+                        value=int(tb_v),
+                        unit="次",
+                        label=f"{m} {tb_k} 时段原始跳变次数",
+                    )
                 for ck, ce in list((cp.get("cell_episode_counts") or {}).items())[:10]:
                     claims[f"$.changepoint_scan.cell_episode_counts.{ck}.total_episodes"] = ClaimableMetric(
                         metric_path=f"$.changepoint_scan.cell_episode_counts.{ck}.total_episodes",
@@ -306,20 +326,24 @@ def run_analyze_series(
                 summary_dict["coupling"] = coup
                 row_count = int(coup["paired_samples"])
 
-                def _reg(path: str, val: Any, label: str) -> None:
+                def _reg(path: str, val: Any, label: str, unit_s: str = "") -> None:
                     if val is None:
                         return
                     claims[path] = ClaimableMetric(
                         metric_path=path,
                         value=val,
-                        unit="",
+                        unit=unit_s,
                         label=label,
                     )
 
+                co_list = coup.get("co_moving_metrics") or []
+                coup["co_moving_metric_count"] = len(co_list)
                 _reg("$.coupling.anchor_before", coup.get("anchor_before"), f"{anchor} 事件前基线值")
                 _reg("$.coupling.anchor_after", coup.get("anchor_after"), f"{anchor} 事件后瞬态值")
+                _reg("$.coupling.paired_samples", int(coup.get("paired_samples") or 0), f"{anchor} 局部窗口样本数", "条")
+                _reg("$.coupling.scanned_metric_count", int(coup.get("scanned_metric_count") or 0), f"{anchor} 全表扫描数值观测指标数", "个")
+                _reg("$.coupling.co_moving_metric_count", len(co_list), f"{anchor} 检出伴随指标数", "个")
 
-                co_list = coup.get("co_moving_metrics") or []
                 for idx, item in enumerate(co_list[:6]):
                     m_name = item["metric"]
                     _reg(f"$.coupling.co_moving_metrics[{idx}].val_before", item.get("val_before"), f"伴随指标 {m_name} 事件前值")
@@ -438,6 +462,7 @@ def run_analyze_series(
                 _reg_p("$.coupling.diff_end_med", coup.get("diff_end_med"), f"{my}-{mx} 结束差值中位数")
                 _reg_p("$.coupling.diff_delta", coup.get("diff_delta"), f"{my}-{mx} 差值变化量")
                 _reg_p("$.coupling.lead_lag_frames", coup.get("lead_lag_frames"), f"{mx} 相对 {my} 互相关领先帧数", "帧")
+                _reg_p("$.coupling.paired_samples", int(coup.get("paired_samples") or 0), f"{mx} 与 {my} 配对有效观测数", "条")
 
                 per_cell_c = coup.get("per_cell") or {}
                 for ck in sorted(per_cell_c.keys())[:10]:
@@ -452,6 +477,7 @@ def run_analyze_series(
                     _reg_p(f"$.coupling.per_cell.{ck}.y_delta", cc.get("y_delta"), f"小区 {ck} {my} 起止增量", uy)
                     _reg_p(f"$.coupling.per_cell.{ck}.diff_delta", cc.get("diff_delta"), f"小区 {ck} {my}-{mx} 差值变化量")
                     _reg_p(f"$.coupling.per_cell.{ck}.lead_lag_frames", cc.get("lead_lag_frames"), f"小区 {ck} 互相关领先帧数", "帧")
+                    _reg_p(f"$.coupling.per_cell.{ck}.paired_samples", int(cc.get("paired_samples") or 0), f"小区 {ck} {mx} 与 {my} 配对样本数", "条")
 
                 cell_hl = "；".join(
                     f"小区 {ck}: ρ={cc.get('spearman_rho')}({cc.get('trend_pattern')})"

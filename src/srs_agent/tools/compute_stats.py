@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from typing import Any
 
@@ -24,6 +25,13 @@ from ..schemas import (
     ToolArtifact,
 )
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+
+
+def _call_with_optional_unit(fn: Any, *args: Any, unit: str | None = None, **kwargs: Any) -> Any:
+    """兼容式传递 unit 参数：当底层统计原语支持 unit 关键字时自动传入量纲（如 dBm）。"""
+    if unit is not None and "unit" in inspect.signature(fn).parameters:
+        kwargs["unit"] = unit
+    return fn(*args, **kwargs)
 
 
 def run_compute_stats(
@@ -102,13 +110,27 @@ def run_compute_stats(
 
             per_metric: dict[str, Any] = {}
             for m in valid_metrics:
-                st = compute_metric_summary(con, m, sentinels=sentinels_map.get(m))
-                by_cell = compute_metric_summary_by_cell(con, m, sentinels=sentinels_map.get(m), max_cells=10) if "cell_key" in avail else {}
+                unit = rt.catalog.get_field_unit(m)
+                st = _call_with_optional_unit(
+                    compute_metric_summary, con, m, sentinels=sentinels_map.get(m), unit=unit
+                )
+                by_cell = (
+                    _call_with_optional_unit(
+                        compute_metric_summary_by_cell,
+                        con,
+                        m,
+                        sentinels=sentinels_map.get(m),
+                        max_cells=10,
+                        unit=unit,
+                    )
+                    if "cell_key" in avail
+                    else {}
+                )
                 if len(by_cell) >= 2:
                     st["by_cell"] = by_cell
+                    st["cell_count"] = len(by_cell)
                 per_metric[m] = st
                 row_count = max(row_count, st["total_rows"])
-                unit = rt.catalog.get_field_unit(m)
                 if st["p50"] is not None:
                     claims[f"$.metrics.{m}.p50"] = ClaimableMetric(
                         metric_path=f"$.metrics.{m}.p50", value=st["p50"], unit=unit, label=f"{m} P50 中位数"
@@ -130,6 +152,20 @@ def run_compute_stats(
                         value=st["sentinel_cnt"],
                         unit="条",
                         label=f"{m} 哨兵屏蔽条数",
+                    )
+                if st.get("valid_cnt") is not None:
+                    claims[f"$.metrics.{m}.valid_cnt"] = ClaimableMetric(
+                        metric_path=f"$.metrics.{m}.valid_cnt",
+                        value=st["valid_cnt"],
+                        unit="条",
+                        label=f"{m} 有效样本数",
+                    )
+                if len(by_cell) >= 2:
+                    claims[f"$.metrics.{m}.cell_count"] = ClaimableMetric(
+                        metric_path=f"$.metrics.{m}.cell_count",
+                        value=len(by_cell),
+                        unit="个",
+                        label=f"{m} 统计小区数",
                     )
                 # V-44 (T1)：多小区时注册分小区 P50/P95/min/max/样本数断言（上限 10 小区，保护断言预算）
                 if len(by_cell) >= 2:
@@ -184,12 +220,18 @@ def run_compute_stats(
                 ds_a, ds_b = dataset_ids[0], dataset_ids[1]
                 comps: dict[str, Any] = {}
                 for m in valid_metrics:
-                    c_res = compute_ab_comparison(
-                        con, m, dataset_a=ds_a, dataset_b=ds_b, sentinels=sentinels_map.get(m)
+                    unit = rt.catalog.get_field_unit(m)
+                    c_res = _call_with_optional_unit(
+                        compute_ab_comparison,
+                        con,
+                        m,
+                        dataset_a=ds_a,
+                        dataset_b=ds_b,
+                        sentinels=sentinels_map.get(m),
+                        unit=unit,
                     )
                     comps[m] = c_res
                     row_count = max(row_count, c_res["arm_a"]["total_rows"] + c_res["arm_b"]["total_rows"])
-                    unit = rt.catalog.get_field_unit(m)
                     d_p50 = c_res["delta_b_minus_a"]["p50"]
                     d_p95 = c_res["delta_b_minus_a"]["p95"]
                     if d_p50 is not None:

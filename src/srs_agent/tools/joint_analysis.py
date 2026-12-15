@@ -252,6 +252,16 @@ def run_joint_ambr_analysis(
                             label=f"{d_lbl} AMBR={ak} {mlbl}",
                             is_exact_ratio=False,
                         )
+                ambr_meta = ambrs_dict.get(ak) or {}
+                crnti_cnt_val = len(ambr_meta.get("crnti_list") or [])
+                ambr_meta["crnti_count"] = crnti_cnt_val
+                claims[f"$.datasets.{did}.ambr_mapping.ambrs.{ak}.crnti_count"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.ambr_mapping.ambrs.{ak}.crnti_count",
+                    value=crnti_cnt_val,
+                    unit="个",
+                    label=f"{d_lbl} AMBR={ak} 关联 CRNTI 数",
+                    is_exact_ratio=False,
+                )
                 sa = (l1_per_ambr.get(ak) or {}).get("summary") or {}
                 for mk, unit, mlbl in (
                     ("feature_activation_ratio_pct", "%", f"{feature_flag_field} 非空有效生效比例"),
@@ -303,6 +313,7 @@ def run_joint_ambr_analysis(
                 label_a=labels.get(did_a, did_a),
                 label_b=labels.get(did_b, did_b),
             )
+            ab_comparison["common_ambr_count"] = len(ab_comparison.get("common_ambrs") or [])
             if not ab_comparison["common_ambrs"]:
                 limitations.append(
                     f"两组数据集未找到相同 AMBR（{labels.get(did_a, did_a)} 独有: {ab_comparison['only_in_a']}；"
@@ -328,6 +339,15 @@ def run_joint_ambr_analysis(
                                     ab_act_claims[cm_obj.metric_path] = cm_obj
                                 else:
                                     ab_claims[cm_obj.metric_path] = cm_obj
+            common_cnt_cm = ClaimableMetric(
+                metric_path="$.ab_comparison.common_ambr_count",
+                value=ab_comparison["common_ambr_count"],
+                unit="个",
+                label="A/B 共有拉齐 AMBR 数",
+                is_exact_ratio=False,
+            )
+            ab_claims[common_cnt_cm.metric_path] = common_cnt_cm
+            ab_act_claims[common_cnt_cm.metric_path] = common_cnt_cm
             if eff_focus == "feature_activation":
                 claims = {**ab_act_claims, **activation_claims, **ab_claims, **claims}
             else:

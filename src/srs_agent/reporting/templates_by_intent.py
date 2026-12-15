@@ -104,6 +104,26 @@ def sanitize_rf_physics_note(note: str) -> str:
     return re.sub(r"\s{2,}", " ", cleaned).strip(" ，,;；。")
 
 
+def _format_domain_fact_tag(fact: Any) -> str:
+    """将 DomainFact 渲染为带物理单位/display_text 的安全短标签，避免裸数字（如 `101_1`=30）触发零幻觉拦截。"""
+    if getattr(fact, "entity_type", None) == "cell":
+        attr = str(getattr(fact, "attribute", "") or "")
+        disp = str(getattr(fact, "display_text", "") or "").strip()
+        val_s = str(getattr(fact, "value", "")).strip()
+        unit_s = str(getattr(fact, "unit", "") or "").strip()
+        eid = getattr(fact, "entity_id", "")
+        if attr == "antenna_height_m":
+            if disp:
+                return sanitize_rf_physics_note(disp)
+            return f"`{eid}`挂高={val_s}{unit_s or 'm'}"
+        if unit_s and not val_s.lower().endswith(unit_s.lower()):
+            return f"`{eid}`={val_s}{unit_s}"
+        if disp and re.fullmatch(r"[+\-]?\d+(?:\.\d+)?", val_s):
+            return sanitize_rf_physics_note(disp)
+        return f"`{eid}`={val_s}"
+    return sanitize_rf_physics_note(str(getattr(fact, "display_text", "") or getattr(fact, "value", "")))
+
+
 # ============================================================================
 # v6.2 Physics-Aware SUPPLEMENT_FACTS Refinement Templates
 # ============================================================================
@@ -327,10 +347,7 @@ def build_supplement_facts_chat_summary(
     lines: list[str] = [f"{warn_pfx}**融合无线背景事实物理复核结论**{sfn_tag}："]
 
     if active_facts:
-        fact_tags = [
-            f"`{f.entity_id}`={f.value}" if f.entity_type == "cell" else sanitize_rf_physics_note(f.display_text or str(f.value))
-            for f in active_facts[:4]
-        ]
+        fact_tags = [_format_domain_fact_tag(f) for f in active_facts[:4]]
         lines.append("- **已生效物理背景**：" + "、".join(fact_tags))
 
     coup_art = next((a for a in artifacts if a.evidence_type == EvidenceType.METRIC_COUPLING), None)
@@ -413,10 +430,7 @@ def build_cross_plan_correlation_report(
         )
     active_facts = memory.background.active_facts()
     if active_facts:
-        f_summary = "；".join(
-            f"`{f.entity_id}`={f.value}" if f.entity_type == "cell" else sanitize_rf_physics_note(f.display_text)
-            for f in active_facts[:6]
-        )
+        f_summary = "；".join(_format_domain_fact_tag(f) for f in active_facts[:6])
         p_lines.append(f"- **跨计划共享背景事实（Layer M1）**：{f_summary}。")
     sections.append("\n".join(p_lines))
 
@@ -513,14 +527,21 @@ def build_deterministic_causal_report(
         else ""
     )
 
+    c_pts = _cc("$.coupling.paired_samples")
+    c_scan = _cc("$.coupling.scanned_metric_count")
+    pts_clause = f"（{c_pts}样本）" if c_pts else ""
+    scan_clause = f"全表扫描 {c_scan}数值观测指标" if c_scan else "全表扫描数值观测指标"
+
     sections: list[str] = [
-        f"{unparsed_warn_prefix}{prefix}以 `{anchor_m}` 为锚点{ev_hdr}在局部窗口（{n_pts} 条样本）全表扫描 {n_scan} 个数值观测指标{anchor_jump}{peer_hdr}{round_hdr}："
+        f"{unparsed_warn_prefix}{prefix}以 `{anchor_m}` 为锚点{ev_hdr}在局部窗口{pts_clause}{scan_clause}{anchor_jump}{peer_hdr}{round_hdr}："
     ]
 
     co_list = coup_data.get("co_moving_metrics") or []
     st_list = coup_data.get("stable_reference_metrics") or []
     if co_list:
-        co_lines: list[str] = [f"**显著跟随变化指标（检出 {len(co_list)} 个伴随指标）**"]
+        c_co_cnt = _cc("$.coupling.co_moving_metric_count")
+        co_hdr = f"**显著跟随变化指标（检出 {c_co_cnt}伴随指标）**" if c_co_cnt else "**显著跟随变化指标**"
+        co_lines: list[str] = [co_hdr]
         for i, item in enumerate(co_list[:6]):
             m_name = item["metric"]
             cb = _cc(f"$.coupling.co_moving_metrics[{i}].val_before")
@@ -761,8 +782,10 @@ def build_deterministic_pairwise_coupling_report(
         "weak_or_uncoupled": "弱耦合/非同步波动",
     }
 
+    c_pts = _cc("$.coupling.paired_samples")
+    pts_hdr = f"（共配对 {c_pts}有效观测）" if c_pts else ""
     sections: list[str] = [
-        f"{unparsed_warn_prefix}{prefix}`{mx}` 与 `{my}` 双指标同轴联动与无线物理层趋势解读（共配对 {n_pts} 条有效观测）："
+        f"{unparsed_warn_prefix}{prefix}`{mx}` 与 `{my}` 双指标同轴联动与无线物理层趋势解读{pts_hdr}："
     ]
 
     sem_lines: list[str] = ["**一、字段物理语义与分析前提**"]
@@ -843,7 +866,9 @@ def build_deterministic_pairwise_coupling_report(
                 c_segs.append(f"差值变化 {cc_dd}")
             if cc_pat:
                 c_segs.append(f"趋势形态：{cc_pat}")
-            quant_lines.append(f"- **小区 {ck}（{int(cc.get('paired_samples') or 0)} 条样本）**：" + "；".join(c_segs) + "。")
+            cc_pts = _cc(f"$.coupling.per_cell.{ck}.paired_samples")
+            cc_pts_txt = f"（{cc_pts}样本）" if cc_pts else ""
+            quant_lines.append(f"- **小区 {ck}{cc_pts_txt}**：" + "；".join(c_segs) + "。")
     sections.append("\n".join(quant_lines))
 
     phys_lines: list[str] = ["**三、无线物理层综合解读与第一性原理推演**"]
@@ -958,7 +983,8 @@ def build_deterministic_causal_chat_summary(
             segs0.append(f"{cb0} → {ca0}")
         if cr0:
             segs0.append(f"ρ={cr0}")
-        extra_m = f" 等 {len(co_list)} 个伴随指标" if len(co_list) > 1 else ""
+        c_co_cnt = _cc("$.coupling.co_moving_metric_count")
+        extra_m = (f" 等 {c_co_cnt}伴随指标" if c_co_cnt else " 等多个伴随指标") if len(co_list) > 1 else ""
         lines.append(f"- **显著伴随**：`{item0.get('metric', '')}` {'，'.join(segs0)}{extra_m}")
 
     falsified = [
@@ -971,7 +997,9 @@ def build_deterministic_causal_chat_summary(
         lines.append(f"- **已排除项**：{'、'.join(falsified[:3])}（均已证伪）")
     elif len(co_list) > 1 and key_ev_added:
         top_names = "、".join(f"`{c['metric']}`" for c in co_list[:3] if c.get("metric"))
-        lines.append(f"- **伴随变化**：共检出 {len(co_list)} 个伴随指标（{top_names} 等）")
+        c_co_cnt = _cc("$.coupling.co_moving_metric_count")
+        co_cnt_s = f"共检出 {c_co_cnt}伴随指标" if c_co_cnt else "检出多个伴随指标"
+        lines.append(f"- **伴随变化**：{co_cnt_s}（{top_names} 等）")
 
     return "\n".join(lines[:5])
 
@@ -1020,8 +1048,10 @@ def build_deterministic_pairwise_chat_summary(
     c_xe = _cc("$.coupling.x_end_med")
     c_ys = _cc("$.coupling.y_start_med")
     c_ye = _cc("$.coupling.y_end_med")
+    c_pts = _cc("$.coupling.paired_samples")
+    pts_tag = f"（{c_pts}有效配对）" if c_pts else ""
 
-    lines: list[str] = [f"**`{mx}` 与 `{my}` 双指标联动结论**（{n_pts} 条有效配对）："]
+    lines: list[str] = [f"**`{mx}` 与 `{my}` 双指标联动结论**{pts_tag}："]
     if c_rho:
         rel_s = f"（{str_zh}/{dir_zh}）" if (str_zh and dir_zh) else ""
         pat_s = f"，整体{ov_pat}" if ov_pat else ""
@@ -1139,7 +1169,9 @@ def build_deterministic_chat_summary_template(
                 ds_keys_ab = list(ds_dict.keys())
                 did_a = ds_keys_ab[0] if len(ds_keys_ab) >= 1 else ""
                 did_b = ds_keys_ab[1] if len(ds_keys_ab) >= 2 else ""
-                lines.append(f"{warn_pfx}**各 AMBR `{flag_col_j}` 非空生效比例对比**（{la} vs {lb}，共 {len(common)} 个AMBR）：")
+                c_common = _jc("$.ab_comparison.common_ambr_count")
+                common_s = f"，共 {c_common}AMBR" if c_common else ""
+                lines.append(f"{warn_pfx}**各 AMBR `{flag_col_j}` 非空生效比例对比**（{la} vs {lb}{common_s}）：")
                 for ak in common[:3]:
                     ca_v = _jc(f"$.datasets.{did_a}.l1_summary.{ak}.feature_activation_ratio_pct")
                     cb_v = _jc(f"$.datasets.{did_b}.l1_summary.{ak}.feature_activation_ratio_pct")
@@ -1206,7 +1238,9 @@ def build_deterministic_chat_summary_template(
                     f"{warn_pfx}**L2 537 + L1 SRS 联合对照未对齐**：\n"
                     "- 两组数据间未匹配到相同 AMBR，已按规范拒绝跨用户强行拉齐。"
                 )
-            lines = [f"{warn_pfx}**L2 537 + L1 SRS 联合对照结论**（{la} vs {lb}，拉齐 {len(common)} 个AMBR）："]
+            c_common = _jc("$.ab_comparison.common_ambr_count")
+            common_s = f"，拉齐 {c_common}AMBR" if c_common else ""
+            lines = [f"{warn_pfx}**L2 537 + L1 SRS 联合对照结论**（{la} vs {lb}{common_s}）："]
             for ak in common[:3]:
                 c_se_a = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.a")
                 c_se_b = _jc(f"$.ab_comparison.per_ambr.{ak}.l2_diffs.spectral_efficiency.b")
@@ -1286,11 +1320,13 @@ def build_deterministic_chat_summary_template(
             c_ep = _cpc("$.changepoint_scan.event_cluster_count")
             c_sust = _cpc("$.changepoint_scan.sustained_step_episode_count")
             c_spike = _cpc("$.changepoint_scan.isolated_spike_episode_count")
-            total_det = int(cp_data.get("total_detected_changepoints") or len(cps))
+            c_raw = _cpc("$.changepoint_scan.total_detected_changepoints")
             if c_ep and c_sust and c_spike:
                 hdr = f"{warn_pfx}**`{metric_name}` 突变扫描结论**{time_tag}（共 {c_ep} 独立事件：持续阶跃 {c_sust}、孤立毛刺 {c_spike}）："
+            elif c_raw:
+                hdr = f"{warn_pfx}**`{metric_name}` 突变扫描结论**{time_tag}（共检出 {c_raw}显著突变）："
             else:
-                hdr = f"{warn_pfx}**`{metric_name}` 突变扫描结论**{time_tag}（共检出 {total_det} 处显著突变）："
+                hdr = f"{warn_pfx}**`{metric_name}` 突变扫描结论**{time_tag}（已检出显著突变）："
             lines = [hdr]
             for i, ev in enumerate(cps[:2]):
                 cid_b = _cpc(f"$.changepoint_scan.changepoints[{i}].value_before")
@@ -1319,10 +1355,11 @@ def build_deterministic_chat_summary_template(
                 f"- 请核对时间窗口或筛选条件{atr_s}后重试。"
             )
 
-        n_obs = int(cp_data.get("total_samples") or 0)
+        c_obs = _cpc("$.changepoint_scan.total_samples")
+        obs_line = f"- 在 {c_obs}有效样本内未检出显著阶跃突变。" if c_obs else "- 在当前观测样本内未检出显著阶跃突变。"
         lines = [
             f"{warn_pfx}**`{metric_name}` 整体走势平稳**{time_tag}：",
-            f"- 在 {n_obs} 条有效样本内未检出显著阶跃突变。",
+            obs_line,
         ]
         if divs:
             cid_ad = _cpc("$.changepoint_scan.cross_cell_divergences[0].abs_diff")
@@ -1438,7 +1475,9 @@ def build_deterministic_chat_summary_template(
                     if segs:
                         lines.append(f"- 小区 {ck}（{stab}）：" + "，".join(segs))
                 if len(by_cell) > 3:
-                    lines.append(f"- 共 {len(by_cell)} 个小区，完整分小区分布与标准差见右侧报告。")
+                    c_ccnt = _sc(f"$.metrics.{m_name}.cell_count")
+                    ccnt_s = f"共 {c_ccnt}小区，" if c_ccnt else "多小区场景，"
+                    lines.append(f"- {ccnt_s}完整分小区分布与标准差见右侧报告。")
             else:
                 g_p50 = _sc(f"$.metrics.{m_name}.p50")
                 g_p95 = _sc(f"$.metrics.{m_name}.p95")
@@ -1460,7 +1499,8 @@ def build_deterministic_chat_summary_template(
                 g_p50 = _sc(f"$.metrics.{m_name}.p50")
                 g_p95 = _sc(f"$.metrics.{m_name}.p95")
                 by_cell = st.get("by_cell") or {}
-                c_hint = f"（{len(by_cell)} 个小区）" if len(by_cell) >= 2 else ""
+                c_ccnt = _sc(f"$.metrics.{m_name}.cell_count")
+                c_hint = (f"（{c_ccnt}小区）" if c_ccnt else "（多小区）") if len(by_cell) >= 2 else ""
                 segs = [
                     s
                     for s in (
@@ -1480,24 +1520,25 @@ def build_deterministic_chat_summary_template(
         for did, dobj in list(ds_map.items())[:2]:
             c_vr = claim_index.get((schema_art.artifact_id, f"$.datasets.{did}.valid_rows"))
             c_dr = claim_index.get((schema_art.artifact_id, f"$.datasets.{did}.audit_dropped_rows"))
+            c_cc = claim_index.get((schema_art.artifact_id, f"$.datasets.{did}.cell_count"))
             cells = dobj.get("cell_keys") or []
             cov = dobj.get("coverage_status") or "unknown"
             v_s = f"有效 {{{{claim:{c_vr}}}}}" if c_vr else ""
             d_s = f"，流控剔除 {{{{claim:{c_dr}}}}}" if c_dr else ""
-            cell_s = f"（{len(cells)} 个小区，覆盖 {cov}）" if cells else f"（覆盖 {cov}）"
+            cell_s = f"（{{{{claim:{c_cc}}}}}小区，覆盖 {cov}）" if (cells and c_cc) else f"（覆盖 {cov}）"
             lines.append(f"- {v_s}{d_s}{cell_s}")
         l2_txt = "已挂载" if sd_s.get("has_l2_537") else "未挂载"
         lines.append(f"- L2 537 状态：{l2_txt}，完整字段与覆盖明细见右侧报告。")
         return "\n".join(lines[:4])
 
+    if ctx.scope.wall_time_range is not None and all(a.row_count == 0 for a in artifacts):
+        atr_s = f"（数据集覆盖 {actual_time_range[0]} ~ {actual_time_range[1]}）" if actual_time_range else ""
+        return f"{warn_pfx}**指定时间范围内命中 0 条有效样本**：\n- 请核对时间点{atr_s}后重试。"
     if claims:
         lines = [f"{warn_pfx}**`{ctx.intent.primary_intent.value}` 核验摘要**{time_tag}："]
         for c in claims[:3]:
             lines.append(f"- {c.claim_text}：{{{{claim:{c.claim_id}}}}}")
         return "\n".join(lines)
-    if ctx.scope.wall_time_range is not None and all(a.row_count == 0 for a in artifacts):
-        atr_s = f"（数据集覆盖 {actual_time_range[0]} ~ {actual_time_range[1]}）" if actual_time_range else ""
-        return f"{warn_pfx}**指定时间范围内命中 0 条有效样本**：\n- 请核对时间点{atr_s}后重试。"
     return f"{warn_pfx}已完成 `{ctx.intent.primary_intent.value}` 盘点，详细证据产物与局限性见右侧报告。"
 
 
@@ -1602,14 +1643,14 @@ def build_deterministic_report_template(
                 c_no_m = _jc(f"$.datasets.{did_u}.l1_coverage_audit.no_srs_match_count")
                 c_all_n = _jc(f"$.datasets.{did_u}.l1_coverage_audit.flag_all_null_count")
                 if no_match_list:
-                    cnt_txt = c_no_m or f"{len(no_match_list)} 个AMBR"
+                    cnt_txt = f"{c_no_m}AMBR" if c_no_m else "部分 AMBR"
                     notes.append(
                         f"- 「{d_lbl_u}」有 {cnt_txt} 在 L1 SRS 跟踪中**无匹配样本**，无法计算 `{flag_col_j}` 生效比例：{_fmt_ambr_tags(no_match_list)}"
                     )
                 if all_null_list:
-                    cnt_txt = c_all_n or f"{len(all_null_list)} 个AMBR"
+                    cnt_txt = f"{c_all_n}AMBR" if c_all_n else "部分 AMBR"
                     notes.append(
-                        f"- 「{d_lbl_u}」有 {cnt_txt} 虽匹配到 SRS 行，但 `{flag_col_j}` **非空有效样本为 0（全 NULL 或全 DTX）**，无法计算非空生效比例：{_fmt_ambr_tags(all_null_list)}"
+                        f"- 「{d_lbl_u}」有 {cnt_txt} 虽匹配到 SRS 行，但 `{flag_col_j}` **非空有效样本为零（全 NULL 或全 DTX）**，无法计算非空生效比例：{_fmt_ambr_tags(all_null_list)}"
                     )
             return notes
 
@@ -1702,12 +1743,12 @@ def build_deterministic_report_template(
 
                     if st == "no_srs_match":
                         ds_lines.append(
-                            f"| AMBR={ak} | {c_srs_r or '0 条'} | — | — | **—** | — | 无 SRS 匹配样本 |"
+                            f"| AMBR={ak} | {c_srs_r or '无'} | — | — | **—** | — | 无 SRS 匹配样本 |"
                         )
                     elif st == "matched_flag_all_null":
                         nl_cell = f"{c_nl} ({c_np})" if (c_nl and c_np) else (c_nl or "全空")
                         ds_lines.append(
-                            f"| AMBR={ak} | {c_srs_r or '—'} | 0 条 | {nl_cell} | **—** | {c_incl or '—'} | 标志位全空(NULL)/全DTX |"
+                            f"| AMBR={ak} | {c_srs_r or '—'} | {c_nn or '无'} | {nl_cell} | **—** | {c_incl or '—'} | 标志位全空(NULL)/全DTX |"
                         )
                     elif st == "flag_col_missing":
                         ds_lines.append(
@@ -1715,7 +1756,7 @@ def build_deterministic_report_template(
                         )
                     else:
                         nn_cell = f"{c_nn}（ON={c_on} / OFF={c_off}）" if (c_nn and c_on and c_off) else (c_nn or "—")
-                        nl_cell = f"{c_nl} ({c_np})" if (c_nl and c_np) else (c_nl or "0 条")
+                        nl_cell = f"{c_nl} ({c_np})" if (c_nl and c_np) else (c_nl or "无")
                         st_txt = "正常（已剔除NULL）" if int(sa.get("feature_null_cnt") or 0) > 0 else "正常"
                         ds_lines.append(
                             f"| AMBR={ak} | {c_srs_r or '—'} | {nn_cell} | {nl_cell} | **{c_act or '—'}** | {c_incl or '—'} | {st_txt} |"
@@ -1733,16 +1774,18 @@ def build_deterministic_report_template(
                         if len(crntis_nm) > 4:
                             c_tags += "等"
                         item_descs.append(f"`AMBR={ak_nm}`（{c_tags or '无CRNTI'}）")
+                    nm_hdr = f"（共 {c_nm}AMBR）" if c_nm else ""
                     decl_lines.append(
-                        f"- **L1 SRS 无匹配样本（共 {c_nm or f'{len(no_match_aks)} 个AMBR'}）**："
+                        f"- **L1 SRS 无匹配样本{nm_hdr}**："
                         + "；".join(item_descs)
                         + f" —— 上述 AMBR 在 537 跟踪中存在，但其关联 CRNTI 在 L1 SRS 有效跟踪中无任何匹配记录，因此无法计算 `{flag_col_j}` 生效比例。"
                     )
                 if all_null_aks:
+                    an_hdr = f"（共 {c_an}AMBR）" if c_an else ""
                     decl_lines.append(
-                        f"- **SRS 匹配但标志位全空/全 DTX（共 {c_an or f'{len(all_null_aks)} 个AMBR'}）**："
+                        f"- **SRS 匹配但标志位全空/全 DTX{an_hdr}**："
                         + _fmt_ambr_tags(all_null_aks)
-                        + f" —— 虽匹配到 SRS 行，但 `{flag_col_j}` 非空有效样本为 0，按非空口径不报 0% 以避免 NULL 稀释误导。"
+                        + f" —— 虽匹配到 SRS 行，但 `{flag_col_j}` 非空有效样本为零，按非空口径不按零值比例统计以避免 NULL 稀释误导。"
                     )
                 if decl_lines:
                     sections.append(f"**「{d_lbl}」未匹配 / 标志位全空 AMBR 显式声明**\n" + "\n".join(decl_lines))
@@ -1836,9 +1879,11 @@ def build_deterministic_report_template(
                 ambr_blocks.append("**L1 SRS 匹配覆盖声明**\n" + "\n".join(unmatched_notes))
 
             if ambr_blocks:
+                c_common = _jc("$.ab_comparison.common_ambr_count")
+                common_s = f"，共拉齐 {c_common}AMBR" if c_common else ""
                 return (
                     f"{unparsed_warn_prefix}{prefix}已完成 L2 537 + L1 SRS 5 步联合对照分析"
-                    f"（按 `schErrCode=0x0` & `DRB` 筛选，共拉齐 {len(common)} 个AMBR，产出 {n_charts} 张拉齐对比图，含 `bwpId` 切换与 `bwpReConfigFlag=1` 竖虚线）：\n\n"
+                    f"（按 `schErrCode=0x0` & `DRB` 筛选{common_s}，产出 {n_charts} 张拉齐对比图，含 `bwpId` 切换与 `bwpReConfigFlag=1` 竖虚线）：\n\n"
                     + "\n\n".join(ambr_blocks)
                 )
             return f"{unparsed_warn_prefix}{prefix}两组数据间未匹配到相同 AMBR，严禁跨不同用户强行拉齐，请核对两份 537 跟踪的用户 AMBR 配置。"
@@ -1860,14 +1905,16 @@ def build_deterministic_report_template(
                 c_rsrp = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_usrRsrp")
                 c_sinr = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_preSinr")
                 c_ni = _jc(f"$.datasets.{did}.l1_summary.{ak}.mean_srsUeNiDb")
-                crnti_cnt = len(((dobj.get("ambr_mapping") or {}).get("ambrs") or {}).get(ak, {}).get("crnti_list") or [])
-                l2_s = [f"关联 {crnti_cnt} 个 crnti"]
+                c_crnti_cnt = _jc(f"$.datasets.{did}.ambr_mapping.ambrs.{ak}.crnti_count")
+                l2_s = [f"关联 {c_crnti_cnt} crnti"] if c_crnti_cnt else []
                 if c_se:
                     l2_s.append(f"谱效 {c_se}")
                 if c_srs and c_pmi and c_ol:
                     l2_s.append(f"权值占比 SRS={c_srs} / PMI={c_pmi} / OPENLOOP={c_ol}")
                 if c_su:
                     l2_s.append(f"SU占比 {c_su}")
+                if not l2_s:
+                    l2_s.append("已完成 crnti 映射")
                 l1_s: list[str] = []
                 sa_cur = l1_sum_map.get(ak) or {}
                 st_cur = str(sa_cur.get("l1_match_status") or "no_srs_match")
@@ -1963,11 +2010,20 @@ def build_deterministic_report_template(
                     f"`{metric_name}` 共识别 {c_ep}独立突变事件（同小区 160 ms 冷却窗口去重聚类："
                     f"持续阶跃/平台转移 {c_sust}、单帧/孤立毛刺 {c_spike}；对应 {c_raw}显著突变{cell_ep_txt}）"
                 )
+            elif c_raw:
+                header_cnt = f"`{metric_name}` 共检出 {c_raw}显著突变"
             else:
-                header_cnt = f"`{metric_name}` 共检出 {total_det} 处显著突变"
+                header_cnt = f"`{metric_name}` 已检出显著突变"
             if total_det > len(cps):
-                b_txt = "、".join(f"{k} 段 {v} 次" for k, v in bucket_map.items())
-                header_cnt += f"（按时间分段与平台显著性精选展示 {len(cps)} 处代表事件；分时段原始跳变分布：{b_txt}）"
+                c_disp = _cpc("$.changepoint_scan.displayed_changepoint_count")
+                b_parts = [
+                    f"{k} 段 {c_bk}"
+                    for k in bucket_map.keys()
+                    if (c_bk := _cpc(f"$.changepoint_scan.time_bucket_summary.{k}"))
+                ]
+                disp_s = f"精选展示 {c_disp}代表事件" if c_disp else "精选展示代表事件"
+                b_suffix = f"；分时段原始跳变分布：{'、'.join(b_parts)}" if b_parts else ""
+                header_cnt += f"（按时间分段与平台显著性{disp_s}{b_suffix}）"
             return (
                 f"{unparsed_warn_prefix}{prefix}{header_cnt}：\n"
                 + "\n".join(ev_lines)
@@ -1979,9 +2035,16 @@ def build_deterministic_report_template(
             atr_txt = f"，当前数据集实际覆盖时间范围为 {atr[0]} ~ {atr[1]}" if atr else ""
             return f"{unparsed_warn_prefix}{prefix}`{metric_name}` 在指定时间/过滤范围内命中 0 条样本{atr_txt}，请核对时间点后重试。"
 
-        n_obs = int(cp_data.get("total_samples") or 0)
+        c_obs = _cpc("$.changepoint_scan.total_samples")
         otr = cp_data.get("observed_time_range")
-        otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {n_obs} 条样本）" if otr else f"（共 {n_obs} 条样本）"
+        if otr and c_obs:
+            otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}，共 {c_obs}样本）"
+        elif otr:
+            otr_txt = f"（观测时间 {otr[0]} ~ {otr[1]}）"
+        elif c_obs:
+            otr_txt = f"（共 {c_obs}样本）"
+        else:
+            otr_txt = ""
         return f"{unparsed_warn_prefix}{prefix}`{metric_name}` 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳。{div_note}"
 
     if act_art is not None:
@@ -2164,7 +2227,9 @@ def build_deterministic_report_template(
             by_cell = st.get("by_cell") or {}
             m_lines: list[str] = []
             if len(by_cell) >= 2:
-                m_lines.append(f"**`{m_name}` 分小区统计与波形稳定性（共 {len(by_cell)} 个小区）**")
+                c_ccnt = _sc(f"$.metrics.{m_name}.cell_count")
+                ccnt_hdr = f"（共 {c_ccnt}小区）" if c_ccnt else ""
+                m_lines.append(f"**`{m_name}` 分小区统计与波形稳定性{ccnt_hdr}**")
                 for ck in sorted(by_cell.keys())[:10]:
                     cst = by_cell[ck]
                     c_p50 = _sc(f"$.metrics.{m_name}.by_cell.{ck}.p50")
@@ -2194,8 +2259,9 @@ def build_deterministic_report_template(
                         else 0.0
                     )
                     stab_lbl = "平稳" if (sd_v <= 1e-6 or rng_v <= 1e-6) else ("波动/跳变明显" if sd_v >= 5.0 else "存在一定波动")
-                    n_c = int(cst.get("valid_cnt") or 0)
-                    m_lines.append(f"- **小区 {ck}（{n_c} 条有效样本 · {stab_lbl}）**：" + "，".join(parts_c))
+                    c_nc = _sc(f"$.metrics.{m_name}.by_cell.{ck}.valid_cnt")
+                    nc_txt = f"{c_nc}有效样本 · " if c_nc else ""
+                    m_lines.append(f"- **小区 {ck}（{nc_txt}{stab_lbl}）**：" + "，".join(parts_c))
                 g_p50 = _sc(f"$.metrics.{m_name}.p50")
                 g_p95 = _sc(f"$.metrics.{m_name}.p95")
                 g_min = _sc(f"$.metrics.{m_name}.min")
@@ -2212,9 +2278,13 @@ def build_deterministic_report_template(
                     if p
                 ]
                 if g_parts:
-                    m_lines.append(f"- **全量汇总参考（{int(st.get('valid_cnt') or 0)} 条有效样本）**：" + "，".join(g_parts))
+                    c_gcnt = _sc(f"$.metrics.{m_name}.valid_cnt")
+                    gcnt_txt = f"（{c_gcnt}有效样本）" if c_gcnt else ""
+                    m_lines.append(f"- **全量汇总参考{gcnt_txt}**：" + "，".join(g_parts))
             else:
-                m_lines.append(f"**`{m_name}` 指标统计与波形特征（{int(st.get('valid_cnt') or 0)} 条有效样本）**")
+                c_gcnt = _sc(f"$.metrics.{m_name}.valid_cnt")
+                gcnt_txt = f"（{c_gcnt}有效样本）" if c_gcnt else ""
+                m_lines.append(f"**`{m_name}` 指标统计与波形特征{gcnt_txt}**")
                 g_p50 = _sc(f"$.metrics.{m_name}.p50")
                 g_p95 = _sc(f"$.metrics.{m_name}.p95")
                 g_min = _sc(f"$.metrics.{m_name}.min")
@@ -2241,15 +2311,15 @@ def build_deterministic_report_template(
             + "\n\n".join(metric_blocks)
         )
 
+    if ctx.scope.wall_time_range is not None and all(a.row_count == 0 for a in artifacts):
+        atr_txt = f"，当前数据集实际覆盖时间范围为 {actual_time_range[0]} ~ {actual_time_range[1]}" if actual_time_range else ""
+        return f"{unparsed_warn_prefix}{prefix}在指定时间过滤范围内命中 0 条有效样本{atr_txt}，请核对时间点后重试。"
+
     if claims:
         bullet_parts = [f"- **{c.claim_text}**：{{{{claim:{c.claim_id}}}}}" for c in claims[:6]]
         return (
             f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成 `{ctx.intent.primary_intent.value}` 核验：\n"
             + "\n".join(bullet_parts)
         )
-
-    if ctx.scope.wall_time_range is not None and all(a.row_count == 0 for a in artifacts):
-        atr_txt = f"，当前数据集实际覆盖时间范围为 {actual_time_range[0]} ~ {actual_time_range[1]}" if actual_time_range else ""
-        return f"{unparsed_warn_prefix}{prefix}在指定时间过滤范围内命中 0 条有效样本{atr_txt}，请核对时间点后重试。"
 
     return f"{unparsed_warn_prefix}{prefix}已完成 `{ctx.intent.primary_intent.value}` 盘点，详见下方证据产物与局限性说明。"

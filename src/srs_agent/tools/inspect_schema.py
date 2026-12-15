@@ -78,12 +78,14 @@ def run_inspect_schema(
                 cell_rows = con.execute(
                     f"SELECT DISTINCT cell_key FROM v_l1_srs_valid WHERE dataset_id = '{dlit}' ORDER BY cell_key"
                 ).fetchall()
+                cell_keys_list = [r[0] for r in cell_rows]
                 ds_summaries[did] = {
                     "alias": labels[did],
                     "valid_rows": v_rows,
                     "audit_dropped_rows": a_rows,
                     "coverage_status": cov,
-                    "cell_keys": [r[0] for r in cell_rows],
+                    "cell_keys": cell_keys_list,
+                    "cell_count": len(cell_keys_list),
                     "domain_count": int(row[2] or 0) if row else 0,
                     "segment_count": int(row[3] or 0) if row else 0,
                     "slot_range": [row[4], row[5]] if row else [None, None],
@@ -100,6 +102,13 @@ def run_inspect_schema(
                     value=a_rows,
                     unit="条",
                     label=f"{labels[did]} 流控/损坏剔除行数",
+                    coverage_status=cov,  # type: ignore[arg-type]
+                )
+                claims[f"$.datasets.{did}.cell_count"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.cell_count",
+                    value=len(cell_keys_list),
+                    unit="个",
+                    label=f"{labels[did]} 覆盖小区数",
                     coverage_status=cov,  # type: ignore[arg-type]
                 )
 

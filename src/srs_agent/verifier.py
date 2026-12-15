@@ -49,7 +49,7 @@ _RF_BAND_AND_PREFIX_ENTITY_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 # 严禁通过用户 domain_facts 豁免的实测统计量纲黑名单（凡紧随以下统计单位的数字必须 100% 源自 {{claim:id}}）
-_STAT_UNIT_BODY = r"(?:%|pp|pct|dBm|dBi|dBc|dB|Ts|μs|us|ns|Bytes?/RB|B/RB|bps/Hz|bit/s/Hz|[GMk]?bps|σ|sigma|倍)"
+_STAT_UNIT_BODY = r"(?:%|pp|pct|dBm|dBi|dBc|dB|Ts|μs|us|ns|ms|s|Bytes?/RB|B/RB|bps/Hz|bit/s/Hz|[GMk]?bps|σ|sigma|倍)"
 _STAT_METRIC_UNIT_GUARD_RE = re.compile(rf"^\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_])", re.IGNORECASE)
 _STATISTICAL_CLAIM_UNITS_RE = _STAT_METRIC_UNIT_GUARD_RE
 _CONTAINS_STAT_METRIC_RE = re.compile(
@@ -75,17 +75,18 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\d{1,2}\s*[点时](?:\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?)?"),  # 中文时钟写法如 1点32分
     re.compile(r"【时间未识别提示：[^】]*】"),                           # 系统显式时间格式告警块（非指标声明）
     re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b"),                         # 2026-11-26 或 2026/10/11 日期
-    re.compile(r"[+\-]?\d+(?:\.\d+)?\s*(?:ms|s)\b", re.IGNORECASE),     # +0.236s / 100ms 相对时间
+    re.compile(r"(?:同小区\s*)?160\s*ms\s*(?:物理)?冷却窗(?:口)?|\[\-15s,\s*\+10s\]|±15\s*s\b", re.IGNORECASE),  # 协议/算法固定时间窗常量
     re.compile(r"\b(?:15|30|60|120)\s*kHz\b", re.IGNORECASE),           # 子载波间隔
     re.compile(r"\bP(?:05|10|25|50|75|90|95|99)\b", re.IGNORECASE),     # 分位数名称
     re.compile(r"\bTop[\-\s]?\d+\b", re.IGNORECASE),                    # Top-1 / Top-3 排名标识
     re.compile(r"(?<![A-Za-z0-9_])\d+_\d+(?![A-Za-z0-9_])"),            # cell_key 如 1_101 / 2_302
     re.compile(
-        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|AMBR|record_id|slot|SFN|RB|流|层|条件|步|份|突变|变点|次|处|art_|ds_|ana_)"
-        rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-]\s*\d+)?(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?",
+        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|AMBR|record_id|slot|SFN|RB|流|层|条件|步|份|art_|ds_|ana_)"
+        rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-]\s*\d+)?(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?"
+        r"|(?:突变|变点|独立事件|同帧分歧)\s*#\s*\d+(?![0-9.])",
         re.IGNORECASE,
     ),
-    re.compile(r"\d+\s*(?:处|次|条|张|个小区|个变点|个突变|个AMBR|个用户|个[^\s，。；（）]{0,8}(?:指标|计划)|项条件)"),
+    re.compile(r"命中\s*0\s*条(?:有效)?样本|产出\s*\d+\s*张(?:专向对比|拉齐对比|标准时序)?图|\d+\s*个历史归档调查计划"),
 ]
 
 _KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0, 255.0}
@@ -328,19 +329,32 @@ def resolve_simple_jsonpath(data: dict[str, Any], path: str) -> Any:
     return cur
 
 
-def _numbers_match(claimed: float, actual: float, is_pct_token: bool = False) -> bool:
-    """支持常规四舍五入（±0.06）与小数比例 ↔ 百分比（0.816 ↔ 81.6%）等价核验。"""
+def _numbers_match(
+    claimed: float,
+    actual: float,
+    is_pct_token: bool = False,
+    *,
+    actual_unit: str = "",
+) -> bool:
+    """支持自适应量纲容差与小数比例 ↔ 百分比（0.816 ratio ↔ 81.6%）等价核验。"""
     candidates = [actual]
-    if 0.0 <= abs(actual) <= 1.5:
+    unit_low = (actual_unit or "").strip().lower()
+    if is_pct_token and unit_low in ("", "%", "ratio") and 0.0 <= abs(actual) <= 1.5:
         candidates.append(actual * 100.0)
-    if is_pct_token and abs(actual) > 1.0:
-        candidates.append(actual)
 
     for cand in candidates:
         # 非零数值严禁正负号翻转
         if abs(cand) > 1e-6 and abs(claimed) > 1e-6 and (cand > 0) != (claimed > 0):
             continue
-        tol = max(0.06, abs(cand) * 0.005)
+        ac = abs(cand)
+        if ac == 0.0:
+            tol = 1e-6
+        elif ac < 0.1:
+            tol = max(1e-4, ac * 0.05)
+        elif ac < 1.0:
+            tol = max(0.006, ac * 0.02)
+        else:
+            tol = max(0.06, ac * 0.005)
         if math.isclose(claimed, cand, abs_tol=tol):
             return True
     return False
@@ -388,7 +402,12 @@ def verify_claims_against_artifacts(
                 continue
 
         if isinstance(c.value, (int, float)) and isinstance(actual_val, (int, float)):
-            if not _numbers_match(float(c.value), float(actual_val), is_pct_token=(c.unit == "%")):
+            if not _numbers_match(
+                float(c.value),
+                float(actual_val),
+                is_pct_token=(c.unit == "%"),
+                actual_unit=expected_unit,
+            ):
                 errors.append(
                     f"[{c.claim_id}] 数值或符号失配 ({c.artifact_id}:{c.metric_path}): 声明={c.value}, 真实={actual_val}"
                 )
@@ -439,7 +458,7 @@ def render_and_verify_direct_answer(
         extra_context_patterns=extra_context_patterns,
     )
 
-    verified_nums = [float(c.value) for c in claims if isinstance(c.value, (int, float))]
+    verified_items = [(float(c.value), c.unit) for c in claims if isinstance(c.value, (int, float))]
     exempt_set = set(_KNOWN_SENTINEL_CONSTANTS) | (extra_exempt_numbers or set())
 
     for m in _NUMBER_TOKEN_RE.finditer(residual):
@@ -447,7 +466,7 @@ def render_and_verify_direct_answer(
         is_pct = m.group(2) == "%"
         if num_val in exempt_set:
             continue
-        if not any(_numbers_match(num_val, vn, is_pct_token=is_pct) for vn in verified_nums):
+        if not any(_numbers_match(num_val, vn, is_pct_token=is_pct, actual_unit=vu) for vn, vu in verified_items):
             errors.append(f"direct_answer 夹带未经核验的统计数字: {m.group(0)!r}")
 
     rendered = _render_claim_placeholders(template_or_text, claim_map)
@@ -550,7 +569,7 @@ def diagnose_template_against_claims(
             c
             for c in claims
             if isinstance(c.value, (int, float))
-            and _numbers_match(num_val, float(c.value), is_pct_token=is_pct)
+            and _numbers_match(num_val, float(c.value), is_pct_token=is_pct, actual_unit=c.unit)
         ]
         if not strict_placeholder_only and matched_claims:
             continue
