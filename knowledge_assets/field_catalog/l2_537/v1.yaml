@@ -163,7 +163,17 @@ fields:
     unit: Byte
     aliases: [TB字节数, 传输块长度]
     sentinels: []
-    notes: "谱效分子：谱效 = SUM(tb0TbByteLength) / SUM(allocRbNum)。"
+    notes: "谱效分子：单码字为 SUM(tb0TbByteLength)，Rank>4 双码字为 SUM(tb0TbByteLength + COALESCE(tb1TbByteLength, 0)) / SUM(allocRbNum)。"
+  tb1TbByteLength:
+    status: VERIFIED
+    dtype: int64
+    physical_role: FREQ_RESOURCE
+    data_level: ue
+    zh_name: TB1 传输块字节长度（Rank>4 双码字 CW1）
+    unit: Byte
+    aliases: [TB1字节数, 码字1传输块长度]
+    sentinels: []
+    notes: "Rank>4 双码字调度时的第二码字传输块字节长度，计入谱效分子：SUM(tb0TbByteLength + COALESCE(tb1TbByteLength, 0)) / SUM(allocRbNum)。"
   allocRbNum:
     status: VERIFIED
     dtype: int32
@@ -173,7 +183,7 @@ fields:
     unit: rb
     aliases: [分配RB, 调度RB数]
     sentinels: []
-    notes: "谱效分母：谱效 = SUM(tb0TbByteLength) / SUM(allocRbNum)。"
+    notes: "谱效分母：谱效 = SUM(tb0TbByteLength + COALESCE(tb1TbByteLength, 0)) / SUM(allocRbNum)。"
   weightTypeDlsch:
     status: VERIFIED
     dtype: string

@@ -58,9 +58,25 @@ class KnowledgeCatalog:
         return out
 
     def get_field_unit(self, field_name: str, source_type: str = "l1_srs") -> str:
-        meta = (self.fields_by_source.get(source_type.lower()) or {}).get(field_name)
+        st = source_type.lower()
+        fields = self.fields_by_source.get(st) or {}
+        meta = fields.get(field_name)
         if meta:
             return str(meta.get("unit") or "")
+        base = re.sub(r"\[\d+\]$", "", str(field_name or "").strip())
+        if base and base != field_name:
+            meta_base = fields.get(base)
+            if meta_base:
+                return str(meta_base.get("unit") or "")
+        arrays = self.arrays_by_source.get(st) or {}
+        arr_meta = arrays.get(base) or arrays.get(field_name)
+        if arr_meta:
+            return str(arr_meta.get("unit") or "")
+        base_no_dup = re.sub(r"^tlv\d+_dup\d+_", "", base, flags=re.IGNORECASE)
+        if base_no_dup and base_no_dup != base:
+            m2 = fields.get(base_no_dup) or arrays.get(base_no_dup)
+            if m2:
+                return str(m2.get("unit") or "")
         return ""
 
     def get_field_meta(self, field_name: str, source_type: str = "l1_srs") -> dict[str, Any] | None:

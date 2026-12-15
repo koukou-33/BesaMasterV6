@@ -5,7 +5,9 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import csv
+import operator
 import os
+import re
 import shutil
 import threading
 import time
@@ -179,6 +181,97 @@ def _bulk_load_temp_table_via_csv(
             pass
 
 
+_NON_COMMA_RE = re.compile(rb"[^,]+")
+_WIDE_COL_THRESHOLD = 500
+_SLIM_FASTPATH_MAX_MB = 32.0
+
+
+def _fast_prescan_and_detect_active(
+    csv_path: Path, expected_cols: int, cancel_token: object | None = None
+) -> tuple[int, int, list[int], list[int], bytearray]:
+    """融合行结构预扫与 C 级正则非空列探测，单遍扫描识别活跃列（与 DuckDB quote='' nullstr='' 1:1 等价）。"""
+    expected_commas = expected_cols - 1
+    short_row_ids: list[int] = []
+    extra_row_ids: list[int] = []
+    active_mask = bytearray(expected_cols)
+    logical_row_id = 0
+    empty_lines_skipped = 0
+    finditer = _NON_COMMA_RE.finditer
+
+    with csv_path.open("rb", buffering=8 * 1024 * 1024) as f:
+        _ = f.readline()
+        for line_no, line in enumerate(f, start=1):
+            if cancel_token is not None and (line_no & 0x3FFF) == 0:
+                cancel_token.check()  # type: ignore[attr-defined]
+            if not line or line.strip() == b"":
+                empty_lines_skipped += 1
+                continue
+            logical_row_id += 1
+            line_body = line.rstrip(b"\r\n")
+            commas = line_body.count(b",")
+            if commas < expected_commas:
+                short_row_ids.append(logical_row_id)
+            elif commas > expected_commas:
+                extra_row_ids.append(logical_row_id)
+
+            col_idx = 0
+            prev_end = 0
+            for m in finditer(line_body):
+                start = m.start()
+                col_idx += start - prev_end
+                if col_idx >= expected_cols:
+                    break
+                active_mask[col_idx] = 1
+                prev_end = m.end()
+
+    return logical_row_id, empty_lines_skipped, short_row_ids, extra_row_ids, active_mask
+
+
+def _write_slim_csv(
+    src_csv: Path,
+    dst_csv: Path,
+    needed_indices: list[int],
+    cancel_token: object | None = None,
+) -> None:
+    """流式投影宽表稀疏 CSV 的必要列到无表头瘦身临时 CSV（尊重 cancel_token，1:1 保持非空行序）。"""
+    max_idx = needed_indices[-1]
+    getter = operator.itemgetter(*needed_indices)
+    single_col = len(needed_indices) == 1
+    buf: list[bytes] = []
+    buf_bytes = 0
+    flush_threshold = 2 * 1024 * 1024
+
+    try:
+        with src_csv.open("rb", buffering=8 * 1024 * 1024) as fin, dst_csv.open(
+            "wb", buffering=8 * 1024 * 1024
+        ) as fout:
+            _ = fin.readline()
+            for line_no, line in enumerate(fin, start=1):
+                if cancel_token is not None and (line_no & 0x3FFF) == 0:
+                    cancel_token.check()  # type: ignore[attr-defined]
+                if not line or line.strip() == b"":
+                    continue
+                parts = line.rstrip(b"\r\n").split(b",")
+                if len(parts) <= max_idx:
+                    parts.extend([b""] * (max_idx + 1 - len(parts)))
+                out_line = (getter(parts) if single_col else b",".join(getter(parts))) + b"\n"
+                buf.append(out_line)
+                buf_bytes += len(out_line)
+                if buf_bytes >= flush_threshold:
+                    fout.write(b"".join(buf))
+                    buf.clear()
+                    buf_bytes = 0
+            if buf:
+                fout.write(b"".join(buf))
+    except BaseException:
+        dst_csv.unlink(missing_ok=True)
+        raise
+
+
+def _build_columns_spec(col_names: Sequence[str]) -> str:
+    return "{" + ", ".join(f"'{c.replace(chr(39), chr(39) * 2)}': 'VARCHAR'" for c in col_names) + "}"
+
+
 def ingest_single_srs_file(
     csv_path: Path,
     out_dir: Path,
@@ -206,6 +299,7 @@ def ingest_single_srs_file(
     arrays_parquet = out_dir / f"{file_id}_{csv_path.stem}_arrays.parquet"
     staged_local: Path | None = None
     transcoded_tmp: Path | None = None
+    slim_tmp: Path | None = None
     file_size_mb = 0.0
     detected_encoding = "unknown"
     fingerprint = ""
@@ -262,17 +356,20 @@ def ingest_single_srs_file(
         norm_headers, tlv_count = normalize_headers_dynamic(raw_headers)
         total_cols = len(norm_headers)
 
+        use_wide_py_prescan = total_cols >= _WIDE_COL_THRESHOLD and file_size_mb <= _SLIM_FASTPATH_MAX_MB
         _emit("PRESCAN", 0.18, f"行结构预扫描：{orig_name}（{detected_encoding}, {total_cols} 列）")
-        _, empty_lines_skipped, short_row_ids, extra_row_ids = fast_prescan_row_structure(
-            csv_path, total_cols, cancel_token=cancel_token
-        )
+        py_active_mask: bytearray | None = None
+        if use_wide_py_prescan:
+            logical_rows, empty_lines_skipped, short_row_ids, extra_row_ids, py_active_mask = (
+                _fast_prescan_and_detect_active(csv_path, total_cols, cancel_token=cancel_token)
+            )
+        else:
+            logical_rows, empty_lines_skipped, short_row_ids, extra_row_ids = fast_prescan_row_structure(
+                csv_path, total_cols, cancel_token=cancel_token
+            )
         _check_cancel()
 
-        columns_spec = (
-            "{"
-            + ", ".join(f"'{c.replace(chr(39), chr(39) * 2)}': 'VARCHAR'" for c in norm_headers)
-            + "}"
-        )
+        columns_spec = _build_columns_spec(norm_headers)
         csv_sql_path = str(csv_path).replace("\\", "/").replace("'", "''")
         read_csv_expr = (
             f"read_csv('{csv_sql_path}', "
@@ -294,57 +391,162 @@ def ingest_single_srs_file(
             short_tmp = str(temp_dir).replace("\\", "/").replace("'", "''")
             con.execute(f"SET temp_directory='{short_tmp}';")
 
-            # Pass 1 单趟融合：非空计数 + 未映射候选列数值推断
+            # Pass 1: 宽表稀疏快路径 / 大宽表双段 Pass 1A+1B / 常规单趟融合
             _emit("PASS1", 0.30, f"Pass 1 列活跃度与数值类型探测：{orig_name}")
-            full_families: dict[str, int] = collections.Counter()
-            for col in norm_headers:
-                m = ARRAY_COL_RE.match(col)
-                if m:
-                    full_families[m.group(1)] += 1
-
-            unmapped_candidates = [
-                c
-                for c in norm_headers
-                if c not in catalog_dtypes
-                and (not ARRAY_COL_RE.match(c) or full_families[ARRAY_COL_RE.match(c).group(1)] <= 4)  # type: ignore[union-attr]
-            ]
-
-            select_parts = [f"COUNT({sql_ident(c)})" for c in norm_headers]
-            for c in unmapped_candidates:
-                q = sql_ident(c)
-                select_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
-                select_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
-
-            pass1_row = con.execute(f"SELECT {', '.join(select_parts)} FROM {read_csv_expr}").fetchone()
-            assert pass1_row is not None
-
-            counts_part = pass1_row[:total_cols]
-            infer_part = pass1_row[total_cols:]
-
             active_cols: list[str] = []
             dropped_null_cols: list[str] = []
-            non_null_map: dict[str, int] = {}
-            for col_name, non_null_cnt in zip(norm_headers, counts_part):
-                cnt = int(non_null_cnt or 0)
-                non_null_map[col_name] = cnt
-                if col_name in CORE_WHITELIST or cnt > 0:
-                    active_cols.append(col_name)
-                else:
-                    dropped_null_cols.append(col_name)
-
-            main_cols, long_array_families = split_active_cols_by_array_policy(active_cols, norm_headers)
-
             inferred_dtypes: dict[str, str] = {}
-            for idx_u, c in enumerate(unmapped_candidates):
-                nn_cnt = non_null_map.get(c, 0)
-                if nn_cnt <= 0 or c not in main_cols:
-                    continue
-                dbl_cnt = int(infer_part[idx_u * 2] or 0)
-                int_cnt = int(infer_part[idx_u * 2 + 1] or 0)
-                if int_cnt == nn_cnt:
-                    inferred_dtypes[c] = "BIGINT"
-                elif dbl_cnt == nn_cnt:
-                    inferred_dtypes[c] = "DOUBLE"
+
+            if py_active_mask is not None:
+                non_empty_set: set[str] = set()
+                for idx_c, col_name in enumerate(norm_headers):
+                    is_non_empty = bool(py_active_mask[idx_c])
+                    if is_non_empty:
+                        non_empty_set.add(col_name)
+                    if col_name in CORE_WHITELIST or is_non_empty:
+                        active_cols.append(col_name)
+                    else:
+                        dropped_null_cols.append(col_name)
+
+                main_cols, long_array_families = split_active_cols_by_array_policy(active_cols, norm_headers)
+
+                # 若全空裁剪列 >= 50% 且存在有效数据行与 >=2 必要列，流式输出瘦身临时 CSV 供 Pass 1/2A/2B 复用
+                needed_set: set[str] = set(main_cols)
+                for member_cols in long_array_families.values():
+                    needed_set.update(member_cols)
+                if (
+                    logical_rows > 0
+                    and len(dropped_null_cols) >= total_cols * 0.5
+                    and len(needed_set) >= 2
+                ):
+                    col_to_idx = {c: i for i, c in enumerate(norm_headers)}
+                    needed_indices = sorted(col_to_idx[c] for c in needed_set)
+                    slim_headers = [norm_headers[i] for i in needed_indices]
+                    slim_tmp = temp_dir / f"slim_{os.getpid()}_{file_id}_{uuid.uuid4().hex[:8]}.csv"
+                    _write_slim_csv(csv_path, slim_tmp, needed_indices, cancel_token=cancel_token)
+                    _check_cancel()
+                    slim_sql_path = str(slim_tmp).replace("\\", "/").replace("'", "''")
+                    slim_columns_spec = _build_columns_spec(slim_headers)
+                    read_csv_expr = (
+                        f"read_csv('{slim_sql_path}', "
+                        f"header=false, delim=',', quote='', "
+                        f"columns={slim_columns_spec}, auto_detect=false, "
+                        f"nullstr='', null_padding=true, strict_mode=false, "
+                        f"parallel=true)"
+                    )
+
+                active_unmapped_main = [
+                    c for c in main_cols if c not in catalog_dtypes and c in non_empty_set
+                ]
+                if active_unmapped_main:
+                    infer_parts: list[str] = []
+                    for c in active_unmapped_main:
+                        q = sql_ident(c)
+                        infer_parts.append(f"COUNT({q})")
+                        infer_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
+                        infer_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
+                    infer_row = con.execute(
+                        f"SELECT {', '.join(infer_parts)} FROM {read_csv_expr}"
+                    ).fetchone()
+                    assert infer_row is not None
+                    for idx_u, c in enumerate(active_unmapped_main):
+                        nn_cnt = int(infer_row[idx_u * 3] or 0)
+                        if nn_cnt <= 0:
+                            continue
+                        dbl_cnt = int(infer_row[idx_u * 3 + 1] or 0)
+                        int_cnt = int(infer_row[idx_u * 3 + 2] or 0)
+                        if int_cnt == nn_cnt:
+                            inferred_dtypes[c] = "BIGINT"
+                        elif dbl_cnt == nn_cnt:
+                            inferred_dtypes[c] = "DOUBLE"
+            elif total_cols >= _WIDE_COL_THRESHOLD:
+                # 大宽表回退路径（>32MB）：拆分为 Pass 1A（仅 COUNT(c)）+ Pass 1B（仅对活跃未映射主表列执行 TRY_CAST）
+                count_parts = [f"COUNT({sql_ident(c)})" for c in norm_headers]
+                counts_part = con.execute(
+                    f"SELECT {', '.join(count_parts)} FROM {read_csv_expr}"
+                ).fetchone()
+                assert counts_part is not None
+
+                non_null_map: dict[str, int] = {}
+                for col_name, non_null_cnt in zip(norm_headers, counts_part):
+                    cnt = int(non_null_cnt or 0)
+                    non_null_map[col_name] = cnt
+                    if col_name in CORE_WHITELIST or cnt > 0:
+                        active_cols.append(col_name)
+                    else:
+                        dropped_null_cols.append(col_name)
+
+                main_cols, long_array_families = split_active_cols_by_array_policy(active_cols, norm_headers)
+                active_unmapped_main = [
+                    c for c in main_cols if c not in catalog_dtypes and non_null_map.get(c, 0) > 0
+                ]
+                if active_unmapped_main:
+                    infer_parts = []
+                    for c in active_unmapped_main:
+                        q = sql_ident(c)
+                        infer_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
+                        infer_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
+                    infer_row = con.execute(
+                        f"SELECT {', '.join(infer_parts)} FROM {read_csv_expr}"
+                    ).fetchone()
+                    assert infer_row is not None
+                    for idx_u, c in enumerate(active_unmapped_main):
+                        nn_cnt = non_null_map.get(c, 0)
+                        if nn_cnt <= 0:
+                            continue
+                        dbl_cnt = int(infer_row[idx_u * 2] or 0)
+                        int_cnt = int(infer_row[idx_u * 2 + 1] or 0)
+                        if int_cnt == nn_cnt:
+                            inferred_dtypes[c] = "BIGINT"
+                        elif dbl_cnt == nn_cnt:
+                            inferred_dtypes[c] = "DOUBLE"
+            else:
+                full_families: dict[str, int] = collections.Counter()
+                for col in norm_headers:
+                    m = ARRAY_COL_RE.match(col)
+                    if m:
+                        full_families[m.group(1)] += 1
+
+                unmapped_candidates = [
+                    c
+                    for c in norm_headers
+                    if c not in catalog_dtypes
+                    and (not ARRAY_COL_RE.match(c) or full_families[ARRAY_COL_RE.match(c).group(1)] <= 4)  # type: ignore[union-attr]
+                ]
+
+                select_parts = [f"COUNT({sql_ident(c)})" for c in norm_headers]
+                for c in unmapped_candidates:
+                    q = sql_ident(c)
+                    select_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
+                    select_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
+
+                pass1_row = con.execute(f"SELECT {', '.join(select_parts)} FROM {read_csv_expr}").fetchone()
+                assert pass1_row is not None
+
+                counts_part = pass1_row[:total_cols]
+                infer_part = pass1_row[total_cols:]
+
+                non_null_map = {}
+                for col_name, non_null_cnt in zip(norm_headers, counts_part):
+                    cnt = int(non_null_cnt or 0)
+                    non_null_map[col_name] = cnt
+                    if col_name in CORE_WHITELIST or cnt > 0:
+                        active_cols.append(col_name)
+                    else:
+                        dropped_null_cols.append(col_name)
+
+                main_cols, long_array_families = split_active_cols_by_array_policy(active_cols, norm_headers)
+
+                for idx_u, c in enumerate(unmapped_candidates):
+                    nn_cnt = non_null_map.get(c, 0)
+                    if nn_cnt <= 0 or c not in main_cols:
+                        continue
+                    dbl_cnt = int(infer_part[idx_u * 2] or 0)
+                    int_cnt = int(infer_part[idx_u * 2 + 1] or 0)
+                    if int_cnt == nn_cnt:
+                        inferred_dtypes[c] = "BIGINT"
+                    elif dbl_cnt == nn_cnt:
+                        inferred_dtypes[c] = "DOUBLE"
 
             _emit(
                 "PASS2_MAIN",
@@ -742,7 +944,7 @@ def ingest_single_srs_file(
             error=f"{type(exc).__name__}: {exc}",
         )
     finally:
-        for tmp_f in (staged_local, transcoded_tmp):
+        for tmp_f in (staged_local, transcoded_tmp, slim_tmp):
             if tmp_f is not None and tmp_f.exists():
                 try:
                     tmp_f.unlink()

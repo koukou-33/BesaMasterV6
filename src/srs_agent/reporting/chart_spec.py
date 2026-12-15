@@ -354,10 +354,17 @@ def build_heatmap_chart_spec(
 ) -> ChartSpec:
     """构建 2D 时频热力图或 symIdx×RB TDD 大气波导符号级指纹热力图（按小区独立子图，无数据严格留空不补 0）。"""
     mq = sql_ident(metric)
+    mqd = f"CAST({mq} AS DOUBLE)"
+    lin_valid = f"isfinite({mqd}) AND {mqd} BETWEEN -200.0 AND 100.0"
+    safe_lin_sql = (
+        f"CASE WHEN COUNT({mq}) FILTER (WHERE {lin_valid}) > 0 "
+        f"THEN 10.0 * LOG10(AVG(POW(10.0, (CASE WHEN {lin_valid} THEN {mqd} ELSE NULL END) / 10.0)) "
+        f"FILTER (WHERE {lin_valid})) ELSE NULL END"
+    )
     agg_sql = {
         "p50": f"QUANTILE_CONT({mq}, 0.50)",
         "p95": f"QUANTILE_CONT({mq}, 0.95)",
-        "linear_mean": f"10.0 * LOG10(AVG(POW(10.0, {mq} / 10.0)))",
+        "linear_mean": safe_lin_sql,
         "mean": f"AVG({mq})",
         "count": f"COUNT({mq})",
     }.get(agg_func.lower(), f"QUANTILE_CONT({mq}, 0.50)")
@@ -382,7 +389,10 @@ def build_heatmap_chart_spec(
     all_zs: list[float] = []
     for ck, xb, yb, zv, cnt in rows:
         if xb is not None and zv is not None:
-            fv = round(float(zv), 3)
+            raw_fv = float(zv)
+            if not math.isfinite(raw_fv):
+                continue
+            fv = round(raw_fv, 3)
             pts_by_cell[str(ck)].append([int(xb), int(yb), fv, int(cnt)])
             all_zs.append(fv)
 

@@ -29,6 +29,15 @@ def _parse_wall_epoch(date_str: Any, time_str: Any) -> float | None:
         return None
 
 
+def _is_near_midnight(uw_time: Any) -> bool:
+    if not uw_time:
+        return False
+    ts = str(uw_time).strip()
+    if " " in ts:
+        ts = ts.split()[-1]
+    return ts.startswith(("23:59:", "00:00:", "0:00:"))
+
+
 def compute_coordinates_and_continuity_fill(
     meta_rows: list[tuple[Any, ...]],
     *,
@@ -52,6 +61,7 @@ def compute_coordinates_and_continuity_fill(
     slot_sec = 1.0 / (1000.0 * slots_per_subframe)
     cycle_sec = cycle_slots * slot_sec
     half_cycle_slots = cycle_slots // 2
+    max_air_fwd_slots = int(round(5.0 / slot_sec))
     seg_gap_slots = int(round(segment_gap_sec / slot_sec))
     fill_max_gap_slots = int(round(fill_max_gap_sec / slot_sec))
 
@@ -144,47 +154,87 @@ def compute_coordinates_and_continuity_fill(
 
         st = cell_states.get(cell_key)
         if st is None:
-            # [domain_seq, cycle_id, prev_slot_in_cycle, prev_wall_ts, cached_dom_id]
+            # [domain_seq, cycle_id, max_raw_slot, prev_wall_ts, cached_dom_id, max_unwrapped_slot]
             dom_id = f"{file_id}_{cell_key}_d0"
-            st = [0, 0, slot_in_cycle, wall_ts, dom_id]
+            st = [0, 0, slot_in_cycle, wall_ts, dom_id, slot_in_cycle]
             cell_states[cell_key] = st
             domains_seen.add(dom_id)
+            r_slot = slot_in_cycle
         else:
             delta_raw = slot_in_cycle - st[2]
             prev_wall = st[3]
-            wall_gap = (wall_ts - prev_wall) if (wall_ts is not None and prev_wall is not None) else None
+            eff_wall_ts = wall_ts
+            wall_gap = (eff_wall_ts - prev_wall) if (eff_wall_ts is not None and prev_wall is not None) else None
+
+            # BUG-04: 跨午夜日期滞后/超前翻页修正（仅在空口 SFN 严格连续且墙钟处于 23:59:/00:00: 附近时修正 ±86400s）
+            if wall_gap is not None and eff_wall_ts is not None and _is_near_midnight(uw_time):
+                if delta_raw < -half_cycle_slots:
+                    air_fwd = delta_raw + cycle_slots
+                elif delta_raw > half_cycle_slots:
+                    air_fwd = delta_raw - cycle_slots
+                else:
+                    air_fwd = delta_raw
+                if -500 <= air_fwd <= max_air_fwd_slots:
+                    if abs(wall_gap + 86400.0) < 5.0:
+                        eff_wall_ts += 86400.0
+                        wall_gap += 86400.0
+                    elif abs(wall_gap - 86400.0) < 5.0:
+                        eff_wall_ts -= 86400.0
+                        wall_gap -= 86400.0
+
+            new_domain = False
+            is_late_reorder = False
+            row_cycle = st[1]
 
             if wall_gap is not None and (wall_gap < -3.0 or wall_gap > 60.0):
-                st[0] += 1
-                st[1] = 0
-                st[4] = f"{file_id}_{cell_key}_d{st[0]}"
-                domains_seen.add(st[4])
+                new_domain = True
             elif wall_gap is not None and wall_gap >= 5.0:
                 est_cycles = (wall_gap - delta_raw * slot_sec) / cycle_sec
                 nearest = round(est_cycles)
                 if abs(est_cycles - nearest) > 0.25 or nearest < 0:
-                    st[0] += 1
-                    st[1] = 0
-                    st[4] = f"{file_id}_{cell_key}_d{st[0]}"
-                    domains_seen.add(st[4])
+                    new_domain = True
                 else:
                     st[1] += int(nearest)
+                    row_cycle = st[1]
             else:
                 if delta_raw < -half_cycle_slots:
                     st[1] += 1
+                    row_cycle = st[1]
+                elif (
+                    delta_raw > half_cycle_slots
+                    and (cycle_slots - delta_raw) <= 500
+                    and st[1] > 0
+                    and (wall_gap is None or wall_gap < 4.5)
+                ):
+                    # BUG-03: 跨 SFN 1023->0 边界的微乱序迟到帧，归属上一周期且不回退高水位
+                    row_cycle = st[1] - 1
+                    is_late_reorder = True
                 elif delta_raw < -500:
-                    st[0] += 1
-                    st[1] = 0
-                    st[4] = f"{file_id}_{cell_key}_d{st[0]}"
-                    domains_seen.add(st[4])
+                    new_domain = True
+                elif delta_raw < 0:
+                    # 同周期内微乱序（-500 <= delta_raw < 0），归属当前周期且不回退高水位
+                    row_cycle = st[1]
+                    is_late_reorder = True
 
-            st[2] = slot_in_cycle
-            if wall_ts is not None:
-                st[3] = wall_ts
+            if new_domain:
+                st[0] += 1
+                st[1] = 0
+                st[4] = f"{file_id}_{cell_key}_d{st[0]}"
+                domains_seen.add(st[4])
+                r_slot = slot_in_cycle
+                st[2] = slot_in_cycle
+                st[3] = eff_wall_ts
+                st[5] = r_slot
+            else:
+                r_slot = row_cycle * cycle_slots + slot_in_cycle
+                if not is_late_reorder and r_slot >= st[5]:
+                    st[2] = slot_in_cycle
+                    st[5] = r_slot
+                    if eff_wall_ts is not None:
+                        st[3] = eff_wall_ts
             dom_id = st[4]
 
         dom_ids[idx] = dom_id
-        r_slot = st[1] * cycle_slots + slot_in_cycle
         r_slots[idx] = r_slot
 
         if crnti is not None and flow_status == "VALID_FLOW":
@@ -193,8 +243,11 @@ def compute_coordinates_and_continuity_fill(
             prev_seg = seg_last_slot.get(ue_key)
             if prev_seg is None or abs(r_slot - prev_seg[1]) > seg_gap_slots:
                 seg_counter_by_ue[ue_key] += 1
-            seg_seq = seg_counter_by_ue[ue_key]
-            seg_last_slot[ue_key] = (seg_seq, r_slot)
+                seg_seq = seg_counter_by_ue[ue_key]
+                seg_last_slot[ue_key] = (seg_seq, r_slot)
+            else:
+                seg_seq = seg_counter_by_ue[ue_key]
+                seg_last_slot[ue_key] = (seg_seq, max(prev_seg[1], r_slot))
             seg_id = f"{dataset_id}_{cell_key}_d{st[0]}_u{crnti_i}_s{seg_seq}"
             segments_seen.add(seg_id)
         else:

@@ -48,13 +48,16 @@ _L2_537_BIGINT_COLS: frozenset[str] = frozenset(
         "ueambr",
         "dlambr",
         "tb0tbbytelength",
+        "tb1tbbytelength",
         "allocrbnum",
         "rbnum",
         "surank",
         "schrank",
         "schedrank",
         "cw0sumcs",
+        "cw1sumcs",
         "tb0schmcs",
+        "tb1schmcs",
         "dlmcs",
     }
 )

@@ -54,7 +54,7 @@ def detect_encoding_and_header(
             if not line:
                 break
             scanned += len(line)
-            if any(b >= 0x80 for b in line):
+            if not line.isascii():
                 high_byte_lines.extend(line)
 
         try:
@@ -64,7 +64,7 @@ def detect_encoding_and_header(
                 f.seek(max(0, size - 262144))
                 _ = f.readline()
                 for line in f:
-                    if any(b >= 0x80 for b in line):
+                    if not line.isascii():
                         high_byte_lines.extend(line)
                         if len(high_byte_lines) >= 32768:
                             break

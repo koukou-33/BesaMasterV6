@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 import duckdb
@@ -13,6 +14,92 @@ LINEAR_POWER_FIELDS: frozenset[str] = frozenset(
     {"usrRsrp", "srsUeNiDb", "userLevelRsrp", "userLevelNi", "portFreqRsrpUser[0]"}
 )
 
+LINEAR_POWER_MIN_DBM: float = -200.0
+LINEAR_POWER_MAX_DBM: float = 100.0
+
+_ARRAY_SUFFIX_RE = re.compile(r"\[\d+\]$")
+_TLV_DUP_PREFIX_RE = re.compile(r"^tlv\d+_dup\d+_", re.IGNORECASE)
+
+_LINEAR_POWER_BASE_NAMES: frozenset[str] = frozenset(
+    {
+        "usrrsrp",
+        "srsuenidb",
+        "srsuenidldb",
+        "userlevelrsrp",
+        "userlevelni",
+        "portfreqrsrpuser",
+        "isrsrp",
+        "freqantni",
+        "beamlevelni",
+        "beamlevelrsrp",
+        "freqantrsrp",
+        "frequsrrsrp",
+        "frequsrni",
+        "freqportusrrsrp",
+        "srsinstrsrp",
+        "scanbeamrsrp",
+        "visualrsrp",
+        "rsrp",
+        "pucchrsrpdbm",
+        "icaftercombnidb",
+        "icbeforecombnidb",
+        "ncellrsrppercomb",
+        "srsloccellniperseg",
+        "srsnipersegbefic",
+        "retcfilterrsrpcur",
+        "retcfilternicur",
+        "retcfilternihist",
+        "cellrsrp",
+        "cellni",
+    }
+)
+
+_LINEAR_POWER_PREFIXES: tuple[str, ...] = (
+    "cellrsrp",
+    "portfreqrsrp",
+    "isrsrp",
+    "beamlevelrsrp",
+    "beamlevelni",
+)
+
+
+def is_linear_power_field(metric: str, *, unit: str | None = None) -> bool:
+    """判定字段是否为 dBm 绝对功率量纲（需走 10*log10(mean(10^(x/10))) 线性功率均值，严防误匹配 rsrpLen/userRsrpFlag）。"""
+    if unit is not None and str(unit).strip().lower() == "dbm":
+        return True
+    if not metric:
+        return False
+    if metric in LINEAR_POWER_FIELDS:
+        return True
+    base = _ARRAY_SUFFIX_RE.sub("", str(metric).strip())
+    base = _TLV_DUP_PREFIX_RE.sub("", base).lower()
+    if base in _LINEAR_POWER_BASE_NAMES:
+        return True
+    return any(base.startswith(prefix) for prefix in _LINEAR_POWER_PREFIXES)
+
+
+def _safe_linear_power_mean_sql(q: str) -> str:
+    qd = f"CAST({q} AS DOUBLE)"
+    valid = f"isfinite({qd}) AND {qd} BETWEEN {LINEAR_POWER_MIN_DBM} AND {LINEAR_POWER_MAX_DBM}"
+    return (
+        f"CASE WHEN COUNT({q}) FILTER (WHERE {valid}) > 0 "
+        f"THEN 10.0 * LOG10(AVG(POW(10.0, (CASE WHEN {valid} THEN {qd} ELSE NULL END) / 10.0)) "
+        f"FILTER (WHERE {valid})) ELSE NULL END"
+    )
+
+
+def _linear_power_excluded_cnt_sql(q: str) -> str:
+    qd = f"CAST({q} AS DOUBLE)"
+    valid = f"isfinite({qd}) AND {qd} BETWEEN {LINEAR_POWER_MIN_DBM} AND {LINEAR_POWER_MAX_DBM}"
+    return f"COUNT({q}) FILTER (WHERE {q} IS NOT NULL AND NOT ({valid}))"
+
+
+def _safe_round_finite(val: Any, ndigits: int = 4) -> float | None:
+    if val is None:
+        return None
+    fv = float(val)
+    return round(fv, ndigits) if math.isfinite(fv) else None
+
 
 def compute_metric_summary(
     con: duckdb.DuckDBPyConnection,
@@ -22,14 +109,13 @@ def compute_metric_summary(
     view_name: str = "v_l1_srs_valid",
     raw_view_name: str = "v_l1_srs_raw",
     sentinels: list[int | float] | None = None,
+    unit: str | None = None,
 ) -> dict[str, Any]:
     """计算单指标全套稳健统计量（线性功率均值、算术均值、P05/P10/P50/P90/P95/P99、脉冲毛刺度 P95-P50、哨兵单列统计）。"""
     q = sql_ident(metric)
-    lin_expr = (
-        f"CASE WHEN COUNT({q}) > 0 THEN 10.0 * LOG10(AVG(POW(10.0, {q} / 10.0))) ELSE NULL END"
-        if metric in LINEAR_POWER_FIELDS
-        else "NULL"
-    )
+    use_lin = is_linear_power_field(metric, unit=unit)
+    lin_expr = _safe_linear_power_mean_sql(q) if use_lin else "NULL"
+    lin_excl_expr = _linear_power_excluded_cnt_sql(q) if use_lin else "0"
     row = con.execute(
         f"""
         SELECT
@@ -45,7 +131,8 @@ def compute_metric_summary(
             QUANTILE_CONT({q}, 0.90) AS p90,
             QUANTILE_CONT({q}, 0.95) AS p95,
             QUANTILE_CONT({q}, 0.99) AS p99,
-            MAX({q}) AS max_val
+            MAX({q}) AS max_val,
+            {lin_excl_expr} AS linear_power_excluded_cnt
         FROM {view_name}
         WHERE {where_sql}
         """
@@ -79,17 +166,18 @@ def compute_metric_summary(
         "metric": metric,
         "total_rows": total_rows,
         "valid_cnt": int(row[1] or 0),
-        "arith_mean": round(float(row[2]), 4) if row[2] is not None else None,
-        "linear_power_mean": round(float(row[3]), 4) if row[3] is not None else None,
-        "std_dev": round(float(row[4]), 4) if row[4] is not None else None,
-        "min": round(float(row[5]), 4) if row[5] is not None else None,
-        "p05": round(float(row[6]), 4) if row[6] is not None else None,
-        "p10": round(float(row[7]), 4) if row[7] is not None else None,
-        "p50": round(p50, 4) if p50 is not None else None,
-        "p90": round(float(row[9]), 4) if row[9] is not None else None,
-        "p95": round(p95, 4) if p95 is not None else None,
-        "p99": round(float(row[11]), 4) if row[11] is not None else None,
-        "max": round(float(row[12]), 4) if row[12] is not None else None,
+        "arith_mean": _safe_round_finite(row[2], 4),
+        "linear_power_mean": _safe_round_finite(row[3], 4),
+        "linear_power_excluded_cnt": int(row[13] or 0),
+        "std_dev": _safe_round_finite(row[4], 4),
+        "min": _safe_round_finite(row[5], 4),
+        "p05": _safe_round_finite(row[6], 4),
+        "p10": _safe_round_finite(row[7], 4),
+        "p50": _safe_round_finite(p50, 4),
+        "p90": _safe_round_finite(row[9], 4),
+        "p95": _safe_round_finite(p95, 4),
+        "p99": _safe_round_finite(row[11], 4),
+        "max": _safe_round_finite(row[12], 4),
         "burst_spread_p95_p50": burst_spread,
         "sentinel_cnt": sentinel_cnt,
         "sentinel_ratio": round(sentinel_cnt / total_rows, 6) if total_rows > 0 else None,
@@ -106,14 +194,13 @@ def compute_metric_summary_by_cell(
     raw_view_name: str = "v_l1_srs_raw",
     sentinels: list[int | float] | None = None,
     max_cells: int = 12,
+    unit: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """V-44 (T1)：单遍 DuckDB GROUP BY cell_key 计算各小区完整稳健统计量（min/p10/p50/p95/max/std/P95-P50/哨兵数）。"""
     q = sql_ident(metric)
-    lin_expr = (
-        f"CASE WHEN COUNT({q}) > 0 THEN 10.0 * LOG10(AVG(POW(10.0, {q} / 10.0))) ELSE NULL END"
-        if metric in LINEAR_POWER_FIELDS
-        else "NULL"
-    )
+    use_lin = is_linear_power_field(metric, unit=unit)
+    lin_expr = _safe_linear_power_mean_sql(q) if use_lin else "NULL"
+    lin_excl_expr = _linear_power_excluded_cnt_sql(q) if use_lin else "0"
     rows = con.execute(
         f"""
         SELECT
@@ -127,7 +214,8 @@ def compute_metric_summary_by_cell(
             QUANTILE_CONT({q}, 0.10) AS p10,
             QUANTILE_CONT({q}, 0.50) AS p50,
             QUANTILE_CONT({q}, 0.95) AS p95,
-            MAX({q}) AS max_val
+            MAX({q}) AS max_val,
+            {lin_excl_expr} AS linear_power_excluded_cnt
         FROM {view_name}
         WHERE ({where_sql}) AND cell_key IS NOT NULL
         GROUP BY cell_key
@@ -165,14 +253,15 @@ def compute_metric_summary_by_cell(
             "cell_key": ck,
             "total_rows": tot,
             "valid_cnt": vcnt,
-            "arith_mean": round(float(r[3]), 4) if r[3] is not None else None,
-            "linear_power_mean": round(float(r[4]), 4) if r[4] is not None else None,
-            "std_dev": round(float(r[5]), 4) if r[5] is not None else None,
-            "min": round(float(r[6]), 4) if r[6] is not None else None,
-            "p10": round(float(r[7]), 4) if r[7] is not None else None,
-            "p50": round(p50, 4) if p50 is not None else None,
-            "p95": round(p95, 4) if p95 is not None else None,
-            "max": round(float(r[10]), 4) if r[10] is not None else None,
+            "arith_mean": _safe_round_finite(r[3], 4),
+            "linear_power_mean": _safe_round_finite(r[4], 4),
+            "linear_power_excluded_cnt": int(r[11] or 0),
+            "std_dev": _safe_round_finite(r[5], 4),
+            "min": _safe_round_finite(r[6], 4),
+            "p10": _safe_round_finite(r[7], 4),
+            "p50": _safe_round_finite(p50, 4),
+            "p95": _safe_round_finite(p95, 4),
+            "max": _safe_round_finite(r[10], 4),
             "burst_spread_p95_p50": burst,
             "sentinel_cnt": sent_by_cell.get(ck, 0),
         }
@@ -187,22 +276,24 @@ def compute_ab_comparison(
     dataset_b: str,
     extra_where: str = "TRUE",
     sentinels: list[int | float] | None = None,
+    unit: str | None = None,
 ) -> dict[str, Any]:
     """计算 A vs B 两组完整统计量与预计算差值（delta_mean / delta_p50 / delta_p95 / delta_linear）。"""
     da = dataset_a.replace("'", "''")
     db = dataset_b.replace("'", "''")
     stat_a = compute_metric_summary(
-        con, metric, where_sql=f"dataset_id = '{da}' AND ({extra_where})", sentinels=sentinels
+        con, metric, where_sql=f"dataset_id = '{da}' AND ({extra_where})", sentinels=sentinels, unit=unit
     )
     stat_b = compute_metric_summary(
-        con, metric, where_sql=f"dataset_id = '{db}' AND ({extra_where})", sentinels=sentinels
+        con, metric, where_sql=f"dataset_id = '{db}' AND ({extra_where})", sentinels=sentinels, unit=unit
     )
 
     def _diff(k: str) -> float | None:
         va, vb = stat_a.get(k), stat_b.get(k)
         if va is None or vb is None:
             return None
-        return round(float(vb) - float(va), 4)
+        fv = float(vb) - float(va)
+        return round(fv, 4) if math.isfinite(fv) else None
 
     return {
         "metric": metric,

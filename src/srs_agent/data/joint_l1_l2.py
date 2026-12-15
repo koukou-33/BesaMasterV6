@@ -22,6 +22,8 @@ import duckdb
 from .header_norm import sql_ident
 
 _EPOCH_BASE_MS = 0  # 1970-01-01T00:00:00Z
+_WALL_EPOCH_MIN_MS = 100_000_000_000
+_DAY_MS = 86_400_000
 
 
 def _ci_col(cols: set[str], *candidates: str) -> str | None:
@@ -42,8 +44,10 @@ def _resolve_array_col(cols: set[str], base: str, idx: int) -> str | None:
     return _ci_col(cols, f"{base}[{idx}]", f"{base}_{idx}", f"{base}{idx}")
 
 
-def _parse_time_to_epoch_ms(date_val: Any, time_val: Any, fallback_tti: Any = None, scs_khz: int = 30) -> tuple[int, str]:
-    """将日期/时间字符串解析为 UTC epoch ms 与 HH:MM:SS 文本；无墙钟时退化为相对时间。"""
+def _parse_time_with_kind(
+    date_val: Any, time_val: Any, fallback_tti: Any = None, scs_khz: int = 30
+) -> tuple[int, str, str]:
+    """将日期/时间字符串解析为 (epoch_ms, HH:MM:SS, scale)，scale ∈ {'wall', 'tod', 'rel'}。"""
     t_str = str(time_val).strip() if time_val is not None else ""
     d_str = str(date_val).strip() if date_val is not None else ""
     if t_str and t_str.lower() not in ("none", "null", "nan"):
@@ -51,7 +55,8 @@ def _parse_time_to_epoch_ms(date_val: Any, time_val: Any, fallback_tti: Any = No
         if " " in t_str and (not d_str or d_str.lower() in ("none", "null", "nan")):
             parts = t_str.split(None, 1)
             d_str, t_str = parts[0], parts[1]
-        if not d_str or d_str.lower() in ("none", "null", "nan"):
+        has_date = bool(d_str and d_str.lower() not in ("none", "null", "nan"))
+        if not has_date:
             d_str = "1970-01-01"
         t_clean = t_str.replace("：", ":")
         for fmt in (
@@ -63,7 +68,8 @@ def _parse_time_to_epoch_ms(date_val: Any, time_val: Any, fallback_tti: Any = No
             try:
                 parsed = dt.datetime.strptime(f"{d_str} {t_clean}", fmt).replace(tzinfo=dt.timezone.utc)
                 ms = int(round(parsed.timestamp() * 1000))
-                return ms, parsed.strftime("%H:%M:%S")
+                scale = "wall" if (has_date and ms >= _WALL_EPOCH_MIN_MS) else "tod"
+                return ms, parsed.strftime("%H:%M:%S"), scale
             except ValueError:
                 continue
         # 单纯 HH:MM:SS(.mmm) 兜底
@@ -77,7 +83,7 @@ def _parse_time_to_epoch_ms(date_val: Any, time_val: Any, fallback_tti: Any = No
                     frac_s = t_clean.split(".", 1)[1][:3].ljust(3, "0")
                     frac_ms = int(frac_s) if frac_s.isdigit() else 0
                 ms = ((hh * 3600 + mm * 60 + ss) * 1000) + frac_ms
-                return ms, f"{hh:02d}:{mm:02d}:{ss:02d}"
+                return ms, f"{hh:02d}:{mm:02d}:{ss:02d}", "tod"
             except ValueError:
                 pass
 
@@ -93,7 +99,13 @@ def _parse_time_to_epoch_ms(date_val: Any, time_val: Any, fallback_tti: Any = No
     sec_tot = max(0, rel_ms // 1000)
     hh, rem = divmod(sec_tot % 86400, 3600)
     mm, ss = divmod(rem, 60)
-    return rel_ms, f"{hh:02d}:{mm:02d}:{ss:02d}"
+    return rel_ms, f"{hh:02d}:{mm:02d}:{ss:02d}", "rel"
+
+
+def _parse_time_to_epoch_ms(date_val: Any, time_val: Any, fallback_tti: Any = None, scs_khz: int = 30) -> tuple[int, str]:
+    """将日期/时间字符串解析为 UTC epoch ms 与 HH:MM:SS 文本；无墙钟时退化为相对时间。"""
+    ms, hms, _ = _parse_time_with_kind(date_val, time_val, fallback_tti=fallback_tti, scs_khz=scs_khz)
+    return ms, hms
 
 
 def _drb_valid_where_sql(l2_cols: set[str]) -> str:
@@ -174,8 +186,14 @@ def extract_ambr_crnti_mapping(
         ck = str(r[1])
         st_tti = int(r[2]) if r[2] is not None else 0
         ed_tti = int(r[3]) if r[3] is not None else 0
-        st_ms, st_hms = _parse_time_to_epoch_ms(r[4], r[5], fallback_tti=st_tti, scs_khz=scs_khz)
-        ed_ms, ed_hms = _parse_time_to_epoch_ms(r[6], r[7], fallback_tti=ed_tti, scs_khz=scs_khz)
+        st_ms, st_hms, st_scale = _parse_time_with_kind(r[4], r[5], fallback_tti=st_tti, scs_khz=scs_khz)
+        ed_ms, ed_hms, ed_scale = _parse_time_with_kind(r[6], r[7], fallback_tti=ed_tti, scs_khz=scs_khz)
+        if st_scale == "wall" and ed_scale == "wall":
+            win_scale = "wall"
+        elif st_scale in ("wall", "tod") and ed_scale in ("wall", "tod"):
+            win_scale = "tod"
+        else:
+            win_scale = "rel"
         tot_r = int(r[8] or 0)
         val_r = int(r[9] or 0)
 
@@ -205,6 +223,7 @@ def extract_ambr_crnti_mapping(
                 "end_time": ed_hms,
                 "start_epoch_ms": st_ms,
                 "end_epoch_ms": ed_ms,
+                "time_scale": win_scale,
                 "total_rows": tot_r,
                 "valid_drb_rows": val_r,
             }
@@ -244,6 +263,7 @@ def compute_l2_537_user_kpis(
         return {"available": False, "reason": "537 跟踪缺少 ambr 列", "per_ambr": {}}
 
     tb_c = _ci_col(l2_cols, "tb0TbByteLength")
+    tb1_c = _ci_col(l2_cols, "tb1TbByteLength")
     rb_c = _ci_col(l2_cols, "allocRbNum", "rbNum")
     wt_c = _ci_col(l2_cols, "weightTypeDlsch")
     sm_c = _ci_col(l2_cols, "suOrMuFlag")
@@ -256,7 +276,21 @@ def compute_l2_537_user_kpis(
     drb_cond = _drb_valid_where_sql(l2_cols)
     aq = sql_ident(ambr_c)
 
-    tb_sum = f"SUM(TRY_CAST({sql_ident(tb_c)} AS DOUBLE))" if tb_c else "NULL"
+    if tb_c and tb1_c:
+        tb0_expr = f"TRY_CAST({sql_ident(tb_c)} AS DOUBLE)"
+        tb1_expr = f"TRY_CAST({sql_ident(tb1_c)} AS DOUBLE)"
+        tb_sum = (
+            f"SUM(CASE WHEN {tb0_expr} IS NULL AND {tb1_expr} IS NULL THEN NULL "
+            f"ELSE GREATEST(0.0, COALESCE({tb0_expr}, 0.0)) + GREATEST(0.0, COALESCE({tb1_expr}, 0.0)) END)"
+        )
+    elif tb_c:
+        tb0_expr = f"TRY_CAST({sql_ident(tb_c)} AS DOUBLE)"
+        tb_sum = f"SUM(CASE WHEN {tb0_expr} IS NULL THEN NULL ELSE GREATEST(0.0, {tb0_expr}) END)"
+    elif tb1_c:
+        tb1_expr = f"TRY_CAST({sql_ident(tb1_c)} AS DOUBLE)"
+        tb_sum = f"SUM(CASE WHEN {tb1_expr} IS NULL THEN NULL ELSE GREATEST(0.0, {tb1_expr}) END)"
+    else:
+        tb_sum = "NULL"
     rb_sum = f"SUM(TRY_CAST({sql_ident(rb_c)} AS DOUBLE))" if rb_c else "NULL"
 
     if wt_c:
@@ -500,6 +534,45 @@ def extract_l2_537_user_series(
     }
 
 
+def _in_tod_window(x_tod: int, lo_tod: int, hi_tod: int, tol_ms: int) -> bool:
+    if lo_tod <= hi_tod:
+        if lo_tod - tol_ms <= x_tod <= hi_tod + tol_ms:
+            return True
+        if lo_tod - tol_ms < 0 and x_tod >= (lo_tod - tol_ms) % _DAY_MS:
+            return True
+        if hi_tod + tol_ms >= _DAY_MS and x_tod <= (hi_tod + tol_ms) % _DAY_MS:
+            return True
+        return False
+    return x_tod >= lo_tod - tol_ms or x_tod <= hi_tod + tol_ms
+
+
+def _matches_crnti_windows(
+    x_ms: int,
+    x_scale: str,
+    windows: list[tuple[int, int, str]],
+    *,
+    tol_ms: int,
+    is_shared: bool,
+) -> bool:
+    """3 尺度时间窗兼容性判定（BUG-07）：完整日历墙钟直接比对、含 1970 ToD 按日内时间比对、相对 TTI/slot 仅限复用 CRNTI 过滤。"""
+    for lo_raw, hi_raw, w_scale in windows:
+        both_wall = x_ms >= _WALL_EPOCH_MIN_MS and lo_raw >= _WALL_EPOCH_MIN_MS and hi_raw >= _WALL_EPOCH_MIN_MS
+        if both_wall:
+            if (lo_raw - tol_ms) <= x_ms <= (hi_raw + tol_ms):
+                return True
+        elif x_scale in ("wall", "tod") and w_scale in ("wall", "tod"):
+            if (hi_raw - lo_raw) >= _DAY_MS:
+                return True
+            if _in_tod_window(x_ms % _DAY_MS, lo_raw % _DAY_MS, hi_raw % _DAY_MS, tol_ms):
+                return True
+        else:
+            if not is_shared:
+                return True
+            if (lo_raw - tol_ms) <= x_ms <= (hi_raw + tol_ms):
+                return True
+    return False
+
+
 def compute_l1_srs_user_summary_and_series(
     con: duckdb.DuckDBPyConnection,
     dataset_id: str,
@@ -508,6 +581,7 @@ def compute_l1_srs_user_summary_and_series(
     *,
     feature_flag_field: str = "codeUsrSpfFlag",
     shared_crntis: set[str] | None = None,
+    time_window_tol_ms: int = 2000,
     scs_khz: int = 30,
     max_points: int = 4000,
 ) -> dict[str, Any]:
@@ -646,13 +720,18 @@ def compute_l1_srs_user_summary_and_series(
         """
     ).fetchall()
 
-    # 若某些 crnti 在不同 AMBR 之间存在复用，按该 AMBR 对应 crnti 的 [start_epoch_ms - 2000, end_epoch_ms + 2000] 过滤防串户
+    # BUG-07: 对全部 crnti 统一执行 3 尺度兼容的活跃时间窗防串户过滤（不仅限于跨 AMBR 共享的 crnti）
     shared_set = shared_crntis or set()
-    crnti_windows: dict[str, list[tuple[int, int]]] = {}
+    tol_ms = max(0, int(time_window_tol_ms))
+    crnti_windows: dict[str, list[tuple[int, int, str]]] = {}
     for ce in crnti_entries:
-        crnti_windows.setdefault(str(ce["crnti"]), []).append(
-            (int(ce["start_epoch_ms"]) - 2000, int(ce["end_epoch_ms"]) + 2000)
-        )
+        st_ms = int(ce["start_epoch_ms"])
+        ed_ms = int(ce["end_epoch_ms"])
+        lo_raw, hi_raw = (st_ms, ed_ms) if st_ms <= ed_ms else (ed_ms, st_ms)
+        w_scale = str(ce.get("time_scale") or "")
+        if not w_scale:
+            w_scale = "wall" if (lo_raw >= _WALL_EPOCH_MIN_MS and hi_raw >= _WALL_EPOCH_MIN_MS) else "unknown"
+        crnti_windows.setdefault(str(ce["crnti"]), []).append((lo_raw, hi_raw, w_scale))
 
     # 先解析墙钟 x_ms 并按 (x_ms, radio_slot, file_row_id) 严格时间升序排列，彻底根除多文件/多小区 radio_slot 复位导致的横轴倒跳
     raw_crnti_srs_rows = len(rows)
@@ -660,9 +739,11 @@ def compute_l1_srs_user_summary_and_series(
     parsed_l1: list[tuple[int, str, str, int, Any]] = []
     for r in rows:
         ck = str(r[0])
-        x_ms, hms = _parse_time_to_epoch_ms(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
-        if ck in shared_set and ck in crnti_windows:
-            if not any(lo <= x_ms <= hi for lo, hi in crnti_windows[ck]):
+        x_ms, hms, x_scale = _parse_time_with_kind(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
+        if ck in crnti_windows:
+            if not _matches_crnti_windows(
+                x_ms, x_scale, crnti_windows[ck], tol_ms=tol_ms, is_shared=(ck in shared_set)
+            ):
                 time_window_filtered_rows += 1
                 continue
         cell_k = str(r[19] or "default_cell").strip() or "default_cell"
@@ -846,10 +927,14 @@ def compute_l1_srs_user_summary_and_series(
         return round(sum(arr) / len(arr), 4) if arr else None
 
     def _lin_mean_db(arr: list[float]) -> float | None:
-        if not arr:
+        valid = [v for v in arr if math.isfinite(v) and -200.0 <= v <= 100.0]
+        if not valid:
             return None
-        lin = sum(10.0 ** (v / 10.0) for v in arr) / len(arr)
-        return round(10.0 * math.log10(max(lin, 1e-18)), 4)
+        lin = sum(10.0 ** (v / 10.0) for v in valid) / len(valid)
+        if not math.isfinite(lin) or lin <= 0.0:
+            return None
+        val = 10.0 * math.log10(max(lin, 1e-18))
+        return round(val, 4) if math.isfinite(val) else None
 
     # V-42: 主口径严格按非空有效样本 (ON + OFF + OTHER) 计算生效比例，杜绝 NULL 空行稀释分母；
     # 同时保留含空全量参考比例与 NULL 占比供核对，并明确输出 L1 SRS 匹配状态与未匹配原因。
