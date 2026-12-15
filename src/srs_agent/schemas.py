@@ -631,12 +631,32 @@ class DomainFact(BaseModel):
             if self.category == FactCategory.SUBJECT_ASSERTION:
                 self.display_text = str(self.raw_statement or self.value)[:36]
             elif self.entity_type == "cell":
-                short_cell = self.entity_id.split("_")[-1] if "_" in self.entity_id else self.entity_id
+                short_cell = extract_cell_display_id(self.entity_id)
                 val_s = f"{self.value}{self.unit}" if self.unit and not str(self.value).endswith(self.unit) else str(self.value)
                 self.display_text = f"{short_cell}={val_s}"
             else:
                 self.display_text = str(self.raw_statement or f"{self.entity_id}.{self.attribute}={self.value}")[:36]
         return self
+
+
+def extract_cell_display_id(entity_id: str, raw_cell: str | None = None) -> str:
+    """提取用于前端/报告展示的逻辑小区短标识（兼容真实 ETL `{logicCellId}_{l2PhyCellInst}` 如 `101_1` 与存量合成测试 `1_101`）。"""
+    if raw_cell is not None:
+        rc = str(raw_cell).strip()
+        if rc and "_" not in rc:
+            return rc
+    eid = str(entity_id or "").strip()
+    if "_" not in eid:
+        return eid
+    parts = eid.split("_")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        p0, p1 = parts[0], parts[1]
+        # 仅在明显为旧版合成顺序 `{小物理实例号<=16}_{逻辑小区号>=10且位数更长}`（如 1_101, 2_302）时取 p1；
+        # 其余全部遵循真实 ETL `time_align.py` 的 `{logicCellId}_{l2PhyCellInst}` 规范（如 101_1 -> 101, 302_2 -> 302）
+        if len(p0) < len(p1) and int(p0) <= 16 and int(p1) >= 10:
+            return p1
+        return p0
+    return eid
 
 
 class MetricDefinitionNote(BaseModel):

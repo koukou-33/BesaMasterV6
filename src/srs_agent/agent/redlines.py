@@ -862,7 +862,14 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         and rule_with_ctx_primary != PrimaryIntent.MULTI_BENCHMARK
     ):
         _override_primary(rule_with_ctx_primary, "unjustified_multi_benchmark")
-    if MULTI_BENCHMARK_RE.search(q) and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT):
+    if MULTI_BENCHMARK_RE.search(q) and (
+        primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT)
+        or (
+            primary == PrimaryIntent.AB_COMPARISON
+            and len(enabled_ids) >= 3
+            and not re.search(r"A/B|A\s*组|B\s*组|两份|对照组", q, re.IGNORECASE)
+        )
+    ):
         _override_primary(PrimaryIntent.MULTI_BENCHMARK, "multi_benchmark_keyword_lock")
 
     # 4) FEATURE_AUDIT 双向护栏（含 V-42 按 AMBR 专向询问生效比例硬锁）
@@ -917,9 +924,17 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
     ):
         _override_primary(PrimaryIntent.ANOMALY_DIAGNOSE, "anomaly_keyword_lock")
 
-    # 7) DATA_AUDIT 锁定
+    # 7) DATA_AUDIT 双向锁定（显式盘点禁降级；非显式盘点但含明确指标观测/控制后观测问法时禁 LLM 误判为 DATA_AUDIT）
     if is_explicit_data_audit and rule_primary == PrimaryIntent.DATA_AUDIT and primary == PrimaryIntent.METRIC_OBSERVE:
         _override_primary(PrimaryIntent.DATA_AUDIT, "data_audit_keyword_lock")
+    elif (
+        primary == PrimaryIntent.DATA_AUDIT
+        and not is_explicit_data_audit
+        and rule_primary == PrimaryIntent.METRIC_OBSERVE
+        and (bool(explicit_metrics) or bool(control_actions))
+        and bool(re.search(r"变化|趋势|分布|怎么样|看看|看下|再看|画出", q, re.IGNORECASE))
+    ):
+        _override_primary(PrimaryIntent.METRIC_OBSERVE, "metric_observe_keyword_lock")
 
     # 8) LLM 返回后再次复核多轮上下文继承
     before_ctx = primary

@@ -48,6 +48,7 @@ from ..schemas import (
     SessionWorkingMemory,
     ToolArtifact,
     compute_scope_hash,
+    extract_cell_display_id,
 )
 
 VALID_MEMORY_TURN_STATUSES: tuple[str, ...] = (
@@ -270,7 +271,7 @@ def parse_fact_from_raw_text(
     for m in _CELL_BAND_FACT_RE.finditer(text):
         raw_c, raw_b = m.group("cell").strip(), m.group("band").strip()
         aligned_c = align_cell_key(raw_c, known_cells)
-        short_c = aligned_c.split("_")[-1] if "_" in aligned_c else aligned_c
+        short_c = extract_cell_display_id(aligned_c, raw_c)
         norm_val, meta = _normalize_band_value(raw_b)
         facts.append(
             DomainFact(
@@ -293,7 +294,7 @@ def parse_fact_from_raw_text(
     for m in _CELL_ANTENNA_FACT_RE.finditer(residual):
         raw_c, raw_ant = m.group("cell").strip(), m.group("ant").strip().upper()
         aligned_c = align_cell_key(raw_c, known_cells)
-        short_c = aligned_c.split("_")[-1] if "_" in aligned_c else aligned_c
+        short_c = extract_cell_display_id(aligned_c, raw_c)
         facts.append(
             DomainFact(
                 fact_key=f"cell:{aligned_c}:antenna_config",
@@ -315,7 +316,7 @@ def parse_fact_from_raw_text(
         h_val = float(m.group("height"))
         h_num: int | float = int(h_val) if h_val.is_integer() else h_val
         aligned_c = align_cell_key(raw_c, known_cells)
-        short_c = aligned_c.split("_")[-1] if "_" in aligned_c else aligned_c
+        short_c = extract_cell_display_id(aligned_c, raw_c)
         facts.append(
             DomainFact(
                 fact_key=f"cell:{aligned_c}:antenna_height_m",
@@ -434,8 +435,13 @@ def normalize_incoming_fact(
         merged_meta = {**meta, **(fact.normalized_meta or {})}
         if merged_meta != fact.normalized_meta:
             upd["normalized_meta"] = merged_meta
-        short_c = eff_entity_id.split("_")[-1] if "_" in eff_entity_id else eff_entity_id
-        if not fact.display_text or fact.display_text == f"{fact.entity_id}={fact.value}":
+        short_c = extract_cell_display_id(eff_entity_id, fact.entity_id)
+        legacy_wrong_short = eff_entity_id.split("_")[-1] if "_" in eff_entity_id else eff_entity_id
+        if (
+            not fact.display_text
+            or fact.display_text == f"{fact.entity_id}={fact.value}"
+            or (legacy_wrong_short != short_c and fact.display_text in (f"{legacy_wrong_short}={fact.value}", f"{legacy_wrong_short}={norm_val}"))
+        ):
             upd["display_text"] = f"{short_c}={norm_val}"
 
     if turn_id and not fact.source_turn_id:
@@ -980,6 +986,92 @@ def refresh_hypothesis_physics_alignment(
             hyp.last_updated_turn_id = turn_id
 
 
+_CROSS_PLAN_CUE_MEMORY_RE = re.compile(
+    r"(关联|联合.{0,10}(?:刚才|之前|前面)|结合(?:刚才|之前|前面).{0,16}(?:一起|当前|现在)|"
+    r"(?:跟|与|和)(?:刚才|之前|前面).{0,16}(?:关联|结合|一起|联系|有关|关系)|"
+    r"两个(?:问题|主线|现象).{0,8}(?:关联|关系|联系))",
+    re.IGNORECASE,
+)
+_BACKREF_TIME_OR_EVENT_RE = re.compile(
+    r"(?:SFN|frm|帧号?)\s*[=:：#]?\s*\d+|这个时间|该时间|这段时间|这次突变|这个突变|刚才|上述",
+    re.IGNORECASE,
+)
+
+
+def _intent_domain_family(intent: PrimaryIntent | None) -> str:
+    if intent is None:
+        return "NONE"
+    if intent == PrimaryIntent.FEATURE_AUDIT:
+        return "FEATURE_AUDIT"
+    if intent == PrimaryIntent.DATA_AUDIT:
+        return "DATA_AUDIT"
+    if intent in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.ANOMALY_DIAGNOSE, PrimaryIntent.METRIC_COUPLING):
+        return "METRIC_DIAG"
+    if intent in (PrimaryIntent.AB_COMPARISON, PrimaryIntent.MULTI_BENCHMARK):
+        return "MULTI_DS"
+    return intent.value
+
+
+def is_orthogonal_topic_switch(
+    active_plan: InvestigationPlan | None,
+    new_intent: PrimaryIntent | None,
+    raw_question: str,
+    *,
+    explicit_metrics: list[str] | tuple[str, ...] = (),
+    linked_plan_ids: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """判定本轮是否正交切换至全新诊断域（如 TA 异常/因果深挖 → SPF 特性生效审计），防止旧局部时间窗泄漏污染新话题。"""
+    if active_plan is None or new_intent is None:
+        return False
+    if linked_plan_ids or _CROSS_PLAN_CUE_MEMORY_RE.search(raw_question or ""):
+        return False
+    if new_intent in (
+        PrimaryIntent.SESSION_CONTROL,
+        PrimaryIntent.MICRO_DRILLDOWN,
+        PrimaryIntent.EXPLORATORY_OR_OOS,
+    ):
+        return False
+
+    old_fam = _intent_domain_family(active_plan.focus.primary_intent)
+    new_fam = _intent_domain_family(new_intent)
+    if old_fam != new_fam:
+        return True
+
+    if (
+        new_fam == "METRIC_DIAG"
+        and new_intent in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.ANOMALY_DIAGNOSE)
+        and explicit_metrics
+        and active_plan.focus.target_metrics
+        and set(explicit_metrics).isdisjoint(set(active_plan.focus.target_metrics))
+        and not _BACKREF_TIME_OR_EVENT_RE.search(raw_question or "")
+    ):
+        return True
+    return False
+
+
+def should_converge_to_narrow_scope(
+    active_plan: InvestigationPlan | None,
+    plan_action: PlanAction,
+    new_intent: PrimaryIntent | None,
+    *,
+    has_explicit_time_or_slot: bool,
+) -> bool:
+    """当上一轮处于全局 OBSERVE 态、本轮首次引入局部时间/时隙窗做变点定位或观测时，规范收敛为 NARROW_SCOPE / LOCALIZE（防跳过 LOCALIZE）。"""
+    if active_plan is None or not has_explicit_time_or_slot:
+        return False
+    if plan_action != PlanAction.DEEPEN_INVESTIGATION:
+        return False
+    if active_plan.focus.stage != InvestigationStage.OBSERVE:
+        return False
+    if active_plan.focus.wall_time_range is not None or active_plan.focus.slot_range is not None:
+        return False
+    return new_intent in (
+        PrimaryIntent.ANOMALY_DIAGNOSE,
+        PrimaryIntent.METRIC_OBSERVE,
+        PrimaryIntent.MICRO_DRILLDOWN,
+    )
+
+
 def apply_interpretation_to_memory(
     memory: SessionWorkingMemory,
     interp: InputInterpretationResult,
@@ -1035,9 +1127,42 @@ def apply_interpretation_to_memory(
         memory.updated_at = now
         return memory
 
-    # 2. 不变量 I3：纯声明式背景事实（DECLARATIVE_FACT）且已有 active_plan 时，强制保护为 SUPPLEMENT_FACTS，
-    # 除非问句显式携带回指归档计划重激活指令（如 T6 纠偏同时回到归档计划）
+    # 2. 确定性状态机护栏（I3 声明事实保护 + LIVE-01 正交话题强制切换 + LIVE-06 OBSERVE->LOCALIZE 收敛）
     eff_action = interp.plan_action
+    fu = interp.focus_updates
+
+    # LIVE-01 纵深兜底：正交诊断域切换（如 TA -> FEATURE_AUDIT）绝不允许误走 DEEPEN_INVESTIGATION 泄漏旧局部时间窗
+    if (
+        eff_action not in (
+            PlanAction.INIT_OR_SWITCH_PLAN,
+            PlanAction.CROSS_PLAN_CORRELATE,
+            PlanAction.SUPPLEMENT_FACTS,
+        )
+        and is_orthogonal_topic_switch(
+            memory.active_plan,
+            interp.candidate_intent,
+            interp.raw_question,
+            explicit_metrics=list(fu.target_metrics_replace or fu.target_metrics_add),
+            linked_plan_ids=interp.linked_plan_ids,
+        )
+    ):
+        eff_action = PlanAction.INIT_OR_SWITCH_PLAN
+        if fu.time_range_source != "explicit":
+            fu = fu.model_copy(update={"wall_time_range": None, "time_range_source": "none", "resolved_event_anchor": None})
+
+    # LIVE-06 纵深兜底：全局 OBSERVE 首次引入局部时间/时隙窗时收敛为 NARROW_SCOPE / LOCALIZE
+    if should_converge_to_narrow_scope(
+        memory.active_plan,
+        eff_action,
+        interp.candidate_intent,
+        has_explicit_time_or_slot=bool(
+            (fu.wall_time_range is not None and fu.time_range_source == "explicit")
+            or fu.slot_range is not None
+        ),
+    ):
+        eff_action = PlanAction.NARROW_SCOPE
+        fu = fu.model_copy(update={"proposed_stage": InvestigationStage.LOCALIZE})
+
     matching_archived_on_switch: InvestigationPlan | None = None
     if eff_action == PlanAction.INIT_OR_SWITCH_PLAN:
         matching_archived_on_switch = find_matching_archived_plan(memory, interp)
@@ -1049,8 +1174,6 @@ def apply_interpretation_to_memory(
             and not _INTERROGATIVE_CUE_RE.search(interp.raw_question)
         ):
             eff_action = PlanAction.SUPPLEMENT_FACTS
-
-    fu = interp.focus_updates
 
     # 3. Layer M2 & M3 状态机转移
     if eff_action == PlanAction.INIT_OR_SWITCH_PLAN:

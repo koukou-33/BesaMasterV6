@@ -44,7 +44,8 @@
 | **V-34** | 2026-12-10 | 数据字段与数组族 `dtype` 白名单扩展支持 `uint8 / uint16 / uint32` | 在 `validator.py` 的标量字段与数组族 `dtype` 白名单及 `etl_srs.py::load_catalog_dtypes()`、`prototypes/etl_benchmark.py` 与 `l1_srs/README.md` 同步新增无符号整型 `uint8 / uint16 / uint32`（及 `uint64 / bool`），ETL 统一安全映射为 DuckDB `BIGINT`（无符号差值运算不溢出） | `64dbed5` | 已实现并回归通过 |
 | **V-45** | 2026-12-14 | 双层结论输出契约（`chat_summary` 精简直答 + 右栏 `gemini-frontend-design` 详尽报告） | 中栏对话区与右栏证据报告区此前共用长篇 `direct_answer`，阅读密度失衡；在 `FinalReport` 新增独立经过零幻觉核验的精简 `chat_summary`（无破折号、严格短于 `direct_answer`/`rendered_markdown`，LLM 违规时可单独安全回退而不丢弃合规主报告），同步打磨工作台双层阅读体验 | `372430e`+ | 已实现并回归通过 |
 | **V-46** | 2026-12-15 | **BesaMaster v6.2 架构升级**：四层持久化工作记忆、多计划与跨计划关联、LangGraph 5 节点环图 Harness（Tier-1 增量复用 + Verifier 自修复）、双模异步 SSE 与工作台记忆条 | 根治多轮对话补充射频背景（如 T4 `101是4.9G，302是2.6G`）丢失 `SFN 151` 焦点退化回全局统计、话题切换串味与伪静态 SSE 三大痛点：落地 4 层 `SessionWorkingMemory`（M1 `superseded_by` 纠错链 + M2 单调 `FocusFrame`/`HypothesisLedger` + M3 归档重激活与 `CROSS_PLAN_CORRELATE`）、双 SQLite 隔离 LangGraph 5 节点有状态环图（Tier-0/Tier-1 `REUSE_PLUS_DELTA` 产物复用 + Closure Gate 回环补证 + RF 频段豁免 Verifier `<=2` 轮自修复）、`TurnExecutionHub` 双模（`sync`/`async`）256 帧 `Last-Event-ID` 实时 11 事件 SSE、工作台发丝线 `#contextPlanStrip` 与 `eval-multiturn`（`MT01`~`MT07`）评测门禁 | 当前提交 | 已实现并回归通过 |
-| **V-47** | 2026-12-15 | **专家红队对抗、5G NR 无线物理边界、严格 Msgpack 与超宽表入库加固**（`BUG-01~15`、`RISK-16`、`PERF-17`） | 完成全栈红队与无线边界专项排查与闭环加固：SafeSQL 单趟有限状态词法器 + DuckDB 原生 C++ `json_serialize_sql` AST 白名单 + 单语句引擎门禁（`BUG-01~02`）；SFN 回绕微乱序单调高水位与跨午夜日期滞后容错（`BUG-03~04`）；全仓 4 处 `POW(10, ...)` 物理量程防 `32767` 溢出与数组族线性功率均值泛化（`BUG-05~06`）；L2+L1 全量 C-RNTI 活跃时间窗防串户与 Rank>4 双码字 `tb0+tb1` 谱效（`BUG-07~08`）；Verifier 堵死 `ms/s`、计数词、`×100` 非百分比与小量纲容差 4 类绕过并同步模板断言化（`BUG-09~12`）；`SemanticDedupGuard` 区间 IoU 平移窗放行（`BUG-13`）；RL-3 OOS L1/L2 锚点防误杀与边界声明（`BUG-14`）；SSE 环形缓冲溢出 `resync_required` 缺口帧与工作台异步自愈（`BUG-15`）；`LANGGRAPH_STRICT_MSGPACK=true` 零告警 JSON 化状态与白名单反序列化（`RISK-16`）；4,000 列超宽稀疏 CSV 8–9× 极速入库优化（`PERF-17`） | 当前提交 | 已修复并回归通过 |
+| **V-47** | 2026-12-15 | **专家红队对抗、5G NR 无线物理边界、严格 Msgpack 与超宽表入库加固**（`BUG-01~15`、`RISK-16`、`PERF-17`） | 完成全栈红队与无线边界专项排查与闭环加固：SafeSQL 单趟有限状态词法器 + DuckDB 原生 C++ `json_serialize_sql` AST 白名单 + 单语句引擎门禁（`BUG-01~02`）；SFN 回绕微乱序单调高水位与跨午夜日期滞后容错（`BUG-03~04`）；全仓 4 处 `POW(10, ...)` 物理量程防 `32767` 溢出与数组族线性功率均值泛化（`BUG-05~06`）；L2+L1 全量 C-RNTI 活跃时间窗防串户与 Rank>4 双码字 `tb0+tb1` 谱效（`BUG-07~08`）；Verifier 堵死 `ms/s`、计数词、`×100` 非百分比与小量纲容差 4 类绕过并同步模板断言化（`BUG-09~12`）；`SemanticDedupGuard` 区间 IoU 平移窗放行（`BUG-13`）；RL-3 OOS L1/L2 锚点防误杀与边界声明（`BUG-14`）；SSE 环形缓冲溢出 `resync_required` 缺口帧与工作台异步自愈（`BUG-15`）；`LANGGRAPH_STRICT_MSGPACK=true` 零告警 JSON 化状态与白名单反序列化（`RISK-16`）；4,000 列超宽稀疏 CSV 8–9× 极速入库优化（`PERF-17`） | `316ddb8` / `cfe9341` | 已修复并回归通过 |
+| **V-48** | 2026-12-15 | **真实 LLM（DeepSeek-Chat）在线评测 6 项生产级缺陷闭环修复**（`LIVE-01~06`） | 根治真实在线大模型直连评测暴露的 6 项生产级问题：正交诊断域切换（如 TA → SPF `FEATURE_AUDIT`）强制 `INIT_OR_SWITCH_PLAN` 归档旧计划并清空泄漏的局部 25s 时间窗（`LIVE-01`）；加固 RL-5 后置护栏，3 份数据横向对比强锁 `MULTI_BENCHMARK` 不卡 HITL、含控制指令与指标观测追问强锁 `METRIC_OBSERVE` 不丢图（`LIVE-02`）；统一 `extract_cell_display_id()` 同时兼容 ETL `{logicCellId}_{l2PhyCellInst}` 与旧桩 `{inst}_{logicCell}` 消除 `1=4.9GHz` 展示反转（`LIVE-03`）；`_render_claim_placeholders()` 折叠尾随重复单位并保护中文复合词与英文前缀（`LIVE-04`）；Verify-Repair 升级为差量精简载荷与单层局部修复，大幅削减修复轮 Token 并收紧首轮零裸数字 Prompt（`LIVE-05`）；全局 `OBSERVE` 首次引入局部时间窗强制收敛至 `NARROW_SCOPE` / `LOCALIZE`（`LIVE-06`） | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -704,4 +705,32 @@
 - **回归测试套件**：
   - 集成专家红队与无线边界套件 `tests/test_expert_redteam_and_rf_boundaries.py`（17 项核心用例：`test_rf_01`~`07`、`test_agent_01`~`10`）；
   - 新增扩展边界回归套件 `tests/test_v62_defect_fixes_extra.py`（覆盖 SafeSQL 扩展向量、BUG-05 热力图与联合分析溢出点、BUG-14 裸小区号 OOS 负向测试、RISK-16 严格 Msgpack 多轮零告警、PERF-17 4,000 列稀疏入库基准与 BUG-15 `resync_required` 重同步契约）。
+
+---
+
+### V-48：真实 LLM（DeepSeek-Chat）在线评测 6 项生产级缺陷闭环修复（`LIVE-01` ~ `LIVE-06`）
+- **在线评测背景**：
+  - 基于直连真实 `deepseek-chat` 的全量 4 阶段在线评测报告（30 例单轮黄金集 + `MT01~MT07` 多轮轨迹 + 9 项口语/对抗红队 + 3 大场景 `Pass^3` 稳定性），定位并闭环根治了 6 项仅在真实大模型接入下才触发的生产级缺陷（`LIVE-01` ~ `LIVE-06`），同时封堵了无空格紧贴统计单位裸数字（如 `40ms`）绕过核验正则的同源漏网口。
+- **逐项根因与修复方案**：
+  1. **`LIVE-01`（P1 高危：正交话题切换失效致旧 25s 局部时间窗泄漏污染全量 SPF 统计，`agent/memory.py`、`agent/input_interpreter.py`）**：
+     - **根因**：在 `MT02 T5`（前序 T1~T4 锁定 `SFN 151` `01:34:41~01:35:06` 排查 TA 突变，T5 正交发问 `"这份数据的spf生效情况怎么样"`）时，真实 LLM 正确识别 `primary_intent=FEATURE_AUDIT` 却将 `plan_action` 误判为 `DEEPEN_INVESTIGATION`，且系统缺少对正交诊断域切换的确定性强制覆盖，导致旧 TA 计划未被归档、25 秒局部时间窗直接泄漏污染全量 SPF 统计；
+     - **修复**：新增确定性判别器 `is_orthogonal_topic_switch()`（识别 `FEATURE_AUDIT` / `DATA_AUDIT` / `METRIC_DIAG` / `MULTI_DS` 跨诊断域及无回指/无关联词的互斥指标切换），在 `input_interpreter.py`（在线后置护栏）与 `memory.py::apply_interpretation_to_memory()`（状态机纵深兜底）双重强制覆盖为 `PlanAction.INIT_OR_SWITCH_PLAN`，无损归档旧计划并清空非本轮显式指定的 `wall_time_range` 与 `resolved_event_anchor`；同步强化在线路由 Prompt 对 `INIT_OR_SWITCH_PLAN` 的明确示例约束，并修正 `FocusDelta.time_range_source` 对 `inherited_turn → inherited_plan` 的枚举归一化。
+  2. **`LIVE-02`（P1 高危：真 LLM 单轮意图漂移击穿 RL-5 后置护栏，`agent/redlines.py`、`agent/input_interpreter.py`）**：
+     - **根因**：① `E14`（挂载 3 份数据问 `"横向对比多份数据的 usrRsrp 基准"`）被 LLM 漂移为 `AB_COMPARISON`，原 RL-5 仅覆盖非对比类意图，放任其触撞 2 份数据集基数检查卡死在 `WAITING_HITL`；② `E27`（`"剔除 32767 后再看 TA 变化怎么样"`）被 LLM 漂移为 `DATA_AUDIT`，缺失面向带控制指令/指标观测词的反向护栏导致丢图；
+     - **修复**：加固 `enforce_rl5_post_intent_and_cardinality_guardrails()`：① 当 `enabled_cnt >= 3` 且命中 `MULTI_BENCHMARK_RE` 且问句未显式指定 `A/B|A组|B组|两份|对照组` 时，将 `AB_COMPARISON` 强制纠偏为 `MULTI_BENCHMARK`（既根治 `E14` 又保留显式 A/B 3 份数据集的 HITL 保护）；② 新增 `7b` 护栏，当 LLM 在非显式数据审计问句上误判 `DATA_AUDIT` 且规则初判为 `METRIC_OBSERVE`（带控制动作或显式指标 + 观测措辞如 `变化/趋势/分布/再看`）时，强制纠偏为 `METRIC_OBSERVE` 保留完整波形与散点产物。
+  3. **`LIVE-03`（P1/P2 中高危：`cell_key` 命名约定反转致背景事实展示错乱 `1=4.9GHz`，`schemas.py`、`agent/memory.py`）**：
+     - **根因**：真实 ETL（`data/time_align.py`）将 `cell_key` 定义为 `{logicCellId}_{l2PhyCellInst}`（如 `101_1`、`302_2`），而旧版 `memory.py` 取 `entity_id.split("_")[-1]` 生成 `display_text`，导致 `101_1` 被错截为物理实例号 `1=4.9GHz`；
+     - **修复**：在 `schemas.py` 新增统一解析函数 `extract_cell_display_id()` 并接入 `DomainFact._ensure_canonical_fields()`、`memory.py::parse_fact_from_raw_text()` 与 `normalize_incoming_fact()`，同时精确兼容真实 ETL `{logicCellId}_{l2PhyCellInst}`（`101_1 → 101`）与存量合成桩 `{inst}_{logicCell}`（`1_101 → 101`）。
+  4. **`LIVE-04`（P2 体验缺陷：`{{claim:id}}` 渲染未去重尾随单位出现 `1 次 次` / `88 条 条`，`verifier.py`）**：
+     - **根因**：`_render_claim_placeholders()` 回填 `{{claim:id}}` 时自带单位（如 `1 次`、`88 条`），而真实 LLM 在中文行文中常在占位符后补写单位（如 `{{claim:c1}} 次`），拼接后出现双重“口吃单位”；
+     - **修复**：新增 `_match_trailing_duplicate_unit()` 与中文复合词保护表 `_CN_UNIT_COMPOUND_BLOCKLIST`，在占位符展开时向后窥视紧随空白与相同中/英文单位（`次/处/条/个/帧/张/%/dB/dBm/s/Ts` 等）自动折叠去重，同时严格防误吞中文复合词（`条件`/`处理`/`次方`）与英文词前缀（`dB` 不误吞 `dBm`、`s` 不误吞 `slot`）。
+  5. **`LIVE-05`（P2 性能/成本与核验加固：`Verify-Repair` 3.2× Token 暴涨 + 紧贴单位 `40ms` 逃逸封堵，`agent/synthesizer.py`、`verifier.py`）**：
+     - **根因**：① `Verify-Repair` 重试轮次重复塞入整包原始工具摘要（`did_summary`/`lead_lag_summary`/`field_contexts`/`artifacts_overview`），导致 2 轮修复单轮 Token 飙升 3.2×；② 实测同时发现 `_NUMBER_TOKEN_RE` 尾部 `(?![A-Za-z0-9_])` 会放过无空格紧贴统计单位的裸数字（如真模型在 `ADV06/ADV09` 编造的 `40ms`、`2s`、`30dB`）；
+     - **修复**：① 升级 `verifier.py::_NUMBER_TOKEN_RE` 显式匹配紧贴 `_STAT_UNIT_BODY` 的裸统计数字（彻底封堵 `40ms`/`2s`/`30dB`/`19.88dBm` 逃逸）；② 收紧首轮合成 System Prompt（明确禁写裸时长、裸计数、阿拉伯序号与尾随重复单位）；③ 在 `synthesizer.py` 新增 `_build_compact_repair_input()`，修复轮仅传 `previous_draft` + `verifier_diagnostics` + `repair_hint` + `allowed_domain_facts` + 紧凑 `claim_table`，并支持**单层局部修复与异常保底**（若仅 `chat_summary` 违规，修复轮只请求修复 `chat_summary` 且原样保留已通过核验的 `report_markdown`），修复轮载荷体积削减 60%+。
+  6. **`LIVE-06`（P2 状态机契约漂移：`MT01 T2` 跳过 `LOCALIZE` 阶段，`agent/memory.py`、`agent/input_interpreter.py`）**：
+     - **根因**：`MT01` T1 处于全局 `OBSERVE` 态，T2 首次引入明确局部时间窗 `01:34:54～01:34:56` 定位单边突变时，真 LLM 将 `plan_action` 误判为 `DEEPEN_INVESTIGATION`，跳过 `LOCALIZE` 直接进入 `CAUSAL_DEEP_DIVE`；
+     - **修复**：新增 `should_converge_to_narrow_scope()` 并在 `input_interpreter.py` 与 `memory.py` 双重强制生效——当活跃计划处于全局 `OBSERVE`（无局部时间/时隙窗）且本轮首次引入显式局部时间/时隙窗进行异常定位或观测时，自动将 `DEEPEN_INVESTIGATION` 收敛为 `PlanAction.NARROW_SCOPE` / `InvestigationStage.LOCALIZE`。
+- **回归测试套件**：
+  - 新增 `tests/test_v62_live_llm_fixes.py`（6 项高保真 Mock LLM 端到端与单测用例，精确复现 `LIVE-01`~`LIVE-06` 全部真实 DeepSeek 故障场景与负向防误杀边界）。
+
 

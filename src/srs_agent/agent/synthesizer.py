@@ -470,15 +470,83 @@ def _build_llm_synthesis_input(
         "活跃无线背景知识（domain_facts / entity_profiles，如 4.9G vs 2.6G 频段路损、共站拓扑、单用户假设）、"
         "持久化因果假设账本（hypothesis_ledger）、跨计划关联摘要（linked_plans）与字段字典语义（field_contexts），"
         '同步生成双层输出 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
-        "绝对红线（违反任意一条将被零幻觉核验器拦截并触发修复）：\n"
-        "1) 严禁在 report_markdown 或 chat_summary 中手写任何裸统计数字、差值、百分比、阈值、帧数、相关系数或自由心算值！\n"
+        "绝对红线（违反任意一条将被零幻觉核验器拦截并触发自修复）：\n"
+        "1) 严禁手写任何不在 claim_table 中的裸数字：包括实测值、差值、百分比、阈值、帧数、相关系数、样本/事件计数（如 3次/5条/2个小区），以及任何未在 claim_table 登记的时长/时延（如 40ms/2s）！若某时长未测量，请定性描述（如“短时快速震荡”），严禁估算或编造毫秒数。\n"
         "2) 所有实测统计数值必须 100% 使用 {{claim:cX}} 占位符锚定，且 cX 必须精确存在于输入 claim_table 中！\n"
-        "   （仅射频载波频段代号如 4.9G / 2.6G / n79 / n41 及小区实体标签如 101小区 / 1_101 / SFN 151 允许按 domain_facts 原词引用，严禁伪造统计单位如 dB/%）\n"
-        "3) 章节编号严禁使用阿拉伯数字（1. 2.），必须使用中文序号（一、二、三、）与无序列表 `- `。\n"
-        "4) chat_summary 为面向中间对话栏的精简结论（3~5 行无序列表，<= 420 字，严禁使用破折号 —— 或 —，必须使用 {{claim:cX}} 锚定核心数值）。\n"
-        "5) 若输入含 repair_hint 与 verifier_diagnostics，请在 previous_draft 基础上精确替换或删除违规裸数字/未定义标签！"
+        "   - 注意：{{claim:cX}} 渲染时已自动包含单位（如 `1 次`、`88 条`、`-6.2 dB`），占位符后**不要重复书写相同单位**（正确：`共识别 {{claim:c1}}独立事件` 或 `有效样本 {{claim:c2}}`；错误：`{{claim:c1}} 次`、`{{claim:c2}} 条`）。\n"
+        "   - 仅射频载波频段代号（如 4.9G / 2.6G / n79 / n41）、小区/帧标识（如 101小区 / 101_1 / SFN 151）及 domain_facts 原词允许直接引用，严禁借背景数字伪造统计单位（dB / dBm / % / ms）。\n"
+        "3) 章节与条目编号严禁使用阿拉伯数字（如 1. 2. 3.），必须使用中文序号（一、二、三、）与无序列表 `- `。\n"
+        "4) chat_summary 为面向中间对话栏的精简结论（3~5 行无序列表，<= 420 字，严禁使用破折号 —— 或 —，必须使用 {{claim:cX}} 锚定核心数值）。"
     )
     return sys_prompt, structured_input
+
+
+def _build_compact_repair_input(
+    *,
+    ctx: AnalysisContext,
+    claims: list[VerifiedClaim],
+    active_facts: list[Any],
+    repair_attempts: int,
+    prev_draft_report: str | None,
+    prev_draft_chat: str | None,
+    prev_diagnostics: list[dict[str, Any]] | None,
+    repair_report: bool = True,
+    repair_chat: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """构造轻量差量 Verify-Repair 提示词：仅传原草稿 + 精确违例诊断 + 精简 claim_table，剔除冗长原始工具摘要以削减 65%+ 修复轮 Token。"""
+    repair_hints = "\n".join(
+        f"- [{d.get('target_field')}:{d.get('error_kind')}] {d.get('fix_instruction')}"
+        for d in (prev_diagnostics or [])
+    )
+    # 保持 claim_table 键名与 claim_id 字段兼容（单测与离线桩可能直接读取 claim_table[i]["claim_id"]），但去除冗长 metric_path 与原始摘要块
+    compact_claims = [
+        {
+            "claim_id": c.claim_id,
+            "v": f"{c.value}{'' if c.unit in ('%', 'pp', '') else ' '}{c.unit}".strip()
+            if c.value is not None
+            else "NULL",
+            "label": (c.claim_text or "")[:64],
+        }
+        for c in claims[:120]
+    ]
+    allowed_facts = [
+        str(getattr(f, "display_text", "") or getattr(f, "raw_statement", "") or "").strip()
+        for f in active_facts[:12]
+        if str(getattr(f, "display_text", "") or getattr(f, "raw_statement", "") or "").strip()
+    ]
+    fields_needed = (
+        '{"report_markdown": "...", "chat_summary": "..."}'
+        if (repair_report and repair_chat)
+        else ('{"report_markdown": "..."}' if repair_report else '{"chat_summary": "..."}')
+    )
+    repair_sys_prompt = (
+        "你是 5G NR SRS 诊断报告零幻觉最小化差量修复器。请基于 previous_draft 仅针对 verifier_diagnostics 指出的违规项做最小定点修正，"
+        f"保留已通过段落与物理推理逻辑，输出严格 JSON: {fields_needed}。\n"
+        "修复规则：\n"
+        "1) 违规裸数字/裸时长/裸计数（如 40ms / 3次 / 19.88 / 30 dB）：若 claim_table 中有精确对应项，替换为 {{claim:cX}}；若无对应项，直接删除该数字改为定性描述。\n"
+        "2) 未定义或无效 {{claim:id}}：替换为 claim_table 中真实存在的 claim_id，或删除后改为定性描述。\n"
+        "3) 占位符 {{claim:cX}} 已自带单位，其后严禁重复书写相同单位（如 `次`/`条`/`处`/`dB`/`%`）；严禁阿拉伯数字序号（用 一、二、 与 `- `）；chat_summary <= 420 字且禁破折号 —— / —。"
+    )
+    prev_draft_payload: dict[str, Any] = {}
+    if repair_report:
+        prev_draft_payload["report_markdown"] = prev_draft_report or ""
+    if repair_chat:
+        prev_draft_payload["chat_summary"] = prev_draft_chat or ""
+    repair_payload: dict[str, Any] = {
+        "question": ctx.question,
+        "repair_attempt": repair_attempts,
+        "max_repairs": MAX_VERIFIER_REPAIRS,
+        "fields_to_repair": (
+            (["report_markdown"] if repair_report else [])
+            + (["chat_summary"] if repair_chat else [])
+        ),
+        "previous_draft": prev_draft_payload,
+        "verifier_diagnostics": prev_diagnostics or [],
+        "repair_hint": repair_hints,
+        "allowed_domain_facts": allowed_facts,
+        "claim_table": compact_claims,
+    }
+    return repair_sys_prompt, repair_payload
 
 
 def diagnose_dual_layer_drafts(
@@ -771,33 +839,38 @@ def run_synthesis_superstep(
     llm_live = bool(llm_client is not None and getattr(llm_client, "is_live", False))
 
     if llm_live and claims and llm_client is not None:
-        sys_prompt, structured_input = _build_llm_synthesis_input(
-            rt=rt,
-            ctx=ctx,
-            memory=memory,
-            plan_action=plan_action,
-            linked_plans=linked_plans,
-            artifacts=artifacts,
-            claims=claims,
-            claim_index=claim_index,
-            causal_context=c_ctx,
-        )
+        repair_report = True
+        repair_chat = True
+        if repair_attempts > 0 and prev_diagnostics:
+            failing_fields = {str(d.get("target_field") or "") for d in prev_diagnostics}
+            if failing_fields and failing_fields <= {"report_markdown", "chat_summary"}:
+                repair_report = "report_markdown" in failing_fields or not prev_draft_report
+                repair_chat = "chat_summary" in failing_fields
+
         if repair_attempts > 0:
-            repair_hints_prev = "\n".join(
-                f"- [{d.get('target_field')}:{d.get('error_kind')}] {d.get('fix_instruction')}"
-                for d in (prev_diagnostics or [])
+            sys_prompt, structured_input = _build_compact_repair_input(
+                ctx=ctx,
+                claims=claims,
+                active_facts=active_facts,
+                repair_attempts=repair_attempts,
+                prev_draft_report=prev_draft_report,
+                prev_draft_chat=prev_draft_chat,
+                prev_diagnostics=prev_diagnostics,
+                repair_report=repair_report,
+                repair_chat=repair_chat,
             )
-            structured_input = {
-                **structured_input,
-                "repair_attempt": repair_attempts,
-                "max_repairs": MAX_VERIFIER_REPAIRS,
-                "previous_draft": {
-                    "report_markdown": prev_draft_report,
-                    "chat_summary": prev_draft_chat,
-                },
-                "verifier_diagnostics": prev_diagnostics or [],
-                "repair_hint": repair_hints_prev,
-            }
+        else:
+            sys_prompt, structured_input = _build_llm_synthesis_input(
+                rt=rt,
+                ctx=ctx,
+                memory=memory,
+                plan_action=plan_action,
+                linked_plans=linked_plans,
+                artifacts=artifacts,
+                claims=claims,
+                claim_index=claim_index,
+                causal_context=c_ctx,
+            )
 
         llm_res: dict[str, Any] | None = None
         llm_err_reason: str | None = None
@@ -819,7 +892,11 @@ def run_synthesis_superstep(
                 or llm_res.get("markdown")
                 or llm_res.get("direct_answer_template")
             )
+            if not cand_rep and repair_attempts > 0 and not repair_report and prev_draft_report:
+                cand_rep = prev_draft_report
             cand_cs = llm_res.get("chat_summary")
+            if not cand_cs and repair_attempts > 0 and not repair_chat and prev_draft_chat:
+                cand_cs = prev_draft_chat
 
             if not isinstance(cand_rep, str) or len(cand_rep.strip()) < 20:
                 # 兼容仅实现意图路由返回的轻量测试桩：不触发无效修复重试，直接回退确定性模板
@@ -893,8 +970,28 @@ def run_synthesis_superstep(
                 if diag_res["chat_provided"] and diag_res["chat_valid"]:
                     chosen_chat_tpl = diag_res["cleaned_chat_template"]
         else:
-            c_ctx["llm_synthesis_used"] = False
-            c_ctx["llm_synthesis_fallback_reason"] = llm_err_reason or "llm_offline"
+            if repair_attempts > 0 and not repair_report and prev_draft_report:
+                prev_diag = diagnose_dual_layer_drafts(
+                    draft_report=prev_draft_report,
+                    draft_chat=None,
+                    claims=claims,
+                    active_facts=active_facts,
+                )
+                if prev_diag["report_valid"]:
+                    clean_rep = prev_draft_report.strip()
+                    chosen_report_tpl = (
+                        f"{unparsed_warn_prefix}{prefix}{clean_rep}"
+                        if (unparsed_warn_prefix or prefix)
+                        else clean_rep
+                    )
+                    c_ctx["llm_synthesis_used"] = True
+                    c_ctx["llm_synthesis_fallback_reason"] = None
+                else:
+                    c_ctx["llm_synthesis_used"] = False
+                    c_ctx["llm_synthesis_fallback_reason"] = llm_err_reason or "llm_offline"
+            else:
+                c_ctx["llm_synthesis_used"] = False
+                c_ctx["llm_synthesis_fallback_reason"] = llm_err_reason or "llm_offline"
 
     # 最终程序级双轨真值核验（100% 过 verify_claims_against_artifacts + render_and_verify_direct_answer）
     claim_errs = verify_claims_against_artifacts(claims, art_map)

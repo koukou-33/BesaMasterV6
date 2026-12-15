@@ -66,6 +66,7 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b[cC][1-9]\b|\b5\s*[条件步]|\b1\s*[~～\-]\s*[45]\b"),    # c1..c5 / 5 条件 / 5 步 / 1~4 / 1~5
     re.compile(r"\[\d+(?:\.\.\d+)?\]"),                                  # 数组下标 [0], [1], [0..3]
     re.compile(r"/\s*32767\b"),                                          # cheReliaRho/32767 归一化常量
+    re.compile(r"\braw\(\s*\d+(?:\.\d+)?\s*(?:us|μs|ns|ms|s|dB|dBm|Ts|Hz|kHz|MHz|GHz)\s*\)", re.IGNORECASE),  # 字段字典定点单位标签如 raw(0.5208us)
     re.compile(
         r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum|bwpReConfigFlag|schErrCode)\s*(?:=|!=|≠|==)\s*(?:0x[0-9a-fA-F]+|\d+)",
         re.IGNORECASE,
@@ -90,7 +91,10 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 _KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0, 255.0}
-_NUMBER_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])([+\-]?\d+(?:\.\d+)?)(%?)(?![A-Za-z0-9_])")
+_NUMBER_TOKEN_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])([+\-]?\d+(?:\.\d+)?)(%?)(?:(?={_STAT_UNIT_BODY}(?![A-Za-z0-9_]))|(?![A-Za-z0-9_]))",
+    re.IGNORECASE,
+)
 
 _FACT_SUFFIX_COMPOUND_RE = re.compile(
     r"(?<![A-Za-z0-9_.+\-])(\d+(?:\.\d+)?)\s*"
@@ -419,18 +423,69 @@ def verify_claims_against_artifacts(
     return errors
 
 
-def _render_claim_placeholders(template_or_text: str, claim_map: dict[str, VerifiedClaim]) -> str:
-    def _replace_tag(match: re.Match[str]) -> str:
-        cid = match.group(1)
-        c = claim_map.get(cid)
-        if c is None:
-            return match.group(0)
-        if c.value is None:
-            return "NULL（覆盖受限）"
-        sep = "" if c.unit in ("%", "pp", "") else " "
-        return f"{c.value}{sep}{c.unit}".strip()
+_CN_UNIT_COMPOUND_BLOCKLIST: dict[str, tuple[str, ...]] = {
+    "条": ("件", "约", "款", "例", "纹", "理"),
+    "次": ("方", "序", "日", "要", "优", "级"),
+    "处": ("理", "于", "境", "置", "方", "分"),
+    "个": ("人", "体", "别", "性", "案"),
+    "帧": ("率", "号", "长", "头", "尾", "结"),
+    "张": ("冠", "力", "贴"),
+}
 
-    return _CLAIM_TAG_RE.sub(_replace_tag, template_or_text)
+
+def _match_trailing_duplicate_unit(after_text: str, unit: str) -> int:
+    """若占位符紧随与 c.unit 相同的重复单位（允许中间有水平空白），返回应折叠消费的字符长度；否则返回 0。"""
+    u = (unit or "").strip()
+    if not u or not after_text:
+        return 0
+    ws_len = 0
+    while ws_len < len(after_text) and after_text[ws_len] in (" ", "\t"):
+        ws_len += 1
+    rest = after_text[ws_len:]
+    if not rest:
+        return 0
+
+    is_ascii = all(ord(ch) < 128 for ch in u)
+    if is_ascii:
+        if len(rest) < len(u) or rest[: len(u)].lower() != u.lower():
+            return 0
+        # 避免将 `dB` 误吃成 `dBm` 的前缀，或把 `s` 误吃成 `slot`/`sinr` 的首字母
+        if u[-1].isalnum() and len(rest) > len(u):
+            nxt = rest[len(u)]
+            if nxt.isalnum() or nxt in ("_", "/"):
+                return 0
+        return ws_len + len(u)
+
+    if not rest.startswith(u):
+        return 0
+    if len(u) == 1 and u in _CN_UNIT_COMPOUND_BLOCKLIST and len(rest) > 1:
+        if rest[1] in _CN_UNIT_COMPOUND_BLOCKLIST[u]:
+            return 0
+    return ws_len + len(u)
+
+
+def _render_claim_placeholders(template_or_text: str, claim_map: dict[str, VerifiedClaim]) -> str:
+    parts: list[str] = []
+    pos = 0
+    for m in _CLAIM_TAG_RE.finditer(template_or_text):
+        parts.append(template_or_text[pos : m.start()])
+        cid = m.group(1)
+        c = claim_map.get(cid)
+        end_pos = m.end()
+        if c is None:
+            parts.append(m.group(0))
+        elif c.value is None:
+            parts.append("NULL（覆盖受限）")
+        else:
+            sep = "" if c.unit in ("%", "pp", "") else " "
+            parts.append(f"{c.value}{sep}{c.unit}".strip())
+            if c.unit:
+                consume = _match_trailing_duplicate_unit(template_or_text[end_pos:], c.unit)
+                if consume > 0:
+                    end_pos += consume
+        pos = end_pos
+    parts.append(template_or_text[pos:])
+    return "".join(parts)
 
 
 def render_and_verify_direct_answer(

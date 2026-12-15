@@ -32,7 +32,11 @@ from ..schemas import (
     SessionDatasetMount,
     SessionWorkingMemory,
 )
-from .memory import normalize_incoming_fact
+from .memory import (
+    is_orthogonal_topic_switch,
+    normalize_incoming_fact,
+    should_converge_to_narrow_scope,
+)
 from .offline_planner import (
     build_default_rf_verification_metrics,
     classify_question_plan_action,
@@ -293,11 +297,14 @@ def interpret_input_online_or_offline(
         "核心规则（严格遵守）：\n"
         "1) DECLARATIVE_FACT & SUPPLEMENT_FACTS：当用户输入无线背景事实（如 '101是4.9G小区，302是2.6G小区'、共站拓扑、终端形态）且 m2_active_plan 存在时，"
         "必须提取 facts_to_upsert（小区号对齐 known_cells）、置 utterance_kind='DECLARATIVE_FACT'、plan_action='SUPPLEMENT_FACTS'，严禁清空既有时间窗或退化为 METRIC_OBSERVE！\n"
-        "2) CROSS_PLAN_CORRELATE：当用户要求把当前调查计划与 m3_archived_plans 中的历史计划关联综合分析时，置 plan_action='CROSS_PLAN_CORRELATE' 并填入 linked_plan_ids。\n"
-        "3) FEATURE_AUDIT：询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 按 AMBR 生效比例或未生效原因时必须返回 FEATURE_AUDIT。\n"
-        "4) METRIC_COUPLING：询问指标间联动/相关性/同步趋势，或追问某突变时间点伴随变化指标与成因时必须返回 METRIC_COUPLING。\n"
-        "5) AB_COMPARISON 仅用于对比 >=2 份不同数据集；单数据集内部比较不同小区（如 101 vs 302）严禁返回 AB_COMPARISON。\n"
-        "6) MICRO_DRILLDOWN 仅用于明确指定 record_id、原始行回查、展开数组或框选区间。"
+        "2) INIT_OR_SWITCH_PLAN（正交话题切换）：当用户切换到与 m2_active_plan 正交的全新诊断域（例如正在查 TA 突变/因果深挖，突然改问 '这份数据的spf生效情况怎么样' 或数据体检），"
+        "且未要求关联旧计划时，必须返回 plan_action='INIT_OR_SWITCH_PLAN'（绝不可返回 DEEPEN_INVESTIGATION 泄漏旧局部时间窗）。\n"
+        "3) NARROW_SCOPE（从全局观测收窄至局部定位）：当 m2_active_plan.stage == 'OBSERVE' 且原无局部时间窗，而本轮首次指定具体局部时间段（如 '01:34:54~01:34:56内是否存在突变'）定位异常时，必须返回 plan_action='NARROW_SCOPE'。\n"
+        "4) CROSS_PLAN_CORRELATE：当用户要求把当前调查计划与 m3_archived_plans 中的历史计划关联综合分析时，置 plan_action='CROSS_PLAN_CORRELATE' 并填入 linked_plan_ids。\n"
+        "5) FEATURE_AUDIT：询问 SPF / codeUsrSpfFlag / srsSpfSwitch / 按 AMBR 生效比例或未生效原因时必须返回 FEATURE_AUDIT。\n"
+        "6) METRIC_COUPLING：询问指标间联动/相关性/同步趋势，或追问某突变时间点伴随变化指标与成因时必须返回 METRIC_COUPLING。\n"
+        "7) AB_COMPARISON 仅用于对比 2 份不同数据集（A/B 组）；已挂载 >=3 份数据集且询问横向对比/多份基准时必须返回 MULTI_BENCHMARK；单数据集内部比较不同小区（如 101 vs 302）严禁返回 AB_COMPARISON。\n"
+        "8) MICRO_DRILLDOWN 仅用于明确指定 record_id、原始行回查、展开数组或框选区间。"
     )
     user_prompt = (
         f"本轮追问/问题: {q}\n"
@@ -404,6 +411,8 @@ def interpret_input_online_or_offline(
         reactivated_plan_focus=reactivated_focus,
     )
 
+    extra_overrides: list[str] = []
+
     # 若 LLM 未给出 plan_action（如仅返回 primary_intent 的测试桩），按护栏纠偏后的最终意图同步计算 plan_action
     if raw_action_str not in valid_actions and eff_action not in (
         PlanAction.SUPPLEMENT_FACTS,
@@ -417,6 +426,45 @@ def interpret_input_online_or_offline(
             pre_ctx=pre_ctx,
         )
 
+    # LIVE-01 确定性后置护栏：正交诊断域切换（如 TA -> SPF FEATURE_AUDIT）严禁沿用 DEEPEN_INVESTIGATION 泄漏旧局部时间窗
+    if (
+        eff_action not in (
+            PlanAction.INIT_OR_SWITCH_PLAN,
+            PlanAction.CROSS_PLAN_CORRELATE,
+            PlanAction.SUPPLEMENT_FACTS,
+        )
+        and is_orthogonal_topic_switch(
+            memory.active_plan,
+            guarded_intent.primary_intent,
+            q,
+            explicit_metrics=explicit_metrics,
+            linked_plan_ids=linked_ids,
+        )
+    ):
+        extra_overrides.append(f"plan_action:{eff_action.value}->INIT_OR_SWITCH_PLAN(orthogonal_topic_switch_lock)")
+        eff_action = PlanAction.INIT_OR_SWITCH_PLAN
+        # 仅保留本轮显式指定的时间窗，严禁把旧计划的局部时间窗/事件锚点带入正交新话题
+        if pre_ctx["time_range_source"] != "explicit":
+            guarded_intent = guarded_intent.model_copy(
+                update={
+                    "detected_time_range": None,
+                    "time_range_source": "none",
+                    "resolved_event_anchor": None,
+                }
+            )
+
+    # LIVE-06 确定性后置护栏：全局 OBSERVE 首次引入局部时间/时隙窗定位异常时，规范收敛为 NARROW_SCOPE / LOCALIZE
+    if should_converge_to_narrow_scope(
+        memory.active_plan,
+        eff_action,
+        guarded_intent.primary_intent,
+        has_explicit_time_or_slot=bool(
+            pre_ctx["time_range_source"] == "explicit" or pre_ctx["has_brush"]
+        ),
+    ):
+        extra_overrides.append("plan_action:DEEPEN_INVESTIGATION->NARROW_SCOPE(observe_to_localize_lock)")
+        eff_action = PlanAction.NARROW_SCOPE
+
     delta_metrics = list(offline_interp.delta_verification_metrics)
     if isinstance(llm_res.get("delta_verification_metrics"), list):
         for dm in llm_res["delta_verification_metrics"]:
@@ -428,6 +476,10 @@ def interpret_input_online_or_offline(
             delta_metrics.append(rf_m)
 
     proposed_stage = infer_stage_for_action_and_intent(eff_action, guarded_intent.primary_intent)
+    raw_trs = guarded_intent.time_range_source
+    focus_trs = "inherited_plan" if raw_trs == "inherited_turn" else raw_trs
+    if focus_trs not in ("explicit", "event_anchor", "inherited_plan", "brush", "none"):
+        focus_trs = "explicit" if guarded_intent.detected_time_range is not None else "none"
     focus_updates: FocusDelta = offline_interp.focus_updates.model_copy(
         update={
             "proposed_stage": proposed_stage,
@@ -436,12 +488,23 @@ def interpret_input_online_or_offline(
                 if eff_action != PlanAction.RESET_SCOPE
                 else None
             ),
+            "time_range_source": (
+                focus_trs
+                if eff_action != PlanAction.RESET_SCOPE and guarded_intent.detected_time_range is not None
+                else "none"
+            ),
+            "resolved_event_anchor": (
+                offline_interp.focus_updates.resolved_event_anchor
+                if (eff_action != PlanAction.INIT_OR_SWITCH_PLAN or pre_ctx["resolved_event_anchor"] is not None)
+                else None
+            ),
         }
     )
 
     redline_overrides = list(offline_interp.redline_overrides)
     if guarded_intent.guardrail_override_reason:
         redline_overrides.append(guarded_intent.guardrail_override_reason)
+    redline_overrides.extend(extra_overrides)
 
     online_interp = InputInterpretationResult(
         raw_question=q,
