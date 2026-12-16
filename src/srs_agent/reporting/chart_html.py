@@ -19,6 +19,11 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   h1 {{ margin:0; font-size:15px; }}
   .meta {{ font-size:12px; color:#94a3b8; margin-top:2px; }}
   #chart {{ {chart_box_css} width:100%; }}
+  #hmKtcBar {{ display:none; padding:8px 16px; background:#0f172a; border-bottom:1px solid #1f2937; gap:6px; flex-wrap:wrap; align-items:center; font-size:12px; color:#94a3b8; }}
+  #hmKtcBar.visible {{ display:flex; }}
+  .hm-ktc-chip {{ border:1px solid #334155; background:#111827; color:#cbd5e1; border-radius:6px; padding:3px 9px; font-size:12px; cursor:pointer; }}
+  .hm-ktc-chip:hover {{ border-color:#38bdf8; color:#e2e8f0; }}
+  .hm-ktc-chip.active {{ background:rgba(56,189,248,0.16); border-color:#38bdf8; color:#7dd3fc; font-weight:600; }}
   footer {{ padding:8px 16px; background:#111827; border-top:1px solid #1f2937; font-family:Consolas,monospace; font-size:12px; color:#7dd3fc; }}
 </style>
 </head>
@@ -29,10 +34,51 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="meta">artifact_id={artifact_id} ｜ chart_type={chart_type} ｜ drill_level={drill_level} ｜ coverage={coverage_status}</div>
   </div>
 </header>
+<div id="hmKtcBar"></div>
 <div id="chart"></div>
 <footer id="trace">点击图表数据点查看溯源坐标（支持离线 ECharts 5 缩放与多小区垂直联动）</footer>
 <script>
 const SPEC = {spec_json};
+let ACTIVE_HM_KTC = "all";
+
+const INTEGER_AXIS_RE = /\\b(schRank|schedRank|suRank|ueLayerNum|selLayerNum|bwpId|symIdx|ktcIdx|combIdx)\\b/i;
+function isIntegerAxisSpec(ys, fallbackName) {{
+  if (ys && ys.integer_axis) return true;
+  const probe = `${{(ys && ys.metric) || ""}} ${{(ys && ys.name) || ""}} ${{fallbackName || ""}}`;
+  return INTEGER_AXIS_RE.test(probe);
+}}
+
+function selectVisibleMarkLineIndices(items, xMin, xMax, maxLabels, minSepRatio) {{
+  const limit = maxLabels || 3;
+  const ratio = minSepRatio || 0.08;
+  const chosen = new Set();
+  if (!items || !items.length) return chosen;
+  let lo = xMin, hi = xMax;
+  if (!(typeof lo === "number" && typeof hi === "number" && Number.isFinite(lo) && Number.isFinite(hi) && hi > lo)) {{
+    const xs = items.map(it => Number(it.x)).filter(v => Number.isFinite(v));
+    if (xs.length) {{
+      lo = Math.min(...xs);
+      hi = Math.max(...xs);
+    }}
+  }}
+  const span = (typeof lo === "number" && typeof hi === "number" && hi > lo) ? (hi - lo) : 1;
+  const minSep = span * ratio;
+  const ranked = items.map((it, idx) => ({{
+    idx,
+    x: Number(it.x),
+    prio: it.priority ? 0 : 1
+  }})).filter(it => Number.isFinite(it.x));
+  ranked.sort((a, b) => (a.prio - b.prio) || (a.idx - b.idx));
+  const pickedXs = [];
+  for (const r of ranked) {{
+    if (chosen.size >= limit) break;
+    if (pickedXs.every(px => Math.abs(r.x - px) >= minSep)) {{
+      chosen.add(r.idx);
+      pickedXs.push(r.x);
+    }}
+  }}
+  return chosen;
+}}
 
 function pad2(n) {{ return String(n).padStart(2, "0"); }}
 function pad3(n) {{ return String(n).padStart(3, "0"); }}
@@ -120,7 +166,8 @@ function buildCausalCouplingOption(spec, containerEl) {{
   }});
 
   const yAxes = panels.map((p, i) => {{
-    const th = p.threshold || spec.y_axes?.[i]?.threshold || null;
+    const ysSpec = spec.y_axes?.[i] || {{}};
+    const th = p.threshold || ysSpec.threshold || null;
     let yMin = undefined;
     let yMax = undefined;
     if (th && typeof th.value === "number" && Number.isFinite(th.value) && panelYMin[i] != null && panelYMax[i] != null) {{
@@ -130,13 +177,13 @@ function buildCausalCouplingOption(spec, containerEl) {{
       yMin = Number((lo - pad).toFixed(3));
       yMax = Number((hi + pad).toFixed(3));
     }}
-    return {{
+    const ya = {{
       type: "value",
       gridIndex: i,
       scale: true,
       min: yMin,
       max: yMax,
-      name: spec.y_axes?.[i]?.name || p.metric || "",
+      name: ysSpec.name || p.metric || "",
       nameLocation: "middle",
       nameGap: 52,
       nameTextStyle: {{ fontSize: 11, color: "#94a3b8" }},
@@ -144,6 +191,10 @@ function buildCausalCouplingOption(spec, containerEl) {{
       splitLine: {{ lineStyle: {{ color: "rgba(148,163,184,0.12)" }} }},
       axisLabel: {{ fontSize: 10, color: "#94a3b8" }}
     }};
+    if (isIntegerAxisSpec(ysSpec, p.metric || p.panel_title)) {{
+      ya.minInterval = 1;
+    }}
+    return ya;
   }});
 
   const vMarkers = (cb.vertical_markers && cb.vertical_markers.length)
@@ -154,6 +205,20 @@ function buildCausalCouplingOption(spec, containerEl) {{
         label: ml.label,
         color: ml.kind === "changepoint" ? "#f43f5e" : "#22d3ee"
       }}));
+
+  let dataXMin = xBounds ? xBounds[0] : null;
+  let dataXMax = xBounds ? xBounds[1] : null;
+  if (dataXMin == null || dataXMax == null) {{
+    (spec.series || []).forEach(s => {{
+      (s.data || []).forEach(pt => {{
+        const xv = pt[0];
+        if (typeof xv === "number" && Number.isFinite(xv)) {{
+          dataXMin = dataXMin == null ? xv : Math.min(dataXMin, xv);
+          dataXMax = dataXMax == null ? xv : Math.max(dataXMax, xv);
+        }}
+      }});
+    }});
+  }}
 
   const seriesMeta = cb.series_meta || {{}};
   const targetPalette = ["#38bdf8", "#a78bfa", "#f59e0b"];
@@ -194,10 +259,16 @@ function buildCausalCouplingOption(spec, containerEl) {{
 
     if (!mlAttached[gi]) {{
       const mlData = [];
+      const candItems = vMarkers.map(vm => ({{
+        x: vm.x_value,
+        priority: vm.kind === "primary_jump" || (vm.metric && panels[gi] && vm.metric === panels[gi].metric)
+      }}));
+      const visibleIdx = selectVisibleMarkLineIndices(candItems, dataXMin, dataXMax, 3, 0.08);
       vMarkers.forEach((vm, mIdx) => {{
         const isPrimaryJump = vm.kind === "primary_jump";
         const matchPanel = vm.metric && panels[gi] && vm.metric === panels[gi].metric;
-        const showLbl = (gi === 0) || (!isPrimaryJump && matchPanel);
+        const wantLbl = (gi === 0) || (!isPrimaryJump && matchPanel);
+        const showLbl = wantLbl && visibleIdx.has(mIdx);
         mlData.push({{
           xAxis: vm.x_value,
           name: vm.label,
@@ -242,8 +313,18 @@ function buildCausalCouplingOption(spec, containerEl) {{
         mlAttached[gi] = true;
         sObj.markLine = {{
           symbol: "none",
-          silent: true,
+          silent: false,
           animation: false,
+          tooltip: {{
+            trigger: "item",
+            formatter: (p) => {{
+              const d = p && p.data ? p.data : {{}};
+              if (d.xAxis != null) {{
+                return `<b>${{d.name || "参考线"}}</b><br/>时间: ${{formatSlotTime(d.xAxis, spec, true)}}`;
+              }}
+              return `<b>${{d.name || "阈值线"}}</b>`;
+            }}
+          }},
           data: mlData
         }};
       }}
@@ -428,6 +509,7 @@ function buildEChartsOption(spec, containerEl) {{
       }};
       if (hasMin) obj.min = ys.min;
       if (hasMax) obj.max = ys.max;
+      if (isIntegerAxisSpec(ys, spec.title || ck)) obj.minInterval = 1;
       return obj;
     }});
     if (hasFlagOverlay) {{
@@ -455,11 +537,19 @@ function buildEChartsOption(spec, containerEl) {{
     // 计算每小区正常值 Y 轴上限，将哨兵点独立置顶显示而不压扁主图量程
     const cellYMax = {{}};
     const cellYMin = {{}};
+    let scXMin = xBounds ? xBounds[0] : null;
+    let scXMax = xBounds ? xBounds[1] : null;
     spec.series.forEach(s => {{
       if (s.channel_role === "sentinel_top" || s.channel_role === "flag_overlay") return;
       const gi = s.grid_index || 0;
       (s.data || []).forEach(pt => {{
-        const y = pt[1];
+        const x = pt[0], y = pt[1];
+        if (typeof x === "number" && Number.isFinite(x)) {{
+          if (!xBounds) {{
+            scXMin = scXMin == null ? x : Math.min(scXMin, x);
+            scXMax = scXMax == null ? x : Math.max(scXMax, x);
+          }}
+        }}
         if (typeof y === "number" && Number.isFinite(y)) {{
           cellYMax[gi] = cellYMax[gi] == null ? y : Math.max(cellYMax[gi], y);
           cellYMin[gi] = cellYMin[gi] == null ? y : Math.min(cellYMin[gi], y);
@@ -517,12 +607,35 @@ function buildEChartsOption(spec, containerEl) {{
         const gridMls = spec.mark_lines.filter(ml => (ml.grid_index || 0) === gi);
         if (gridMls.length) {{
           mlAttached[gi] = true;
+          const visibleIdx = selectVisibleMarkLineIndices(
+            gridMls.map(ml => ({{ x: ml.x_slot, priority: ml.kind === "changepoint" }})),
+            scXMin, scXMax, 3, 0.08
+          );
           sObj.markLine = {{
             symbol: "none",
-            silent: true,
+            silent: false,
             lineStyle: {{ type: "dashed", color: "#fbbf24", width: 1.2 }},
-            label: {{ formatter: p => p.data.name, fontSize: 9, color: "#fbbf24" }},
-            data: gridMls.map(ml => ({{ xAxis: ml.x_slot, name: ml.label }}))
+            tooltip: {{
+              trigger: "item",
+              formatter: (p) => {{
+                const d = p && p.data ? p.data : {{}};
+                return `<b>${{d.name || "参考线"}}</b><br/>时间: ${{formatSlotTime(d.xAxis, spec, true)}}`;
+              }}
+            }},
+            data: gridMls.map((ml, mIdx) => ({{
+              xAxis: ml.x_slot,
+              name: ml.label,
+              label: {{
+                show: visibleIdx.has(mIdx),
+                position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
+                formatter: String(ml.label || "").replace(/^突变\\s*/, ""),
+                fontSize: 9.5,
+                color: "#fbbf24",
+                backgroundColor: "rgba(15,23,42,0.88)",
+                padding: [2, 5],
+                borderRadius: 3
+              }}
+            }}))
           }};
         }}
       }}
@@ -554,40 +667,186 @@ function buildEChartsOption(spec, containerEl) {{
       data: s.data
     }}));
   }} else if (spec.chart_type === "heatmap") {{
-    const allPts = spec.series.flatMap(s => s.data || []);
-    const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
-    const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
-    const isSym = spec.drill_level === "sym_rb";
-    const xLabels = xs.map(x => isSym ? `sym ${{x}}` : formatSlotTime(x * 1000, spec, false));
-    option.grid = cells.map((_, i) => ({{
-      left: 72, right: 64,
-      top: `${{topStartPct + i * (eachH + gapPct)}}%`,
-      height: `${{eachH}}%`
-    }}));
-    option.xAxis = cells.map((_, i) => ({{
-      type: "category",
-      gridIndex: i,
-      data: xLabels,
-      name: i === nCells - 1 ? spec.x_axis_name : ""
-    }}));
-    option.yAxis = cells.map((ck, i) => ({{
-      type: "category",
-      gridIndex: i,
-      data: ys,
-      name: spec.y_axes[i]?.name || `RB (${{ck}})`
-    }}));
-    option.visualMap = {{
-      min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
-      max: spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90,
-      calculable: true, orient: "vertical", right: 10, top: "center"
-    }};
-    option.series = spec.series.map(s => ({{
-      name: s.name,
-      type: "heatmap",
-      xAxisIndex: s.grid_index || 0,
-      yAxisIndex: s.grid_index || 0,
-      data: (s.data || []).map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2]])
-    }}));
+    const cb = spec.children_breakdown || {{}};
+    const metricUnit = cb.metric_unit || "";
+    const unitSuffix = metricUnit ? ` ${{metricUnit}}` : "";
+    const aggFunc = cb.agg_func || "p50";
+    const hmContainerH = Math.max(420, (containerEl && containerEl.clientHeight) ? containerEl.clientHeight : 480);
+    const hmTop = 84;
+    const hmBottom = 72;
+    const hmGap = nCells > 1 ? 48 : 0;
+    const hmUsable = Math.max(140 * nCells, hmContainerH - hmTop - hmBottom - hmGap * (nCells - 1));
+    const hmEachH = Math.max(132, Math.floor(hmUsable / nCells));
+
+    if (cb.mode === "slot_sym_ktc_heatmap") {{
+      const xBins = cb.x_bins || [];
+      const xLabels = xBins.map(b => b.key);
+      const rbBuckets = cb.rb_buckets || [];
+      const ktcValues = cb.ktc_values || [];
+      const hasKtc = Boolean(cb.has_ktc && ktcValues.length > 0);
+      const multiKtcAll = hasKtc && ktcValues.length > 1 && ACTIVE_HM_KTC === "all";
+      const ktcCol = cb.ktc_col || "Ktc";
+      const yLabels = [];
+      const yKeyMap = new Map();
+      if (multiKtcAll) {{
+        rbBuckets.forEach(rb => {{
+          ktcValues.forEach(kt => {{
+            const k = `${{rb}}|${{kt}}`;
+            yKeyMap.set(k, yLabels.length);
+            yLabels.push(`RB ${{rb}}·C${{kt}}`);
+          }});
+        }});
+      }} else {{
+        rbBuckets.forEach((rb, idx) => {{
+          yKeyMap.set(String(rb), idx);
+          yLabels.push(`RB ${{rb}}`);
+        }});
+      }}
+
+      const cellsData = cb.cells || {{}};
+      const cellVals = [];
+      const hmSeries = cells.map((ck, ci) => {{
+        const rawPts = cellsData[ck] || [];
+        const mapped = [];
+        rawPts.forEach(pt => {{
+          const [xIdx, rbIdx, val, cnt, slot, sym, ktc] = pt;
+          if (hasKtc && ACTIVE_HM_KTC !== "all" && String(ktc) !== String(ACTIVE_HM_KTC)) return;
+          const rbStart = rbBuckets[rbIdx] != null ? rbBuckets[rbIdx] : rbIdx;
+          const yIdx = multiKtcAll ? yKeyMap.get(`${{rbStart}}|${{ktc}}`) : yKeyMap.get(String(rbStart));
+          if (yIdx == null) return;
+          mapped.push([xIdx, yIdx, val, cnt, slot, sym, ktc, rbStart, ck]);
+          if (typeof val === "number" && Number.isFinite(val)) cellVals.push(val);
+        }});
+        return {{
+          name: `小区 ${{ck}} · ${{cb.metric || ""}} (${{aggFunc}})`,
+          type: "heatmap",
+          xAxisIndex: ci,
+          yAxisIndex: ci,
+          data: mapped,
+          emphasis: {{ itemStyle: {{ borderColor: "#e2e8f0", borderWidth: 1 }} }}
+        }};
+      }});
+      const vMin = cellVals.length ? Math.min(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125);
+      const vMax = cellVals.length ? Math.max(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90);
+      option.legend = {{ show: false }};
+      option.tooltip = {{
+        trigger: "item",
+        backgroundColor: "rgba(15,23,42,0.95)",
+        borderColor: "#334155",
+        textStyle: {{ color: "#e2e8f0", fontSize: 12 }},
+        formatter: (p) => {{
+          const d = Array.isArray(p.value) ? p.value : [];
+          const [, , val, cnt, slot, sym, ktc, rbStart, ck] = d;
+          const lines = [
+            `<b>小区 ${{ck ?? ""}}</b>`,
+            `帧内 Slot: <b>Slot ${{slot ?? "—"}}</b>`
+          ];
+          if (cb.has_sym) lines.push(`symIdx: <b>sym ${{sym ?? "—"}}</b>`);
+          if (hasKtc) lines.push(`梳齿 ${{ktcCol}}: <b>${{ktc ?? "—"}}</b>`);
+          lines.push(`RB 段: <b>RB ${{rbStart ?? "—"}}~${{(rbStart ?? 0) + 15}}</b>`);
+          lines.push(`聚合值 (${{aggFunc}}): <b>${{val}}${{unitSuffix}}</b>`);
+          lines.push(`样本数: <b>${{cnt ?? "—"}} 条</b>`);
+          return lines.join("<br/>");
+        }}
+      }};
+      option.grid = cells.map((_, i) => ({{
+        left: multiKtcAll ? 96 : 78,
+        right: 92,
+        top: hmTop + i * (hmEachH + hmGap),
+        height: hmEachH
+      }}));
+      option.xAxis = cells.map((_, i) => ({{
+        type: "category",
+        gridIndex: i,
+        data: xLabels,
+        name: i === nCells - 1 ? (spec.x_axis_name || "帧内 Slot · symIdx") : "",
+        nameLocation: "middle",
+        nameGap: xLabels.length > 10 ? 44 : 28,
+        nameTextStyle: {{ fontSize: 11, color: "#94a3b8" }},
+        axisLabel: {{ color: "#94a3b8", fontSize: 10, rotate: xLabels.length > 10 ? 32 : 0, hideOverlap: true }}
+      }}));
+      option.yAxis = cells.map((ck, i) => ({{
+        type: "category",
+        gridIndex: i,
+        data: yLabels,
+        name: multiKtcAll ? `RB×Ktc (${{ck}})` : (hasKtc && ACTIVE_HM_KTC !== "all" ? `RB · Ktc=${{ACTIVE_HM_KTC}} (${{ck}})` : `RB (${{ck}})`),
+        nameTextStyle: {{ fontSize: 11, color: "#38bdf8", align: "left" }},
+        axisLabel: {{ color: "#94a3b8", fontSize: 10 }}
+      }}));
+      option.visualMap = {{
+        dimension: 2,
+        min: vMin,
+        max: vMax === vMin ? vMin + 1 : vMax,
+        calculable: true,
+        orient: "vertical",
+        right: 12,
+        top: "center",
+        itemHeight: Math.min(220, Math.max(110, Math.floor(hmContainerH * 0.45))),
+        inRange: {{
+          color: ["#1e3a8a", "#0284c7", "#10b981", "#eab308", "#f97316", "#ef4444"]
+        }},
+        formatter: (v) => `${{Number(v).toFixed(1)}}${{unitSuffix}}`,
+        textStyle: {{ color: "#94a3b8", fontSize: 10 }}
+      }};
+      option.series = hmSeries;
+    }} else {{
+      const allPts = spec.series.flatMap(s => s.data || []);
+      const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
+      const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
+      const isSym = spec.drill_level === "sym_rb";
+      const xLabels = xs.map(x => isSym ? `sym ${{x}}` : formatSlotTime(x * 1000, spec, false));
+      const yLabels = ys.map(y => `RB ${{y}}`);
+      option.legend = {{ show: false }};
+      option.tooltip = {{
+        trigger: "item",
+        backgroundColor: "rgba(15,23,42,0.95)",
+        borderColor: "#334155",
+        textStyle: {{ color: "#e2e8f0", fontSize: 12 }},
+        formatter: (p) => {{
+          const d = Array.isArray(p.value) ? p.value : [];
+          const xLbl = xLabels[d[0]] ?? d[0];
+          const rbStart = ys[d[1]] ?? d[1];
+          const cntStr = d[3] != null ? `<br/>样本数: <b>${{d[3]}} 条</b>` : "";
+          return `<b>${{p.seriesName}}</b><br/>${{isSym ? "symIdx" : "时间窗"}}: <b>${{xLbl}}</b><br/>RB 段: <b>RB ${{rbStart}}~${{Number(rbStart) + 15}}</b><br/>聚合值 (${{aggFunc}}): <b>${{d[2]}}${{unitSuffix}}</b>${{cntStr}}`;
+        }}
+      }};
+      option.grid = cells.map((_, i) => ({{
+        left: 78, right: 92,
+        top: hmTop + i * (hmEachH + hmGap),
+        height: hmEachH
+      }}));
+      option.xAxis = cells.map((_, i) => ({{
+        type: "category",
+        gridIndex: i,
+        data: xLabels,
+        name: i === nCells - 1 ? spec.x_axis_name : "",
+        nameLocation: "middle",
+        nameGap: 30,
+        axisLabel: {{ color: "#94a3b8", fontSize: 10, hideOverlap: true }}
+      }}));
+      option.yAxis = cells.map((ck, i) => ({{
+        type: "category",
+        gridIndex: i,
+        data: yLabels,
+        name: spec.y_axes[i]?.name || `RB (${{ck}})`,
+        nameTextStyle: {{ fontSize: 11, color: "#38bdf8", align: "left" }},
+        axisLabel: {{ color: "#94a3b8", fontSize: 10 }}
+      }}));
+      option.visualMap = {{
+        min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
+        max: spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90,
+        calculable: true, orient: "vertical", right: 12, top: "center",
+        formatter: (v) => `${{Number(v).toFixed(1)}}${{unitSuffix}}`,
+        textStyle: {{ color: "#94a3b8", fontSize: 10 }}
+      }};
+      option.series = spec.series.map(s => ({{
+        name: s.name,
+        type: "heatmap",
+        xAxisIndex: s.grid_index || 0,
+        yAxisIndex: s.grid_index || 0,
+        data: (s.data || []).map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2], p[3]])
+      }}));
+    }}
   }} else if (spec.chart_type === "pie") {{
     const cats = spec.series[0]?.data || [];
     option.tooltip = {{ trigger: "item", formatter: "{{b}}: {{c}} ({{d}}%)" }};
@@ -755,11 +1014,37 @@ function buildEChartsOption(spec, containerEl) {{
 (function render() {{
   const el = document.getElementById("chart");
   const traceEl = document.getElementById("trace");
+  const ktcBar = document.getElementById("hmKtcBar");
   if (!window.echarts) {{
     el.innerHTML = '<pre style="padding:16px;color:#94a3b8;overflow:auto;">离线环境未加载 ECharts CDN，以下为原始 ChartSpec JSON 摘要：\\n' + JSON.stringify({{artifact_id: SPEC.artifact_id, chart_type: SPEC.chart_type, facet_cells: SPEC.facet_cells, series_count: SPEC.series.length}}, null, 2) + '</pre>';
     return;
   }}
   const chart = echarts.init(el, "dark");
+  function renderHeatmapKtcBar() {{
+    const cb = SPEC.children_breakdown || {{}};
+    if (!ktcBar || cb.mode !== "slot_sym_ktc_heatmap" || !cb.has_ktc || !Array.isArray(cb.ktc_values) || cb.ktc_values.length <= 1) {{
+      if (ktcBar) ktcBar.classList.remove("visible");
+      return;
+    }}
+    ktcBar.classList.add("visible");
+    const colLbl = cb.ktc_col || "Ktc";
+    const chips = [
+      {{ val: "all", label: "全部(RB×Ktc)" }},
+      ...cb.ktc_values.map(k => ({{ val: String(k), label: `${{colLbl}}=${{k}}` }}))
+    ];
+    ktcBar.innerHTML = `<span>梳齿视图筛选：</span>` + chips.map(c =>
+      `<button type="button" class="hm-ktc-chip ${{ACTIVE_HM_KTC === c.val ? "active" : ""}}" data-ktc="${{c.val}}">${{c.label}}</button>`
+    ).join("");
+    ktcBar.querySelectorAll(".hm-ktc-chip").forEach(btn => {{
+      btn.addEventListener("click", () => {{
+        ACTIVE_HM_KTC = btn.getAttribute("data-ktc") || "all";
+        renderHeatmapKtcBar();
+        chart.setOption(buildEChartsOption(SPEC, el), true);
+        chart.resize();
+      }});
+    }});
+  }}
+  renderHeatmapKtcBar();
   chart.setOption(buildEChartsOption(SPEC, el), true);
   if (SPEC.chart_type === "scatter") {{
     chart.dispatchAction({{ type: "takeGlobalCursor", key: "brush", brushOption: {{ brushType: "lineX", brushMode: "single" }} }});
@@ -786,7 +1071,7 @@ function buildEChartsOption(spec, containerEl) {{
 
 
 def _compute_chart_container_css(spec: ChartSpec) -> tuple[str, str]:
-    """为多子图 causal_coupling 与 joint_group_compare 规约分配充足动态高度，
+    """为多子图 causal_coupling、slot_sym_ktc_heatmap 与 joint_group_compare 规约分配充足动态高度，
     同时保持现有单/双小区图表布局 100% 不变。"""
     cb = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
     if cb.get("mode") == "causal_coupling":
@@ -794,10 +1079,22 @@ def _compute_chart_container_css(spec: ChartSpec) -> tuple[str, str]:
         panel_count = max(1, len(panels) if isinstance(panels, list) and panels else len(spec.facet_cells or [1]))
         height_px = max(460, 210 * panel_count + 110)
         return "min-height:100vh;", f"height:{height_px}px; min-height:{height_px}px;"
+    if cb.get("mode") == "slot_sym_ktc_heatmap":
+        n_cells = max(1, len(spec.facet_cells or [1]))
+        n_rb = max(1, len(cb.get("rb_buckets") or [1]))
+        n_ktc = max(1, len(cb.get("ktc_values") or [1])) if cb.get("has_ktc") else 1
+        rows_per_cell = n_rb * n_ktc
+        each_h = max(160, min(380, rows_per_cell * 22 + 44))
+        height_px = max(480, 160 + n_cells * each_h + max(0, n_cells - 1) * 48)
+        return "min-height:100vh;", f"height:{height_px}px; min-height:{height_px}px;"
     if cb.get("mode") == "joint_group_compare":
         return "min-height:100vh;", "height:620px; min-height:620px;"
     if cb.get("mode") == "joint_ambr_activation":
         return "min-height:100vh;", "height:520px; min-height:520px;"
+    n_cells = len(spec.facet_cells or [])
+    if n_cells >= 3:
+        height_px = max(480, 156 + n_cells * 148 + (n_cells - 1) * 48)
+        return "min-height:100vh;", f"height:{height_px}px; min-height:{height_px}px;"
     return "height:100vh;", "flex:1; min-height:420px;"
 
 

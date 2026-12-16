@@ -269,6 +269,7 @@
 <script>
 let sessions = [], datasets = [], activeSessionId = null;
 let currentChart = null, currentSpec = null, currentChartAid = null;
+let activeHeatmapKtcFilter = "all";
 let brushModeOn = true;
 let selectedSlotRange = null;
 let importTab = "browse";
@@ -593,7 +594,9 @@ function renderSidebar() {
   const cur = sessions.find(s => s.session_id === activeSessionId);
   const mountedMap = {};
   let enabledCnt = 0;
+  let mountedL1Cnt = 0;
   let mountedL2Cnt = 0;
+  let mountedJointPairCnt = 0;
   const dsById = {};
   datasets.forEach(d => { dsById[d.dataset_id] = d; });
   if (cur) {
@@ -602,7 +605,11 @@ function renderSidebar() {
       if (m.enabled) {
         enabledCnt++;
         const st = (dsById[m.dataset_id]?.source_types || []);
-        if (st.includes("l2_537")) mountedL2Cnt++;
+        const has1 = st.includes("l1_srs");
+        const has2 = st.includes("l2_537");
+        if (has1) mountedL1Cnt++;
+        if (has2) mountedL2Cnt++;
+        if (has1 && has2) mountedJointPairCnt++;
       }
     });
   }
@@ -611,10 +618,12 @@ function renderSidebar() {
 
   const qBar = document.getElementById("jointQuickBar");
   if (qBar) {
-    if (mountedL2Cnt > 0) {
+    const canJoint = mountedJointPairCnt > 0 || (mountedL1Cnt > 0 && mountedL2Cnt > 0);
+    if (canJoint) {
       qBar.classList.add("visible");
-      document.getElementById("jointQuickHint").textContent = mountedL2Cnt >= 2
-        ? `已挂载 ${mountedL2Cnt} 份 L2 537 + L1 SRS 数据集，可一键执行 A/B 拉齐 5 步联合对照`
+      const pairCnt = Math.max(mountedJointPairCnt, Math.min(mountedL1Cnt, mountedL2Cnt));
+      document.getElementById("jointQuickHint").textContent = pairCnt >= 2
+        ? `已挂载 ${pairCnt} 份 L2 537 + L1 SRS 数据集，可一键执行 A/B 拉齐 5 步联合对照`
         : "已挂载 L2 537 + L1 SRS 数据集，可一键执行 537 + SRS 联合分析";
     } else {
       qBar.classList.remove("visible");
@@ -637,8 +646,14 @@ function renderSidebar() {
           ? `<span style="color:var(--status-warn);">已取消</span>`
           : (d.status === "FAILED"
             ? `<span style="color:var(--status-err);">入库失败</span>`
-            : (hasL2 ? `<span class="ds-src-ok">${hasL1 ? "SRS+537" : "L2 537"}</span>` : `${d.scs_khz || 30} kHz`))));
+            : `${d.scs_khz || 30} kHz`)));
     const safeName = (d.display_name || d.dataset_id).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    const l1Chip = hasL1
+      ? `<button type="button" class="ds-src-chip is-loaded" onclick="openAttachL1Modal('${d.dataset_id}', '${safeName}')" title="已加载 L1 SRS，点击可追加文件">✓ SRS</button>`
+      : `<button type="button" class="ds-src-chip is-missing" onclick="openAttachL1Modal('${d.dataset_id}', '${safeName}')" title="为此数据集补充挂载 L1 SRS 数据">+ SRS</button>`;
+    const l2Chip = hasL2
+      ? `<button type="button" class="ds-src-chip is-loaded" onclick="openAttachL2Modal('${d.dataset_id}', '${safeName}')" title="已加载 L2 537，点击可追加文件">✓ 537</button>`
+      : `<button type="button" class="ds-src-chip is-missing" onclick="openAttachL2Modal('${d.dataset_id}', '${safeName}')" title="为此数据集挂载 L2 537 调度跟踪 CSV">+ 537</button>`;
     return `
       <div class="ds-row ${isMounted ? 'mounted' : ''}" title="${escapeHtml(d.display_name)} (${d.dataset_id}, ${(d.source_types || ['l1_srs']).join('+')})">
         <div class="ds-top">
@@ -648,12 +663,13 @@ function renderSidebar() {
         </div>
         <div class="ds-sub">
           <span>${statusTxt}</span>
-          <div style="display:flex;align-items:center;gap:4px;">
-            <button class="ds-l2-btn" onclick="openAttachL2Modal('${d.dataset_id}', '${safeName}')" title="为此数据集挂载 L2 537 调度跟踪 CSV">+537</button>
-            <select class="arm-select" onchange="toggleMount('${d.dataset_id}', true, this.value)" aria-label="角色">
-              ${["SINGLE", "A", "B", "BATCH"].map(v => `<option value="${v}" ${arm === v ? "selected" : ""}>${v}</option>`).join("")}
-            </select>
-          </div>
+          <select class="arm-select" onchange="toggleMount('${d.dataset_id}', true, this.value)" aria-label="角色">
+            ${["SINGLE", "A", "B", "BATCH"].map(v => `<option value="${v}" ${arm === v ? "selected" : ""}>${v}</option>`).join("")}
+          </select>
+        </div>
+        <div class="ds-src-bar">
+          ${l1Chip}
+          ${l2Chip}
         </div>
       </div>
     `;
@@ -693,6 +709,7 @@ function runQuickJointAnalysis() {
 async function selectSession(sid) {
   if (sid !== activeSessionId) {
     forceShowFactStrip = false;
+    cpsFactsExpanded = false;
     editingFactId = null;
     if (activeTurnSessionId && activeTurnSessionId !== sid) {
       abortLocalStreamView();
@@ -765,6 +782,11 @@ function shortJointChartLabel(art, fallbackIdx) {
   const kind = getJointChartKind(art);
   if (kind && JOINT_CHART_SHORT[kind]) return JOINT_CHART_SHORT[kind];
   const et = String((art && art.evidence_type) || "chart");
+  const hl = String((art && (art.title || art.brief_highlights)) || "");
+  if (et === "heatmap_chart") {
+    return /(?:sym|slot|ktc|时隙|符号)/i.test(hl) ? "时隙符号热力图" : "时频热力图";
+  }
+  if (et === "cdf_chart") return "CDF 分布图";
   if (et === "pie_chart") return "构成占比图";
   if (et === "bar_chart") return "原因拆解图";
   if (et === "scatter_chart") return `时序图 ${fallbackIdx + 1}`;
@@ -885,9 +907,9 @@ async function ensureJointChartsForAmbr(ambrKey, seq, myChartSeq) {
   jointOnDemandFetched.add(ak);
 
   const el = document.getElementById("chartBox");
+  if (currentChart) { try { currentChart.dispose(); } catch (_) {} currentChart = null; }
   const existing = window.echarts ? echarts.getInstanceByDom(el) : null;
   if (existing) existing.dispose();
-  currentChart = null;
   document.getElementById("chartTabs").innerHTML = "";
   el.innerHTML = `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:var(--text-sm);padding:20px;text-align:center;">正在按需生成 AMBR ${escapeHtml(ak)} 的联合对比图...</div>`;
 
@@ -1282,11 +1304,19 @@ function renderJointDashboard() {
 }
 
 /* ---------------- Turns & Session Chart Synchronization ---------------- */
+function updateBrushSwitchVisibility(isScatter) {
+  const sw = document.getElementById("brushSwitch");
+  const ctl = sw ? sw.closest(".switch-ctl") : null;
+  if (ctl) ctl.style.display = isScatter ? "inline-flex" : "none";
+}
+
 function resetChartPanel(emptyMsg, opts) {
   chartLoadSeq++;
   selectedSlotRange = null;
   currentSpec = null;
   currentChartAid = null;
+  activeHeatmapKtcFilter = "all";
+  updateBrushSwitchVisibility(false);
   document.getElementById("brushBar").style.display = "none";
   document.getElementById("drillBox").style.display = "none";
   document.getElementById("chartTabs").innerHTML = "";
@@ -1295,9 +1325,9 @@ function resetChartPanel(emptyMsg, opts) {
   }
   document.getElementById("exportHtmlLink").style.display = "none";
   const el = document.getElementById("chartBox");
+  if (currentChart) { try { currentChart.dispose(); } catch (_) {} currentChart = null; }
   const existing = window.echarts ? echarts.getInstanceByDom(el) : null;
   if (existing) existing.dispose();
-  currentChart = null;
   el.innerHTML = `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-muted);font-size:var(--text-sm);padding:20px;text-align:center;">${escapeHtml(emptyMsg || "当前会话/轮次暂无图表产物")}</div>`;
 }
 
@@ -1388,10 +1418,16 @@ let sessionMemoryState = null;
 let memLoadSeq = 0;
 let editingFactId = null;
 let forceShowFactStrip = false;
+let cpsFactsExpanded = false;
 let activeEventSource = null;
 let activeStreamingTurnId = null;
 let activeStreamingCancelUrl = null;
 let cancelFallbackTimer = null;
+
+function toggleCpsFactsExpanded() {
+  cpsFactsExpanded = !cpsFactsExpanded;
+  renderContextPlanStrip(sessionMemoryState);
+}
 
 const MEM_STAGE_LABELS = {
   OBSERVE: "全局观测",
@@ -1670,7 +1706,16 @@ function renderContextPlanStrip(mem) {
     });
     const combined = [...factChips, ...noteChips];
     if (combined.length) {
-      listEl.innerHTML = combined.join("");
+      if (combined.length > 2 && !cpsFactsExpanded) {
+        const extraCnt = combined.length - 2;
+        listEl.innerHTML = combined.slice(0, 2).join("") +
+          `<button type="button" class="cps-more-btn" onclick="toggleCpsFactsExpanded()" title="展开查看全部 ${combined.length} 条背景事实与指标说明">+${extraCnt} 条</button>`;
+      } else {
+        const collapseBtn = combined.length > 2
+          ? `<button type="button" class="cps-more-btn" onclick="toggleCpsFactsExpanded()" title="收起多余背景事实">收起</button>`
+          : "";
+        listEl.innerHTML = combined.join("") + collapseBtn;
+      }
     } else if (formOpen) {
       listEl.innerHTML = "";
     } else {
@@ -2835,8 +2880,10 @@ function toggleWideRight() {
   const mg = document.getElementById("mainGrid");
   const showRail = document.getElementById("railSwitch").checked;
   mg.classList.toggle("wide-right", !showRail);
+  setTimeout(() => { if (currentChart) currentChart.resize(); }, 60);
   scheduleChartReflow(140);
 }
+const toggleSidebar = toggleWideRight;
 
 function setRightLayout(mode) {
   currentLayoutMode = mode;
@@ -2878,6 +2925,161 @@ function setRightLayout(mode) {
 })();
 
 /* ---------------- ECharts 5 Rendering + Brush + Click Drilldown ---------------- */
+const INTEGER_AXIS_RE = /\b(schRank|schedRank|suRank|ueLayerNum|selLayerNum|bwpId|symIdx|ktcIdx|combIdx)\b/i;
+function isIntegerAxisSpec(ys, fallbackName) {
+  if (ys && ys.integer_axis) return true;
+  const probe = `${(ys && ys.metric) || ""} ${(ys && ys.name) || ""} ${fallbackName || ""}`;
+  return INTEGER_AXIS_RE.test(probe);
+}
+
+function selectVisibleMarkLineIndices(items, xMin, xMax, maxLabels = 3, minSepRatio = 0.08) {
+  const chosen = new Set();
+  if (!items || !items.length) return chosen;
+  let lo = xMin, hi = xMax;
+  if (!(typeof lo === "number" && typeof hi === "number" && Number.isFinite(lo) && Number.isFinite(hi) && hi > lo)) {
+    const xs = items.map(it => Number(it.x)).filter(v => Number.isFinite(v));
+    if (xs.length) {
+      lo = Math.min(...xs);
+      hi = Math.max(...xs);
+    }
+  }
+  const span = (typeof lo === "number" && typeof hi === "number" && hi > lo) ? (hi - lo) : 1;
+  const minSep = span * minSepRatio;
+  const ranked = items.map((it, idx) => ({
+    idx,
+    x: Number(it.x),
+    prio: it.priority ? 0 : 1
+  })).filter(it => Number.isFinite(it.x));
+  ranked.sort((a, b) => (a.prio - b.prio) || (a.idx - b.idx));
+  const pickedXs = [];
+  for (const r of ranked) {
+    if (chosen.size >= maxLabels) break;
+    if (pickedXs.every(px => Math.abs(r.x - px) >= minSep)) {
+      chosen.add(r.idx);
+      pickedXs.push(r.x);
+    }
+  }
+  return chosen;
+}
+
+const DRILL_SYSTEM_COLS = new Set([
+  "record_id", "dataset_id", "file_id", "domain_id", "segment_id", "file_row_id"
+]);
+const DRILL_L1_PRIORITY = [
+  "uwTime", "frmNum", "sfn", "slotId", "symIdx", "ktcIdx", "combIdx",
+  "cell_key", "taValue", "usrRsrp", "preSinr", "srsUeNiDb",
+  "codeUsrSpfFlag", "bwpId", "freqUserRbNum"
+];
+const DRILL_L2_PRIORITY = [
+  "uwTime", "tti", "cell_key", "crnti", "ambr",
+  "schRank", "tb0SchMcs", "bler", "tb0AckNack", "schErrCode"
+];
+
+function closeDrillBox() {
+  const dBox = document.getElementById("drillBox");
+  if (dBox) dBox.style.display = "none";
+}
+
+function toggleDrillRowDetail(btnEl) {
+  const tr = btnEl && btnEl.closest("tr");
+  const detailTr = tr && tr.nextElementSibling;
+  if (!detailTr || !detailTr.classList.contains("drill-detail-row")) return;
+  const willShow = detailTr.hidden;
+  detailTr.hidden = !willShow;
+  btnEl.textContent = willShow ? "收起" : (btnEl.getAttribute("data-label") || "全部字段");
+}
+
+function formatDrillCellVal(v) {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "number") return Number.isInteger(v) ? String(v) : Number(v.toFixed(4)).toString();
+  if (typeof v === "object") {
+    const s = JSON.stringify(v);
+    return s.length > 36 ? s.slice(0, 35) + "…" : s;
+  }
+  const s = String(v);
+  return s.length > 36 ? s.slice(0, 35) + "…" : s;
+}
+
+function renderDrillBoxMessage(title, msg) {
+  const dBox = document.getElementById("drillBox");
+  if (!dBox) return;
+  dBox.style.display = "flex";
+  dBox.innerHTML =
+    `<div class="drill-hd"><span>${escapeHtml(title)}</span>` +
+    `<button type="button" class="drill-close-btn" onclick="closeDrillBox()" aria-label="关闭回查面板" title="关闭">×</button></div>` +
+    `<div class="drill-msg">${escapeHtml(msg)}</div>`;
+}
+
+function renderDrilldownTable(title, rows) {
+  const dBox = document.getElementById("drillBox");
+  if (!dBox) return;
+  dBox.style.display = "flex";
+  const validRows = (Array.isArray(rows) ? rows : []).filter(r => r && typeof r === "object");
+  if (!validRows.length) {
+    renderDrillBoxMessage(title, "未命中可展示的原始记录行。");
+    return;
+  }
+  const allKeySet = new Set();
+  validRows.forEach(r => Object.keys(r).forEach(k => allKeySet.add(k)));
+  const allKeys = Array.from(allKeySet);
+  const looksL2 = (allKeySet.has("crnti") || allKeySet.has("ambr") || allKeySet.has("schRank") || allKeySet.has("tb0SchMcs"))
+    && !(allKeySet.has("srsUeNiDb") || allKeySet.has("usrRsrp") || allKeySet.has("taValue"));
+  const primaryOrder = looksL2 ? [...DRILL_L2_PRIORITY, ...DRILL_L1_PRIORITY] : [...DRILL_L1_PRIORITY, ...DRILL_L2_PRIORITY];
+
+  const keyCols = [];
+  const picked = new Set();
+  for (const c of primaryOrder) {
+    if (keyCols.length >= 10) break;
+    if (allKeySet.has(c) && !DRILL_SYSTEM_COLS.has(c) && !picked.has(c)) {
+      keyCols.push(c);
+      picked.add(c);
+    }
+  }
+  if (keyCols.length < 10) {
+    for (const c of allKeys) {
+      if (keyCols.length >= 10) break;
+      if (DRILL_SYSTEM_COLS.has(c) || picked.has(c)) continue;
+      const sampleVal = validRows[0][c];
+      if (sampleVal !== null && typeof sampleVal === "object") continue;
+      keyCols.push(c);
+      picked.add(c);
+    }
+  }
+  if (!keyCols.length) {
+    keyCols.push(...allKeys.slice(0, 10));
+  }
+
+  const thHtml = keyCols.map(c => `<th>${escapeHtml(c)}</th>`).join("") + `<th>全部字段</th>`;
+  const colSpan = keyCols.length + 1;
+  const tbodyHtml = validRows.map(row => {
+    const tds = keyCols.map(c => {
+      const raw = row[c];
+      const txt = formatDrillCellVal(raw);
+      return `<td title="${escapeHtml(raw == null ? "" : (typeof raw === "object" ? JSON.stringify(raw) : String(raw)))}">${escapeHtml(txt)}</td>`;
+    }).join("");
+    const rowKeys = Object.keys(row);
+    const btnLbl = `全部字段 (${rowKeys.length})`;
+    const kvItems = rowKeys.map(k => {
+      const isSys = DRILL_SYSTEM_COLS.has(k);
+      const raw = row[k];
+      const fullVal = raw == null ? "NULL" : (typeof raw === "object" ? JSON.stringify(raw) : String(raw));
+      return `<div class="drill-kv-item ${isSys ? "is-sys" : ""}" title="${escapeHtml(k + " = " + fullVal)}">` +
+        `<span class="drill-kv-k">${escapeHtml(k)}:</span>` +
+        `<span class="drill-kv-v">${escapeHtml(fullVal)}</span></div>`;
+    }).join("");
+    return (
+      `<tr class="drill-data-row">${tds}` +
+      `<td><button type="button" class="drill-all-btn" data-label="${escapeHtml(btnLbl)}" onclick="toggleDrillRowDetail(this)">${escapeHtml(btnLbl)}</button></td></tr>` +
+      `<tr class="drill-detail-row" hidden><td colspan="${colSpan}"><div class="drill-kv-grid">${kvItems}</div></td></tr>`
+    );
+  }).join("");
+
+  dBox.innerHTML =
+    `<div class="drill-hd"><span>${escapeHtml(title)}</span>` +
+    `<button type="button" class="drill-close-btn" onclick="closeDrillBox()" aria-label="关闭回查面板" title="关闭">×</button></div>` +
+    `<div class="drill-table-wrap"><table class="drill-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbodyHtml}</tbody></table></div>`;
+}
+
 function toggleBrushMode() {
   brushModeOn = document.getElementById("brushSwitch").checked;
   if (currentChart && currentSpec?.chart_type === "scatter") {
@@ -2908,11 +3110,17 @@ async function triggerBrushRawPeek() {
   const [s0, s1] = selectedSlotRange;
   const did = Object.keys(currentSpec.dataset_labels || {})[0];
   if (!did) return;
-  const data = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&slot_start=${s0}&slot_end=${s1}&limit=20`);
-  const dBox = document.getElementById("drillBox");
-  dBox.style.display = "block";
-  dBox.textContent = `直连 DuckDB 框选回查 [slot ${s0}..${s1}] 命中 ${data.row_count} 行（前 ${data.sample_rows.length} 行）：\n`
-    + JSON.stringify(data.sample_rows.slice(0, 6), null, 2);
+  renderDrillBoxMessage(`框选回查 [slot ${s0}..${s1}]`, "正在直连 DuckDB 查询原始记录...");
+  try {
+    const data = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&slot_start=${s0}&slot_end=${s1}&limit=20`);
+    const rows = data.sample_rows || [];
+    renderDrilldownTable(
+      `框选原始行回查 [slot ${s0}..${s1}] · 命中 ${data.row_count ?? rows.length} 行（展示前 ${rows.length} 行）`,
+      rows
+    );
+  } catch (e) {
+    renderDrillBoxMessage(`框选回查 [slot ${s0}..${s1}]`, `回查失败: ${e.message}`);
+  }
 }
 
 async function renderChartArtifact(aid, seq, cSeq) {
@@ -2921,6 +3129,7 @@ async function renderChartArtifact(aid, seq, cSeq) {
   if (cSeq != null && cSeq !== chartLoadSeq) return;
   currentSpec = spec;
   currentChartAid = aid;
+  activeHeatmapKtcFilter = "all";
   selectedSlotRange = null;
   document.getElementById("brushBar").style.display = "none";
   document.getElementById("drillBox").style.display = "none";
@@ -2930,16 +3139,37 @@ async function renderChartArtifact(aid, seq, cSeq) {
   renderChartFromSpec(spec);
 }
 
+function setHeatmapKtcFilter(ktcVal) {
+  activeHeatmapKtcFilter = String(ktcVal ?? "all");
+  if (currentSpec) renderChartFromSpec(currentSpec);
+}
+
 function renderChartFromSpec(spec) {
   if (!window.echarts || !spec) return;
 
+  const isScatter = spec.chart_type === "scatter";
+  updateBrushSwitchVisibility(isScatter);
+  const hintEl = document.getElementById("chartHint");
+  if (hintEl) {
+    if (isScatter) {
+      hintEl.textContent = "在散点图上横向拖动可框选区间发起深挖；点击任意数据点可回查原始 CSV 行号。";
+    } else if (spec.chart_type === "heatmap") {
+      hintEl.textContent = "悬停热力格可查看小区、帧内 Slot、symIdx、梳齿 Ktc、RB 段、聚合值与样本数。";
+    } else if (spec.chart_type === "cdf") {
+      hintEl.textContent = "累积分布曲线（CDF），悬停查看分位值对比。";
+    } else {
+      hintEl.textContent = "悬停图表查看精确指标数值与构成占比。";
+    }
+  }
+
   const el = document.getElementById("chartBox");
   const w = el.clientWidth || 700;
-  const h = el.clientHeight || 400;
+  const containerH = el.clientHeight || 400;
   const isNarrow = w < 520;
   const cells = (spec.facet_cells && spec.facet_cells.length) ? spec.facet_cells : ["default_cell"];
   const nCells = cells.length;
   const light = isLightTheme();
+  const cbSpec = spec.children_breakdown || {};
 
   const bgChart = light ? "#f6f8fa" : "#09101a";
   const titleColor = light ? "#142030" : "#e8eff7";
@@ -2950,17 +3180,77 @@ function renderChartFromSpec(spec) {
   const sliderBorder = light ? "#cbd5e1" : "#24354c";
   const sliderFill = light ? "rgba(7,117,159,0.16)" : "rgba(26,197,232,0.18)";
 
+  if (currentChart) { try { currentChart.dispose(); } catch (_) {} currentChart = null; }
   const existing = echarts.getInstanceByDom(el);
   if (existing) existing.dispose();
   el.innerHTML = "";
-  const chart = echarts.init(el, light ? null : "dark");
+
+  // 若为多梳齿 slot_sym_ktc_heatmap，先在 #chartBox 顶部挂载吸顶 Ktc 筛选芯片栏
+  let ktcBarH = 0;
+  if (
+    spec.chart_type === "heatmap" &&
+    cbSpec.mode === "slot_sym_ktc_heatmap" &&
+    cbSpec.has_ktc &&
+    Array.isArray(cbSpec.ktc_values) &&
+    cbSpec.ktc_values.length > 1
+  ) {
+    const colLbl = cbSpec.ktc_col || "Ktc";
+    const ktcBar = document.createElement("div");
+    ktcBar.className = "heatmap-ktc-bar";
+    const chips = [
+      { val: "all", label: "全部(RB×Ktc)" },
+      ...cbSpec.ktc_values.map(k => ({ val: String(k), label: `${colLbl}=${k}` }))
+    ];
+    ktcBar.innerHTML = `<span>梳齿视图：</span>` + chips.map(c =>
+      `<button type="button" class="heatmap-ktc-chip ${activeHeatmapKtcFilter === c.val ? "active" : ""}" onclick="setHeatmapKtcFilter('${escapeHtml(c.val)}')">${escapeHtml(c.label)}</button>`
+    ).join("");
+    el.appendChild(ktcBar);
+    ktcBarH = 38;
+  }
+
+  // Pixel-exact non-overlapping vertical layout + dynamic scrollable height for >=3 panels or dense heatmaps
+  const isHeatmap = spec.chart_type === "heatmap";
+  const topPx = isHeatmap ? (isNarrow ? 64 : 74) : (isNarrow ? 92 : 98);
+  const bottomPx = isHeatmap ? 74 : (isNarrow ? 48 : 62);
+  const gapPx = nCells > 1 ? (isNarrow ? 38 : 48) : 0;
+
+  const effTopPx = isHeatmap ? (isNarrow ? 44 : 52) : topPx;
+  const effBottomPx = isHeatmap ? (isNarrow ? 44 : 52) : bottomPx;
+  let canvasH = Math.max(200, containerH - ktcBarH);
+  if (nCells >= 3) {
+    const neededH = effTopPx + effBottomPx + nCells * 132 + (nCells - 1) * gapPx;
+    canvasH = Math.max(canvasH, neededH);
+  }
+  if (isHeatmap) {
+    let hmRowsPerCell = 6;
+    if (cbSpec.mode === "slot_sym_ktc_heatmap") {
+      const nRb = Math.max(1, (cbSpec.rb_buckets || []).length);
+      const nKtc = (cbSpec.has_ktc && (cbSpec.ktc_values || []).length > 1 && activeHeatmapKtcFilter === "all")
+        ? cbSpec.ktc_values.length
+        : 1;
+      hmRowsPerCell = nRb * nKtc;
+    } else {
+      const ysSet = new Set((spec.series || []).flatMap(s => (s.data || []).map(p => p[1])));
+      hmRowsPerCell = Math.max(1, ysSet.size);
+    }
+    if (hmRowsPerCell >= 8 || nCells >= 2) {
+      const minHmCellH = Math.max(118, Math.min(280, hmRowsPerCell * 18 + 28));
+      const neededHmH = effTopPx + effBottomPx + nCells * minHmCellH + (nCells - 1) * gapPx;
+      canvasH = Math.max(canvasH, neededHmH);
+    }
+  }
+
+  const innerEl = document.createElement("div");
+  innerEl.className = "chart-canvas-inner";
+  innerEl.style.height = `${canvasH}px`;
+  innerEl.style.minHeight = `${canvasH}px`;
+  el.appendChild(innerEl);
+
+  const chart = echarts.init(innerEl, light ? null : "dark");
   currentChart = chart;
 
-  // Pixel-exact non-overlapping vertical layout: title (8..46) -> legend (52..72) -> grids (98..h-58) -> slider (bottom:8)
-  const topPx = isNarrow ? 92 : 98;
-  const bottomPx = isNarrow ? 44 : 58;
-  const gapPx = nCells > 1 ? (isNarrow ? 38 : 48) : 0;
-  const usableH = Math.max(120, h - topPx - bottomPx - gapPx * (nCells - 1));
+  const h = canvasH;
+  const usableH = Math.max(120, h - effTopPx - effBottomPx - gapPx * (nCells - 1));
   const eachHPx = Math.max(64, Math.floor(usableH / nCells));
   const leftPx = isNarrow ? 50 : 66;
   const rightPx = isNarrow ? 18 : 42;
@@ -3055,23 +3345,59 @@ function renderChartFromSpec(spec) {
         showMaxLabel: false
       }
     }));
+    const cellYMax = {}, cellYMin = {};
+    let scXMin = xBounds ? xBounds[0] : null;
+    let scXMax = xBounds ? xBounds[1] : null;
+    spec.series.forEach(s => {
+      if (s.channel_role === "sentinel_top" || s.channel_role === "flag_overlay") return;
+      const gi = s.grid_index || 0;
+      (s.data || []).forEach(pt => {
+        const x = pt[0], y = pt[1];
+        if (typeof x === "number" && Number.isFinite(x) && !xBounds) {
+          scXMin = scXMin == null ? x : Math.min(scXMin, x);
+          scXMax = scXMax == null ? x : Math.max(scXMax, x);
+        }
+        if (typeof y === "number" && Number.isFinite(y)) {
+          cellYMax[gi] = cellYMax[gi] == null ? y : Math.max(cellYMax[gi], y);
+          cellYMin[gi] = cellYMin[gi] == null ? y : Math.min(cellYMin[gi], y);
+        }
+      });
+    });
+
+    const isCausalMode = cbSpec.mode === "causal_coupling";
+    const causalPanels = Array.isArray(cbSpec.panels) ? cbSpec.panels : [];
+    const causalSeriesMeta = cbSpec.series_meta || {};
+
     const yAxesOpt = cells.map((ck, i) => {
       const ys = (spec.y_axes && spec.y_axes[i]) || {};
-      const hasMin = typeof ys.min === "number" && Number.isFinite(ys.min);
-      const hasMax = typeof ys.max === "number" && Number.isFinite(ys.max);
+      const th = ys.threshold || (causalPanels[i] && causalPanels[i].threshold) || null;
+      let hasMin = typeof ys.min === "number" && Number.isFinite(ys.min);
+      let hasMax = typeof ys.max === "number" && Number.isFinite(ys.max);
+      let yMinVal = ys.min;
+      let yMaxVal = ys.max;
+      if (!hasMin && !hasMax && th && typeof th.value === "number" && Number.isFinite(th.value) && cellYMin[i] != null && cellYMax[i] != null) {
+        const lo = Math.min(cellYMin[i], th.value);
+        const hi = Math.max(cellYMax[i], th.value);
+        const pad = Math.max(0.5, (hi - lo) * 0.12);
+        yMinVal = Number((lo - pad).toFixed(3));
+        yMaxVal = Number((hi + pad).toFixed(3));
+        hasMin = true;
+        hasMax = true;
+      }
       const obj = {
         type: "value",
         gridIndex: i,
         scale: !(hasMin && hasMax),
         axisLine: { lineStyle: { color: sliderBorder } },
         splitLine: { lineStyle: { color: gridLine } },
-        name: ys.name || `小区 ${ck}`,
+        name: ys.panel_title || ys.name || `小区 ${ck}`,
         nameGap: 8,
         nameTextStyle: { fontSize: 11.5, color: axisAccent, fontWeight: 600, align: "left" },
         axisLabel: { fontSize: 10.5, color: subColor }
       };
-      if (hasMin) obj.min = ys.min;
-      if (hasMax) obj.max = ys.max;
+      if (hasMin) obj.min = yMinVal;
+      if (hasMax) obj.max = yMaxVal;
+      if (isIntegerAxisSpec(ys, spec.title || ck)) obj.minInterval = 1;
       return obj;
     });
     if (hasFlagOverlay) {
@@ -3108,25 +3434,14 @@ function renderChartFromSpec(spec) {
       }
     ];
 
-    const cellYMax = {}, cellYMin = {};
-    spec.series.forEach(s => {
-      if (s.channel_role === "sentinel_top" || s.channel_role === "flag_overlay") return;
-      const gi = s.grid_index || 0;
-      (s.data || []).forEach(pt => {
-        const y = pt[1];
-        if (typeof y === "number" && Number.isFinite(y)) {
-          cellYMax[gi] = cellYMax[gi] == null ? y : Math.max(cellYMax[gi], y);
-          cellYMin[gi] = cellYMin[gi] == null ? y : Math.min(cellYMin[gi], y);
-        }
-      });
-    });
-
     const mlAttached = {};
     opt.series = spec.series.map(s => {
       const gi = s.grid_index || 0;
       const isSent = s.channel_role === "sentinel_top";
       const isLine = s.channel_role === "line_metric";
       const isFlag = s.channel_role === "flag_overlay";
+      const sMeta = causalSeriesMeta[s.series_id] || {};
+      const isPeer = isCausalMode && sMeta.cell_role === "peer";
       let data = s.data || [];
       if (isSent) {
         const hi = cellYMax[gi] != null ? cellYMax[gi] : 1;
@@ -3150,12 +3465,16 @@ function renderChartFromSpec(spec) {
       } : (isLine ? {
         name: s.name,
         type: "line",
-        connectNulls: false,
+        connectNulls: isCausalMode,
         xAxisIndex: gi,
         yAxisIndex: gi,
-        showSymbol: data.length <= 60,
-        symbolSize: 5,
-        lineStyle: { width: 1.8 },
+        showSymbol: !isPeer && data.length <= 60,
+        symbolSize: 4.5,
+        lineStyle: {
+          width: isPeer ? 1.5 : 2.0,
+          type: isPeer ? "dashed" : "solid",
+          opacity: isPeer ? 0.8 : 1.0
+        },
         data: data
       } : {
         name: s.name,
@@ -3168,31 +3487,70 @@ function renderChartFromSpec(spec) {
         itemStyle: isSent ? { color: "#e54865" } : (s.channel_role === "extreme" ? { color: "#f59e0b" } : undefined),
         data: data
       });
-      if (!isSent && !isFlag && !mlAttached[gi] && spec.mark_lines && spec.mark_lines.length) {
-        const gridMls = spec.mark_lines.filter(ml => (ml.grid_index || 0) === gi);
-        if (gridMls.length) {
+      if (!isSent && !isFlag && !mlAttached[gi]) {
+        const gridMls = (spec.mark_lines || []).filter(ml => (ml.grid_index || 0) === gi);
+        const th = (spec.y_axes && spec.y_axes[gi] && spec.y_axes[gi].threshold) || (causalPanels[gi] && causalPanels[gi].threshold) || null;
+        if (gridMls.length || (th && typeof th.value === "number" && Number.isFinite(th.value))) {
           mlAttached[gi] = true;
           const mlColor = light ? "#b45309" : "#f59e0b";
-          sObj.markLine = {
-            symbol: "none",
-            silent: true,
-            lineStyle: { type: "dashed", color: mlColor, width: 1.2 },
-            data: gridMls.map((ml, mIdx) => ({
+          const visibleIdx = selectVisibleMarkLineIndices(
+            gridMls.map(ml => ({ x: ml.x_slot, priority: ml.kind === "changepoint" })),
+            scXMin, scXMax, 3, 0.08
+          );
+          const mlData = gridMls.map((ml, mIdx) => {
+            const isCp = ml.kind === "changepoint";
+            const lineCol = isCausalMode ? (isCp ? "#f43f5e" : "#22d3ee") : mlColor;
+            return {
               xAxis: ml.x_slot,
               name: ml.label,
+              lineStyle: { type: "dashed", color: lineCol, width: isCp ? 1.5 : 1.2 },
               label: {
-                show: !isNarrow,
+                show: !isNarrow && visibleIdx.has(mIdx),
                 rotate: 0,
                 position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
                 distance: [6, 4],
-                formatter: ml.label.replace(/^突变\s*/, ""),
+                formatter: String(ml.label || "").replace(/^突变\s*/, ""),
                 fontSize: 10,
-                color: mlColor,
+                color: lineCol,
                 backgroundColor: light ? "rgba(246,248,250,0.9)" : "rgba(9,16,26,0.85)",
                 padding: [2, 5],
                 borderRadius: 3
               }
-            }))
+            };
+          });
+          if (th && typeof th.value === "number" && Number.isFinite(th.value)) {
+            mlData.push({
+              yAxis: th.value,
+              name: th.label || `T* = ${th.value}`,
+              lineStyle: { type: "dashed", color: "#fbbf24", width: 1.5 },
+              label: {
+                show: true,
+                position: "insideEndTop",
+                formatter: th.label || `T* = ${th.value}`,
+                fontSize: 10,
+                color: light ? "#b45309" : "#fde68a",
+                backgroundColor: light ? "rgba(246,248,250,0.92)" : "rgba(9,16,26,0.90)",
+                padding: [2, 6],
+                borderRadius: 3
+              }
+            });
+          }
+          sObj.markLine = {
+            symbol: "none",
+            silent: false,
+            animation: false,
+            lineStyle: { type: "dashed", color: mlColor, width: 1.2 },
+            tooltip: {
+              trigger: "item",
+              formatter: (p) => {
+                const d = p && p.data ? p.data : {};
+                if (d.xAxis != null) {
+                  return `<b>${escapeHtml(d.name || "参考线")}</b><br/>时间: ${escapeHtml(formatSlotTime(d.xAxis, spec, true))}`;
+                }
+                return `<b>${escapeHtml(d.name || "阈值参考线")}</b>`;
+              }
+            },
+            data: mlData
           };
         }
       }
@@ -3219,35 +3577,185 @@ function renderChartFromSpec(spec) {
       name: s.name, type: "line", xAxisIndex: s.grid_index || 0, yAxisIndex: s.grid_index || 0, showSymbol: false, data: s.data
     }));
   } else if (spec.chart_type === "heatmap") {
-    const allPts = spec.series.flatMap(s => s.data || []);
-    const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
-    const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
-    const isSym = spec.drill_level === "sym_rb";
-    const xLabels = xs.map(x => isSym ? `sym ${x}` : formatSlotTime(x * 1000, spec, false));
-    opt.grid = cells.map((_, i) => ({
-      left: leftPx, right: 60,
-      top: topPx + i * (eachHPx + gapPx),
-      height: eachHPx
-    }));
-    opt.xAxis = cells.map((_, i) => ({
-      type: "category", gridIndex: i, data: xLabels, name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
-      axisLabel: { color: subColor, hideOverlap: true }
-    }));
-    opt.yAxis = cells.map((ck, i) => ({
-      type: "category", gridIndex: i, data: ys, name: spec.y_axes[i]?.name || `RB (${ck})`,
-      nameTextStyle: { color: axisAccent, fontWeight: 600, align: "left" },
-      axisLabel: { color: subColor }
-    }));
-    opt.visualMap = {
-      min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
-      max: spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90,
-      calculable: true, orient: "vertical", right: 10, top: "center",
-      textStyle: { color: subColor }
-    };
-    opt.series = spec.series.map(s => ({
-      name: s.name, type: "heatmap", xAxisIndex: s.grid_index || 0, yAxisIndex: s.grid_index || 0,
-      data: (s.data || []).map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2]])
-    }));
+    const metricUnit = cbSpec.metric_unit || "";
+    const unitSuffix = metricUnit ? ` ${metricUnit}` : "";
+    const aggFunc = cbSpec.agg_func || "p50";
+    opt.legend = { show: false };
+
+    if (cbSpec.mode === "slot_sym_ktc_heatmap") {
+      const xBins = cbSpec.x_bins || [];
+      const xLabels = xBins.map(b => b.key);
+      const rbBuckets = cbSpec.rb_buckets || [];
+      const ktcValues = cbSpec.ktc_values || [];
+      const hasKtc = Boolean(cbSpec.has_ktc && ktcValues.length > 0);
+      const multiKtcAll = hasKtc && ktcValues.length > 1 && activeHeatmapKtcFilter === "all";
+      const ktcCol = cbSpec.ktc_col || "Ktc";
+
+      const yLabels = [];
+      const yKeyMap = new Map();
+      if (multiKtcAll) {
+        rbBuckets.forEach(rb => {
+          ktcValues.forEach(kt => {
+            const k = `${rb}|${kt}`;
+            yKeyMap.set(k, yLabels.length);
+            yLabels.push(`RB ${rb}·C${kt}`);
+          });
+        });
+      } else {
+        rbBuckets.forEach((rb, idx) => {
+          yKeyMap.set(String(rb), idx);
+          yLabels.push(`RB ${rb}`);
+        });
+      }
+
+      const cellsData = cbSpec.cells || {};
+      const cellVals = [];
+      const hmSeries = cells.map((ck, ci) => {
+        const rawPts = cellsData[ck] || [];
+        const mapped = [];
+        rawPts.forEach(pt => {
+          const [xIdx, rbIdx, val, cnt, slot, sym, ktc] = pt;
+          if (hasKtc && activeHeatmapKtcFilter !== "all" && String(ktc) !== String(activeHeatmapKtcFilter)) return;
+          const rbStart = rbBuckets[rbIdx] != null ? rbBuckets[rbIdx] : rbIdx;
+          const yIdx = multiKtcAll ? yKeyMap.get(`${rbStart}|${ktc}`) : yKeyMap.get(String(rbStart));
+          if (yIdx == null) return;
+          mapped.push([xIdx, yIdx, val, cnt, slot, sym, ktc, rbStart, ck]);
+          if (typeof val === "number" && Number.isFinite(val)) cellVals.push(val);
+        });
+        return {
+          name: `小区 ${ck} · ${cbSpec.metric || ""} (${aggFunc})`,
+          type: "heatmap",
+          xAxisIndex: ci,
+          yAxisIndex: ci,
+          data: mapped,
+          emphasis: { itemStyle: { borderColor: titleColor, borderWidth: 1 } }
+        };
+      });
+
+      const vMin = cellVals.length ? Math.min(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125);
+      const vMax = cellVals.length ? Math.max(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90);
+      opt.tooltip = {
+        trigger: "item",
+        backgroundColor: light ? "#ffffff" : "#111c2c",
+        borderColor: light ? "#cbd5e1" : "#283c56",
+        textStyle: { color: titleColor, fontSize: 12 },
+        formatter: (p) => {
+          const d = Array.isArray(p.value) ? p.value : [];
+          const [, , val, cnt, slot, sym, ktc, rbStart, ck] = d;
+          const lines = [
+            `<b>小区 ${escapeHtml(ck ?? "")}</b>`,
+            `帧内 Slot: <b>Slot ${escapeHtml(slot ?? "—")}</b>`
+          ];
+          if (cbSpec.has_sym) lines.push(`symIdx: <b>sym ${escapeHtml(sym ?? "—")}</b>`);
+          if (hasKtc) lines.push(`梳齿 ${escapeHtml(ktcCol)}: <b>${escapeHtml(ktc ?? "—")}</b>`);
+          lines.push(`RB 段: <b>RB ${escapeHtml(rbStart ?? "—")}~${Number(rbStart ?? 0) + 15}</b>`);
+          lines.push(`聚合值 (${escapeHtml(aggFunc)}): <b>${val}${escapeHtml(unitSuffix)}</b>`);
+          lines.push(`样本数: <b>${cnt ?? "—"} 条</b>`);
+          return lines.join("<br/>");
+        }
+      };
+      opt.grid = cells.map((_, i) => ({
+        left: multiKtcAll ? Math.max(leftPx, 92) : Math.max(leftPx, 72),
+        right: 92,
+        top: effTopPx + i * (eachHPx + gapPx),
+        height: eachHPx
+      }));
+      opt.xAxis = cells.map((_, i) => ({
+        type: "category",
+        gridIndex: i,
+        data: xLabels,
+        name: (!isNarrow && i === nCells - 1) ? (spec.x_axis_name || "帧内 Slot · symIdx") : "",
+        nameLocation: "middle",
+        nameGap: xLabels.length > 10 ? 44 : 26,
+        nameTextStyle: { fontSize: 11, color: subColor },
+        axisLabel: {
+          color: subColor,
+          fontSize: 10,
+          rotate: xLabels.length > 10 ? 32 : 0,
+          hideOverlap: true
+        }
+      }));
+      opt.yAxis = cells.map((ck, i) => ({
+        type: "category",
+        gridIndex: i,
+        data: yLabels,
+        name: multiKtcAll
+          ? `RB×Ktc (${ck})`
+          : (hasKtc && activeHeatmapKtcFilter !== "all" ? `RB · ${ktcCol}=${activeHeatmapKtcFilter} (${ck})` : `RB (${ck})`),
+        nameGap: 8,
+        nameTextStyle: { color: axisAccent, fontWeight: 600, fontSize: 11, align: "left" },
+        axisLabel: { color: subColor, fontSize: 10 }
+      }));
+      opt.visualMap = {
+        dimension: 2,
+        min: vMin,
+        max: vMax === vMin ? vMin + 1 : vMax,
+        calculable: true,
+        orient: "vertical",
+        right: 10,
+        top: "center",
+        itemHeight: Math.min(180, Math.max(96, Math.floor(h * 0.38))),
+        inRange: {
+          color: light
+            ? ["#1d4ed8", "#0ea5e9", "#22c55e", "#facc15", "#f97316", "#dc2626"]
+            : ["#1e3a8a", "#0284c7", "#10b981", "#eab308", "#f97316", "#ef4444"]
+        },
+        formatter: (v) => `${Number(v).toFixed(1)}${unitSuffix}`,
+        textStyle: { color: subColor, fontSize: 10 }
+      };
+      opt.series = hmSeries;
+    } else {
+      const allPts = spec.series.flatMap(s => s.data || []);
+      const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
+      const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
+      const isSym = spec.drill_level === "sym_rb";
+      const xLabels = xs.map(x => isSym ? `sym ${x}` : formatSlotTime(x * 1000, spec, false));
+      const yLabels = ys.map(y => `RB ${y}`);
+      opt.tooltip = {
+        trigger: "item",
+        backgroundColor: light ? "#ffffff" : "#111c2c",
+        borderColor: light ? "#cbd5e1" : "#283c56",
+        textStyle: { color: titleColor, fontSize: 12 },
+        formatter: (p) => {
+          const d = Array.isArray(p.value) ? p.value : [];
+          const xLbl = xLabels[d[0]] ?? d[0];
+          const rbStart = ys[d[1]] ?? d[1];
+          const cntStr = d[3] != null ? `<br/>样本数: <b>${d[3]} 条</b>` : "";
+          return `<b>${escapeHtml(p.seriesName)}</b><br/>${isSym ? "symIdx" : "时间窗"}: <b>${escapeHtml(xLbl)}</b><br/>RB 段: <b>RB ${escapeHtml(rbStart)}~${Number(rbStart) + 15}</b><br/>聚合值 (${escapeHtml(aggFunc)}): <b>${d[2]}${escapeHtml(unitSuffix)}</b>${cntStr}`;
+        }
+      };
+      opt.grid = cells.map((_, i) => ({
+        left: Math.max(leftPx, 72), right: 92,
+        top: topPx + i * (eachHPx + gapPx),
+        height: eachHPx
+      }));
+      opt.xAxis = cells.map((_, i) => ({
+        type: "category", gridIndex: i, data: xLabels,
+        name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
+        nameLocation: "middle",
+        nameGap: 30,
+        nameTextStyle: { fontSize: 11, color: subColor },
+        axisLabel: { color: subColor, fontSize: 10, hideOverlap: true }
+      }));
+      opt.yAxis = cells.map((ck, i) => ({
+        type: "category", gridIndex: i, data: yLabels,
+        name: spec.y_axes[i]?.name || `RB (${ck})`,
+        nameGap: 8,
+        nameTextStyle: { color: axisAccent, fontWeight: 600, fontSize: 11, align: "left" },
+        axisLabel: { color: subColor, fontSize: 10 }
+      }));
+      opt.visualMap = {
+        min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
+        max: spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90,
+        calculable: true, orient: "vertical", right: 10, top: "center",
+        formatter: (v) => `${Number(v).toFixed(1)}${unitSuffix}`,
+        textStyle: { color: subColor, fontSize: 10 }
+      };
+      opt.series = spec.series.map(s => ({
+        name: s.name, type: "heatmap", xAxisIndex: s.grid_index || 0, yAxisIndex: s.grid_index || 0,
+        data: (s.data || []).map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2], p[3]])
+      }));
+    }
   } else if (spec.chart_type === "pie") {
     const s0 = spec.series[0]?.data || [];
     opt.tooltip = { trigger: "item", formatter: "{b}: {c} ({d}%)" };
@@ -3527,15 +4035,15 @@ function renderChartFromSpec(spec) {
       const did = Object.keys(spec.dataset_labels || {})[0];
       if (!ptr || !did) return;
       const [recordId, fileIdx, fileRowId, rSlot, symIdx] = ptr;
-      const dBox = document.getElementById("drillBox");
-      dBox.style.display = "block";
-      dBox.textContent = `直连 DuckDB 回查 record_id=${recordId} (row=${fileRowId}, slot=${rSlot}, symIdx=${symIdx})...`;
+      const fileLabel = spec.file_map?.[fileIdx] || fileIdx;
+      const timeLabel = formatSlotTime(rSlot, spec, true);
+      const hdr = `单点溯源 · ${fileLabel} · 原始行 ${fileRowId} · ${timeLabel} · symIdx=${symIdx}`;
+      renderDrillBoxMessage(hdr, `正在直连 DuckDB 回查 record_id=${recordId}...`);
       try {
         const res = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&record_id=${recordId}&limit=5`);
-        dBox.textContent = `单点溯源：file=${spec.file_map?.[fileIdx] || fileIdx} / 原始行=${fileRowId} / 时间=${formatSlotTime(rSlot, spec, true)} / symIdx=${symIdx}\n`
-          + JSON.stringify(res.sample_rows[0] || {}, null, 2);
+        renderDrilldownTable(hdr, res.sample_rows || []);
       } catch (e) {
-        dBox.textContent = `回查失败: ${e.message}`;
+        renderDrillBoxMessage(hdr, `回查失败: ${e.message}`);
       }
     });
   }
@@ -3545,8 +4053,9 @@ function renderChartFromSpec(spec) {
 let activeImportJobId = null;
 let importPollTimer = null;
 let pendingAutoMount = true;
-let attachL2TargetDatasetId = null;
-let attachL2TargetName = "";
+let attachMode = null; // null | "l1" | "l2"
+let attachTargetDatasetId = null;
+let attachTargetName = "";
 
 const STAGE_LABEL_MAP = {
   UPLOADING: "上传本地文件",
@@ -3571,30 +4080,45 @@ const STAGE_LABEL_MAP = {
   FAILED: "入库失败"
 };
 
+function _submitBtnIdleLabel() {
+  if (attachMode === "l1") return "挂载 SRS 数据";
+  if (attachMode === "l2") return "挂载 537 数据";
+  return "开始导入";
+}
+
 function _configureModalForMode() {
-  const isL2 = Boolean(attachL2TargetDatasetId);
-  document.getElementById("importModalTitle").textContent = isL2
-    ? `挂载 L2 537 调度跟踪至「${attachL2TargetName}」`
-    : "导入 5G NR 数据集（自动识别 SRS / 537）";
-  document.getElementById("impDisplayName").style.display = isL2 ? "none" : "block";
-  document.getElementById("impMetaRow").style.gridTemplateColumns = isL2 ? "160px" : "1fr 140px";
-  document.getElementById("impAutoMountWrap").style.display = isL2 ? "none" : "flex";
-  document.getElementById("uploadZoneTitle").textContent = isL2
-    ? "选择本地 L2 537 文件或文件夹（支持 Dest_T537* 自动筛选，16MB 分片直写）"
-    : "选择本地文件或整个文件夹（支持 NR_SRS* 与 Dest_T537* 自动分流）";
-  document.getElementById("uploadZoneSub").textContent = isL2
-    ? "自动走 L2 537 极速单趟流式入库通道，支持实时进度条与断线续传"
-    : "文件名以 NR_SRS 开头走 SRS 管道，以 Dest_T537 开头走 L2 537 流式管道（选文件夹将递归筛选目标 CSV）";
+  const isAttach = Boolean(attachTargetDatasetId && attachMode);
+  const isL1 = attachMode === "l1";
+  const isL2 = attachMode === "l2";
+  document.getElementById("importModalTitle").textContent = isL1
+    ? `补充挂载 L1 SRS 数据至「${attachTargetName}」`
+    : (isL2
+      ? `挂载 L2 537 调度跟踪至「${attachTargetName}」`
+      : "导入 5G NR 数据集（自动识别 SRS / 537）");
+  document.getElementById("impDisplayName").style.display = isAttach ? "none" : "block";
+  document.getElementById("impMetaRow").style.gridTemplateColumns = isAttach ? "160px" : "1fr 140px";
+  document.getElementById("impAutoMountWrap").style.display = isAttach ? "none" : "flex";
+  document.getElementById("uploadZoneTitle").textContent = isL1
+    ? "选择本地 L1 SRS 文件或文件夹（支持 NR_SRS* 自动筛选）"
+    : (isL2
+      ? "选择本地 L2 537 文件或文件夹（支持 Dest_T537* 自动筛选，16MB 分片直写）"
+      : "选择本地文件或整个文件夹（支持 NR_SRS* 与 Dest_T537* 自动分流）");
+  document.getElementById("uploadZoneSub").textContent = isL1
+    ? "提交至 L1 SRS 挂载入库通道，与当前数据集的 L2 537 数据自动关联"
+    : (isL2
+      ? "自动走 L2 537 极速单趟流式入库通道，支持实时进度条与断线续传"
+      : "文件名以 NR_SRS 开头走 SRS 管道，以 Dest_T537 开头走 L2 537 流式管道（选文件夹将递归筛选目标 CSV）");
   if (!activeImportJobId && !activeUploadState.active) {
-    document.getElementById("impSubmitBtn").textContent = isL2 ? "挂载 537 数据" : "开始导入";
+    document.getElementById("impSubmitBtn").textContent = _submitBtnIdleLabel();
   }
 }
 
 function openImportModal() {
   const busy = Boolean(activeImportJobId || activeUploadState.active);
   if (!busy) {
-    attachL2TargetDatasetId = null;
-    attachL2TargetName = "";
+    attachMode = null;
+    attachTargetDatasetId = null;
+    attachTargetName = "";
     _configureModalForMode();
     document.getElementById("importStatus").textContent = "";
     document.getElementById("importProgressPanel").classList.remove("active");
@@ -3605,14 +4129,15 @@ function openImportModal() {
   if (!fsCurrentPath) browseDir("");
 }
 
-function openAttachL2Modal(datasetId, displayName) {
+function _openAttachSourceModal(mode, datasetId, displayName) {
   const busy = Boolean(activeImportJobId || activeUploadState.active);
   if (busy) {
     document.getElementById("importModal").classList.add("open");
     return;
   }
-  attachL2TargetDatasetId = datasetId;
-  attachL2TargetName = displayName || datasetId;
+  attachMode = mode;
+  attachTargetDatasetId = datasetId;
+  attachTargetName = displayName || datasetId;
   selectedServerPaths.clear();
   selectedServerDirs.clear();
   selectedUploadFiles = [];
@@ -3625,6 +4150,14 @@ function openAttachL2Modal(datasetId, displayName) {
   _configureModalForMode();
   document.getElementById("importModal").classList.add("open");
   if (!fsCurrentPath) browseDir("");
+}
+
+function openAttachL1Modal(datasetId, displayName) {
+  _openAttachSourceModal("l1", datasetId, displayName);
+}
+
+function openAttachL2Modal(datasetId, displayName) {
+  _openAttachSourceModal("l2", datasetId, displayName);
 }
 
 function closeImportModal() {
@@ -3825,10 +4358,13 @@ function onLocalFolderChanged(fileList) {
     return;
   }
   selectedUploadMode = "folder";
-  const isL2Only = Boolean(attachL2TargetDatasetId);
+  const isAttach = Boolean(attachTargetDatasetId && attachMode);
+  const isL1Only = attachMode === "l1";
+  const isL2Only = attachMode === "l2";
   const csvs = all.filter(f => /\.csv$/i.test(f.name) && !/^sys_info/i.test(f.name) && !/_temp\.csv$/i.test(f.name));
   const matched = csvs.filter(f => {
     const r = classifyFilenameRoute(f.name);
+    if (isL1Only) return r === "l1_srs" || /srs/i.test(f.name);
     if (isL2Only) return r === "l2_537" || /(?:^|[^0-9])537(?:[^0-9]|$)/i.test(f.name);
     return r === "l1_srs" || r === "l2_537" || /(?:^|[^0-9])537(?:[^0-9]|$)/i.test(f.name);
   });
@@ -3836,7 +4372,7 @@ function onLocalFolderChanged(fileList) {
   const folderName = (all[0]?.webkitRelativePath || "").split("/")[0] || "本地文件夹";
   selectedUploadFolderName = folderName;
   const dispEl = document.getElementById("impDisplayName");
-  if (!isL2Only && dispEl && !dispEl.value.trim() && folderName) {
+  if (!isAttach && dispEl && !dispEl.value.trim() && folderName) {
     dispEl.value = folderName;
   }
   const srsCnt = selectedUploadFiles.filter(f => classifyFilenameRoute(f.name) === "l1_srs").length;
@@ -4195,12 +4731,14 @@ async function pollImportJob(jobId) {
     lastKnownCompletedFiles = -1;
     lastKnownJobDatasetId = "";
     btn.disabled = false;
-    btn.textContent = attachL2TargetDatasetId ? "挂载 537 数据" : "开始导入";
+    btn.textContent = _submitBtnIdleLabel();
     if (job.status === "COMPLETED" && job.result) {
       const res = job.result;
       const ds = res.dataset;
       const isL2Attach = res.l2_files_attached !== undefined && res.l2_files_attached !== null;
-      if (!isL2Attach && pendingAutoMount && activeSessionId && ds?.dataset_id) {
+      const isL1Attach = res.l1_files_attached !== undefined && res.l1_files_attached !== null;
+      const isAnyAttach = isL2Attach || isL1Attach || Boolean(attachTargetDatasetId && attachMode);
+      if (!isAnyAttach && pendingAutoMount && activeSessionId && ds?.dataset_id) {
         await api(`/api/sessions/${activeSessionId}/datasets`, {
           method: "PUT",
           body: JSON.stringify({ dataset_id: ds.dataset_id, role_arm: "SINGLE", enabled: true })
@@ -4211,9 +4749,13 @@ async function pollImportJob(jobId) {
       selectedUploadFiles = [];
       renderSelectedPills();
       renderUploadPills("");
-      if (!isL2Attach) document.getElementById("impDisplayName").value = "";
+      if (!isAnyAttach) document.getElementById("impDisplayName").value = "";
       stEl.style.color = "var(--status-ok)";
-      if (isL2Attach) {
+      if (isL1Attach) {
+        const cntFiles = res.l1_files_attached ?? res.files_ingested ?? 0;
+        const cntRows = res.valid_flow_rows ?? res.total_l1_rows ?? 0;
+        stEl.textContent = `L1 SRS 挂载成功：${ds?.display_name || ""}（共 ${cntFiles} 份文件，有效流控行 ${cntRows}，现可执行 5 步联合分析）`;
+      } else if (isL2Attach) {
         stEl.textContent = `L2 537 挂载成功：${ds?.display_name || ""}（共 ${res.l2_files_attached} 份文件，${res.total_l2_rows} 行，现可执行 5 步联合分析）`;
       } else {
         const stypes = ds?.source_types || [];
@@ -4242,7 +4784,7 @@ async function pollImportJob(jobId) {
     }
     activeImportJobId = null;
     btn.disabled = false;
-    btn.textContent = attachL2TargetDatasetId ? "挂载 537 数据" : "开始导入";
+    btn.textContent = _submitBtnIdleLabel();
     stEl.style.color = "var(--status-err)";
     stEl.textContent = `进度查询中断：${err.message}（可点击左侧“刷新”同步后台已入库数据）`;
     await refreshDatasetsOnly();
@@ -4257,9 +4799,114 @@ async function submitImport() {
   const scsKhz = parseInt(document.getElementById("impScsKhz").value, 10) || 30;
   pendingAutoMount = document.getElementById("impAutoMount").checked;
 
+  // 补充挂载 L1 SRS 分支（服务器路径走 attach-l1-jobs，本地上传走 attach-l1-upload）
+  if (attachTargetDatasetId && attachMode === "l1") {
+    const targetId = attachTargetDatasetId;
+    btn.disabled = true;
+    btn.textContent = "挂载中...";
+    stEl.style.color = "var(--accent)";
+    pollFailStreak = 0;
+    lastKnownCompletedFiles = -1;
+    lastKnownJobDatasetId = targetId;
+    try {
+      if (importTab === "browse") {
+        const paths = Array.from(selectedServerPaths);
+        if (!paths.length) throw new Error("请至少勾选 L1 SRS 文件/文件夹，或点击“+ 添加此文件夹”");
+        renderImportProgress({
+          status: "RUNNING", stage: "QUEUED", percent: 2, total_files: paths.length, completed_files: 0,
+          message: `正在提交 ${paths.length} 项 L1 SRS 路径进入后台无损 ETL 挂载...`,
+          logs: [`已提交 ${paths.length} 项 L1 SRS 路径，正在启动后台 L1 SRS 挂载...`]
+        });
+        const job = await api(`/api/datasets/${encodeURIComponent(targetId)}/attach-l1-jobs`, {
+          method: "POST",
+          body: JSON.stringify({ input_paths: paths, scs_khz: scsKhz })
+        });
+        activeImportJobId = job.job_id;
+        renderImportProgress(job);
+        pollImportJob(job.job_id);
+      } else {
+        if (!selectedUploadFiles.length) throw new Error("请先选择本地 L1 SRS CSV 文件或文件夹");
+        const fd = new FormData();
+        selectedUploadFiles.forEach(f => fd.append("files", f, f.name));
+        fd.append("scs_khz", String(scsKhz));
+        activeUploadState = { active: true, cancelled: false, xhr: null, batchId: null };
+        const totalBytes = selectedUploadFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+        renderImportProgress({
+          status: "RUNNING", stage: "UPLOADING", percent: 5,
+          total_files: selectedUploadFiles.length, completed_files: 0,
+          message: `正在上传 ${selectedUploadFiles.length} 份 L1 SRS 文件（${formatBytes(totalBytes)}）...`,
+          logs: [`正在上传 ${selectedUploadFiles.length} 份 L1 SRS 文件至 attach-l1-upload...`]
+        });
+        let resp;
+        try {
+          resp = await uploadWithProgress(
+            `/api/datasets/${encodeURIComponent(targetId)}/attach-l1-upload`,
+            fd,
+            (loaded, total) => {
+              const pct = total > 0 ? Math.max(5, Math.min(85, Math.round((loaded / total) * 85))) : 40;
+              renderImportProgress({
+                status: "RUNNING", stage: "UPLOADING", percent: pct,
+                total_files: selectedUploadFiles.length, completed_files: 0,
+                message: `上传 L1 SRS 文件中（${formatBytes(loaded)} / ${formatBytes(total)}）...`,
+                logs: [`上传进度 ${pct}%（完成后将自动执行 L1 SRS 入库挂载）`]
+              });
+            }
+          );
+        } finally {
+          activeUploadState = { active: false, cancelled: false, xhr: null, batchId: null };
+        }
+        if (resp && resp.job_id) {
+          activeImportJobId = resp.job_id;
+          renderImportProgress(resp);
+          pollImportJob(resp.job_id);
+        } else {
+          const ds = resp?.dataset;
+          const cntFiles = resp?.l1_files_attached ?? resp?.files_ingested ?? selectedUploadFiles.length;
+          const cntRows = resp?.valid_flow_rows ?? resp?.total_l1_rows ?? 0;
+          renderImportProgress({
+            status: "COMPLETED", stage: "COMPLETED", percent: 100,
+            total_files: cntFiles, completed_files: cntFiles,
+            valid_flow_rows: cntRows,
+            message: `L1 SRS 挂载完成（${cntFiles} 份文件，有效流控行 ${cntRows}）`,
+            logs: [`L1 SRS 上传并入库完成：${ds?.display_name || attachTargetName}`]
+          });
+          selectedUploadFiles = [];
+          renderUploadPills("");
+          btn.disabled = false;
+          btn.textContent = _submitBtnIdleLabel();
+          stEl.style.color = "var(--status-ok)";
+          stEl.textContent = `L1 SRS 挂载成功：${ds?.display_name || attachTargetName}（共 ${cntFiles} 份文件，有效流控行 ${cntRows}）`;
+          await refreshAll();
+        }
+      }
+    } catch (err) {
+      activeImportJobId = null;
+      if (err.name === "UploadAbortError") {
+        btn.disabled = false;
+        btn.textContent = _submitBtnIdleLabel();
+        stEl.style.color = "var(--status-warn)";
+        stEl.textContent = "已取消 L1 SRS 本地上传";
+        await refreshDatasetsOnly();
+        return;
+      }
+      const recovered = await syncBackgroundImports();
+      await refreshDatasetsOnly();
+      if (!recovered) {
+        btn.disabled = false;
+        btn.textContent = _submitBtnIdleLabel();
+        stEl.style.color = "var(--status-err)";
+        stEl.textContent = `L1 SRS 挂载失败：${err.message}`;
+      } else {
+        stEl.style.color = "var(--accent)";
+        stEl.textContent = "检测到后台 L1 SRS 挂载任务仍在运行，已自动重新接管实时进度...";
+      }
+    }
+    return;
+  }
+
   // 挂载 L2 537 分支（非阻塞后台流式入库 + 16MB 分片上传 + 实时进度条 + 即时取消）
-  if (attachL2TargetDatasetId) {
-    const targetId = attachL2TargetDatasetId;
+  if (attachTargetDatasetId && attachMode === "l2") {
+    const targetId = attachTargetDatasetId;
     btn.disabled = true;
     btn.textContent = "挂载中...";
     stEl.style.color = "var(--accent)";
@@ -4292,7 +4939,7 @@ async function submitImport() {
       activeImportJobId = null;
       if (err.name === "UploadAbortError") {
         btn.disabled = false;
-        btn.textContent = "挂载 537 数据";
+        btn.textContent = _submitBtnIdleLabel();
         stEl.style.color = "var(--status-warn)";
         stEl.textContent = "已取消 L2 537 上传（远端临时分片已清理）";
         await refreshDatasetsOnly();
@@ -4302,7 +4949,7 @@ async function submitImport() {
       await refreshDatasetsOnly();
       if (!recovered) {
         btn.disabled = false;
-        btn.textContent = "挂载 537 数据";
+        btn.textContent = _submitBtnIdleLabel();
         stEl.style.color = "var(--status-err)";
         stEl.textContent = `L2 537 挂载失败：${err.message}`;
       } else {

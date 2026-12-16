@@ -21,7 +21,7 @@ from ..cancel import CancellationToken, OperationCancelledError
 from ..config import AppSettings, load_settings
 from ..data.duckdb_session import open_session_duckdb
 from ..data.etl_l2_537 import attach_l2_537_to_dataset
-from ..data.etl_srs import ingest_dataset
+from ..data.etl_srs import attach_l1_srs_to_dataset, ingest_dataset
 from ..knowledge.crystallizer import aggregate_probe_leaderboard, apply_field_catalog_patch
 from ..logging_ctx import mask_sensitive_text
 from ..schemas import (
@@ -51,6 +51,12 @@ class AttachL2Request(BaseModel):
     scs_khz: int = 30
 
 
+class AttachL1Request(BaseModel):
+    input_paths: list[str]
+    scs_khz: int = 30
+    workers: int | None = None
+
+
 class JointAnalysisRequest(BaseModel):
     dataset_ids: list[str]
     feature_flag_field: str = "codeUsrSpfFlag"
@@ -64,6 +70,7 @@ class UploadSessionCreateRequest(BaseModel):
     scs_khz: int = 30
     file_count: int = 0
     target_dataset_id: str | None = None
+    attach_source_type: str | None = None
 
 
 class DatasetPatchRequest(BaseModel):
@@ -355,6 +362,11 @@ class _ImportJobStore:
                     f"L2 537 挂载成功：{ds_name}（{result.get('l2_files_attached', 0)} 份文件，"
                     f"共 {result.get('total_l2_rows', 0)} 行）"
                 )
+            elif result.get("l1_files_attached") is not None:
+                job["message"] = (
+                    f"L1 SRS 挂载成功：{ds_name}（{result.get('l1_files_attached', 0)} 份文件，"
+                    f"有效流控行 {result.get('valid_flow_rows', 0)}）"
+                )
             else:
                 stypes = ds_obj.get("source_types") or []
                 row_label = "有效行" if stypes == ["l2_537"] else "有效流控行"
@@ -416,6 +428,7 @@ class _UploadBatchStore:
         scs_khz: int,
         file_count: int,
         target_dataset_id: str | None = None,
+        attach_source_type: str | None = None,
     ) -> dict[str, Any]:
         batch_id = f"up_{uuid.uuid4().hex[:10]}"
         batch_dir = self._uploads_root / batch_id
@@ -428,13 +441,19 @@ class _UploadBatchStore:
             "scs_khz": int(scs_khz) or 30,
             "expected_file_count": int(file_count),
             "target_dataset_id": (target_dataset_id or "").strip() or None,
+            "attach_source_type": (attach_source_type or "").strip().lower() or None,
             "files": {},  # file_index -> {"name": ..., "path": ..., "bytes_written": ...}
             "committed_job_id": None,
             "aborted": False,
         }
         with self._lock:
             self._batches[batch_id] = rec
-            return {"batch_id": batch_id, "scs_khz": rec["scs_khz"], "target_dataset_id": rec["target_dataset_id"]}
+            return {
+                "batch_id": batch_id,
+                "scs_khz": rec["scs_khz"],
+                "target_dataset_id": rec["target_dataset_id"],
+                "attach_source_type": rec["attach_source_type"],
+            }
 
     def get(self, batch_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -635,6 +654,70 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         t.start()
         return import_jobs.get(job_id) or job
 
+    def _launch_attach_l1_job(
+        *,
+        dataset_id: str,
+        input_paths: list[str],
+        scs_khz: int = 30,
+        workers: int | None = None,
+        cleanup_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        target_ds = rt.db.get_dataset(dataset_id)
+        if target_ds is None:
+            raise HTTPException(status_code=404, detail="目标数据集不存在")
+        job = import_jobs.create(display_name=target_ds.display_name, input_count=len(input_paths))
+        job_id = job["job_id"]
+        cancel_tok = import_jobs.get_token(job_id)
+        if cleanup_dir is not None:
+            import_jobs.register_cleanup_dir(job_id, cleanup_dir)
+        import_jobs.update(
+            job_id,
+            {
+                "dataset_id": dataset_id,
+                "display_name": target_ds.display_name,
+                "stage": "QUEUED",
+                "percent": 2,
+                "message": f"已创建 L1 SRS 挂载任务（{len(input_paths)} 项输入 -> {target_ds.display_name}）...",
+            },
+        )
+
+        def _worker() -> None:
+            try:
+                res = attach_l1_srs_to_dataset(
+                    input_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    dataset_id=dataset_id,
+                    scs_khz=scs_khz,
+                    workers=workers,
+                    progress_callback=lambda ev: import_jobs.update(job_id, ev),
+                    cancel_token=cancel_tok,
+                )
+                ds_after = rt.db.get_dataset(dataset_id)
+                total_rows = sum(int(r.get("total_rows") or 0) for r in res)
+                valid_flow_rows = sum(int(r.get("valid_flow_rows") or 0) for r in res)
+                import_jobs.complete(
+                    job_id,
+                    {
+                        "dataset": ds_after.model_dump() if ds_after else target_ds.model_dump(),
+                        "l1_files_attached": len(res),
+                        "total_l1_rows": total_rows,
+                        "files_ingested": len(res),
+                        "valid_flow_rows": valid_flow_rows,
+                    },
+                )
+            except OperationCancelledError as exc:
+                import_jobs.mark_cancelled(job_id, exc.reason)
+            except Exception as exc:
+                if cancel_tok is not None and cancel_tok.is_cancelled():
+                    import_jobs.mark_cancelled(job_id, cancel_tok.reason)
+                else:
+                    import_jobs.fail(job_id, str(exc))
+
+        t = threading.Thread(target=_worker, name=f"l1-attach-{job_id}", daemon=True)
+        t.start()
+        return import_jobs.get(job_id) or job
+
     # ---------------- Datasets ----------------
     @app.get("/api/datasets")
     def list_datasets() -> list[dict[str, Any]]:
@@ -684,6 +767,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             scs_khz=req.scs_khz,
             file_count=req.file_count,
             target_dataset_id=req.target_dataset_id,
+            attach_source_type=req.attach_source_type,
         )
 
     @app.post("/api/datasets/upload-sessions/{batch_id}/chunks")
@@ -772,12 +856,30 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         batch_dir = Path(batch["batch_dir"])
         target_ds_id = batch.get("target_dataset_id")
         if target_ds_id:
-            job = _launch_attach_l2_job(
-                dataset_id=target_ds_id,
-                input_paths=saved_paths,
-                scs_khz=int(batch.get("scs_khz") or 30),
-                cleanup_dir=batch_dir,
-            )
+            attach_src = str(batch.get("attach_source_type") or "").strip().lower()
+            use_l1 = attach_src == "l1_srs"
+            if not attach_src:
+                target_ds = rt.db.get_dataset(target_ds_id)
+                if target_ds is not None and "l2_537" in target_ds.source_types and "l1_srs" not in target_ds.source_types:
+                    from ..data.header_norm import classify_source_type_by_filename
+
+                    inferred_types = {classify_source_type_by_filename(Path(p).name) for p in saved_paths}
+                    if inferred_types == {"l1_srs"}:
+                        use_l1 = True
+            if use_l1:
+                job = _launch_attach_l1_job(
+                    dataset_id=target_ds_id,
+                    input_paths=saved_paths,
+                    scs_khz=int(batch.get("scs_khz") or 30),
+                    cleanup_dir=batch_dir,
+                )
+            else:
+                job = _launch_attach_l2_job(
+                    dataset_id=target_ds_id,
+                    input_paths=saved_paths,
+                    scs_khz=int(batch.get("scs_khz") or 30),
+                    cleanup_dir=batch_dir,
+                )
         else:
             job = _launch_import_job(
                 input_paths=saved_paths,
@@ -1529,6 +1631,89 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 "dataset": ds.model_dump() if ds else {"dataset_id": dataset_id},
                 "l2_files_attached": len(res),
                 "total_l2_rows": sum(int(r.get("total_rows") or 0) for r in res),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/datasets/{dataset_id}/attach-l1-jobs")
+    def start_attach_l1_job(dataset_id: str, req: AttachL1Request) -> dict[str, Any]:
+        """UX-07：非阻塞启动 L1 SRS 后台无损入库挂载任务，配合 GET /api/datasets/import-jobs/{job_id} 实时展示进度。"""
+        if not req.input_paths:
+            raise HTTPException(status_code=400, detail="请至少选择一个 L1 SRS CSV 文件或目录")
+        return _launch_attach_l1_job(
+            dataset_id=dataset_id,
+            input_paths=req.input_paths,
+            scs_khz=req.scs_khz,
+            workers=req.workers,
+        )
+
+    @app.post("/api/datasets/{dataset_id}/attach-l1")
+    async def attach_l1_dataset(dataset_id: str, req: AttachL1Request) -> dict[str, Any]:
+        """UX-07：将 L1 SRS CSV 挂载入库至既有数据集（如纯 L2 537 数据集），启用 L1×L2 联合分析。"""
+        if rt.db.get_dataset(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="目标数据集不存在")
+        try:
+            res = await run_in_threadpool(
+                lambda: attach_l1_srs_to_dataset(
+                    req.input_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    dataset_id=dataset_id,
+                    scs_khz=req.scs_khz,
+                    workers=req.workers,
+                )
+            )
+            ds = rt.db.get_dataset(dataset_id)
+            return {
+                "dataset": ds.model_dump() if ds else {"dataset_id": dataset_id},
+                "l1_files_attached": len(res),
+                "total_l1_rows": sum(int(r.get("total_rows") or 0) for r in res),
+                "valid_flow_rows": sum(int(r.get("valid_flow_rows") or 0) for r in res),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/datasets/{dataset_id}/attach-l1-upload")
+    async def attach_l1_dataset_upload(
+        dataset_id: str,
+        files: list[UploadFile] = File(...),
+        scs_khz: int = Form(30),
+    ) -> dict[str, Any]:
+        """UX-07：从工作台浏览器直接上传本地 L1 SRS CSV 并挂载至目标数据集。"""
+        if rt.db.get_dataset(dataset_id) is None:
+            raise HTTPException(status_code=404, detail="目标数据集不存在")
+        if not files:
+            raise HTTPException(status_code=400, detail="请至少选择一个 L1 SRS CSV 文件")
+        batch_dir = cfg.workspace_dir / "uploads" / f"l1_{uuid.uuid4().hex[:10]}"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        saved_paths: list[str] = []
+        try:
+            for f in files:
+                safe_name = Path(f.filename or f"l1_srs_{len(saved_paths)}.csv").name
+                dst = batch_dir / safe_name
+                with dst.open("wb") as out:
+                    while True:
+                        buf = await f.read(4 * 1024 * 1024)
+                        if not buf:
+                            break
+                        await run_in_threadpool(out.write, buf)
+                await f.close()
+                saved_paths.append(str(dst))
+            res = await run_in_threadpool(
+                lambda: attach_l1_srs_to_dataset(
+                    saved_paths,
+                    settings=cfg,
+                    db=rt.db,
+                    dataset_id=dataset_id,
+                    scs_khz=scs_khz,
+                )
+            )
+            ds = rt.db.get_dataset(dataset_id)
+            return {
+                "dataset": ds.model_dump() if ds else {"dataset_id": dataset_id},
+                "l1_files_attached": len(res),
+                "total_l1_rows": sum(int(r.get("total_rows") or 0) for r in res),
+                "valid_flow_rows": sum(int(r.get("valid_flow_rows") or 0) for r in res),
             }
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

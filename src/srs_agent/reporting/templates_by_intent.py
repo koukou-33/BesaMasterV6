@@ -1134,12 +1134,20 @@ def build_deterministic_pairwise_chat_summary(
     return "\n".join(lines[:4])
 
 
+TDD_REMOTE_CLI_CONCEPT_ID = "fp_tdd_remote_cli_symbol_decay"
+TDD_REMOTE_CLI_CONCEPT_NOTE = (
+    "5G TDD Special Slot 内前序 SRS 符号底噪极高、后序符号明显回落，"
+    "符合超过 GP 保护间隔的大气波导/远端下行交叉时隙干扰物理指纹"
+)
+
+
 def _build_subgroup_ni_sections(
     artifacts: list[ToolArtifact],
     claim_index: dict[tuple[str, str], str],
 ) -> tuple[str, str]:
-    """IB-01：将 SUBGROUP_RANK（如 symIdx 符号级排行与 freqAntNi/srsLocCellNiPerSeg 频域干扰分布）
-    渲染为零幻觉报告块与精简对话栏摘要行（全量 {{claim:id}} 绑定）。
+    """IB-01 + UAT-02：将 SUBGROUP_RANK（含按小区拆分 per_cell_subgroups/per_cell_spread、
+    Slot×symIdx / Ktc 分解、TDD 远端交叉时隙/大气波导指纹 fp_tdd_remote_cli_symbol_decay
+    及 freqAntNi/srsLocCellNiPerSeg 频域干扰分布）渲染为零幻觉报告块与精简对话栏摘要行（全量 {{claim:id}} 绑定）。
     """
     sub_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SUBGROUP_RANK), None)
     if sub_art is None:
@@ -1151,6 +1159,12 @@ def _build_subgroup_ni_sections(
     spread = sd.get("subgroup_spread") or {}
     ni_arr = sd.get("freq_domain_ni_arrays") or []
     ni_sp = sd.get("freq_domain_ni_spread") or {}
+    per_cell_sub = sd.get("per_cell_subgroups") or {}
+    per_cell_sp = sd.get("per_cell_spread") or {}
+    top_anom_cell = str(sd.get("top_anomalous_cell") or "").strip()
+    slot_sym_bd = sd.get("slot_sym_breakdown")
+    ktc_bd = sd.get("ktc_breakdown")
+    tdd_fp = sd.get("tdd_remote_cli_fingerprint") or {}
 
     def _sc(mp: str) -> str | None:
         cid = claim_index.get((sub_art.artifact_id, mp))
@@ -1159,8 +1173,76 @@ def _build_subgroup_ni_sections(
     rep_lines: list[str] = []
     chat_bits: list[str] = []
 
+    if isinstance(tdd_fp, dict) and tdd_fp.get("detected"):
+        fp_cell = str(tdd_fp.get("cell_key") or top_anom_cell or "").strip()
+        early_sym = tdd_fp.get("early_sym")
+        late_sym = tdd_fp.get("late_sym")
+        c_decay = _sc("$.tdd_remote_cli_fingerprint.decay_db")
+        c_ep50 = _sc("$.tdd_remote_cli_fingerprint.early_p50")
+        c_lp50 = _sc("$.tdd_remote_cli_fingerprint.late_p50")
+        sym_desc_parts: list[str] = []
+        if fp_cell:
+            sym_desc_parts.append(f"异常小区 `{fp_cell}`")
+        if early_sym is not None and late_sym is not None:
+            e_txt = f"`symIdx={early_sym}`" + (f"（P50={c_ep50}）" if c_ep50 else "")
+            l_txt = f"`symIdx={late_sym}`" + (f"（P50={c_lp50}）" if c_lp50 else "")
+            sym_desc_parts.append(f"由前序 {e_txt} 向后序 {l_txt} 呈明显衰减")
+        if c_decay:
+            sym_desc_parts.append(f"衰减幅度 {c_decay}")
+        fp_head = "，".join(sym_desc_parts)
+        rep_lines.append(f"**物理指纹命中（`{TDD_REMOTE_CLI_CONCEPT_ID}`）**")
+        if fp_head:
+            rep_lines.append(f"- **实测符号衰减特征**：{fp_head}。")
+        rep_lines.append(f"- **领域物理机理**：{TDD_REMOTE_CLI_CONCEPT_NOTE}。")
+        chat_fp = f"命中 `{TDD_REMOTE_CLI_CONCEPT_ID}`（大气波导/远端交叉时隙干扰指纹"
+        if fp_cell:
+            chat_fp += f"，聚焦小区 `{fp_cell}`"
+        if c_decay:
+            chat_fp += f"，符号衰减 {c_decay}"
+        chat_fp += "）"
+        chat_bits.append(chat_fp)
+
+    if isinstance(per_cell_sub, dict) and per_cell_sub:
+        ordered_cells = list(per_cell_sub.keys())
+        if top_anom_cell and top_anom_cell in ordered_cells:
+            ordered_cells.remove(top_anom_cell)
+            ordered_cells.insert(0, top_anom_cell)
+        rep_lines.append(f"**分小区时域/分组分布拆解（按 `{grp}` 聚合 `{metric}`，避免多小区混算稀释）**")
+        for ck in ordered_cells[:4]:
+            rows_c = per_cell_sub.get(ck) or []
+            sp_c = per_cell_sp.get(ck) if isinstance(per_cell_sp, dict) else None
+            c_delta_c = _sc(f"$.per_cell_spread.{ck}.delta")
+            row_tags: list[str] = []
+            for ri, row in enumerate(rows_c[:6]):
+                gv = row.get("group_value") if row.get("group_value") is not None else row.get("group")
+                g_lbl = f"`{grp}={gv}`" if grp == "symIdx" else f"`{gv}`"
+                c_p50_c = _sc(f"$.per_cell_subgroups.{ck}[{ri}].p50")
+                c_mean_c = _sc(f"$.per_cell_subgroups.{ck}[{ri}].mean")
+                if c_p50_c:
+                    row_tags.append(f"{g_lbl} P50={c_p50_c}")
+                elif c_mean_c:
+                    row_tags.append(f"{g_lbl} 均值={c_mean_c}")
+                elif gv is not None:
+                    row_tags.append(g_lbl)
+            role_tag = "（主要异常小区）" if (top_anom_cell and ck == top_anom_cell) else ""
+            sp_seg = ""
+            if c_delta_c and isinstance(sp_c, dict) and sp_c.get("high_group") is not None and sp_c.get("low_group") is not None:
+                hg_c = f"`{grp}={sp_c['high_group']}`" if grp == "symIdx" else f"`{sp_c['high_group']}`"
+                lg_c = f"`{grp}={sp_c['low_group']}`" if grp == "symIdx" else f"`{sp_c['low_group']}`"
+                sp_seg = f"，极差 {c_delta_c}（高点 {hg_c} vs 低点 {lg_c}）"
+                if ck == (top_anom_cell or ordered_cells[0]):
+                    chat_bits.append(f"小区 `{ck}` `{grp}` 极差 {c_delta_c}（{hg_c} vs {lg_c}）")
+            elif c_delta_c:
+                sp_seg = f"，极差 {c_delta_c}"
+                if ck == (top_anom_cell or ordered_cells[0]):
+                    chat_bits.append(f"小区 `{ck}` `{grp}` 极差 {c_delta_c}")
+            if row_tags or sp_seg:
+                body_c = ("、".join(row_tags) if row_tags else "已完成分组统计") + sp_seg
+                rep_lines.append(f"- **小区 `{ck}`{role_tag}**：{body_c}。")
+
     if ranking:
-        rep_lines.append(f"**时域/分组分布排行（按 `{grp}` 聚合 `{metric}`）**")
+        hdr_prefix = "全量汇总参考" if (isinstance(per_cell_sub, dict) and per_cell_sub) else "时域/分组分布排行"
+        rep_lines.append(f"**{hdr_prefix}（按 `{grp}` 聚合 `{metric}`）**")
         for i, row in enumerate(ranking[:6]):
             g_val = str(row.get("group_value") if row.get("group_value") is not None else (row.get("group") or ""))
             g_tag = f"`{grp}={g_val}`" if grp == "symIdx" else f"分组 `{g_val}`"
@@ -1183,7 +1265,114 @@ def _build_subgroup_ni_sections(
             hg = f"`{grp}={spread['high_group']}`" if grp == "symIdx" else f"`{spread['high_group']}`"
             lg = f"`{grp}={spread['low_group']}`" if grp == "symIdx" else f"`{spread['low_group']}`"
             rep_lines.append(f"- **极差对比**：最高 {hg} 相对最低 {lg} 差值 {c_sp}。")
-            chat_bits.append(f"时域 `{grp}` 极差 {c_sp}（高点 {hg} vs 低点 {lg}）")
+            if not any("极差" in b for b in chat_bits):
+                chat_bits.append(f"时域 `{grp}` 极差 {c_sp}（高点 {hg} vs 低点 {lg}）")
+
+    # Slot × symIdx 精细维度分解（聚焦主要异常小区）
+    if slot_sym_bd:
+        ss_items: list[str] = []
+        if isinstance(slot_sym_bd, dict):
+            target_ck = top_anom_cell if (top_anom_cell and top_anom_cell in slot_sym_bd) else next(iter(slot_sym_bd.keys()), "")
+            rows_ss = slot_sym_bd.get(target_ck) or []
+            for idx_ss, it in enumerate(rows_ss[:6]):
+                sl_v = it.get("slot") if it.get("slot") is not None else it.get("slot_in_frame")
+                sy_v = it.get("symIdx") if it.get("symIdx") is not None else it.get("sym")
+                c_ss_p50 = _sc(f"$.slot_sym_breakdown.{target_ck}[{idx_ss}].p50")
+                if sl_v is not None and sy_v is not None:
+                    lbl = f"`S{sl_v}·sym{sy_v}`"
+                    ss_items.append(f"{lbl} P50={c_ss_p50}" if c_ss_p50 else lbl)
+            if ss_items:
+                rep_lines.append(f"**时隙×符号精细分解（小区 `{target_ck}`）**")
+                rep_lines.append("- Top 关注时隙符号组合：" + "、".join(ss_items) + "。")
+        elif isinstance(slot_sym_bd, list):
+            for idx_ss, it in enumerate(slot_sym_bd[:6]):
+                ck_v = it.get("cell_key")
+                sl_v = it.get("slot") if it.get("slot") is not None else it.get("slot_in_frame")
+                sy_v = it.get("symIdx") if it.get("symIdx") is not None else it.get("sym")
+                c_ss_p50 = _sc(f"$.slot_sym_breakdown[{idx_ss}].p50")
+                if sl_v is not None and sy_v is not None:
+                    lbl = f"小区 `{ck_v}` `S{sl_v}·sym{sy_v}`" if ck_v else f"`S{sl_v}·sym{sy_v}`"
+                    ss_items.append(f"{lbl} P50={c_ss_p50}" if c_ss_p50 else lbl)
+            if ss_items:
+                rep_lines.append("**时隙×符号精细分解**")
+                rep_lines.append("- Top 关注时隙符号组合：" + "、".join(ss_items) + "。")
+
+    # Ktc 梳齿维度分解（兼容 dict[ktc_col -> dict[cell_key -> list]] 及平铺 dict/list 两种形态）
+    ktc_sp = sd.get("ktc_spread") or {}
+    if ktc_bd:
+        ktc_items: list[str] = []
+        ktc_spread_notes: list[str] = []
+        ktc_hdr_cell = ""
+        if isinstance(ktc_bd, dict):
+            first_val = next(iter(ktc_bd.values()), None)
+            if isinstance(first_val, dict):
+                # Track A 嵌套结构: ktc_breakdown[ktc_col][cell_key] = [{"value": ..., "n": ..., "p50": ...}, ...]
+                for kc, kc_map in list(ktc_bd.items())[:2]:
+                    if not isinstance(kc_map, dict) or not kc_map:
+                        continue
+                    target_ck = top_anom_cell if (top_anom_cell and top_anom_cell in kc_map) else next(iter(kc_map.keys()), "")
+                    ktc_hdr_cell = ktc_hdr_cell or target_ck
+                    rows_k = kc_map.get(target_ck) or []
+                    vals_k = [
+                        it.get("value")
+                        for it in rows_k[:6]
+                        if isinstance(it, dict) and it.get("value") is not None
+                    ]
+                    if vals_k:
+                        ktc_items.append(
+                            f"`{kc}` 分组（" + "、".join(f"`Ktc={v}`" for v in vals_k) + "）"
+                        )
+                    sp_kc = ((ktc_sp.get(kc) or {}).get(target_ck)) if isinstance(ktc_sp, dict) else None
+                    c_ksp = _sc(f"$.ktc_spread.{kc}.{target_ck}.delta")
+                    if c_ksp and isinstance(sp_kc, dict) and sp_kc.get("high_value") is not None and sp_kc.get("low_value") is not None:
+                        ktc_spread_notes.append(
+                            f"`{kc}` 梳齿极差 {c_ksp}（`Ktc={sp_kc['high_value']}` vs `Ktc={sp_kc['low_value']}`）"
+                        )
+            else:
+                target_ck = top_anom_cell if (top_anom_cell and top_anom_cell in ktc_bd) else next(iter(ktc_bd.keys()), "")
+                ktc_hdr_cell = target_ck
+                rows_k = ktc_bd.get(target_ck) or []
+                for idx_k, it in enumerate(rows_k[:6]):
+                    kv = it.get("ktc")
+                    if kv is None:
+                        kv = (
+                            it.get("ktc_val")
+                            if it.get("ktc_val") is not None
+                            else (
+                                it.get("ktcIdx")
+                                if it.get("ktcIdx") is not None
+                                else (it.get("value") if it.get("value") is not None else it.get("group_value"))
+                            )
+                        )
+                    c_k_p50 = _sc(f"$.ktc_breakdown.{target_ck}[{idx_k}].p50")
+                    if kv is not None:
+                        lbl = f"`Ktc={kv}`"
+                        ktc_items.append(f"{lbl} P50={c_k_p50}" if c_k_p50 else lbl)
+        elif isinstance(ktc_bd, list):
+            for idx_k, it in enumerate(ktc_bd[:6]):
+                ck_v = it.get("cell_key")
+                kv = it.get("ktc")
+                if kv is None:
+                    kv = (
+                        it.get("ktc_val")
+                        if it.get("ktc_val") is not None
+                        else (
+                            it.get("ktcIdx")
+                            if it.get("ktcIdx") is not None
+                            else (it.get("value") if it.get("value") is not None else it.get("group_value"))
+                        )
+                    )
+                c_k_p50 = _sc(f"$.ktc_breakdown[{idx_k}].p50")
+                if kv is not None:
+                    lbl = f"小区 `{ck_v}` `Ktc={kv}`" if ck_v else f"`Ktc={kv}`"
+                    ktc_items.append(f"{lbl} P50={c_k_p50}" if c_k_p50 else lbl)
+        if ktc_items or ktc_spread_notes:
+            hdr_c = f"（小区 `{ktc_hdr_cell}`）" if ktc_hdr_cell else ""
+            rep_lines.append(f"**梳齿维度分解{hdr_c}**")
+            if ktc_items:
+                rep_lines.append("- 各梳齿分组：" + "；".join(ktc_items) + "。")
+            if ktc_spread_notes:
+                rep_lines.append("- 梳齿间差异：" + "；".join(ktc_spread_notes) + "。")
 
     if ni_arr:
         rep_lines.append("**频域/分段干扰阵列分布**")
@@ -1211,6 +1400,89 @@ def _build_subgroup_ni_sections(
     rep_block = "\n".join(rep_lines) if rep_lines else ""
     chat_line = ("- **时频域分布**：" + "；".join(chat_bits)) if chat_bits else ""
     return rep_block, chat_line
+
+
+def _build_multi_metric_stats_section(
+    artifacts: list[ToolArtifact],
+    claim_index: dict[tuple[str, str], str],
+    *,
+    primary_metric: str = "",
+) -> tuple[str, str]:
+    """UAT-05：当 ANOMALY_DIAGNOSE 同时采集了多指标 STATS_SUMMARY（如 TA + RSRP），
+    补充输出次级指标及全指标的分小区定量统计摘要（100% 绑定 {{claim:id}}）。
+    """
+    stats_art = next((a for a in artifacts if a.evidence_type == EvidenceType.STATS_SUMMARY), None)
+    if stats_art is None:
+        return "", ""
+    stats_map = (stats_art.summary_dict or {}).get("metrics") or {}
+    valid_metrics = [
+        (m_name, st)
+        for m_name, st in stats_map.items()
+        if isinstance(st, dict) and int(st.get("valid_cnt") or 0) > 0
+    ]
+    secondary_items = [
+        (m_name, st)
+        for m_name, st in valid_metrics
+        if not primary_metric or m_name.lower() != primary_metric.lower()
+    ]
+    if not secondary_items:
+        return "", ""
+
+    def _sc(mp: str) -> str | None:
+        cid = claim_index.get((stats_art.artifact_id, mp))
+        return f"{{{{claim:{cid}}}}}" if cid else None
+
+    rep_lines = ["**伴随观测指标定量统计（多指标协同核查）**"]
+    chat_bits: list[str] = []
+    for m_name, st in secondary_items[:4]:
+        by_cell = st.get("by_cell") or {}
+        if len(by_cell) >= 2:
+            cell_parts: list[str] = []
+            for ck in sorted(by_cell.keys())[:6]:
+                c_p50 = _sc(f"$.metrics.{m_name}.by_cell.{ck}.p50")
+                c_p95 = _sc(f"$.metrics.{m_name}.by_cell.{ck}.p95")
+                c_min = _sc(f"$.metrics.{m_name}.by_cell.{ck}.min")
+                c_max = _sc(f"$.metrics.{m_name}.by_cell.{ck}.max")
+                segs = [
+                    s
+                    for s in (
+                        f"P50={c_p50}" if c_p50 else "",
+                        f"P95={c_p95}" if c_p95 else "",
+                        f"范围 {c_min}~{c_max}" if (c_min and c_max) else "",
+                    )
+                    if s
+                ]
+                if segs:
+                    cell_parts.append(f"小区 `{ck}`（{'，'.join(segs)}）")
+            if cell_parts:
+                rep_lines.append(f"- **`{m_name}` 分小区统计**：{'；'.join(cell_parts)}。")
+                c_g50 = _sc(f"$.metrics.{m_name}.p50")
+                c_g95 = _sc(f"$.metrics.{m_name}.p95")
+                if c_g50:
+                    chat_bits.append(f"`{m_name}` P50={c_g50}" + (f"/P95={c_g95}" if c_g95 else ""))
+        else:
+            c_p50 = _sc(f"$.metrics.{m_name}.p50")
+            c_p95 = _sc(f"$.metrics.{m_name}.p95")
+            c_min = _sc(f"$.metrics.{m_name}.min")
+            c_max = _sc(f"$.metrics.{m_name}.max")
+            segs = [
+                s
+                for s in (
+                    f"P50={c_p50}" if c_p50 else "",
+                    f"P95={c_p95}" if c_p95 else "",
+                    f"范围 {c_min}~{c_max}" if (c_min and c_max) else "",
+                )
+                if s
+            ]
+            if segs:
+                rep_lines.append(f"- **`{m_name}` 统计**：{'，'.join(segs)}。")
+                if c_p50:
+                    chat_bits.append(f"`{m_name}` P50={c_p50}" + (f"/P95={c_p95}" if c_p95 else ""))
+
+    if len(rep_lines) <= 1:
+        return "", ""
+    chat_line = ("- **伴随指标统计**：" + "；".join(chat_bits)) if chat_bits else ""
+    return "\n".join(rep_lines), chat_line
 
 
 def _build_sql_exploration_sections(
@@ -1573,6 +1845,9 @@ def build_deterministic_chat_summary_template(
         cps = cp_data.get("changepoints") or []
         divs = cp_data.get("cross_cell_divergences") or []
         metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
+        _, multi_stats_chat_line = _build_multi_metric_stats_section(
+            artifacts, claim_index, primary_metric=metric_name
+        )
 
         def _cpc(mp: str) -> str | None:
             cid = claim_index.get((cp_art.artifact_id, mp))
@@ -1611,6 +1886,8 @@ def build_deterministic_chat_summary_template(
                 if cid_ad:
                     dv0 = divs[0]
                     lines.append(f"- 跨小区最大同帧差值 {cid_ad}（{dv0['wall_time']}，SFN {dv0['sfn']}）")
+            if multi_stats_chat_line:
+                lines.append(multi_stats_chat_line)
             lines.extend(sec_chat_lines[:2])
             return "\n".join(lines[:6])
 
@@ -1632,6 +1909,8 @@ def build_deterministic_chat_summary_template(
             lines.extend(sql_chat_lines[:2])
         if sub_chat_line:
             lines.append(sub_chat_line)
+        if multi_stats_chat_line:
+            lines.append(multi_stats_chat_line)
         if divs and not sql_chat_lines:
             cid_ad = _cpc("$.changepoint_scan.cross_cell_divergences[0].abs_diff")
             if cid_ad:
@@ -2263,6 +2542,15 @@ def build_deterministic_report_template(
 
     if cp_art is not None and not (act_art is not None and ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT):
         metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
+        multi_stats_rep_block, _ = _build_multi_metric_stats_section(
+            artifacts, claim_index, primary_metric=metric_name
+        )
+
+        def _append_cp_extras(base_text: str) -> str:
+            if multi_stats_rep_block:
+                return _append_extra_rep(f"{base_text}\n\n{multi_stats_rep_block}")
+            return _append_extra_rep(base_text)
+
         div_note = _build_div_note()
         total_det = int(cp_data.get("total_detected_changepoints") or len(cps))
         bucket_map = cp_data.get("time_bucket_summary") or {}
@@ -2319,7 +2607,7 @@ def build_deterministic_report_template(
                 disp_s = f"精选展示 {c_disp}代表事件" if c_disp else "精选展示代表事件"
                 b_suffix = f"；分时段原始跳变分布：{'、'.join(b_parts)}" if b_parts else ""
                 header_cnt += f"（按时间分段与平台显著性{disp_s}{b_suffix}）"
-            return _append_extra_rep(
+            return _append_cp_extras(
                 f"{unparsed_warn_prefix}{prefix}{header_cnt}：\n"
                 + "\n".join(ev_lines)
                 + asym_block
@@ -2340,7 +2628,7 @@ def build_deterministic_report_template(
             otr_txt = f"（共 {c_obs}样本）"
         else:
             otr_txt = ""
-        return _append_extra_rep(
+        return _append_cp_extras(
             f"{unparsed_warn_prefix}{prefix}`{metric_name}` 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳。{div_note}"
         )
 

@@ -82,9 +82,17 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bP(?:05|10|25|50|75|90|95|99)\b", re.IGNORECASE),     # 分位数名称
     re.compile(r"\bTop[\-\s]?\d+\b", re.IGNORECASE),                    # Top-1 / Top-3 排名标识
     re.compile(r"(?<![A-Za-z0-9_])\d+_\d+(?![A-Za-z0-9_])"),            # cell_key 如 1_101 / 2_302
+    # 无害射频时频/梳齿/假说/面板标签：S3·sym10、Ktc=2/4、Panel 1~4、H1~H6（严禁豁免携带任何统计单位的数值）
     re.compile(
-        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|bwpId|crnti|AMBR|record_id|slot|SFN|RB|流|层|条件|步|份|art_|ds_|ana_)"
-        rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-]\s*\d+)?(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?"
+        rf"(?<![A-Za-z0-9_.+\-])S\d{{1,3}}\s*[·\-/:]\s*sym\s*\d{{1,2}}(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+        rf"|(?<![A-Za-z0-9_.+\-])(?:Panel|面板)\s*\d{{1,2}}(?:\s*[~～\-]\s*\d{{1,2}})?(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+        rf"|(?<![A-Za-z0-9_.+\-])H[1-9](?:\s*[~～\-/、]\s*H?[1-9])*(?![A-Za-z0-9_.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+        rf"|(?<![A-Za-z0-9_.+\-])(?:假设)\s*[1-9](?:\s*[~～\-/、]\s*[1-9])*(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|sym|符号|ktcIdx|ktcType|combIdx|combOffset|ktc|bwpId|crnti|AMBR|record_id|slotId|subFrmNum|frmNum|slot|时隙|SFN|TTI|RB段|RB|流|层|条件|步|份|art_|ds_|ana_)"
+        rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-/、]\s*\d+)*(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?"
         r"|(?:突变|变点|独立事件|同帧分歧)\s*#\s*\d+(?![0-9.])",
         re.IGNORECASE,
     ),

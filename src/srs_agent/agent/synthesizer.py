@@ -17,6 +17,8 @@ from typing import Any
 from ..llm.client import InternalLLMClient
 from ..reporting.renderer import render_final_report_markdown
 from ..reporting.templates_by_intent import (
+    TDD_REMOTE_CLI_CONCEPT_ID,
+    TDD_REMOTE_CLI_CONCEPT_NOTE,
     build_deterministic_chat_summary_template,
     build_deterministic_report_template,
     clean_qualitative_evidence,
@@ -45,6 +47,30 @@ from .memory import get_linked_plans
 
 MAX_VERIFIER_REPAIRS = 2
 _CLAIM_PLACEHOLDER_RE = re.compile(r"\{\{\s*claim:[A-Za-z0-9_\-]+\s*\}\}")
+_BLOCK_MD_START_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|>\s+|\d+\.\s+|\|)")
+_H2_HEADING_LINE_RE = re.compile(r"(?m)^##\s+(?:[一二三四五六七八九十]+[、.．]\s*)?(.+?)\s*$")
+_H1_HEADING_LINE_RE = re.compile(r"(?m)^#\s+(?:[一二三四五六七八九十]+[、.．]\s*)?(.+?)\s*$")
+
+
+def _normalize_direct_answer_headings(text: str) -> str:
+    """将正文内部误生成的 H1/H2 标题（如 `## 一、背景与诊断范围`）降级为 `### 背景与诊断范围`，避免与外层报告 `## 一、核心结论` 重号。"""
+    s = _H2_HEADING_LINE_RE.sub(r"### \1", str(text or ""))
+    s = _H1_HEADING_LINE_RE.sub(r"### \1", s)
+    return s
+
+
+def _join_prefix_and_body(unparsed_warn_prefix: str, prefix: str, body: str) -> str:
+    """将告警/上下文前缀与正文安全拼接；若正文以块级 Markdown 构造开头（如 `#`/`-`/`*`/`>`/编号列表/表格），强制插入 `\\n\\n` 防止破坏渲染。"""
+    clean_body = _normalize_direct_answer_headings((body or "").strip())
+    lead = f"{unparsed_warn_prefix}{prefix}".strip()
+    if not lead:
+        return clean_body
+    if not clean_body:
+        return lead
+    if _BLOCK_MD_START_RE.match(clean_body):
+        return f"{lead}\n\n{clean_body}"
+    return f"{lead}{clean_body}"
+
 
 _SCALE_SENSITIVE_ROLES = {
     "PROPAGATION_DELAY",
@@ -466,14 +492,73 @@ def _build_llm_synthesis_input(
     sub_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SUBGROUP_RANK), None)
     if sub_art is not None:
         sd_sub = sub_art.summary_dict or {}
-        structured_input["subgroup_rank"] = {
+        tdd_fp = sd_sub.get("tdd_remote_cli_fingerprint")
+        subgroup_payload: dict[str, Any] = {
             "group_col": sd_sub.get("group_col") or sd_sub.get("group_by"),
             "metric": sd_sub.get("metric"),
             "subgroups": (sd_sub.get("subgroups") or sd_sub.get("ranking") or [])[:8],
             "subgroup_spread": sd_sub.get("subgroup_spread"),
+            "per_cell_subgroups": sd_sub.get("per_cell_subgroups"),
+            "per_cell_spread": sd_sub.get("per_cell_spread"),
+            "top_anomalous_cell": sd_sub.get("top_anomalous_cell"),
+            "per_cell_freq_ni": sd_sub.get("per_cell_freq_ni"),
+            "slot_sym_breakdown": sd_sub.get("slot_sym_breakdown"),
+            "ktc_breakdown": sd_sub.get("ktc_breakdown"),
+            "ktc_spread": sd_sub.get("ktc_spread"),
+            "tdd_remote_cli_fingerprint": tdd_fp,
             "freq_domain_ni_arrays": sd_sub.get("freq_domain_ni_arrays"),
             "freq_domain_ni_spread": sd_sub.get("freq_domain_ni_spread"),
         }
+        structured_input["subgroup_rank"] = subgroup_payload
+        structured_input["subgroup_summary"] = subgroup_payload
+        if isinstance(tdd_fp, dict) and tdd_fp.get("detected"):
+            concept_note = TDD_REMOTE_CLI_CONCEPT_NOTE
+            for fp_rule in getattr(rt.catalog, "first_principles", None) or []:
+                if isinstance(fp_rule, dict) and fp_rule.get("rule_id") == TDD_REMOTE_CLI_CONCEPT_ID:
+                    concept_note = TDD_REMOTE_CLI_CONCEPT_NOTE
+                    break
+            structured_input.setdefault("domain_concepts", []).append(
+                {
+                    "rule_id": TDD_REMOTE_CLI_CONCEPT_ID,
+                    "expected": "TDD_ATMOSPHERIC_DUCTING_OR_REMOTE_CLI",
+                    "note": concept_note,
+                    "cell_key": tdd_fp.get("cell_key") or sd_sub.get("top_anomalous_cell"),
+                    "early_sym": tdd_fp.get("early_sym"),
+                    "late_sym": tdd_fp.get("late_sym"),
+                    "decay_claim": claim_index.get(
+                        (sub_art.artifact_id, "$.tdd_remote_cli_fingerprint.decay_db")
+                    ),
+                }
+            )
+
+    stats_art = next((a for a in artifacts if a.evidence_type == EvidenceType.STATS_SUMMARY), None)
+    if stats_art is not None:
+        st_metrics = (stats_art.summary_dict or {}).get("metrics") or {}
+        if len(st_metrics) >= 2:
+            mm_summary: dict[str, Any] = {}
+            for m_k, m_obj in list(st_metrics.items())[:6]:
+                if not isinstance(m_obj, dict) or int(m_obj.get("valid_cnt") or 0) <= 0:
+                    continue
+                by_c = m_obj.get("by_cell") or {}
+                cell_claims: dict[str, Any] = {}
+                for ck in sorted(by_c.keys())[:6]:
+                    c_map = {
+                        k: cid
+                        for k in ("p50", "p95", "min", "max", "std_dev", "valid_cnt")
+                        if (cid := claim_index.get((stats_art.artifact_id, f"$.metrics.{m_k}.by_cell.{ck}.{k}")))
+                    }
+                    if c_map:
+                        cell_claims[ck] = c_map
+                mm_summary[m_k] = {
+                    "overall_claims": {
+                        k: cid
+                        for k in ("p50", "p95", "min", "max", "std_dev", "valid_cnt")
+                        if (cid := claim_index.get((stats_art.artifact_id, f"$.metrics.{m_k}.{k}")))
+                    },
+                    "by_cell_claims": cell_claims,
+                }
+            if mm_summary:
+                structured_input["multi_metric_stats"] = mm_summary
 
     sql_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SQL_EXPLORATION), None)
     if sql_art is not None and (sql_art.summary_dict or {}).get("sql_rows"):
@@ -495,16 +580,19 @@ def _build_llm_synthesis_input(
     sys_prompt = (
         "你是 5G NR L1 SRS 与基带物理层诊断报告撰写专家。请严格基于输入 JSON 中的已核验声明表（claim_table）、"
         "活跃无线背景知识（domain_facts / entity_profiles，如 4.9G vs 2.6G 频段路损、共站拓扑、单用户假设）、"
+        "领域物理指纹规则（domain_concepts，如 fp_tdd_remote_cli_symbol_decay）、"
         "持久化因果假设账本（hypothesis_ledger）、跨计划关联摘要（linked_plans）与字段字典语义（field_contexts），"
         '同步生成双层输出 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
-        "绝对红线（违反任意一条将被零幻觉核验器拦截并触发自修复）：\n"
-        "1) 严禁手写任何不在 claim_table 中的裸数字：包括实测值、差值、百分比、阈值、帧数、相关系数、样本/事件计数（如 3次/5条/2个小区），以及任何未在 claim_table 登记的时长/时延（如 40ms/2s）！若某时长未测量，请定性描述（如“短时快速震荡”），严禁估算或编造毫秒数。\n"
+        "绝对红线（违反任意一条将被零幻觉核验器拦截并触发自修复，务必一次写对实现 0 修复通过）：\n"
+        "1) 严禁手写任何不在 claim_table 中的裸数字：包括所有实测值、均值/中位数/P95、差值、百分比、阈值、帧数、相关系数、样本/事件/小区计数（如 3次/5条/2个小区），以及任何未在 claim_table 登记的时长/时延（如 40ms/2s）！\n"
+        "   - 特别注意：严禁从 artifacts_overview.highlights、subgroup_summary、sql_exploration 或 field_contexts 中直接抄写未绑定 {{claim:cX}} 的裸数字！凡在工具文本中出现但未在 claim_table 登记的数字，一律改为定性描述（如“显著升高/明显回落/短时快速震荡”），绝不手写原数。\n"
         "2) 所有实测统计数值必须 100% 使用 {{claim:cX}} 占位符锚定，且 cX 必须精确存在于输入 claim_table 中！\n"
         "   - 注意：{{claim:cX}} 渲染时已自动包含单位（如 `1 次`、`88 条`、`-6.2 dB`），占位符后**不要重复书写相同单位**（正确：`共识别 {{claim:c1}}独立事件` 或 `有效样本 {{claim:c2}}`；错误：`{{claim:c1}} 次`、`{{claim:c2}} 条`）。\n"
-        "   - 仅射频载波频段代号（如 4.9G / 2.6G / n79 / n41）、小区/帧标识（如 101小区 / 101_1 / SFN 151）及 domain_facts 原词允许直接引用，严禁借背景数字伪造统计单位（dB / dBm / % / ms）。\n"
-        "3) 章节与条目编号严禁使用阿拉伯数字（如 1. 2. 3.），必须使用中文序号（一、二、三、）与无序列表 `- `。\n"
-        "4) chat_summary 为面向中间对话栏的精简结论（3~5 行无序列表，<= 420 字，严禁使用破折号 —— 或 —，必须使用 {{claim:cX}} 锚定核心数值）。\n"
-        "5) 严禁迎合用户错误前提与颠倒变化方向：在撰写「由 A 变至 B」或跨版本对比结论前，必须严格核对 claim_table 中两个数值的实际大小与差值正负号（B > A 必须写「升至/上升/提高」，B < A 必须写「降至/下降/回落」）。若用户提问隐含的预设前提（如问「为啥吞吐掉了」）与实测差值方向相反，必须在首句明确纠偏（如「实测核心指标未下降，反而上升」），绝不允许顺从错误前提把数值上升写成「降至」。"
+        "   - 仅无害射频坐标与实体标识允许直接引用：载波频段（4.9G / 2.6G / n79 / n41）、小区/帧/时隙/符号/梳齿标识（101小区 / 101_1 / SFN 151 / Slot 3 / S3·sym10 / symIdx=10 / Ktc=2 / Panel 1~4 / H1~H6）及 domain_facts 原词；凡携带统计单位（dB / dBm / % / pp / Ts / ms / s）的数值 100% 必须使用 {{claim:cX}}。\n"
+        "3) 标题与编号规范：report_markdown 内部严禁使用 `# ` 或 `## ` 一二级标题（避免与外层报告 `## 一、核心结论` 重复编号），请统一使用 `### ` 三级标题或 `**一、...**` 加粗小节与无序列表 `- `；严禁使用阿拉伯数字条目编号（如 1. 2. 3.）。\n"
+        "4) 若输入包含 domain_concepts（例如 fp_tdd_remote_cli_symbol_decay 大气波导/远端下行交叉时隙干扰物理指纹）或 multi_metric_stats（多指标统计），必须在 report_markdown 与 chat_summary 中完整体现该物理指纹机理及全部目标指标的定量结论。\n"
+        "5) chat_summary 为面向中间对话栏的精简结论（3~5 行无序列表，<= 420 字，严禁使用破折号 —— 或 —，必须使用 {{claim:cX}} 锚定核心数值）。\n"
+        "6) 严禁迎合用户错误前提与颠倒变化方向：在撰写「由 A 变至 B」或跨版本对比结论前，必须严格核对 claim_table 中两个数值的实际大小与差值正负号（B > A 必须写「升至/上升/提高」，B < A 必须写「降至/下降/回落」）。若用户提问隐含的预设前提（如问「为啥吞吐掉了」）与实测差值方向相反，必须在首句明确纠偏（如「实测核心指标未下降，反而上升」），绝不允许顺从错误前提把数值上升写成「降至」。"
     )
     return sys_prompt, structured_input
 
@@ -970,11 +1058,8 @@ def run_synthesis_superstep(
 
                 # 通过核验，或已满 2 轮自修复进入独立颗粒度降级保底
                 if diag_res["report_valid"]:
-                    clean_rep = cand_rep.strip()
-                    chosen_report_tpl = (
-                        f"{unparsed_warn_prefix}{prefix}{clean_rep}"
-                        if (unparsed_warn_prefix or prefix)
-                        else clean_rep
+                    chosen_report_tpl = _join_prefix_and_body(
+                        unparsed_warn_prefix, prefix, cand_rep
                     )
                     c_ctx["llm_synthesis_used"] = True
                     c_ctx["llm_synthesis_fallback_reason"] = None
@@ -1006,11 +1091,8 @@ def run_synthesis_superstep(
                     active_facts=active_facts,
                 )
                 if prev_diag["report_valid"]:
-                    clean_rep = prev_draft_report.strip()
-                    chosen_report_tpl = (
-                        f"{unparsed_warn_prefix}{prefix}{clean_rep}"
-                        if (unparsed_warn_prefix or prefix)
-                        else clean_rep
+                    chosen_report_tpl = _join_prefix_and_body(
+                        unparsed_warn_prefix, prefix, prev_draft_report
                     )
                     c_ctx["llm_synthesis_used"] = True
                     c_ctx["llm_synthesis_fallback_reason"] = None
@@ -1038,6 +1120,7 @@ def run_synthesis_superstep(
             claims,
             domain_fact_texts=active_facts,
         )
+    rendered_ans = _normalize_direct_answer_headings(rendered_ans)
 
     all_errs = claim_errs + ans_errs
     if all_errs:

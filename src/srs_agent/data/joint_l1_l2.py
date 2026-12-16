@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from typing import Any
 
 import duckdb
@@ -24,6 +25,22 @@ from .header_norm import sql_ident
 _EPOCH_BASE_MS = 0  # 1970-01-01T00:00:00Z
 _WALL_EPOCH_MIN_MS = 100_000_000_000
 _DAY_MS = 86_400_000
+_AMBR_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([kmgKMG](?:bps|b/s|b)?)?$")
+_AMBR_UNIT_MULT = {"k": 1e3, "m": 1e6, "g": 1e9}
+
+
+def _natural_ambr_sort_key(val: Any) -> tuple[Any, ...]:
+    """自然排序 AMBR 键：兼容纯数字（200 < 500 < 1000）与带宽字符串（200M < 500M < 1000M < 1G）。"""
+    s = str(val).strip()
+    m = _AMBR_UNIT_RE.match(s)
+    if m:
+        num = float(m.group(1))
+        unit = (m.group(2) or "").lower()
+        mult = _AMBR_UNIT_MULT.get(unit[0], 1.0) if unit else 1.0
+        return (0, num * mult, s)
+    parts = re.split(r"(\d+)", s)
+    nat = tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in parts if p)
+    return (1, nat, s)
 
 
 def _ci_col(cols: set[str], *candidates: str) -> str | None:
@@ -243,12 +260,13 @@ def extract_ambr_crnti_mapping(
             entry["end_epoch_ms"] = ed_ms
             entry["end_time"] = ed_hms
 
+    ordered_ambr_map = {k: ambr_map[k] for k in sorted(ambr_map.keys(), key=_natural_ambr_sort_key)}
     shared_crntis = sorted(ck for ck, owners in crnti_owners.items() if len(owners) > 1)
     return {
         "available": True,
-        "ambr_count": len(ambr_map),
+        "ambr_count": len(ordered_ambr_map),
         "shared_crntis_across_ambrs": shared_crntis,
-        "ambrs": ambr_map,
+        "ambrs": ordered_ambr_map,
     }
 
 
@@ -385,7 +403,8 @@ def compute_l2_537_user_kpis(
             "mean_tb0SchMcs": round(float(r[14]), 4) if r[14] is not None else None,
         }
 
-    return {"available": True, "filter": "schErrCode==0x0 AND schType==DRB", "per_ambr": per_ambr}
+    ordered_per_ambr = {k: per_ambr[k] for k in sorted(per_ambr.keys(), key=_natural_ambr_sort_key)}
+    return {"available": True, "filter": "schErrCode==0x0 AND schType==DRB", "per_ambr": ordered_per_ambr}
 
 
 def _filter_epoch_consistency(
@@ -429,7 +448,7 @@ def extract_l2_537_user_series(
     shm_c = _ci_col(l2_cols, "tb0SchMcs", "dlMcs")
 
     ds_lit = dataset_id.replace("'", "''")
-    ambr_lit = str(ambr).replace("'", "''")
+    ambr_lit = str(ambr).strip().replace("'", "''")
     drb_cond = _drb_valid_where_sql(l2_cols)
     aq = sql_ident(ambr_c)
 
@@ -1076,9 +1095,9 @@ def compare_joint_ambr_ab(
     """步骤 5：拉齐相同 AMBR 用户在 A/B 两组数据中的 L2 537 + L1 SRS 全维度指标并生成细化对比洞察。"""
     ambrs_a = set((ds_a.get("ambr_mapping") or {}).get("ambrs", {}).keys())
     ambrs_b = set((ds_b.get("ambr_mapping") or {}).get("ambrs", {}).keys())
-    common = sorted(ambrs_a & ambrs_b)
-    only_a = sorted(ambrs_a - ambrs_b)
-    only_b = sorted(ambrs_b - ambrs_a)
+    common = sorted(ambrs_a & ambrs_b, key=_natural_ambr_sort_key)
+    only_a = sorted(ambrs_a - ambrs_b, key=_natural_ambr_sort_key)
+    only_b = sorted(ambrs_b - ambrs_a, key=_natural_ambr_sort_key)
 
     l2_a = (ds_a.get("l2_kpis") or {}).get("per_ambr") or {}
     l2_b = (ds_b.get("l2_kpis") or {}).get("per_ambr") or {}

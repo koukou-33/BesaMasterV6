@@ -34,6 +34,41 @@ def _call_with_optional_unit(fn: Any, *args: Any, unit: str | None = None, **kwa
     return fn(*args, **kwargs)
 
 
+def _detect_tdd_remote_cli_decay(
+    sym_p50_rows: list[tuple[int, float, int]],
+    *,
+    min_decay_db: float = 3.0,
+) -> dict[str, Any] | None:
+    """检测 TDD 远端交叉时隙干扰 / 大气波导符号衰减指纹（前序 symIdx<=11 显著高于后序 symIdx>=12 且呈清晰回落趋势）。"""
+    valid = sorted(
+        [(int(sy), float(p50), int(n)) for sy, p50, n in sym_p50_rows if sy is not None and p50 is not None and n >= 1],
+        key=lambda x: x[0],
+    )
+    early = [(sy, p50) for sy, p50, _ in valid if sy <= 11]
+    late = [(sy, p50) for sy, p50, _ in valid if sy >= 12]
+    if not early or not late:
+        return None
+    early_sym, early_p50 = max(early, key=lambda x: x[1])
+    late_sym, late_p50 = min(late, key=lambda x: x[1])
+    decay_db = round(early_p50 - late_p50, 3)
+    if decay_db < min_decay_db:
+        return None
+    early_mean = sum(p for _, p in early) / len(early)
+    late_mean = sum(p for _, p in late) / len(late)
+    if early_mean <= late_mean:
+        return None
+    # 确保从高干扰前序符号向后序符号总体呈衰减回落（无后序符号显著反超前序峰值）
+    if any(p > early_p50 + 0.5 for sy, p, _ in valid if early_sym < sy <= late_sym):
+        return None
+    return {
+        "early_sym": int(early_sym),
+        "early_p50": round(float(early_p50), 3),
+        "late_sym": int(late_sym),
+        "late_p50": round(float(late_p50), 3),
+        "decay_db": decay_db,
+    }
+
+
 def run_compute_stats(
     rt: ToolRuntime,
     *,
@@ -73,10 +108,6 @@ def run_compute_stats(
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
 
     unmapped_queried: list[str] = []
-    for m in target_metrics:
-        if not rt.catalog.is_mapped_field(m, "l1_srs"):
-            unmapped_queried.append(m)
-
     claims: dict[str, ClaimableMetric] = {}
     suspected_hits: list[dict[str, Any]] = []
     limitations: list[str] = []
@@ -97,6 +128,13 @@ def run_compute_stats(
         has_l1 = bool(meta.get("has_l1"))
         active_src, avail = bind_primary_metric_view(con, meta, target_metrics)
         summary_dict["active_source_type"] = active_src
+        for m in target_metrics:
+            if not (
+                rt.catalog.is_mapped_field(m, active_src)
+                or rt.catalog.is_mapped_field(m, "l1_srs")
+                or rt.catalog.is_mapped_field(m, "l2_537")
+            ):
+                unmapped_queried.append(m)
         if meta.get("actual_time_range"):
             summary_dict["actual_time_range"] = meta["actual_time_range"]
         valid_metrics = [m for m in target_metrics if m in avail]
@@ -227,7 +265,7 @@ def run_compute_stats(
                 ds_a, ds_b = dataset_ids[0], dataset_ids[1]
                 comps: dict[str, Any] = {}
                 for m in valid_metrics:
-                    unit = rt.catalog.get_field_unit(m)
+                    unit = rt.catalog.get_field_unit(m, active_src)
                     c_res = _call_with_optional_unit(
                         compute_ab_comparison,
                         con,
@@ -402,7 +440,138 @@ def run_compute_stats(
                 else:
                     highlights = f"按 {grp_col} 未检出显著子群差异"
 
-                # IB-01 频域干扰数组分解：若数据集包含 freqAntNi[*] 或 srsLocCellNiPerSeg[*]，补充各频段/天线 P50 统计
+                # V-52 (UAT-02): 多小区隔离防稀释——当按非 cell_key 维度分组且存在 >1 小区时，同步计算分小区子群与极差并置顶最高极差异常小区
+                distinct_cells: list[str] = []
+                if "cell_key" in avail:
+                    c_rows = con.execute(
+                        "SELECT DISTINCT CAST(cell_key AS VARCHAR) FROM v_l1_srs_valid WHERE cell_key IS NOT NULL ORDER BY 1 LIMIT 12"
+                    ).fetchall()
+                    distinct_cells = [str(r[0]) for r in c_rows if r[0] is not None]
+
+                mq_sg = sql_ident(m)
+                gq_sg = sql_ident(grp_col)
+                delta_unit_sg = "dB" if "dB" in unit_sg else unit_sg
+
+                if grp_col != "cell_key" and len(distinct_cells) > 1:
+                    cell_base_rows = con.execute(
+                        f"""
+                        SELECT CAST(cell_key AS VARCHAR) AS ck, AVG({mq_sg}), STDDEV_SAMP({mq_sg})
+                        FROM v_l1_srs_valid
+                        WHERE cell_key IS NOT NULL AND {mq_sg} IS NOT NULL
+                        GROUP BY 1
+                        """
+                    ).fetchall()
+                    cell_base: dict[str, tuple[float, float]] = {
+                        str(r[0]): (float(r[1]), max(0.5, float(r[2] or 0.5)))
+                        for r in cell_base_rows
+                        if r[0] is not None and r[1] is not None
+                    }
+                    cell_sg_rows = con.execute(
+                        f"""
+                        SELECT CAST(cell_key AS VARCHAR) AS ck, {gq_sg} AS grp,
+                               COUNT({mq_sg}) AS n, AVG({mq_sg}) AS mean_v,
+                               QUANTILE_CONT({mq_sg}, 0.50) AS p50,
+                               QUANTILE_CONT({mq_sg}, 0.95) AS p95
+                        FROM v_l1_srs_valid
+                        WHERE cell_key IS NOT NULL AND {gq_sg} IS NOT NULL AND {mq_sg} IS NOT NULL
+                        GROUP BY 1, 2
+                        HAVING COUNT({mq_sg}) >= 1
+                        """
+                    ).fetchall()
+                    raw_by_cell: dict[str, list[dict[str, Any]]] = {ck: [] for ck in distinct_cells}
+                    for r in cell_sg_rows:
+                        ck = str(r[0])
+                        if ck not in raw_by_cell or ck not in cell_base:
+                            continue
+                        c_mean, c_std = cell_base[ck]
+                        m_val = float(r[3])
+                        d_cell = m_val - c_mean
+                        eff_cell = abs(d_cell) / c_std
+                        raw_by_cell[ck].append(
+                            {
+                                "group_col": grp_col,
+                                "group_value": r[1],
+                                "n": int(r[2]),
+                                "mean": round(m_val, 4),
+                                "p50": round(float(r[4]), 4) if r[4] is not None else None,
+                                "p95": round(float(r[5]), 4) if r[5] is not None else None,
+                                "delta_vs_cell": round(d_cell, 4),
+                                "effect_size": round(eff_cell, 4),
+                            }
+                        )
+                    per_cell_subgroups: dict[str, list[dict[str, Any]]] = {}
+                    per_cell_spread: dict[str, dict[str, Any]] = {}
+                    for ck in distinct_cells:
+                        items = sorted(raw_by_cell.get(ck) or [], key=lambda x: x["effect_size"], reverse=True)[:16]
+                        if not items:
+                            continue
+                        per_cell_subgroups[ck] = items
+                        c_p50s = [(it.get("group_value"), float(it["p50"])) for it in items if it.get("p50") is not None]
+                        if len(c_p50s) >= 2:
+                            c_hi_g, c_hi_v = max(c_p50s, key=lambda x: x[1])
+                            c_lo_g, c_lo_v = min(c_p50s, key=lambda x: x[1])
+                            per_cell_spread[ck] = {
+                                "high_group": c_hi_g,
+                                "high_p50": round(c_hi_v, 3),
+                                "low_group": c_lo_g,
+                                "low_p50": round(c_lo_v, 3),
+                                "delta": round(c_hi_v - c_lo_v, 3),
+                            }
+                    if per_cell_subgroups:
+                        summary_dict["per_cell_subgroups"] = per_cell_subgroups
+                    if per_cell_spread:
+                        summary_dict["per_cell_spread"] = per_cell_spread
+                        ranked_cells = sorted(
+                            per_cell_spread.keys(),
+                            key=lambda ck: (per_cell_spread[ck]["delta"], per_cell_spread[ck]["high_p50"]),
+                            reverse=True,
+                        )
+                        top_cell = ranked_cells[0]
+                        summary_dict["top_anomalous_cell"] = top_cell
+                        for ck in ranked_cells[:6]:
+                            sp = per_cell_spread[ck]
+                            claims[f"$.per_cell_spread.{ck}.delta"] = ClaimableMetric(
+                                metric_path=f"$.per_cell_spread.{ck}.delta",
+                                value=sp["delta"],
+                                unit=delta_unit_sg,
+                                label=f"小区 {ck} {grp_col} 最高({sp['high_group']})与最低({sp['low_group']})子群 {m} P50 极差",
+                            )
+                            claims[f"$.per_cell_spread.{ck}.high_p50"] = ClaimableMetric(
+                                metric_path=f"$.per_cell_spread.{ck}.high_p50",
+                                value=sp["high_p50"],
+                                unit=unit_sg,
+                                label=f"小区 {ck} 最高子群 {grp_col}={sp['high_group']} {m} P50",
+                            )
+                            claims[f"$.per_cell_spread.{ck}.low_p50"] = ClaimableMetric(
+                                metric_path=f"$.per_cell_spread.{ck}.low_p50",
+                                value=sp["low_p50"],
+                                unit=unit_sg,
+                                label=f"小区 {ck} 最低子群 {grp_col}={sp['low_group']} {m} P50",
+                            )
+                        for s_idx, sg in enumerate((per_cell_subgroups.get(top_cell) or [])[:6]):
+                            gv = sg.get("group_value")
+                            if sg.get("p50") is not None:
+                                claims[f"$.per_cell_subgroups.{top_cell}[{s_idx}].p50"] = ClaimableMetric(
+                                    metric_path=f"$.per_cell_subgroups.{top_cell}[{s_idx}].p50",
+                                    value=round(float(sg["p50"]), 3),
+                                    unit=unit_sg,
+                                    label=f"最高异常小区 {top_cell} 子群 {grp_col}={gv} {m} P50",
+                                )
+                            if sg.get("n") is not None:
+                                claims[f"$.per_cell_subgroups.{top_cell}[{s_idx}].n"] = ClaimableMetric(
+                                    metric_path=f"$.per_cell_subgroups.{top_cell}[{s_idx}].n",
+                                    value=int(sg["n"]),
+                                    unit="条",
+                                    label=f"最高异常小区 {top_cell} 子群 {grp_col}={gv} 样本数",
+                                )
+                        top_sp = per_cell_spread[top_cell]
+                        highlights += (
+                            f"；单小区最高极差小区={top_cell}({grp_col}={top_sp['high_group']} "
+                            f"P50={top_sp['high_p50']} vs {top_sp['low_group']} P50={top_sp['low_p50']}, Δ={top_sp['delta']})"
+                        )
+
+                # IB-01 / UAT-02 / UAT-06 干扰专向多维分解（频域数组分小区 + 时隙×符号 + 梳齿 ktc + TDD 远端 CLI 指纹）
+                is_ni_metric = m == "srsUeNiDb" or "ni" in m.lower()
                 freq_ni_cols = sorted(
                     [
                         c
@@ -411,7 +580,7 @@ def run_compute_stats(
                     ],
                     key=lambda x: (x.split("[")[0], int(x.split("[")[1].rstrip("]")) if "[" in x and x.split("[")[1].rstrip("]").isdigit() else 0),
                 )
-                if freq_ni_cols and (m == "srsUeNiDb" or "ni" in m.lower()):
+                if freq_ni_cols and is_ni_metric:
                     freq_stats: list[dict[str, Any]] = []
                     for fc in freq_ni_cols[:16]:
                         fq = sql_ident(fc)
@@ -457,6 +626,278 @@ def run_compute_stats(
                                 label=f"频域干扰数组最高({hi_f['col']})与最低({lo_f['col']})极差",
                             )
                             highlights += f"；频域数组 {hi_f['col']}(P50={hi_f['p50']}) vs {lo_f['col']}(P50={lo_f['p50']}, Δ={f_spread} dB)"
+
+                    # 多小区时补充分小区频域干扰数组统计（per_cell_freq_ni）
+                    if len(distinct_cells) > 1:
+                        target_fcols = freq_ni_cols[:16]
+                        agg_parts: list[str] = []
+                        for fc in target_fcols:
+                            fq = sql_ident(fc)
+                            val_expr = f"CASE WHEN {fq} IS NOT NULL AND {fq} NOT IN (32767, -32768, 65535) THEN {fq} END"
+                            agg_parts.append(f"COUNT({val_expr})")
+                            agg_parts.append(f"QUANTILE_CONT({val_expr}, 0.50)")
+                            agg_parts.append(f"AVG({val_expr})")
+                        cf_rows = con.execute(
+                            f"""
+                            SELECT CAST(cell_key AS VARCHAR) AS ck, {", ".join(agg_parts)}
+                            FROM v_l1_srs_valid
+                            WHERE cell_key IS NOT NULL
+                            GROUP BY 1
+                            ORDER BY 1
+                            LIMIT 12
+                            """
+                        ).fetchall()
+                        per_cell_freq_ni: dict[str, dict[str, Any]] = {}
+                        for r in cf_rows:
+                            ck = str(r[0])
+                            c_arr: list[dict[str, Any]] = []
+                            for idx_f, fc in enumerate(target_fcols):
+                                base_i = 1 + idx_f * 3
+                                cnt_v = int(r[base_i] or 0)
+                                p50_v = r[base_i + 1]
+                                mean_v = r[base_i + 2]
+                                if cnt_v > 0 and p50_v is not None:
+                                    c_arr.append(
+                                        {
+                                            "col": fc,
+                                            "valid_cnt": cnt_v,
+                                            "p50": round(float(p50_v), 3),
+                                            "mean": round(float(mean_v), 3) if mean_v is not None else None,
+                                        }
+                                    )
+                            if c_arr:
+                                c_sp = None
+                                if len(c_arr) >= 2:
+                                    c_hi = max(c_arr, key=lambda x: x["p50"])
+                                    c_lo = min(c_arr, key=lambda x: x["p50"])
+                                    c_sp = {
+                                        "high_col": c_hi["col"],
+                                        "high_p50": c_hi["p50"],
+                                        "low_col": c_lo["col"],
+                                        "low_p50": c_lo["p50"],
+                                        "delta": round(c_hi["p50"] - c_lo["p50"], 3),
+                                    }
+                                per_cell_freq_ni[ck] = {"arrays": c_arr, "spread": c_sp}
+                        if per_cell_freq_ni:
+                            summary_dict["per_cell_freq_ni"] = per_cell_freq_ni
+                            spread_cells = sorted(
+                                [ck for ck, v in per_cell_freq_ni.items() if v.get("spread")],
+                                key=lambda ck: per_cell_freq_ni[ck]["spread"]["delta"],
+                                reverse=True,
+                            )
+                            for ck in spread_cells[:6]:
+                                sp = per_cell_freq_ni[ck]["spread"]
+                                claims[f"$.per_cell_freq_ni.{ck}.spread.delta"] = ClaimableMetric(
+                                    metric_path=f"$.per_cell_freq_ni.{ck}.spread.delta",
+                                    value=sp["delta"],
+                                    unit="dB",
+                                    label=f"小区 {ck} 频域干扰数组({sp['high_col']} vs {sp['low_col']})极差",
+                                )
+                                claims[f"$.per_cell_freq_ni.{ck}.spread.high_p50"] = ClaimableMetric(
+                                    metric_path=f"$.per_cell_freq_ni.{ck}.spread.high_p50",
+                                    value=sp["high_p50"],
+                                    unit="dBm",
+                                    label=f"小区 {ck} 频域干扰数组最高频段 {sp['high_col']} P50",
+                                )
+                                claims[f"$.per_cell_freq_ni.{ck}.spread.low_p50"] = ClaimableMetric(
+                                    metric_path=f"$.per_cell_freq_ni.{ck}.spread.low_p50",
+                                    value=sp["low_p50"],
+                                    unit="dBm",
+                                    label=f"小区 {ck} 频域干扰数组最低频段 {sp['low_col']} P50",
+                                )
+
+                if is_ni_metric:
+                    cell_sel_sql = "CAST(cell_key AS VARCHAR)" if "cell_key" in avail else "'ALL'"
+                    cell_not_null_sql = "cell_key IS NOT NULL AND " if "cell_key" in avail else ""
+
+                    # 1) slot_in_frame × symIdx 分小区 P50 拆解
+                    has_slot_expr = "slot_in_frame" in avail or ("subFrmNum" in avail and "slotId" in avail)
+                    if "symIdx" in avail and has_slot_expr:
+                        if "slot_in_frame" in avail and "subFrmNum" in avail and "slotId" in avail:
+                            slot_sql = (
+                                f"COALESCE(TRY_CAST({sql_ident('slot_in_frame')} AS BIGINT), "
+                                f"TRY_CAST({sql_ident('subFrmNum')} AS BIGINT) * 2 + TRY_CAST({sql_ident('slotId')} AS BIGINT))"
+                            )
+                        elif "slot_in_frame" in avail:
+                            slot_sql = f"TRY_CAST({sql_ident('slot_in_frame')} AS BIGINT)"
+                        else:
+                            slot_sql = (
+                                f"(TRY_CAST({sql_ident('subFrmNum')} AS BIGINT) * 2 "
+                                f"+ TRY_CAST({sql_ident('slotId')} AS BIGINT))"
+                            )
+                        ss_rows = con.execute(
+                            f"""
+                            SELECT {cell_sel_sql} AS ck, {slot_sql} AS sl, TRY_CAST({sql_ident('symIdx')} AS BIGINT) AS sy,
+                                   COUNT({mq_sg}) AS n,
+                                   QUANTILE_CONT({mq_sg}, 0.50) AS p50,
+                                   QUANTILE_CONT({mq_sg}, 0.95) AS p95
+                            FROM v_l1_srs_valid
+                            WHERE {cell_not_null_sql}{slot_sql} IS NOT NULL
+                              AND {sql_ident('symIdx')} IS NOT NULL
+                              AND {mq_sg} IS NOT NULL
+                            GROUP BY 1, 2, 3
+                            ORDER BY 1, 2, 3
+                            """
+                        ).fetchall()
+                        slot_sym_breakdown: dict[str, list[dict[str, Any]]] = {}
+                        for r in ss_rows:
+                            ck = str(r[0])
+                            if r[1] is None or r[2] is None or r[4] is None:
+                                continue
+                            slot_sym_breakdown.setdefault(ck, []).append(
+                                {
+                                    "slot_in_frame": int(r[1]),
+                                    "symIdx": int(r[2]),
+                                    "n": int(r[3]),
+                                    "p50": round(float(r[4]), 3),
+                                    "p95": round(float(r[5]), 3) if r[5] is not None else None,
+                                }
+                            )
+                        if slot_sym_breakdown:
+                            summary_dict["slot_sym_breakdown"] = slot_sym_breakdown
+
+                    # 2) 梳齿维度 (ktcIdx / combIdx / ktcType) 分小区 P50 拆解
+                    ktc_cols_avail = [c for c in ("ktcIdx", "combIdx", "ktcType") if c in avail]
+                    if ktc_cols_avail:
+                        ktc_breakdown: dict[str, dict[str, list[dict[str, Any]]]] = {}
+                        ktc_spread: dict[str, dict[str, dict[str, Any]]] = {}
+                        for kc in ktc_cols_avail:
+                            kq = sql_ident(kc)
+                            k_rows = con.execute(
+                                f"""
+                                SELECT {cell_sel_sql} AS ck, {kq} AS kv,
+                                       COUNT({mq_sg}) AS n,
+                                       QUANTILE_CONT({mq_sg}, 0.50) AS p50,
+                                       QUANTILE_CONT({mq_sg}, 0.95) AS p95
+                                FROM v_l1_srs_valid
+                                WHERE {cell_not_null_sql}{kq} IS NOT NULL AND {mq_sg} IS NOT NULL
+                                GROUP BY 1, 2
+                                ORDER BY 1, 2
+                                """
+                            ).fetchall()
+                            kc_map: dict[str, list[dict[str, Any]]] = {}
+                            for r in k_rows:
+                                if r[1] is None or r[3] is None:
+                                    continue
+                                ck = str(r[0])
+                                kc_map.setdefault(ck, []).append(
+                                    {
+                                        "value": r[1],
+                                        "n": int(r[2]),
+                                        "p50": round(float(r[3]), 3),
+                                        "p95": round(float(r[4]), 3) if r[4] is not None else None,
+                                    }
+                                )
+                            if kc_map:
+                                ktc_breakdown[kc] = kc_map
+                                sp_map: dict[str, dict[str, Any]] = {}
+                                for ck, items in kc_map.items():
+                                    if len(items) >= 2:
+                                        hi_k = max(items, key=lambda x: x["p50"])
+                                        lo_k = min(items, key=lambda x: x["p50"])
+                                        k_delta = round(hi_k["p50"] - lo_k["p50"], 3)
+                                        sp_map[ck] = {
+                                            "high_value": hi_k["value"],
+                                            "high_p50": hi_k["p50"],
+                                            "low_value": lo_k["value"],
+                                            "low_p50": lo_k["p50"],
+                                            "delta": k_delta,
+                                        }
+                                        if k_delta >= 1.0:
+                                            claims[f"$.ktc_spread.{kc}.{ck}.delta"] = ClaimableMetric(
+                                                metric_path=f"$.ktc_spread.{kc}.{ck}.delta",
+                                                value=k_delta,
+                                                unit="dB",
+                                                label=f"小区 {ck} 梳齿 {kc}({hi_k['value']} vs {lo_k['value']}) {m} P50 极差",
+                                            )
+                                if sp_map:
+                                    ktc_spread[kc] = sp_map
+                        if ktc_breakdown:
+                            summary_dict["ktc_breakdown"] = ktc_breakdown
+                        if ktc_spread:
+                            summary_dict["ktc_spread"] = ktc_spread
+
+                    # 3) TDD 远端交叉时隙干扰 / 大气波导符号衰减指纹检测（先分小区后全局，避免平静小区稀释单小区特征）
+                    if "symIdx" in avail:
+                        cli_candidates: list[tuple[str, dict[str, Any]]] = []
+                        if "cell_key" in avail:
+                            sym_cell_rows = con.execute(
+                                f"""
+                                SELECT CAST(cell_key AS VARCHAR) AS ck,
+                                       TRY_CAST({sql_ident('symIdx')} AS BIGINT) AS sy,
+                                       COUNT({mq_sg}) AS n,
+                                       QUANTILE_CONT({mq_sg}, 0.50) AS p50
+                                FROM v_l1_srs_valid
+                                WHERE cell_key IS NOT NULL AND {sql_ident('symIdx')} IS NOT NULL AND {mq_sg} IS NOT NULL
+                                GROUP BY 1, 2
+                                ORDER BY 1, 2
+                                """
+                            ).fetchall()
+                            by_cell_sym: dict[str, list[tuple[int, float, int]]] = {}
+                            for r in sym_cell_rows:
+                                if r[0] is not None and r[1] is not None and r[3] is not None:
+                                    by_cell_sym.setdefault(str(r[0]), []).append((int(r[1]), float(r[3]), int(r[2])))
+                            for ck, s_list in by_cell_sym.items():
+                                det = _detect_tdd_remote_cli_decay(s_list)
+                                if det is not None:
+                                    cli_candidates.append((ck, det))
+
+                        if not cli_candidates:
+                            sym_all_rows = con.execute(
+                                f"""
+                                SELECT TRY_CAST({sql_ident('symIdx')} AS BIGINT) AS sy,
+                                       COUNT({mq_sg}) AS n,
+                                       QUANTILE_CONT({mq_sg}, 0.50) AS p50
+                                FROM v_l1_srs_valid
+                                WHERE {sql_ident('symIdx')} IS NOT NULL AND {mq_sg} IS NOT NULL
+                                GROUP BY 1
+                                ORDER BY 1
+                                """
+                            ).fetchall()
+                            all_sym_list = [
+                                (int(r[0]), float(r[2]), int(r[1]))
+                                for r in sym_all_rows
+                                if r[0] is not None and r[2] is not None
+                            ]
+                            det_all = _detect_tdd_remote_cli_decay(all_sym_list)
+                            if det_all is not None:
+                                cli_candidates.append(("ALL", det_all))
+
+                        if cli_candidates:
+                            best_ck, best_det = max(cli_candidates, key=lambda item: item[1]["decay_db"])
+                            summary_dict["tdd_remote_cli_fingerprint"] = {
+                                "detected": True,
+                                "cell_key": best_ck,
+                                "early_sym": best_det["early_sym"],
+                                "early_p50": best_det["early_p50"],
+                                "late_sym": best_det["late_sym"],
+                                "late_p50": best_det["late_p50"],
+                                "decay_db": best_det["decay_db"],
+                                "concept_id": "fp_tdd_remote_cli_symbol_decay",
+                            }
+                            claims["$.tdd_remote_cli_fingerprint.decay_db"] = ClaimableMetric(
+                                metric_path="$.tdd_remote_cli_fingerprint.decay_db",
+                                value=best_det["decay_db"],
+                                unit="dB",
+                                label=f"TDD远端CLI符号衰减量(小区{best_ck} sym{best_det['early_sym']}→sym{best_det['late_sym']})",
+                            )
+                            claims["$.tdd_remote_cli_fingerprint.early_p50"] = ClaimableMetric(
+                                metric_path="$.tdd_remote_cli_fingerprint.early_p50",
+                                value=best_det["early_p50"],
+                                unit=unit_sg or "dBm",
+                                label=f"小区{best_ck} 前序高干扰符号 symIdx={best_det['early_sym']} {m} P50",
+                            )
+                            claims["$.tdd_remote_cli_fingerprint.late_p50"] = ClaimableMetric(
+                                metric_path="$.tdd_remote_cli_fingerprint.late_p50",
+                                value=best_det["late_p50"],
+                                unit=unit_sg or "dBm",
+                                label=f"小区{best_ck} 后序回落符号 symIdx={best_det['late_sym']} {m} P50",
+                            )
+                            highlights += (
+                                f"；命中TDD远端CLI符号衰减指纹(小区{best_ck}: sym{best_det['early_sym']} "
+                                f"P50={best_det['early_p50']} → sym{best_det['late_sym']} P50={best_det['late_p50']}, "
+                                f"衰减={best_det['decay_db']} dB)"
+                            )
             else:
                 limitations.append(f"子群扫描缺少指标或分组列 {grp_col}")
                 highlights = "子群扫描列不可用"

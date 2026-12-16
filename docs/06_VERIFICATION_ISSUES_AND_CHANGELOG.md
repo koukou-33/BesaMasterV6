@@ -794,6 +794,39 @@
 - **回归测试套件**：
   - 新增 `tests/test_v62_robustness_closure.py`（3 项专项回归用例：全空列 `F5_EMPTY_AND_ALLNULL` 端到端与三类图表零崩溃、`POL-01` 真实极性反转拦截+Loop 3 自修复闭环、`ROB-02` 20 轮长会话压测控容与 `WAITING_HITL` 存活恢复验证）。
 
+---
+
+### V-52：真实场测实用性与 Web 工作台可用性 13 项缺陷闭环（`UAT-01` ~ `UAT-06`、`UX-01` ~ `UX-07`）
+- **实测与验收背景**：
+  - 基于 `main @ ea50efc` 在 4 套高噪声外场特征数据集 + 真实 `1280×712` 浏览器工作台交互验证中，闭环修复全部 11 项 UAT/UX 报告问题及 2 项现场追加发现（纯 537 数据集源状态勾选态 + 干扰时频热力图补齐 `slot` 与梳齿 `ktc` 维度）：
+- **后端数据与射频算法修复（`UAT-01` ~ `UAT-06`）**：
+  1. **`UAT-01`（P0 · L2 537 字符串 `ambr`/`tb0AckNack` 抹空修复，`data/etl_l2_537.py`、`data/joint_l1_l2.py`、`agent/harness_nodes.py`）**：
+     - 从 `_L2_537_BIGINT_COLS` 移除 `ambr`/`ueambr`/`dlambr`/`tb0acknack`/`tb1acknack` 保留原值 `VARCHAR`，并新增 `_detect_non_numeric_overrides()` 首 200 行抽样转型损失门禁（非空转空率 >5% 自动降级 `VARCHAR`）；`joint_l1_l2.py` 接入 `_natural_ambr_sort_key()` 支持 `200M < 500M < 1000M < 1G` 自然排序；`_build_l2_rank_error_cross_sql()` 兼容数值 `>0` 与 `'NACK'/'NAK'/'ERR'/'FAIL'` 文本枚举。
+  2. **`UAT-02`（P0 · 变点物理底线 + 分小区子群隔离 + 大气波导机理召回，`data/waveform.py`、`tools/compute_stats.py`、`agent/synthesizer.py`、`reporting/templates_by_intent.py`）**：
+     - `scan_changepoints()` 引入指标族物理最小跳变底线（RF dB/dBm `min_abs_step=2.5 dB / min_global_std=0.6`，TA `5.0 raw / 1.0`），彻底消除平稳小区白噪声伪变点；
+     - `compute_stats(RANK_SUBGROUPS)` 多小区下输出 `per_cell_subgroups`、`per_cell_spread`、`top_anomalous_cell`、`per_cell_freq_ni` 与 `tdd_remote_cli_fingerprint`，自动识别前序符号衰减 ≥3 dB 并召回 `_concepts.yaml::fp_tdd_remote_cli_symbol_decay` 机理写入报告与合成上下文。
+  3. **`UAT-03`（P1 · 因果图剥离被动 SPF 退出防 `H4` 误反超 `H1`，`knowledge_assets/playbooks/causal_graphs/ta_anomaly.yaml`、`knowledge/causal_graph.py`）**：
+     - 从 `H4_BWP_OR_SRS_CONFIG_FLIP` 剥离被动状态位 `codeUsrSpfFlag`（仅保留真实配置/开关列 `bwpId`/`bwpReConfigFlag`/`freqUserRbNum`/`srsSpfSwitch`/`isAiranActInd`）；在 `H1` 增设可选无开关翻转加分项并增强 AR(1) 缓降门限容差，确保链路衰落致 SPF 被动退出时 `H1` 稳居第一且 `H4` 被正确证伪，而真实主动 BWP/开关切换仍准确确认 `H4`。
+  4. **`UAT-04`（P2 · L2 537 字段多源目录校验，`tools/compute_stats.py`、`data/waveform.py`）**：
+     - 将 `unmapped_queried` 移至 `bind_primary_metric_view()` 之后并联合检查 `active_src` / `l1_srs` / `l2_537` 目录，`tb0SchMcs`/`schRank`/`bler` 不再误标为未映射字段。
+  5. **`UAT-05`（P2 · 多指标 `ANOMALY_DIAGNOSE` 次指标补采 + Verify-Repair 降频，`agent/harness_nodes.py`、`agent/synthesizer.py`、`verifier.py`）**：
+     - 多指标 `ANOMALY_DIAGNOSE`（如“TA 和 RSRP 变化怎么样”）自动补采全指标 `STATS_SUMMARY`；加固首轮 LLM 合成 Prompt 并在 `verifier.py` 精准豁免无害无线标识（`Ktc=2/4`、`S3·sym10`、`Slot 3`、`H1~H6`、`Panel 1~4`），同时严守统计量纲数值零放水红线。
+  6. **`UAT-06`（P1 · 干扰时频热力图补齐 `slot` 与梳齿 `ktc` 维度，`knowledge_assets/field_catalog/l1_srs/v1.yaml`、`data/etl_srs.py`、`tools/compute_stats.py`、`reporting/{chart_spec,chart_html}.py`、`tools/render_chart.py`、`app/static/index.html`）**：
+     - 升级 `ktcIdx`/`combIdx`/`ktcType` 为 `VERIFIED`（`FREQ_RESOURCE`）并在 ETL 保留 `ktcIdx`/`combIdx`/`ktcType`/`slotId`/`subFrmNum`；`build_heatmap_chart_spec()` 按 `(cell_key, slot_in_frame, symIdx, ktc, rb_bucket)` 精确分组输出 `slot_sym_ktc_heatmap`（X 轴 `S{slot}·sym{sym}`，多梳齿下支持 `全部(RB×Ktc)` 与单梳齿芯片切换，绝不跨 slot/梳齿混算）；浏览器实测同步捕获并修复了 ECharts `visualMap` 缺 `dimension: 2` 导致 9 元组热力格透明的隐蔽缺陷。
+- **Web 工作台前端与报告渲染修复（`UX-01` ~ `UX-07`）**：
+  1. **`UX-01`（`styles.css`、`index.html`）**：修复 `.workspace-grid.wide-right` 移除幽灵 `0px` 首列改为 2 列自适应布局，收起侧栏后对话与右栏完整铺满 `1280px` 并触发 `currentChart.resize()`。
+  2. **`UX-02`（`styles.css`、`index.html`、`chart_spec.py`、`chart_html.py`）**：`#chartBox` 改为 `overflow-y: auto` 动态内层画布彻底消除多面板截断；同子图 `markLine` 标签按时间间距去重仅显 Top-3 + hover 提示；离散整型指标轴设置 `minInterval: 1`；补齐 `时隙符号热力图`/`时频热力图`/`CDF 分布图` 中文页签、热力图 `dBm` 单位与非散点图自动隐藏 `#brushSwitch`。
+  3. **`UX-03`（`index.html`）**：`#jointQuickBar` 改为严格要求同时挂载 `l1_srs` 与 `l2_537` 才显示，纯 L2 537 会话不再弹出虚假联合分析横幅。
+  4. **`UX-04`（`styles.css`、`index.html`）**：左侧栏加宽至 `228px` 消除 `SINGLE` 裁切与 `30 kHz` 折行；`#contextPlanStrip` 超过 2 条事实时默认折叠为 `+N 条` 展开按钮释放对话区视口。
+  5. **`UX-05`（`agent/synthesizer.py`、`reporting/renderer.py`）**：前缀与块级 Markdown 强制 `\n\n` 分隔、正文 `## ` 自动降级为 `### `；报告章节动态连续编号（零跳号/零重号）；移除服务器本地绝对路径泄露改为 `[离线交互图](/api/artifacts/{id}/export-html)`。
+  6. **`UX-06`（`styles.css`、`index.html`）**：`回查原始行` 与单点溯源升级为固定表头的紧凑射频诊断表，自动过滤内部系统 ID 列并支持每行展开全部字段抽屉。
+  7. **`UX-07`（`data/etl_srs.py`、`app/api_server.py`、`styles.css`、`index.html`）**：左侧数据集行改为双源勾选态（`✓ SRS` / `+ SRS`、`✓ 537` / `+ 537`），后端同步新增 `attach_l1_srs_to_dataset()` 与 `POST /api/datasets/{id}/attach-l1(-jobs|-upload)`，打通“先导 537 再补挂 L1 SRS”的完整闭环。
+- **回归测试与 4 道门禁 + 浏览器实景验收**：
+  - 新增 `tests/test_v62_uat_and_ux_fixes.py`（7 组端到端回归测试覆盖全部 13 项），同步更新 `tests/test_real_data_e2e.py` 侧栏宽度断言（`192px → 228px`）；
+  - 全量门禁：`srs-agent validate` 100% PASS、`pytest -q` **120/120 PASS**、`evals/run_eval.py` **30/30 PASS**、`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` **7/7 PASS（`STDERR_BYTES=0`）**；
+  - 本地 `1280×712` 浏览器实景验收全部通过（左侧双源勾选、纯 537 无联合横幅、收起侧栏 `453px + 827px = 1280px`、着色 `Slot×Sym×Ktc×RB` 热力图与 `Slot 3 / sym 10 / ktcIdx=0 / -102.5 dBm` 悬停提示、紧凑回查表、连续章节编号与路径脱敏）。
+
+
 
 
 

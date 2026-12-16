@@ -267,6 +267,7 @@ def run_render_chart(
             )
 
         elif req_ct == ChartType.HEATMAP:
+            metric_unit = rt.catalog.get_field_unit(eff_metric, active_src) or ""
             spec = build_heatmap_chart_spec(
                 con,
                 artifact_id="pending",
@@ -275,9 +276,15 @@ def run_render_chart(
                 available_cols=avail,
                 drill_level=drill_level,
                 agg_func=agg_func,
+                metric_unit=metric_unit,
             )
             pts_cnt = sum(len(s.data) for s in spec.series)
-            hl = f"已生成 {eff_metric} 2D 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
+            cb_hm = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
+            if cb_hm.get("mode") == "slot_sym_ktc_heatmap":
+                dim_tag = "Slot×Sym×Ktc×RB" if cb_hm.get("has_ktc") else "Slot×Sym×RB"
+                hl = f"已生成 {eff_metric} {dim_tag} 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
+            else:
+                hl = f"已生成 {eff_metric} 2D 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
 
         else:
             # PIE 或 BAR：按 category_field 统计构成，若非互斥或 >=3 数据集自动降级为 BAR_CHART

@@ -11,6 +11,8 @@ V-31 核心重构要点：
 from __future__ import annotations
 
 import concurrent.futures
+import csv
+import math
 import os
 import shutil
 import threading
@@ -33,6 +35,7 @@ from .input_resolver import compute_file_fingerprint, compute_file_id, is_unc_pa
 from .metadata_db import MetadataDB
 
 # L2 537 已知数值列类型映射（流式 TRY_CAST，其余列保留 VARCHAR 由 ZSTD 高压缩存储，无需 Pass1 全表正则扫描）
+# 注：ambr/ueambr/dlambr（实网常见 "1000M"/"500M"）与 tb0acknack/tb1acknack（常见 "ACK"/"NACK"）显式保留为 VARCHAR。
 _L2_537_BIGINT_COLS: frozenset[str] = frozenset(
     {
         "tti",
@@ -44,9 +47,6 @@ _L2_537_BIGINT_COLS: frozenset[str] = frozenset(
         "logiccellid",
         "l2phycellinst",
         "crnti",
-        "ambr",
-        "ueambr",
-        "dlambr",
         "tb0tbbytelength",
         "tb1tbbytelength",
         "allocrbnum",
@@ -61,8 +61,6 @@ _L2_537_BIGINT_COLS: frozenset[str] = frozenset(
         "dlmcs",
         "ulmcs",
         "harqnackflag",
-        "tb0acknack",
-        "tb1acknack",
         "tacmd",
     }
 )
@@ -101,6 +99,80 @@ def _detect_csv_quote_char(csv_path: Path) -> str:
         return '"' if has_quoted_field else ""
     except OSError:
         return ""
+
+
+def _detect_non_numeric_overrides(
+    csv_path: Path,
+    norm_headers: list[str],
+    quote_char: str,
+    *,
+    sample_rows: int = 200,
+    fail_ratio_threshold: float = 0.05,
+) -> set[str]:
+    """对前 200 行样本执行极速数值预检：若任一预置 BIGINT/DOUBLE 列的非空值中 >5% 无法数值解析，自动降级为 VARCHAR 防静默置 NULL。"""
+    candidates: list[tuple[int, str, bool]] = []
+    for idx, col in enumerate(norm_headers):
+        c_low = col.lower()
+        if c_low in _L2_537_BIGINT_COLS:
+            candidates.append((idx, c_low, True))
+        elif c_low in _L2_537_DOUBLE_COLS:
+            candidates.append((idx, c_low, False))
+    if not candidates:
+        return set()
+
+    non_empty_counts: dict[str, int] = {c_low: 0 for _, c_low, _ in candidates}
+    fail_counts: dict[str, int] = {c_low: 0 for _, c_low, _ in candidates}
+
+    try:
+        with csv_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            if quote_char:
+                reader = csv.reader(fh, delimiter=",", quotechar=quote_char)
+            else:
+                reader = csv.reader(fh, delimiter=",", quoting=csv.QUOTE_NONE)
+            next(reader, None)  # skip header
+            rows_checked = 0
+            for row in reader:
+                if not row or not any(cell.strip() for cell in row):
+                    continue
+                rows_checked += 1
+                row_len = len(row)
+                for idx, c_low, is_bigint in candidates:
+                    if idx >= row_len:
+                        continue
+                    raw = row[idx].strip()
+                    if not raw:
+                        continue
+                    non_empty_counts[c_low] += 1
+                    ok = False
+                    if is_bigint:
+                        try:
+                            int(raw)
+                            ok = True
+                        except ValueError:
+                            try:
+                                fv = float(raw)
+                                ok = math.isfinite(fv) and fv.is_integer()
+                            except ValueError:
+                                ok = False
+                    else:
+                        try:
+                            fv = float(raw)
+                            ok = math.isfinite(fv)
+                        except ValueError:
+                            ok = False
+                    if not ok:
+                        fail_counts[c_low] += 1
+                if rows_checked >= sample_rows:
+                    break
+    except OSError:
+        return set()
+
+    downgraded: set[str] = set()
+    for _, c_low, _ in candidates:
+        nn = non_empty_counts[c_low]
+        if nn > 0 and (fail_counts[c_low] / nn) > fail_ratio_threshold:
+            downgraded.add(c_low)
+    return downgraded
 
 
 def ingest_l2_537_file(
@@ -226,7 +298,10 @@ def ingest_l2_537_file(
             + "}"
         )
 
-        # 跳过尾随空白 unnamed_col_* 与与系统坐标列重名的原列，对其余列按已知数值类型流式 TRY_CAST
+        quote_char = _detect_csv_quote_char(src_path)
+        downgraded_varchar_cols = _detect_non_numeric_overrides(src_path, norm_headers, quote_char)
+
+        # 跳过尾随空白 unnamed_col_* 与与系统坐标列重名的原列，对其余列按已知数值类型流式 TRY_CAST（预检失败率>5%自动降级 VARCHAR）
         proj_exprs: list[str] = []
         kept_cols = 0
         for col in norm_headers:
@@ -234,9 +309,9 @@ def ingest_l2_537_file(
             if c_low.startswith("unnamed_col_") or c_low in _SYSTEM_COORD_COLS_LOWER:
                 continue
             q = sql_ident(col)
-            if c_low in _L2_537_BIGINT_COLS:
+            if c_low in _L2_537_BIGINT_COLS and c_low not in downgraded_varchar_cols:
                 proj_exprs.append(f"TRY_CAST(TRIM({q}) AS BIGINT) AS {q}")
-            elif c_low in _L2_537_DOUBLE_COLS:
+            elif c_low in _L2_537_DOUBLE_COLS and c_low not in downgraded_varchar_cols:
                 proj_exprs.append(f"TRY_CAST(TRIM({q}) AS DOUBLE) AS {q}")
             else:
                 proj_exprs.append(f"NULLIF(TRIM({q}), '') AS {q}")
@@ -249,7 +324,6 @@ def ingest_l2_537_file(
         ds_lit = dataset_id.replace("'", "''")
         fid_lit = file_id.replace("'", "''")
         short_tmp = str(work_tmp).replace("\\", "/").replace("'", "''")
-        quote_char = _detect_csv_quote_char(src_path)
 
         _emit(
             "L2_537_STREAM_ETL",

@@ -212,6 +212,42 @@ def _row_wall_time(
     return _fmt_wall_time(rec["radio_slot"], global_anchor_slot, global_anchor_ms, scs_khz)
 
 
+def _metric_changepoint_floors(metric: str, vals: list[float]) -> tuple[float, float]:
+    """返回 (min_abs_step, min_global_std) 物理最小台阶下限，防止平稳小区小幅高斯底噪触发伪变点。"""
+    m_low = (metric or "").strip().lower()
+    if m_low in {
+        "srsuenidb",
+        "usrrsrp",
+        "presinr",
+        "postsinr",
+        "presinruecurr",
+        "instbfsinrgain",
+        "icaftercombnidb",
+        "icbeforecombnidb",
+        "userlevelrsrp",
+        "userlevelni",
+    } or m_low.startswith(
+        (
+            "portfreqrsrpuser",
+            "freqantni",
+            "srsloccellniperseg",
+            "instbfsinrgain",
+            "beamlevelni",
+        )
+    ):
+        return 2.5, 0.6
+    if m_low in {"tavalue", "tacmd"}:
+        return 5.0, 1.0
+    if m_low in {"srsmaxtmdelay"}:
+        return 3.0, 0.6
+    if m_low in {"schrank", "schedrank", "surank", "uelayernum", "sellayernum"}:
+        return 1.0, 0.2
+    if m_low.startswith("bler") or m_low in {"dlbler", "ulbler", "tb0bler", "ibler"}:
+        max_v = max(vals) if vals else 0.0
+        return (5.0 if max_v > 1.5 else 0.05), 0.0
+    return 0.0, 0.0
+
+
 def scan_changepoints(
     con: duckdb.DuckDBPyConnection,
     metric: str,
@@ -339,17 +375,19 @@ def scan_changepoints(
         vals = [p["val"] for p in pts]
         mean_all = sum(vals) / n
         global_std = math.sqrt(sum((v - mean_all) ** 2 for v in vals) / n)
-        if global_std < 1e-6:
+        min_abs_step, min_global_std = _metric_changepoint_floors(metric, vals)
+        if global_std < max(1e-6, min_global_std):
             continue
 
         abs_diffs = sorted(abs(vals[i] - vals[i - 1]) for i in range(1, n))
         mad_diff = abs_diffs[len(abs_diffs) // 2] if abs_diffs else 0.0
         q75_diff = abs_diffs[min(len(abs_diffs) - 1, int(0.75 * len(abs_diffs)))] if abs_diffs else 0.0
-        # 在高密度震荡/尖峰段避免 3.5*mad 或 2*q75 爆炸掩盖真实跳变，以上限 1.4*global_std 约束
+        # 在高密度震荡/尖峰段避免 3.5*mad 或 2*q75 爆炸掩盖真实跳变，以上限 1.4*global_std 约束，同时受物理最小台阶下限保护
         jump_thr = max(
             min(3.5 * mad_diff, 1.4 * global_std),
             min(2.0 * q75_diff, 1.4 * global_std),
             0.75 * global_std,
+            min_abs_step,
             1e-6,
         )
 
@@ -365,7 +403,7 @@ def scan_changepoints(
             is_plateau_break = (
                 len(pre_w) >= 3
                 and pre_rng <= max(3.0, 0.18 * global_std)
-                and step_d >= max(4.0 * max(pre_std, 1.0), 0.25 * global_std, 6.0)
+                and step_d >= max(4.0 * max(pre_std, 1.0), 0.25 * global_std, 6.0, min_abs_step)
             )
             if step_d >= jump_thr or is_plateau_break:
                 loc_w = max(1, min(5, i, n - i))
@@ -381,16 +419,19 @@ def scan_changepoints(
             if all(abs(idx - s_idx) >= 3 for s_idx in selected_idxs):
                 selected_idxs.append(idx)
 
-        if not selected_idxs and n >= 6:
+        if not selected_idxs and n >= 6 and global_std >= max(1e-6, min_global_std):
             win = max(3, min(12, n // 4))
-            best_idx, best_score = -1, 0.0
+            best_idx, best_score, best_abs_diff = -1, 0.0, 0.0
             for i in range(win, n - win + 1):
                 mb = sum(vals[i - win : i]) / win
                 ma = sum(vals[i : i + win]) / win
-                sc = abs(ma - mb) / max(global_std, 0.5)
+                abs_diff = abs(ma - mb)
+                if abs_diff < min_abs_step:
+                    continue
+                sc = abs_diff / max(global_std, 0.5)
                 if sc > best_score:
-                    best_score, best_idx = sc, i
-            if best_idx >= 0 and best_score >= 1.2:
+                    best_score, best_idx, best_abs_diff = sc, i, abs_diff
+            if best_idx >= 0 and best_score >= 1.2 and best_abs_diff >= min_abs_step:
                 selected_idxs.append(best_idx)
 
         selected_idxs.sort()
@@ -1209,6 +1250,30 @@ _NON_PHYSICAL_CNT_RE = re.compile(
 )
 
 
+def _catalog_is_mapped_field(catalog: Any | None, cname: str) -> bool:
+    if catalog is None or not hasattr(catalog, "is_mapped_field"):
+        return False
+    try:
+        return bool(
+            catalog.is_mapped_field(cname, "l1_srs")
+            or catalog.is_mapped_field(cname, "l2_537")
+        )
+    except TypeError:
+        return bool(catalog.is_mapped_field(cname))
+
+
+def _catalog_is_non_physical_field(catalog: Any | None, cname: str) -> bool:
+    if catalog is None or not hasattr(catalog, "is_non_physical_field"):
+        return False
+    try:
+        return bool(
+            catalog.is_non_physical_field(cname, "l1_srs")
+            or catalog.is_non_physical_field(cname, "l2_537")
+        )
+    except TypeError:
+        return bool(catalog.is_non_physical_field(cname))
+
+
 def _is_non_physical_column(cname: str, catalog: Any | None = None) -> bool:
     """多层非物理列过滤器（T3）：
     Layer 1: 系统坐标与填充标志硬黑名单；
@@ -1221,9 +1286,9 @@ def _is_non_physical_column(cname: str, catalog: Any | None = None) -> bool:
     if cname in _PHYSICAL_ALLOWLIST:
         return False
     if catalog is not None:
-        if hasattr(catalog, "is_non_physical_field") and catalog.is_non_physical_field(cname):
+        if _catalog_is_non_physical_field(catalog, cname):
             return True
-        if hasattr(catalog, "is_mapped_field") and catalog.is_mapped_field(cname):
+        if _catalog_is_mapped_field(catalog, cname):
             return False
     if (
         _NON_PHYSICAL_TLV_LEN_RE.search(cname)
@@ -2848,7 +2913,7 @@ def scan_co_moving_metrics(
             cname in _PHYSICAL_ALLOWLIST
             or cname in _PRIORITY_PHYSICAL_METRICS
             or cname in focus_clean
-            or (catalog is not None and hasattr(catalog, "is_mapped_field") and catalog.is_mapped_field(cname))
+            or _catalog_is_mapped_field(catalog, cname)
         )
         if not is_known_physical and _is_monotonic_clock_or_counter(ys):
             filtered_non_physical_cols.append(cname)

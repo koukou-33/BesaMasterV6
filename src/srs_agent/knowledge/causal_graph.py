@@ -492,8 +492,13 @@ def _eval_criterion(
                     crossed_before = tr.get("target_crossed_before_event")
                     cross_lead = _safe_float(tr.get("target_cross_lead_frames"))
                     if crossed_before is False:
-                        continue
-                    if crossed_before is None and cross_lead is not None and cross_lead <= 0:
+                        if not (
+                            cross_lead is not None
+                            and cross_lead >= -1
+                            and tr.get("peer_crossed") is False
+                        ):
+                            continue
+                    if crossed_before is None and cross_lead is not None and cross_lead < -1:
                         continue
                 if req_peer_not and tr.get("peer_crossed") is True:
                     continue
@@ -572,6 +577,12 @@ def _eval_criterion(
     if ctype == "discrete_flip":
         metrics = list(crit.get("metrics") or hyp.get("discrete_flags") or [])
         max_abs_lead = _safe_float(crit.get("max_abs_lead_frames"))
+        no_sw_flip = list(crit.get("require_no_switch_flip") or [])
+        if no_sw_flip:
+            for sw in no_sw_flip:
+                sw_k = ev.resolve_scalar(str(sw))
+                if sw_k and sw_k in ev.discrete and ev.discrete[sw_k].get("flipped") is True:
+                    return "NOT_MATCHED", None, []
 
         found_keys = [k for m in metrics if (k := ev.resolve_scalar(m)) and k in ev.discrete]
         if not found_keys:
@@ -859,6 +870,8 @@ def evaluate_causal_hypotheses(
         primary_matched_count = 0
         context_matched_weight = 0.0
         context_supporting: list[str] = []
+        bonus_matched_weight = 0.0
+        bonus_supporting: list[str] = []
         required_unsatisfied = False
 
         supporting: list[str] = []
@@ -869,8 +882,15 @@ def evaluate_causal_hypotheses(
             w = _safe_float(crit.get("weight"))
             weight = w if (w is not None and w > 0) else 1.0
             is_ctx = bool(crit.get("is_context_only", False))
-            total_weight += weight
+            is_bonus = bool(crit.get("is_bonus", False))
             state, ev_txt, miss = _eval_criterion(crit, hyp, ev)
+            if is_bonus:
+                if state == "MATCHED":
+                    bonus_matched_weight += weight
+                    if ev_txt:
+                        bonus_supporting.append(ev_txt)
+                continue
+            total_weight += weight
             if state == "MATCHED":
                 observed_weight += weight
                 if is_ctx:
@@ -898,6 +918,9 @@ def evaluate_causal_hypotheses(
         if primary_matched_count > 0 and context_matched_weight > 0.0:
             matched_weight += context_matched_weight
             supporting.extend(context_supporting)
+        if primary_matched_count > 0 and bonus_matched_weight > 0.0:
+            matched_weight = min(total_weight, matched_weight + bonus_matched_weight)
+            supporting.extend(bonus_supporting)
 
         for crit in falsify_criteria:
             state, ev_txt, _ = _eval_criterion(crit, hyp, ev)
@@ -906,7 +929,7 @@ def evaluate_causal_hypotheses(
 
         is_falsified = len(falsifying) > 0
         raw_score = (matched_weight / total_weight) if total_weight > 0 else 0.0
-        obs_score = (matched_weight / observed_weight) if observed_weight > 0 else 0.0
+        obs_score = min(1.0, (matched_weight / observed_weight)) if observed_weight > 0 else 0.0
 
         if is_falsified and raw_score < 0.5:
             status = "FALSIFIED"

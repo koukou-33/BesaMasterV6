@@ -55,6 +55,12 @@ hypotheses:
         min_z_shift: 1.5
         weight: 0.10
         description: "目标小区 usrRsrp / preSinr 与 taValue 跳变呈显著负向伴随变化"
+      - type: discrete_flip
+        metrics: [codeUsrSpfFlag]
+        require_no_switch_flip: [srsSpfSwitch, isAiranActInd, bwpId, bwpReConfigFlag]
+        weight: 0.12
+        is_bonus: true
+        description: "链路质量跌破门限时伴随 codeUsrSpfFlag 被动退出（无主开关翻转），侧面印证 SINR/覆盖门限坍塌"
     falsify_criteria:
       - type: metric_stable
         metrics: [usrRsrp, preSinr]
@@ -72,6 +78,7 @@ hypotheses:
       - preSinrUeCurr
       - userLevelRsrp
       - resourceDtxStatus
+      - codeUsrSpfFlag
     followup_focus_arrays:
       - cheReliaRho
       - portFreqRsrpUser
@@ -206,61 +213,56 @@ hypotheses:
       - "结合路测路线转角与建筑物遮挡（LOS/NLOS 切换点）排查强反射径接管主径问题"
 
   - id: H4_BWP_OR_SRS_CONFIG_FLIP
-    title: "BWP 或 SRS 离散配置/状态翻转触发 TA 重置 (BWP / SRS Config Flip)"
+    title: "BWP 或 SRS 离散配置/开关翻转触发 TA 重置 (BWP / SRS Config Flip)"
     mechanism: >
-      离散配置或特性状态标志（bwpId、bwpReConfigFlag、codeUsrSpfFlag、ueLayerNum、srsAntNum、
-      bwpFilterClearFlag）在事件窗内发生翻转，导致 SRS 频域参考基准变更、历史滤波器清零或
-      TA 估计器状态机重置/偏置。
+      主动配置或特性主开关（bwpId、bwpReConfigFlag、freqUserRbNum、srsSpfSwitch、
+      isAiranActInd）在事件窗内发生翻转，导致 SRS 频域参考基准变更、历史滤波器清零或
+      TA 估计器状态机重置/偏置（注：运行态生效标志 codeUsrSpfFlag 随 preSinr 跌破门限被动归零不属于主动配置翻转）。
     check_metrics:
       - bwpId
       - bwpReConfigFlag
-      - codeUsrSpfFlag
-      - ueLayerNum
-      - srsAntNum
       - freqUserRbNum
-      - bwpFilterClearFlag
+      - srsSpfSwitch
+      - isAiranActInd
     array_metrics: []
     discrete_flags:
       - bwpId
       - bwpReConfigFlag
-      - codeUsrSpfFlag
-      - ueLayerNum
-      - srsAntNum
-      - bwpFilterClearFlag
+      - freqUserRbNum
+      - srsSpfSwitch
+      - isAiranActInd
     did_expectation: cell_exclusive_jump
     temporal_expectation: LEADING_OR_COINCIDENT
     confirm_criteria:
       - type: discrete_flip
-        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, bwpFilterClearFlag]
+        metrics: [bwpId, bwpReConfigFlag, freqUserRbNum, srsSpfSwitch, isAiranActInd]
         weight: 0.65
         required: true
-        description: "至少一个 BWP/SRS 离散配置或特性标志在事件窗内发生真实翻转 (flipped=True)"
+        description: "至少一个主动 BWP/SRS 离散配置或特性主开关在事件窗内发生真实翻转 (flipped=True)"
       - type: temporal_role
-        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, freqUserRbNum]
+        metrics: [bwpId, bwpReConfigFlag, freqUserRbNum, srsSpfSwitch, isAiranActInd]
         roles: [LEADING, COINCIDENT]
         weight: 0.20
-        description: "配置/状态翻转时刻领先或同步于 taValue 跳变"
+        description: "配置/开关翻转时刻领先或同步于 taValue 跳变"
       - type: did_pattern
-        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, freqUserRbNum]
+        metrics: [bwpId, bwpReConfigFlag, freqUserRbNum, srsSpfSwitch, isAiranActInd]
         patterns: [cell_exclusive_jump]
         weight: 0.15
-        description: "离散配置/状态变更仅发生于目标小区 (cell_exclusive_jump)"
+        description: "离散配置/开关变更仅发生于目标小区 (cell_exclusive_jump)"
     falsify_criteria:
       - type: discrete_no_flip
-        metrics: [bwpId, bwpReConfigFlag, codeUsrSpfFlag, ueLayerNum, srsAntNum, bwpFilterClearFlag]
-        description: "已检 BWP/SRS 配置与特性标志均保持恒定未翻转，排除配置切换触发 TA 重置"
+        metrics: [bwpId, bwpReConfigFlag, freqUserRbNum, srsSpfSwitch, isAiranActInd]
+        description: "已检主动 BWP/SRS 配置与特性主开关均保持恒定未翻转，排除配置切换触发 TA 重置"
     followup_focus_metrics:
       - bwpId
       - bwpReConfigFlag
-      - codeUsrSpfFlag
-      - ueLayerNum
-      - srsAntNum
       - freqUserRbNum
-      - bwpFilterClearFlag
+      - srsSpfSwitch
+      - isAiranActInd
     followup_focus_arrays: []
     engineering_next_steps:
       - "抽样翻转首帧前后的 L1 原始宽表行，核对 BWP 带宽、起始 RB、梳齿与天线轮发配置变化"
-      - "排查基带 bwpFilterClearFlag 或 SPF 切换路径是否触发 TA 历史滤波器复位"
+      - "排查基带 bwpReConfigFlag 或特性主开关（srsSpfSwitch / isAiranActInd）切换路径是否触发 TA 历史滤波器复位"
 
   - id: H5_INTERFERENCE_NI_SPIKE
     title: "目标小区选择性上行底噪/干扰抬升 (Selective Interference / NI Spike)"

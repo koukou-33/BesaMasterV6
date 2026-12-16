@@ -4,12 +4,39 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from typing import Any
 
 import duckdb
 
 from ..data.header_norm import sql_ident
 from ..schemas import ChartMarkLine, ChartSeriesSpec, ChartSpec, ChartType, DrillLevel
+
+_INTEGER_AXIS_RE = re.compile(
+    r"\b(schRank|schedRank|suRank|ueLayerNum|selLayerNum|bwpId|symIdx|ktcIdx|combIdx)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_integer_axis_metric(name: Any) -> bool:
+    """判断指标/纵轴名称是否属于离散整数轴（如 Rank/层数/BWP/符号/梳齿编号）。"""
+    return bool(_INTEGER_AXIS_RE.search(str(name or "")))
+
+
+def _normalize_ktc_val(raw: Any) -> int | str | None:
+    """规范化梳齿编号值为 int（优先）或去空白 str，空值返回 None。"""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() == "none":
+        return None
+    try:
+        fv = float(s)
+        if math.isfinite(fv) and abs(fv - round(fv)) < 1e-6:
+            return int(round(fv))
+    except (TypeError, ValueError):
+        pass
+    return s
 
 
 def _parse_wall_utc_ms(date_str: Any, time_str: Any) -> int | None:
@@ -265,9 +292,18 @@ def build_scatter_chart_spec(
 
     series: list[ChartSeriesSpec] = []
     y_axes: list[dict[str, Any]] = []
+    is_int_axis = _is_integer_axis_metric(metric)
     for ck in cells_ordered:
         g_idx = cell_to_grid[ck]
-        y_axes.append({"name": f"{metric} (小区 {ck})", "grid_index": g_idx, "cell_key": ck})
+        ya_entry: dict[str, Any] = {
+            "name": f"{metric} (小区 {ck})",
+            "metric": metric,
+            "grid_index": g_idx,
+            "cell_key": ck,
+        }
+        if is_int_axis:
+            ya_entry["integer_axis"] = True
+        y_axes.append(ya_entry)
 
         for (_, rk) in sorted(k for k in normal_buckets.keys() if k[0] == ck):
             series.append(
@@ -351,8 +387,9 @@ def build_heatmap_chart_spec(
     drill_level: DrillLevel = DrillLevel.FREQ_RB,
     agg_func: str = "p50",
     scs_khz: int = 30,
+    metric_unit: str = "",
 ) -> ChartSpec:
-    """构建 2D 时频热力图或 symIdx×RB TDD 大气波导符号级指纹热力图（按小区独立子图，无数据严格留空不补 0）。"""
+    """构建 2D 时频热力图或 Slot×Sym×Ktc×RB 符号级指纹热力图（按小区独立子图，不同时隙与梳齿绝不混叠，无数据严格留空不补 0）。"""
     mq = sql_ident(metric)
     mqd = f"CAST({mq} AS DOUBLE)"
     lin_valid = f"isfinite({mqd}) AND {mqd} BETWEEN -200.0 AND 100.0"
@@ -369,10 +406,147 @@ def build_heatmap_chart_spec(
         "count": f"COUNT({mq})",
     }.get(agg_func.lower(), f"QUANTILE_CONT({mq}, 0.50)")
 
-    x_col = "symIdx" if (drill_level == DrillLevel.SYM_RB and "symIdx" in available_cols) else "CAST(FLOOR(radio_slot / 1000) AS BIGINT)"
-    y_col = "CAST(FLOOR(freqUserRbStart / 16) * 16 AS BIGINT)" if "freqUserRbStart" in available_cols else "0"
-    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if "cell_key" in available_cols else "'default_cell'"
+    slots_per_subframe = max(1, scs_khz // 15)
+    slots_per_frame = 10 * slots_per_subframe
+    if "subFrmNum" in available_cols and "slotId" in available_cols:
+        slot_expr = (
+            f"COALESCE(CAST(subFrmNum * {slots_per_subframe} + slotId AS BIGINT), "
+            f"CAST(radio_slot % {slots_per_frame} AS BIGINT))"
+        )
+    elif "slotId" in available_cols:
+        slot_expr = f"COALESCE(CAST(slotId AS BIGINT), CAST(radio_slot % {slots_per_frame} AS BIGINT))"
+    else:
+        slot_expr = f"CAST(radio_slot % {slots_per_frame} AS BIGINT)"
 
+    ktc_col = next((c for c in ("ktcIdx", "combIdx", "combOffset", "ktcType") if c in available_cols), None)
+    ktc_type_col = "ktcType" if ("ktcType" in available_cols and ktc_col != "ktcType") else None
+    y_col = "CAST(FLOOR(freqUserRbStart / 16) * 16 AS BIGINT)" if "freqUserRbStart" in available_cols else "CAST(0 AS BIGINT)"
+    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if "cell_key" in available_cols else "'default_cell'"
+    clean_unit = str(metric_unit or "").strip()
+    unit_suffix = f" ({clean_unit})" if clean_unit else ""
+
+    if drill_level == DrillLevel.SYM_RB:
+        has_sym = "symIdx" in available_cols
+        sym_expr = "COALESCE(CAST(symIdx AS BIGINT), 0)" if has_sym else "CAST(0 AS BIGINT)"
+        ktc_expr = f"CAST({sql_ident(ktc_col)} AS VARCHAR)" if ktc_col else "NULL"
+
+        rows = con.execute(
+            f"""
+            SELECT {cell_expr} AS ck, {slot_expr} AS sl, {sym_expr} AS sy, {ktc_expr} AS kt,
+                   {y_col} AS yb, {agg_sql} AS z_val, COUNT({mq}) AS cnt
+            FROM v_l1_srs_valid
+            WHERE {mq} IS NOT NULL AND radio_slot IS NOT NULL
+            GROUP BY ck, sl, sy, kt, yb
+            ORDER BY ck, sl, sy, kt, yb
+            """
+        ).fetchall()
+
+        valid_rows: list[tuple[str, int, int, int | str | None, int, float, int]] = []
+        for ck, sl, sy, kt, yb, zv, cnt in rows:
+            if sl is None or zv is None:
+                continue
+            raw_fv = float(zv)
+            if not math.isfinite(raw_fv):
+                continue
+            sl_i = int(sl)
+            sy_i = int(sy) if sy is not None else 0
+            yb_i = int(yb) if yb is not None else 0
+            kt_norm = _normalize_ktc_val(kt)
+            valid_rows.append((str(ck), sl_i, sy_i, kt_norm, yb_i, round(raw_fv, 3), int(cnt)))
+
+        cells_ordered = sorted({r[0] for r in valid_rows}) or ["default_cell"]
+        cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
+
+        distinct_x_pairs = sorted({(r[1], r[2]) for r in valid_rows})
+        x_bins = [
+            {"key": f"S{sl}·sym{sy}" if has_sym else f"S{sl}", "slot": sl, "sym": sy}
+            for sl, sy in distinct_x_pairs
+        ]
+        x_pair_to_idx = {pair: idx for idx, pair in enumerate(distinct_x_pairs)}
+
+        rb_buckets = sorted({r[4] for r in valid_rows})
+        rb_to_idx = {rb: idx for idx, rb in enumerate(rb_buckets)}
+
+        raw_ktcs = {r[3] for r in valid_rows if r[3] is not None}
+        distinct_ktcs: list[int | str] = sorted(
+            raw_ktcs,
+            key=lambda v: (0, int(v), "") if isinstance(v, int) else (1, 0, str(v)),
+        )
+        has_ktc = ktc_col is not None and len(distinct_ktcs) > 0
+
+        cells_bd: dict[str, list[list[Any]]] = {ck: [] for ck in cells_ordered}
+        pts_by_cell: dict[str, list[list[Any]]] = {ck: [] for ck in cells_ordered}
+        all_zs: list[float] = []
+        for ck, sl_i, sy_i, kt_norm, yb_i, fv, cnt_i in valid_rows:
+            x_idx = x_pair_to_idx[(sl_i, sy_i)]
+            rb_idx = rb_to_idx[yb_i]
+            cells_bd[ck].append([x_idx, rb_idx, fv, cnt_i, sl_i, sy_i, kt_norm])
+            if has_ktc:
+                pts_by_cell[ck].append([x_idx, yb_i, fv, cnt_i, kt_norm])
+            else:
+                pts_by_cell[ck].append([x_idx, yb_i, fv, cnt_i])
+            all_zs.append(fv)
+
+        vbounds = (min(all_zs), max(all_zs)) if all_zs else None
+        series: list[ChartSeriesSpec] = []
+        y_axes: list[dict[str, Any]] = []
+        for ck in cells_ordered:
+            g_idx = cell_to_grid[ck]
+            y_axes.append(
+                {
+                    "name": f"RB×Ktc ({ck})" if (has_ktc and len(distinct_ktcs) > 1) else f"RB ({ck})",
+                    "grid_index": g_idx,
+                    "cell_key": ck,
+                }
+            )
+            series.append(
+                ChartSeriesSpec(
+                    series_id=f"heatmap_{ck}",
+                    name=f"小区 {ck} · {metric} ({agg_func})",
+                    grid_index=g_idx,
+                    channel_role="heatmap_grid",
+                    symbol="rect",
+                    large=False,
+                    data=pts_by_cell[ck],
+                )
+            )
+
+        if has_ktc:
+            dim_label = "Slot×Sym×Ktc×RB" if has_sym else "Slot×Ktc×RB"
+        else:
+            dim_label = "Slot×Sym×RB" if has_sym else "Slot×RB"
+
+        return ChartSpec(
+            artifact_id=artifact_id,
+            chart_type=ChartType.HEATMAP,
+            title=f"{metric}{unit_suffix} 分小区 2D 热力图 ({dim_label} · {agg_func})",
+            drill_level=drill_level,
+            scs_khz=scs_khz,
+            dataset_labels=dataset_labels,
+            facet_cells=cells_ordered,
+            x_axis_name="帧内 Slot · symIdx" if has_sym else "帧内 Slot",
+            y_axes=y_axes,
+            visual_map_bounds=vbounds,
+            series=series,
+            children_breakdown={
+                "mode": "slot_sym_ktc_heatmap",
+                "metric": metric,
+                "metric_unit": clean_unit,
+                "agg_func": agg_func,
+                "has_slot": True,
+                "has_sym": has_sym,
+                "has_ktc": has_ktc,
+                "ktc_col": ktc_col,
+                "ktc_type_col": ktc_type_col,
+                "ktc_values": distinct_ktcs,
+                "x_bins": x_bins,
+                "rb_buckets": rb_buckets,
+                "cells": cells_bd,
+            },
+        )
+
+    # 非 SYM_RB（FREQ_RB）：时间窗 × RB 热力图
+    x_col = "CAST(FLOOR(radio_slot / 1000) AS BIGINT)"
     rows = con.execute(
         f"""
         SELECT {cell_expr} AS ck, {x_col} AS xb, {y_col} AS yb, {agg_sql} AS z_val, COUNT({mq}) AS cnt
@@ -385,8 +559,8 @@ def build_heatmap_chart_spec(
 
     cells_ordered = sorted({str(r[0]) for r in rows}) or ["default_cell"]
     cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
-    pts_by_cell: dict[str, list[list[Any]]] = {ck: [] for ck in cells_ordered}
-    all_zs: list[float] = []
+    pts_by_cell = {ck: [] for ck in cells_ordered}
+    all_zs = []
     for ck, xb, yb, zv, cnt in rows:
         if xb is not None and zv is not None:
             raw_fv = float(zv)
@@ -401,9 +575,9 @@ def build_heatmap_chart_spec(
     # 为时频热力图提取墙钟时间锚点
     time_anchor_slot: int | None = None
     time_anchor_epoch_ms: int | None = None
-    if drill_level != DrillLevel.SYM_RB and "uwDate" in available_cols and "uwTime" in available_cols:
+    if "uwDate" in available_cols and "uwTime" in available_cols:
         ref = con.execute(
-            f"SELECT radio_slot, uwDate, uwTime FROM v_l1_srs_valid WHERE radio_slot IS NOT NULL AND uwDate IS NOT NULL AND uwTime IS NOT NULL ORDER BY radio_slot LIMIT 1"
+            "SELECT radio_slot, uwDate, uwTime FROM v_l1_srs_valid WHERE radio_slot IS NOT NULL AND uwDate IS NOT NULL AND uwTime IS NOT NULL ORDER BY radio_slot LIMIT 1"
         ).fetchone()
         if ref is not None:
             w_ms = _parse_wall_utc_ms(ref[1], ref[2])
@@ -411,8 +585,8 @@ def build_heatmap_chart_spec(
                 time_anchor_slot = int(ref[0])
                 time_anchor_epoch_ms = w_ms
 
-    series: list[ChartSeriesSpec] = []
-    y_axes: list[dict[str, Any]] = []
+    series = []
+    y_axes = []
     for ck in cells_ordered:
         g_idx = cell_to_grid[ck]
         y_axes.append({"name": f"RB ({ck})", "grid_index": g_idx, "cell_key": ck})
@@ -431,17 +605,23 @@ def build_heatmap_chart_spec(
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.HEATMAP,
-        title=f"{metric} 分小区 2D 热力图 ({'symIdx × RB' if drill_level == DrillLevel.SYM_RB else '时间窗 × RB'} · {agg_func})",
+        title=f"{metric}{unit_suffix} 分小区 2D 热力图 (时间窗 × RB · {agg_func})",
         drill_level=drill_level,
         scs_khz=scs_khz,
         dataset_labels=dataset_labels,
         facet_cells=cells_ordered,
         time_anchor_slot=time_anchor_slot,
         time_anchor_epoch_ms=time_anchor_epoch_ms,
-        x_axis_name="symIdx (0..13)" if drill_level == DrillLevel.SYM_RB else "时间窗 (HH:MM:SS / 0.5s 桶)",
+        x_axis_name="时间窗 (HH:MM:SS / 0.5s 桶)",
         y_axes=y_axes,
         visual_map_bounds=vbounds,
         series=series,
+        children_breakdown={
+            "mode": "time_rb_heatmap",
+            "metric": metric,
+            "metric_unit": clean_unit,
+            "agg_func": agg_func,
+        },
     )
 
 
@@ -515,14 +695,22 @@ def build_joint_timeseries_chart_spec(
     for g_idx, fc in enumerate(facets):
         f_lbl = str(fc.get("facet_label") or f"panel_{g_idx}")
         facet_cells.append(f_lbl)
-        y_axes.append(
-            {
-                "name": str(fc.get("y_axis_name") or f_lbl),
-                "grid_index": g_idx,
-                "cell_key": f_lbl,
-            }
+        y_name = str(fc.get("y_axis_name") or f_lbl)
+        fc_series = fc.get("series") or []
+        is_int_facet = _is_integer_axis_metric(y_name) or any(
+            _is_integer_axis_metric(s_cfg.get("name"))
+            for s_cfg in fc_series
+            if isinstance(s_cfg, dict) and str(s_cfg.get("role") or "normal") != "flag_overlay"
         )
-        for s_idx, s_cfg in enumerate(fc.get("series") or []):
+        ya_entry: dict[str, Any] = {
+            "name": y_name,
+            "grid_index": g_idx,
+            "cell_key": f_lbl,
+        }
+        if is_int_facet:
+            ya_entry["integer_axis"] = True
+        y_axes.append(ya_entry)
+        for s_idx, s_cfg in enumerate(fc_series):
             raw_pts = s_cfg.get("data") or []
             if not raw_pts:
                 continue
@@ -1435,6 +1623,7 @@ def build_causal_coupling_chart_spec(
             has_threshold=th_meta is not None,
         )
         facet_cells.append(panel_title)
+        is_int_axis = _is_integer_axis_metric(m_name)
         y_axis_entry: dict[str, Any] = {
             "name": f"{m_name} ({unit})" if unit else m_name,
             "panel_title": panel_title,
@@ -1448,6 +1637,8 @@ def build_causal_coupling_chart_spec(
             "did_pattern": did_pattern,
             "threshold": th_meta,
         }
+        if is_int_axis:
+            y_axis_entry["integer_axis"] = True
         y_axes.append(y_axis_entry)
         panel_metas.append(
             {
@@ -1461,6 +1652,7 @@ def build_causal_coupling_chart_spec(
                 "did_pattern": did_pattern,
                 "unit": unit,
                 "threshold": th_meta,
+                "integer_axis": is_int_axis,
             }
         )
 

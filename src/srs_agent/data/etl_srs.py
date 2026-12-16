@@ -184,6 +184,10 @@ def _bulk_load_temp_table_via_csv(
 _NON_COMMA_RE = re.compile(rb"[^,]+")
 _WIDE_COL_THRESHOLD = 500
 _SLIM_FASTPATH_MAX_MB = 32.0
+# UAT-06 / UX-07: 确保梳齿与时隙定位核心列不被稀疏裁剪误删
+_SRS_PRESERVE_WHITELIST: frozenset[str] = CORE_WHITELIST | frozenset(
+    {"ktcIdx", "combIdx", "ktcType", "slotId", "subFrmNum"}
+)
 
 
 def _fast_prescan_and_detect_active(
@@ -403,7 +407,7 @@ def ingest_single_srs_file(
                     is_non_empty = bool(py_active_mask[idx_c])
                     if is_non_empty:
                         non_empty_set.add(col_name)
-                    if col_name in CORE_WHITELIST or is_non_empty:
+                    if col_name in _SRS_PRESERVE_WHITELIST or is_non_empty:
                         active_cols.append(col_name)
                     else:
                         dropped_null_cols.append(col_name)
@@ -471,7 +475,7 @@ def ingest_single_srs_file(
                 for col_name, non_null_cnt in zip(norm_headers, counts_part):
                     cnt = int(non_null_cnt or 0)
                     non_null_map[col_name] = cnt
-                    if col_name in CORE_WHITELIST or cnt > 0:
+                    if col_name in _SRS_PRESERVE_WHITELIST or cnt > 0:
                         active_cols.append(col_name)
                     else:
                         dropped_null_cols.append(col_name)
@@ -530,7 +534,7 @@ def ingest_single_srs_file(
                 for col_name, non_null_cnt in zip(norm_headers, counts_part):
                     cnt = int(non_null_cnt or 0)
                     non_null_map[col_name] = cnt
-                    if col_name in CORE_WHITELIST or cnt > 0:
+                    if col_name in _SRS_PRESERVE_WHITELIST or cnt > 0:
                         active_cols.append(col_name)
                     else:
                         dropped_null_cols.append(col_name)
@@ -1300,3 +1304,270 @@ def ingest_dataset(
         )
     )
     return ds, results
+
+
+def attach_l1_srs_to_dataset(
+    inputs: list[str],
+    *,
+    settings: AppSettings,
+    db: MetadataDB,
+    dataset_id: str,
+    scs_khz: int = 30,
+    workers: int | None = None,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_token: CancellationToken | None = None,
+) -> list[dict[str, Any]]:
+    """UX-07：将 L1 SRS CSV 文件并发无损挂载并入库至既有数据集（如原纯 L2 537 数据集），合并 source_types 与 SQLite 文件元数据。"""
+    settings.ensure_dirs()
+    cb_lock = threading.Lock()
+
+    def _check_cancel() -> None:
+        if cancel_token is not None:
+            cancel_token.check()
+
+    def _emit_job(payload: dict[str, Any]) -> None:
+        if progress_callback is None:
+            return
+        with cb_lock:
+            try:
+                progress_callback(payload)
+            except Exception:
+                pass
+
+    _check_cancel()
+    _emit_job({"stage": "RESOLVING", "percent": 2, "message": f"[L1 SRS] 正在解析输入路径（{len(inputs)} 项）..."})
+    files = resolve_input_files(inputs, source_type="l1_srs", recursive=True)
+    if not files:
+        raise FileNotFoundError(f"未找到 L1 SRS CSV 文件: {inputs}")
+
+    created_new_ds = False
+    ds = db.get_dataset(dataset_id)
+    if ds is None:
+        ds = DatasetAsset(
+            dataset_id=dataset_id,
+            display_name=dataset_id,
+            input_paths=[str(p) for p in inputs],
+            source_types=["l1_srs"],
+            scs_khz=scs_khz,  # type: ignore[arg-type]
+            status="INGESTING",
+        )
+        db.upsert_dataset(ds)
+        created_new_ds = True
+
+    trace_id = uuid.uuid4().hex[:12]
+    bind_log_context(trace_id=trace_id, dataset_ids=[dataset_id], node_name="etl_srs_attach")
+    existing_files = db.get_source_files(dataset_id)
+    file_seq_base = len(existing_files)
+
+    total_files = len(files)
+    file_states: dict[int, dict[str, Any]] = {
+        idx: {
+            "file_seq": idx,
+            "file_name": f.name,
+            "source_type": "l1_srs",
+            "status": "PENDING",
+            "stage": "QUEUED",
+            "progress": 0.0,
+            "total_rows": 0,
+            "valid_flow_rows": 0,
+            "elapsed_s": 0.0,
+            "error": "",
+        }
+        for idx, f in enumerate(files, start=1)
+    }
+
+    def _snapshot(
+        stage: str,
+        message: str,
+        current_idx: int = 0,
+        current_name: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        avg_fp = sum(fs["progress"] for fs in file_states.values()) / max(1, total_files)
+        completed_cnt = sum(1 for fs in file_states.values() if fs["status"] in ("DONE", "FAILED", "CANCELLED"))
+        total_rows = sum(int(fs.get("total_rows") or 0) for fs in file_states.values())
+        valid_rows = sum(int(fs.get("valid_flow_rows") or 0) for fs in file_states.values())
+        pct = min(94, max(5, int(round(5 + avg_fp * 89))))
+        if stage == "COMMITTING":
+            pct = 96
+        elif stage == "COMPLETED":
+            pct = 100
+        snap = {
+            "dataset_id": dataset_id,
+            "display_name": ds.display_name,
+            "stage": stage,
+            "percent": pct,
+            "total_files": total_files,
+            "completed_files": completed_cnt,
+            "current_file_index": current_idx,
+            "current_file_name": current_name,
+            "rows_scanned": total_rows,
+            "valid_flow_rows": valid_rows,
+            "message": message,
+            "files": [dict(file_states[i]) for i in range(1, total_files + 1)],
+        }
+        if extra:
+            snap.update(extra)
+        return snap
+
+    _emit_job(_snapshot("PREPARING", f"[L1 SRS] 已解析 {total_files} 份 L1 SRS CSV，启动无损流控挂载入库"))
+
+    def _on_file_progress(ev: dict[str, Any]) -> None:
+        idx = int(ev.get("file_seq") or 1)
+        st = str(ev.get("stage") or "PASS1")
+        with cb_lock:
+            fs = file_states.get(idx)
+            if fs is not None:
+                fs["stage"] = st
+                fs["progress"] = float(ev.get("file_progress") or 0.0)
+                if "total_rows" in ev:
+                    fs["total_rows"] = int(ev["total_rows"])
+                if "valid_flow_rows" in ev:
+                    fs["valid_flow_rows"] = int(ev["valid_flow_rows"])
+                if "elapsed_s" in ev:
+                    fs["elapsed_s"] = float(ev["elapsed_s"])
+                if st == "FILE_DONE":
+                    fs["status"] = "DONE"
+                elif st == "FILE_CANCELLED":
+                    fs["status"] = "CANCELLED"
+                    fs["error"] = str(ev.get("error") or "已取消")
+                elif st == "FILE_FAILED":
+                    fs["status"] = "FAILED"
+                    fs["error"] = str(ev.get("error") or "")
+                else:
+                    fs["status"] = "RUNNING"
+            snap = _snapshot(st, str(ev.get("message") or ""), current_idx=idx, current_name=str(ev.get("file_name") or ""))
+        if progress_callback is not None:
+            try:
+                progress_callback(snap)
+            except Exception:
+                pass
+
+    catalog_path = settings.knowledge_dir / "field_catalog" / "l1_srs" / "v1.yaml"
+    cat_dtypes = load_catalog_dtypes(catalog_path)
+    out_dir = settings.parquet_dir / dataset_id / "l1_srs"
+    w_cnt = max(1, min(workers if workers is not None else settings.etl_workers, total_files, 4))
+    per_worker_threads = max(1, settings.duckdb_threads // w_cnt)
+    results_by_idx: dict[int, EtlFileResult] = {}
+
+    def _run_one(idx: int, fpath: Path, threads_for_file: int) -> tuple[int, EtlFileResult]:
+        _check_cancel()
+        t_dir = settings.tmp_dir / f"l1_{dataset_id}_{idx}"
+        try:
+            res = ingest_single_srs_file(
+                fpath,
+                out_dir,
+                t_dir,
+                dataset_id=dataset_id,
+                display_name=ds.display_name,
+                file_seq=file_seq_base + idx,
+                scs_khz=scs_khz,
+                catalog_dtypes=cat_dtypes,
+                duckdb_threads=threads_for_file,
+                duckdb_memory_limit=settings.duckdb_memory_limit,
+                progress_callback=lambda ev: _on_file_progress({**ev, "file_seq": idx}),
+                cancel_token=cancel_token,
+            )
+            return idx, res
+        finally:
+            shutil.rmtree(t_dir, ignore_errors=True)
+
+    try:
+        if w_cnt <= 1 or total_files == 1:
+            for idx, f in enumerate(files, start=1):
+                _check_cancel()
+                _, res = _run_one(idx, f, settings.duckdb_threads)
+                results_by_idx[idx] = res
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=w_cnt) as pool:
+                futs = [pool.submit(_run_one, idx, f, per_worker_threads) for idx, f in enumerate(files, start=1)]
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        idx, res = fut.result()
+                        results_by_idx[idx] = res
+                except OperationCancelledError:
+                    for fut in futs:
+                        fut.cancel()
+                    raise
+
+        _check_cancel()
+    except OperationCancelledError:
+        for res in results_by_idx.values():
+            if res.main_parquet:
+                Path(res.main_parquet).unlink(missing_ok=True)
+            if res.arrays_parquet:
+                Path(res.arrays_parquet).unlink(missing_ok=True)
+        if created_new_ds:
+            db.delete_dataset(dataset_id)
+            shutil.rmtree(settings.parquet_dir / dataset_id, ignore_errors=True)
+        raise
+
+    results = [results_by_idx[i] for i in range(1, total_files + 1)]
+    _emit_job(_snapshot("COMMITTING", f"[L1 SRS] 正在写入 SQLite 元数据（共 {len(results)} 份文件）..."))
+    logger = StructuredLogger(settings.logs_dir)
+    ok_cnt = 0
+    first_err = ""
+    for r in results:
+        file_status = "FAILED" if r.error else "READY"
+        if not r.error:
+            ok_cnt += 1
+        elif not first_err:
+            first_err = r.error
+        db.record_source_file(
+            dataset_id=dataset_id,
+            file_id=r.file_id,
+            source_type="l1_srs",
+            original_uri=r.file_path,
+            fingerprint=r.fingerprint,
+            encoding=r.encoding,
+            file_size_mb=r.file_size_mb,
+            total_rows=r.total_rows,
+            valid_flow_rows=r.valid_flow_rows,
+            short_rows=r.short_rows,
+            rejected_rows=r.rejected_rows,
+            cell_count=r.cell_count,
+            domain_count=r.domain_count,
+            segment_count=r.segment_count,
+            main_parquet=r.main_parquet,
+            arrays_parquet=r.arrays_parquet,
+            status=file_status,
+            error_message=r.error or "",
+        )
+        payload = asdict(r)
+        db.record_etl_audit(trace_id, dataset_id, r.file_id, payload)
+        logger.emit("etl", "etl_file_finished", payload, level="ERROR" if r.error else "INFO")
+
+    if ok_cnt == 0:
+        raise RuntimeError(f"L1 SRS 挂载失败：{first_err or '所有文件均未成功入库'}")
+
+    stypes = sorted(set(ds.source_types) | {"l1_srs"})
+    merged_paths = list(dict.fromkeys([*(ds.input_paths or []), *(str(p) for p in inputs)]))
+    final_status = "READY" if ok_cnt == len(results) else "PARTIAL_READY"
+    ds = ds.model_copy(
+        update={
+            "source_types": stypes,
+            "input_paths": merged_paths,
+            "status": final_status,
+        }
+    )
+    db.upsert_dataset(ds)
+
+    all_ds_files = db.get_source_files(dataset_id)
+    agg_file_count = len(all_ds_files)
+    agg_total_rows = sum(int(f.get("total_rows") or 0) for f in all_ds_files)
+    agg_valid_flow_rows = sum(int(f.get("valid_flow_rows") or 0) for f in all_ds_files)
+    attached_valid_rows = sum(int(r.valid_flow_rows) for r in results)
+
+    _emit_job(
+        _snapshot(
+            "COMPLETED",
+            f"[L1 SRS] 挂载完成：{ds.display_name}（本次 {ok_cnt}/{len(results)} 份，有效流控行 {attached_valid_rows}）",
+            extra={
+                "file_count": agg_file_count,
+                "total_rows": agg_total_rows,
+                "dataset_valid_flow_rows": agg_valid_flow_rows,
+            },
+        )
+    )
+    return [asdict(r) for r in results]
+

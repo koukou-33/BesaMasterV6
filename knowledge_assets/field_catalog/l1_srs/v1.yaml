@@ -412,16 +412,18 @@ fields:
     code_ref: null
     sentinels: []
   ktcIdx:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    never_drop: true
+    zh_name: SRS 梳齿偏移索引 (Ktc Offset)
     unit: raw
-    scale: null
+    scale: 1.0
     code_ref: null
     sentinels: []
+    notes: SRS 频域梳齿偏移索引（Comb Offset，取值 0..Ktc-1），用于区分同符号不同梳齿子载波组上的干扰分布与邻区导频碰撞定位。
   specialGuaranteeUser:
     status: UNMAPPED_FIELD
     tlv_segment: tlv1
@@ -990,16 +992,18 @@ fields:
     code_ref: null
     sentinels: []
   combIdx:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    never_drop: true
+    zh_name: SRS 梳齿索引 (Comb Index)
     unit: raw
-    scale: null
+    scale: 1.0
     code_ref: null
     sentinels: []
+    notes: SRS 频域梳齿索引（标识 SRS 资源所在梳齿编号），结合 ktcType/ktcIdx 定位特定梳齿底噪抬升与同频邻区导频碰撞。
   preSinrUeCurr:
     status: VERIFIED
     tlv_segment: tlv1
@@ -1850,16 +1854,18 @@ fields:
     code_ref: null
     sentinels: []
   ktcType:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: int32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    never_drop: true
+    zh_name: SRS 梳齿因子类型 (Ktc=2/4)
     unit: raw
-    scale: null
+    scale: 1.0
     code_ref: null
     sentinels: []
+    notes: SRS 频域梳齿因子配置（Ktc=2 或 Ktc=4，对应子载波梳齿间隔 2/4），决定单 OFDM 符号内可复用的正交梳齿组数。
   ueRankNum:
     status: UNMAPPED_FIELD
     tlv_segment: tlv1

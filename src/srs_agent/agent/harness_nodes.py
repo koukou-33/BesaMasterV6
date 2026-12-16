@@ -342,10 +342,14 @@ def _build_l2_rank_error_cross_sql(
         )
     if nack_col:
         nq = sql_ident(nack_col)
+        nack_cond = (
+            f"(TRY_CAST({nq} AS DOUBLE) > 0 "
+            f"OR UPPER(TRIM(CAST({nq} AS VARCHAR))) IN ('NACK', 'NAK', 'ERR', 'FAIL', 'TRUE'))"
+        )
         agg_exprs.extend(
             [
-                f"SUM(CASE WHEN TRY_CAST({nq} AS DOUBLE) > 0 THEN 1 ELSE 0 END) AS nack_cnt",
-                f"ROUND(100.0 * AVG(CASE WHEN TRY_CAST({nq} AS DOUBLE) > 0 THEN 1.0 ELSE 0.0 END), 2) AS nack_pct",
+                f"SUM(CASE WHEN {nack_cond} THEN 1 ELSE 0 END) AS nack_cnt",
+                f"ROUND(100.0 * AVG(CASE WHEN {nack_cond} THEN 1.0 ELSE 0.0 END), 2) AS nack_pct",
             ]
         )
     if err_col:
@@ -776,6 +780,13 @@ def interpret_and_update_plan_node(
         extra_ev.append(EvidenceType.CHANGEPOINT_SCAN)
     if PrimaryIntent.DATA_AUDIT in intent.secondary_intents:
         extra_ev.append(EvidenceType.SCHEMA_OVERVIEW)
+    # UAT-05：多指标 ANOMALY_DIAGNOSE（如 "TA 和 RSRP 变化怎么样"）自动追加覆盖全部指标的 STATS_SUMMARY，确保次级指标具备定量统计与 ClaimableMetric
+    if (
+        intent.primary_intent == PrimaryIntent.ANOMALY_DIAGNOSE
+        and len(intent.target_metrics) >= 2
+        and EvidenceType.STATS_SUMMARY not in extra_ev
+    ):
+        extra_ev.append(EvidenceType.STATS_SUMMARY)
     # IB-01 (U01)：时频域 / 干扰分布特征分析追加符号级分组排行 + 时频热力图
     if intent.primary_intent in (
         PrimaryIntent.METRIC_OBSERVE,
@@ -1436,6 +1447,14 @@ def harness_planner_node(
 
         if need_spf_off_bar and EvidenceType.BAR_CHART not in produced_ev and EvidenceType.BAR_CHART not in pending_evs:
             pending_evs.append(EvidenceType.BAR_CHART)
+
+        if (
+            intent.primary_intent == PrimaryIntent.ANOMALY_DIAGNOSE
+            and len(metrics) >= 2
+            and EvidenceType.STATS_SUMMARY not in produced_ev
+            and EvidenceType.STATS_SUMMARY not in pending_evs
+        ):
+            pending_evs.append(EvidenceType.STATS_SUMMARY)
 
         if not pending_evs or stalled_rounds >= 2:
             decision = PlannerDecision(
