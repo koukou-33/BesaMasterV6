@@ -489,6 +489,165 @@ def _render_claim_placeholders(template_or_text: str, claim_map: dict[str, Verif
     return "".join(parts)
 
 
+_DECREASE_TRANSITION_RE = re.compile(
+    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,8}?)\s*"
+    r"(?:降至|降到|下降至|下降到|降低至|降低到|跌至|跌到|回落至|回落到|减少至|减少到|"
+    r"下滑至|下滑到|衰减至|衰减到|缩减至|缩减到|骤降至|骤降到|剧降至|剧降到|掉至|掉到|下跌至|下跌到|跌落至|跌落到)"
+    r"\s*(?:约|仅|至多|至少)?\s*\{\{claim:(c\d+)\}\}"
+)
+_INCREASE_TRANSITION_RE = re.compile(
+    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,8}?)\s*"
+    r"(?:升至|升到|上升至|上升到|升高至|升高到|增至|增到|增加至|增加到|提高至|提高到|"
+    r"涨至|涨到|上涨至|上涨到|抬升至|抬升到|攀升至|攀升到|跳升至|跳升到|跃升至|跃升到|拉升至|拉升到)"
+    r"\s*(?:约|仅|至多|至少)?\s*\{\{claim:(c\d+)\}\}"
+)
+_COMPARE_LOWER_RE = re.compile(
+    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,6}?)\s*(?<!不)(?:低于|小于)\s*(?:[^\n,，。；;()（）]{0,8}?)\s*\{\{claim:(c\d+)\}\}"
+)
+_COMPARE_HIGHER_RE = re.compile(
+    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,6}?)\s*(?<!不)(?:高于|大于)\s*(?:[^\n,，。；;()（）]{0,8}?)\s*\{\{claim:(c\d+)\}\}"
+)
+_SIGNED_DELTA_PATH_RE = re.compile(
+    r"(?:^|\.)(?:delta|rel_pct|diff_delta|step_delta|target_delta|peer_delta|did_delta|x_delta|y_delta)$",
+    re.IGNORECASE,
+)
+_DELTA_DECREASE_RE = re.compile(
+    r"(?<!未)(?<!不)(?<!没有)(?:下降|降低|减少|下跌|回落|衰减|下滑|缩减|骤降|剧降)(?:了|约|达|为)?\s*\{\{claim:(c\d+)\}\}"
+)
+_DELTA_INCREASE_RE = re.compile(
+    r"(?<!未)(?<!不)(?<!没有)(?:上升|升高|增加|提高|上涨|抬升|攀升|增长|提升)(?:了|约|达|为)?\s*\{\{claim:(c\d+)\}\}"
+)
+
+
+def _is_numeric_claim_val(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _check_directional_polarity(
+    template_text: str,
+    claim_map: dict[str, VerifiedClaim],
+    *,
+    target_field: str = "report_markdown",
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    """POL-01 确定性方向极性核验：拦截「从低值降至高值」「从高值升至低值」以及有符号差值与增减动词矛盾。"""
+    errors: list[str] = []
+    hints: list[str] = []
+    diags: list[dict[str, Any]] = []
+
+    def _record(offending: str, start: int, end: int, err_msg: str, fix_msg: str, cands: list[str]) -> None:
+        snippet = template_text[max(0, start - 16) : min(len(template_text), end + 16)].strip()
+        errors.append(err_msg)
+        hints.append(f"- [方向极性违规] {fix_msg}")
+        diags.append(
+            {
+                "target_field": target_field,
+                "error_kind": "DIRECTIONAL_POLARITY_REVERSAL",
+                "offending_token": offending,
+                "context_snippet": snippet,
+                "candidate_claims": cands,
+                "fix_instruction": fix_msg,
+            }
+        )
+
+    for m in _DECREASE_TRANSITION_RE.finditer(template_text):
+        ca, cb = claim_map.get(m.group(1)), claim_map.get(m.group(2))
+        if ca and cb and _is_numeric_claim_val(ca.value) and _is_numeric_claim_val(cb.value):
+            va, vb = float(ca.value), float(cb.value)
+            if vb > va + 1e-6:
+                _record(
+                    m.group(0),
+                    m.start(),
+                    m.end(),
+                    f"方向极性反转: {m.group(0)!r} 写为下降，但实测值由 {va:g} 上升至 {vb:g}",
+                    (
+                        f"片段 {m.group(0)!r} 方向写反：实测数值由 {{{{claim:{ca.claim_id}}}}}({va:g}) "
+                        f"上升至 {{{{claim:{cb.claim_id}}}}}({vb:g})，请将下降措辞更正为「升至/上升至」"
+                        "并如实纠偏结论前提（严禁迎合错误前提把上升写成降至）。"
+                    ),
+                    [f"{{{{claim:{ca.claim_id}}}}}", f"{{{{claim:{cb.claim_id}}}}}"],
+                )
+
+    for m in _INCREASE_TRANSITION_RE.finditer(template_text):
+        ca, cb = claim_map.get(m.group(1)), claim_map.get(m.group(2))
+        if ca and cb and _is_numeric_claim_val(ca.value) and _is_numeric_claim_val(cb.value):
+            va, vb = float(ca.value), float(cb.value)
+            if vb < va - 1e-6:
+                _record(
+                    m.group(0),
+                    m.start(),
+                    m.end(),
+                    f"方向极性反转: {m.group(0)!r} 写为上升，但实测值由 {va:g} 下降至 {vb:g}",
+                    (
+                        f"片段 {m.group(0)!r} 方向写反：实测数值由 {{{{claim:{ca.claim_id}}}}}({va:g}) "
+                        f"下降至 {{{{claim:{cb.claim_id}}}}}({vb:g})，请将上升措辞更正为「降至/下降至」"
+                        "并如实纠偏结论前提。"
+                    ),
+                    [f"{{{{claim:{ca.claim_id}}}}}", f"{{{{claim:{cb.claim_id}}}}}"],
+                )
+
+    for m in _COMPARE_LOWER_RE.finditer(template_text):
+        ca, cb = claim_map.get(m.group(1)), claim_map.get(m.group(2))
+        if ca and cb and _is_numeric_claim_val(ca.value) and _is_numeric_claim_val(cb.value):
+            va, vb = float(ca.value), float(cb.value)
+            if va > vb + 1e-6:
+                _record(
+                    m.group(0),
+                    m.start(),
+                    m.end(),
+                    f"大小关系反转: {m.group(0)!r} 写为低于/小于，但 {va:g} > {vb:g}",
+                    f"片段 {m.group(0)!r} 大小关系写反：{va:g} 实际高于 {vb:g}，请改为「高于/大于」。",
+                    [f"{{{{claim:{ca.claim_id}}}}}", f"{{{{claim:{cb.claim_id}}}}}"],
+                )
+
+    for m in _COMPARE_HIGHER_RE.finditer(template_text):
+        ca, cb = claim_map.get(m.group(1)), claim_map.get(m.group(2))
+        if ca and cb and _is_numeric_claim_val(ca.value) and _is_numeric_claim_val(cb.value):
+            va, vb = float(ca.value), float(cb.value)
+            if va < vb - 1e-6:
+                _record(
+                    m.group(0),
+                    m.start(),
+                    m.end(),
+                    f"大小关系反转: {m.group(0)!r} 写为高于/大于，但 {va:g} < {vb:g}",
+                    f"片段 {m.group(0)!r} 大小关系写反：{va:g} 实际低于 {vb:g}，请改为「低于/小于」。",
+                    [f"{{{{claim:{ca.claim_id}}}}}", f"{{{{claim:{cb.claim_id}}}}}"],
+                )
+
+    for m in _DELTA_DECREASE_RE.finditer(template_text):
+        c = claim_map.get(m.group(1))
+        if c and _is_numeric_claim_val(c.value) and _SIGNED_DELTA_PATH_RE.search(c.metric_path or ""):
+            if float(c.value) > 1e-6:
+                _record(
+                    m.group(0),
+                    m.start(),
+                    m.end(),
+                    f"有符号差值方向矛盾: {m.group(0)!r} 写为下降，但有符号增量 {c.metric_path}={c.value} > 0",
+                    (
+                        f"片段 {m.group(0)!r} 方向矛盾：{{{{claim:{c.claim_id}}}}} 为正增量（+{float(c.value):g}{c.unit}），"
+                        "请将下降措辞更正为「上升/提高/增加」。"
+                    ),
+                    [f"{{{{claim:{c.claim_id}}}}}"],
+                )
+
+    for m in _DELTA_INCREASE_RE.finditer(template_text):
+        c = claim_map.get(m.group(1))
+        if c and _is_numeric_claim_val(c.value) and _SIGNED_DELTA_PATH_RE.search(c.metric_path or ""):
+            if float(c.value) < -1e-6:
+                _record(
+                    m.group(0),
+                    m.start(),
+                    m.end(),
+                    f"有符号差值方向矛盾: {m.group(0)!r} 写为上升，但有符号增量 {c.metric_path}={c.value} < 0",
+                    (
+                        f"片段 {m.group(0)!r} 方向矛盾：{{{{claim:{c.claim_id}}}}} 为负增量（{float(c.value):g}{c.unit}），"
+                        "请将上升措辞更正为「下降/降低/减少」。"
+                    ),
+                    [f"{{{{claim:{c.claim_id}}}}}"],
+                )
+
+    return errors, hints, diags
+
+
 def render_and_verify_direct_answer(
     template_or_text: str,
     claims: list[VerifiedClaim],
@@ -497,7 +656,7 @@ def render_and_verify_direct_answer(
     domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
     extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
 ) -> tuple[str, list[str]]:
-    """渲染 `{{claim:id}}` 占位符，并扫描剩余自由文本中是否夹带未核验统计数字。"""
+    """渲染 `{{claim:id}}` 占位符，并扫描剩余自由文本中是否夹带未核验统计数字与方向极性反转。"""
     errors: list[str] = []
     claim_map = {c.claim_id: c for c in claims}
 
@@ -506,6 +665,10 @@ def render_and_verify_direct_answer(
         cid = m.group(1)
         if cid not in claim_map:
             errors.append(f"direct_answer 引用了未定义的 claim 标签: {{{{claim:{cid}}}}}")
+
+    # POL-01 方向极性核验（从低值降至高值 / 从高值升至低值 / 正负差值方向矛盾）
+    pol_errors, _, _ = _check_directional_polarity(template_or_text, claim_map)
+    errors.extend(pol_errors)
 
     # 剥离已受控的 {{claim:id}} 标签、无线实体上下文及上下文绑定的 domain_facts 后，扫描裸数字
     residual = _mask_exempt_regions(
@@ -570,6 +733,7 @@ def diagnose_template_against_claims(
     - `invalid_claim_tags`: list[str]（未定义占位符标签，如 `["{{claim:c99}}"]`）
     - `invalid_claim_ids`: list[str]（未定义 claim_id，如 `["c99"]`）
     - `bare_number_tokens`: list[str]（违规裸数字原文 token，如 `["19.88", "30%"]`）
+    - `polarity_errors`: list[str]（POL-01 方向极性反转违规列表）
     - `errors`: list[str]
     - `repair_hint`: str（可直接回喂给 LLM 做最小原地替换/删除的中文修复指令）
     - `diagnostics`: list[dict[str, Any]]（细粒度 `VerifierDiagnostic` 结构列表）
@@ -606,6 +770,16 @@ def diagnose_template_against_claims(
                     "fix_instruction": fix_msg,
                 }
             )
+
+    # POL-01 方向极性核验
+    pol_errors, pol_hints, pol_diags = _check_directional_polarity(
+        template_text,
+        claim_map,
+        target_field=target_field,
+    )
+    errors.extend(pol_errors)
+    hint_lines.extend(pol_hints)
+    diagnostics.extend(pol_diags)
 
     residual = _mask_exempt_regions(
         template_text,
@@ -675,6 +849,7 @@ def diagnose_template_against_claims(
         "invalid_claim_tags": invalid_claim_tags,
         "invalid_claim_ids": invalid_claim_ids,
         "bare_number_tokens": bare_number_tokens,
+        "polarity_errors": pol_errors,
         "errors": errors,
         "repair_hint": repair_hint,
         "diagnostics": diagnostics,

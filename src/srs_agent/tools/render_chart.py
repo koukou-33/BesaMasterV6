@@ -16,6 +16,7 @@ from ..reporting.chart_spec import (
 )
 from ..schemas import (
     CHART_TYPE_TO_EVIDENCE,
+    ChartSpec,
     ChartType,
     DrillLevel,
     ScopeFilter,
@@ -208,6 +209,7 @@ def run_render_chart(
             (m for m in default_order if m in avail), metric
         )
 
+        limitations: list[str] = []
         if active_src == "none":
             spec = build_pie_or_bar_chart_spec(
                 artifact_id="pending",
@@ -220,6 +222,25 @@ def run_render_chart(
             )
             pts_cnt = 0
             hl = "缺少可读 L1 SRS 或 L2 537 数据视图，无法绘图"
+            limitations.append(hl)
+        elif req_ct in (ChartType.CDF, ChartType.SCATTER, ChartType.HEATMAP) and (
+            not eff_metric or eff_metric not in avail
+        ):
+            missing_lbl = eff_metric or metric or "目标指标"
+            lim_msg = f"指标 `{missing_lbl}` 在当前数据集中全为空（已被稀疏裁剪）或不存在，无可绘制点"
+            spec = ChartSpec(
+                artifact_id="pending",
+                chart_type=req_ct,
+                title=f"{missing_lbl} 暂无可绘制数据",
+                subtitle=lim_msg,
+                drill_level=drill_level,
+                coverage_status="partial",
+                dataset_labels=labels,
+                series=[],
+            )
+            pts_cnt = 0
+            hl = lim_msg
+            limitations.append(lim_msg)
         elif req_ct == ChartType.CDF:
             spec = build_cdf_chart_spec(
                 con, artifact_id="pending", metric=eff_metric, dataset_labels=labels, available_cols=avail, drill_level=drill_level
@@ -413,5 +434,6 @@ def run_render_chart(
             "guardrail_downgraded_from": spec.guardrail_downgraded_from,
         },
         chart_spec=spec,
+        limitations=limitations,
         latency_ms=(time.perf_counter() - t0) * 1000.0,
     )

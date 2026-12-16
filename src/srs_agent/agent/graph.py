@@ -107,7 +107,7 @@ def fold_old_tool_messages(
 def _create_checkpointer(
     checkpoint_db_path: Path,
 ) -> tuple[Any, sqlite3.Connection | None]:
-    """优先启用 WAL 模式 SqliteSaver (langgraph_checkpoints.sqlite)；受限环境优雅降级至 MemorySaver。"""
+    """优先启用 WAL + INCREMENTAL auto_vacuum 模式 SqliteSaver (langgraph_checkpoints.sqlite)；受限环境优雅降级至 MemorySaver。"""
     serde = JsonPlusSerializer(allowed_msgpack_modules=_ALLOWED_MSGPACK_MODULES)
     try:
         from langgraph.checkpoint.sqlite import SqliteSaver
@@ -118,6 +118,13 @@ def _create_checkpointer(
             check_same_thread=False,
             timeout=30.0,
         )
+        # ROB-02: 对新建检查点库开启 INCREMENTAL auto_vacuum，配合轮末裁剪即时回收空闲页防止长会话膨胀
+        with contextlib.suppress(Exception):
+            has_tables = bool(
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
+            )
+            if not has_tables:
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=30000;")
@@ -126,6 +133,83 @@ def _create_checkpointer(
         return saver, conn
     except Exception:
         return MemorySaver(serde=serde), None
+
+
+def prune_session_checkpoints(
+    conn: sqlite3.Connection | None,
+    *,
+    session_id: str,
+    completed_thread_id: str | None = None,
+    protected_thread_ids: set[str] | None = None,
+    keep_recent_completed: int = 3,
+    lock: Any | None = None,
+) -> dict[str, int]:
+    """ROB-02 检查点容量治理：
+    1. 对刚完结/中止的 `completed_thread_id` 仅保留最新终态 checkpoint（删除全部中间 superstep 快照与 writes 写入日志），
+       100% 保持 `compiled_graph.get_state(cfg)` 可读性；
+    2. 对同一 `session_id` 下除 `WAITING_HITL` 保护线程外的所有已完结线程，按时间滑动窗口仅保留最近 `keep_recent_completed` 轮，
+       彻底消除 20~100 轮长会话 `langgraph_checkpoints.sqlite` 线性/二次膨胀；
+    3. 触发 `PRAGMA incremental_vacuum` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 即时归还磁盘空间。
+    """
+    stats = {"pruned_supersteps": 0, "pruned_writes": 0, "pruned_old_threads": 0}
+    if conn is None or not session_id:
+        return stats
+    protected = set(protected_thread_ids or ())
+    guard = lock if lock is not None else contextlib.nullcontext()
+    with contextlib.suppress(Exception):
+        with guard:
+            # 1) 压缩当前已终结线程：只保留最新终态 checkpoint，清除中间 superstep 与全部 writes
+            if completed_thread_id and completed_thread_id not in protected:
+                row_latest = conn.execute(
+                    "SELECT MAX(checkpoint_id) FROM checkpoints WHERE thread_id = ?",
+                    (completed_thread_id,),
+                ).fetchone()
+                latest_cid = row_latest[0] if row_latest else None
+                if latest_cid is not None:
+                    cur1 = conn.execute(
+                        "DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id != ?",
+                        (completed_thread_id, latest_cid),
+                    )
+                    stats["pruned_supersteps"] += max(0, int(cur1.rowcount or 0))
+                cur_w = conn.execute(
+                    "DELETE FROM writes WHERE thread_id = ?",
+                    (completed_thread_id,),
+                )
+                stats["pruned_writes"] += max(0, int(cur_w.rowcount or 0))
+
+            # 2) 按会话滑动窗口淘汰更早期的已完结线程（严禁触碰任何 WAITING_HITL 保护线程）
+            prefix = f"{session_id}:%"
+            rows = conn.execute(
+                """
+                SELECT thread_id, MAX(checkpoint_id) AS latest_cid
+                FROM checkpoints
+                WHERE thread_id LIKE ?
+                GROUP BY thread_id
+                ORDER BY latest_cid DESC
+                """,
+                (prefix,),
+            ).fetchall()
+            completed_threads = [str(r[0]) for r in rows if str(r[0]) not in protected]
+            to_drop = completed_threads[max(1, int(keep_recent_completed)) :]
+            for tid in to_drop:
+                conn.execute("DELETE FROM checkpoints WHERE thread_id = ?", (tid,))
+                conn.execute("DELETE FROM writes WHERE thread_id = ?", (tid,))
+                stats["pruned_old_threads"] += 1
+
+            conn.commit()
+            if (
+                stats["pruned_supersteps"] > 0
+                or stats["pruned_writes"] > 0
+                or stats["pruned_old_threads"] > 0
+            ):
+                # 必须显式消费游标并在无活跃事务下执行，SQLite 才会即时归还 freelist 空闲页并截断 WAL 文件
+                av_row = conn.execute("PRAGMA auto_vacuum;").fetchone()
+                av_mode = int(av_row[0]) if av_row and av_row[0] is not None else 0
+                if av_mode == 2:
+                    conn.execute("PRAGMA incremental_vacuum;").fetchall()
+                    conn.commit()
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchall()
+    return stats
 
 
 def build_srs_state_graph(
@@ -486,7 +570,7 @@ class SRSOrchestrator:
         }
         t0 = time.perf_counter()
         try:
-            return resume_hitl_turn_safely(
+            res = resume_hitl_turn_safely(
                 self.compiled_graph,
                 self.rt,
                 analysis_id=analysis_id,
@@ -499,6 +583,9 @@ class SRSOrchestrator:
                 format_response_fn=lambda st, t_start: self._finalize_and_persist_turn(st, t0=t_start),
                 budget=self.budget,
             )
+            if isinstance(res, dict) and res.get("status") == "CANCELLED":
+                self._prune_turn_checkpoints(session_id=session_id, completed_thread_id=f"{session_id}:{analysis_id}")
+            return res
         except OperationCancelledError as cancel_exc:
             self._persist_aborted_turn(
                 config=config,
@@ -623,6 +710,7 @@ class SRSOrchestrator:
                 "latency_ms": round(latency_ms, 2),
             },
         )
+        self._prune_turn_checkpoints(session_id=session_id, completed_thread_id=f"{session_id}:{analysis_id}")
 
     def _finalize_and_persist_turn(
         self,
@@ -828,7 +916,27 @@ class SRSOrchestrator:
         }
         if turn_meta:
             result_payload["metadata"] = turn_meta
+        self._prune_turn_checkpoints(session_id=session_id, completed_thread_id=f"{session_id}:{analysis_id}")
         return result_payload
+
+    def _prune_turn_checkpoints(self, *, session_id: str, completed_thread_id: str) -> None:
+        """ROB-02：轮次进入终态后压缩当前线程的中间 superstep 与 writes，并按窗口清理历史已完结线程（严格保护 WAITING_HITL）。"""
+        if self._ckpt_conn is None or not session_id:
+            return
+        protected: set[str] = set()
+        with contextlib.suppress(Exception):
+            for t in self.rt.db.list_turns(session_id):
+                if str(t.get("status") or "") == "WAITING_HITL" and t.get("analysis_id"):
+                    protected.add(f"{session_id}:{t['analysis_id']}")
+        ckpt_lock = getattr(getattr(self.compiled_graph, "checkpointer", None), "lock", None)
+        prune_session_checkpoints(
+            self._ckpt_conn,
+            session_id=session_id,
+            completed_thread_id=completed_thread_id,
+            protected_thread_ids=protected,
+            keep_recent_completed=3,
+            lock=ckpt_lock,
+        )
 
 
 __all__ = [
@@ -837,5 +945,6 @@ __all__ = [
     "evaluate_causal_hypotheses",
     "fold_and_append_messages",
     "fold_old_tool_messages",
+    "prune_session_checkpoints",
     "resume_hitl_turn_safely",
 ]

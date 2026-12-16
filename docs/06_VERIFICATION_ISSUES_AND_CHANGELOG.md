@@ -47,7 +47,8 @@
 | **V-47** | 2026-12-15 | **专家红队对抗、5G NR 无线物理边界、严格 Msgpack 与超宽表入库加固**（`BUG-01~15`、`RISK-16`、`PERF-17`） | 完成全栈红队与无线边界专项排查与闭环加固：SafeSQL 单趟有限状态词法器 + DuckDB 原生 C++ `json_serialize_sql` AST 白名单 + 单语句引擎门禁（`BUG-01~02`）；SFN 回绕微乱序单调高水位与跨午夜日期滞后容错（`BUG-03~04`）；全仓 4 处 `POW(10, ...)` 物理量程防 `32767` 溢出与数组族线性功率均值泛化（`BUG-05~06`）；L2+L1 全量 C-RNTI 活跃时间窗防串户与 Rank>4 双码字 `tb0+tb1` 谱效（`BUG-07~08`）；Verifier 堵死 `ms/s`、计数词、`×100` 非百分比与小量纲容差 4 类绕过并同步模板断言化（`BUG-09~12`）；`SemanticDedupGuard` 区间 IoU 平移窗放行（`BUG-13`）；RL-3 OOS L1/L2 锚点防误杀与边界声明（`BUG-14`）；SSE 环形缓冲溢出 `resync_required` 缺口帧与工作台异步自愈（`BUG-15`）；`LANGGRAPH_STRICT_MSGPACK=true` 零告警 JSON 化状态与白名单反序列化（`RISK-16`）；4,000 列超宽稀疏 CSV 8–9× 极速入库优化（`PERF-17`） | `316ddb8` / `cfe9341` | 已修复并回归通过 |
 | **V-48** | 2026-12-15 | **真实 LLM（DeepSeek-Chat）在线评测 6 项生产级缺陷闭环修复**（`LIVE-01~06`） | 根治真实在线大模型直连评测暴露的 6 项生产级问题：正交诊断域切换（如 TA → SPF `FEATURE_AUDIT`）强制 `INIT_OR_SWITCH_PLAN` 归档旧计划并清空泄漏的局部 25s 时间窗（`LIVE-01`）；加固 RL-5 后置护栏，3 份数据横向对比强锁 `MULTI_BENCHMARK` 不卡 HITL、含控制指令与指标观测追问强锁 `METRIC_OBSERVE` 不丢图（`LIVE-02`）；统一 `extract_cell_display_id()` 同时兼容 ETL `{logicCellId}_{l2PhyCellInst}` 与旧桩 `{inst}_{logicCell}` 消除 `1=4.9GHz` 展示反转（`LIVE-03`）；`_render_claim_placeholders()` 折叠尾随重复单位并保护中文复合词与英文前缀（`LIVE-04`）；Verify-Repair 升级为差量精简载荷与单层局部修复，大幅削减修复轮 Token 并收紧首轮零裸数字 Prompt（`LIVE-05`）；全局 `OBSERVE` 首次引入局部时间窗强制收敛至 `NARROW_SCOPE` / `LOCALIZE`（`LIVE-06`） | `e4a3ac2` | 已修复并回归通过 |
 | **V-49** | 2026-12-15 | **MT02 T6 归档重激活防 `CROSS_PLAN_CORRELATE` 误判与焦点时间窗一致性加固**（`LIVE-07`） | 真实 DeepSeek 复测 MT02 T6（`"回到刚才SFN 151的TA突变，如果101改成3.5G小区呢"`）将显式回切误判为 `CROSS_PLAN_CORRELATE`，导致停留在 SPF 计划沿用 `wall_time_range=None` 形成 `sfn=151` 与 `wtr=None` 矛盾态；新增 `should_force_archived_plan_reactivation()` 在在线解释器与记忆归约器双层强锁回切重激活至 `INIT_OR_SWITCH_PLAN`（恢复原 `wall_time_range` 与 `event_anchor` 并清空误判 `linked_plan_ids`），同时明晰在线 Prompt 边界并保持 MT03 真实跨计划关联不受影响 | `a0d7ed8` | 已修复并回归通过 |
-| **V-50** | 2026-12-16 | **真实在线意图盲区、无线高级排障与纯 L2 537 全链路 0 崩溃修复**（`IB-01`~`IB-08`） | 针对生产实测暴露的 8 项意图盲区与纯 L2 537 崩溃问题完成闭环修复：纯 L2 537 全工具无缝视图绑定 `bind_primary_metric_view()`（补齐 `bler`/`harqNackFlag` 字典与 ETL 数值转型、`rank>1` 误码分组交叉只读 SQL、`schRank↔bler` 同轴相关性与双面板图、SPF 缺失诚实边界、`record_id` 回查，全链路 0 崩溃，`IB-08`）；补全 `bfgain`/`postSinr` 数组别名、首轮 `sfn` 精确锚定与单秒 `[-15s,+10s]` 自动展宽、新增 `SWITCH_DRIVEN` vs `MEASUREMENT_DRIVEN` 开关/测量双工况归因（`IB-03`）；开放式单指标相关性探索保留 `METRIC_COUPLING` 1-to-N 扫描不降级（`IB-02`）；时频域干扰分布产出 `symIdx` 子群排行 + `freqAntNi[*]` 频域极差 + `SYM_RB` 热力图（`IB-01`）；全量硬词锁接入否定前缀感知 `_has_non_negated_match()` 消除否定前置句劫持（`IB-04`）；扩展 L1×L2 跨层吞吐/权值触发与按 AMBR 兼看特性+rank/MCS `full` 模式（`IB-05`）；多数据集模糊指代触发 `WAITING_HITL` 且双集单跑显式声明作用域与排除组（`IB-06`）；单轮多意图复合问句并发执行并完整呈现全部子任务结论（`IB-07`） | 当前提交 | 已修复并回归通过 |
+| **V-50** | 2026-12-16 | **真实在线意图盲区、无线高级排障与纯 L2 537 全链路 0 崩溃修复**（`IB-01`~`IB-08`） | 针对生产实测暴露的 8 项意图盲区与纯 L2 537 崩溃问题完成闭环修复：纯 L2 537 全工具无缝视图绑定 `bind_primary_metric_view()`（补齐 `bler`/`harqNackFlag` 字典与 ETL 数值转型、`rank>1` 误码分组交叉只读 SQL、`schRank↔bler` 同轴相关性与双面板图、SPF 缺失诚实边界、`record_id` 回查，全链路 0 崩溃，`IB-08`）；补全 `bfgain`/`postSinr` 数组别名、首轮 `sfn` 精确锚定与单秒 `[-15s,+10s]` 自动展宽、新增 `SWITCH_DRIVEN` vs `MEASUREMENT_DRIVEN` 开关/测量双工况归因（`IB-03`）；开放式单指标相关性探索保留 `METRIC_COUPLING` 1-to-N 扫描不降级（`IB-02`）；时频域干扰分布产出 `symIdx` 子群排行 + `freqAntNi[*]` 频域极差 + `SYM_RB` 热力图（`IB-01`）；全量硬词锁接入否定前缀感知 `_has_non_negated_match()` 消除否定前置句劫持（`IB-04`）；扩展 L1×L2 跨层吞吐/权值触发与按 AMBR 兼看特性+rank/MCS `full` 模式（`IB-05`）；多数据集模糊指代触发 `WAITING_HITL` 且双集单跑显式声明作用域与排除组（`IB-06`）；单轮多意图复合问句并发执行并完整呈现全部子任务结论（`IB-07`） | `2cdb764` | 已修复并回归通过 |
+| **V-51** | 2026-12-16 | **系统级鲁棒性总收口 3 项隐蔽缺陷修复**（`ROB-01`、`POL-01`、`ROB-02`） | 针对 4 大系统级压测与真 LLM 人工审读发现的最后 3 项收口缺陷完成闭环治理：在 `render_chart.py` 为全 NULL 被稀疏裁剪的缺失指标增加前置守卫，返回合法空图 Spec 与友好边界说明彻底根治 `BinderException`（`ROB-01`）；在 `verifier.py` 新增确定性方向极性核验 `_check_directional_polarity()`（拦截「从低值降至高值」「从高值升至低值」「大小关系反转」及有符号差值方向矛盾并触发 Loop 3 自修复），并在 `synthesizer.py` 新增规则 5 严禁迎合用户错误前提（`POL-01`）；为 `langgraph_checkpoints.sqlite` 启用 `PRAGMA auto_vacuum=INCREMENTAL` 并新增 `prune_session_checkpoints()`，轮末压缩当前线程中间 superstep/writes 并按每会话最近 3 轮滑窗清理历史已完结线程（100% 保护 `WAITING_HITL` 断点），消除 20 轮长会话 11.4 MB 存储膨胀（`ROB-02`） | 当前提交 | 已修复并回归通过 |
 
 ---
 
@@ -774,6 +775,25 @@
      - **修复**：RL-5 同步采集非否定并发 `secondary_intents`（`DATA_AUDIT` / `ANOMALY_DIAGNOSE` / `FEATURE_AUDIT` / `METRIC_COUPLING`）；`interpret_and_update_plan_node` 追加 `SCHEMA_OVERVIEW` / `CHANGEPOINT_SCAN` 目标；修复 `templates_by_intent.py` 优先渲染主意图 `FEATURE_AUDIT` 并通过 `_build_secondary_intent_sections()` 追加并发数据质量与突变扫描章节，实现 M01 三合一单轮完整闭环。
 - **回归测试套件**：
   - 新增 `tests/test_v62_intent_blindspots_and_l2.py`（8 项端到端回归用例，全面覆盖 `IB-01` ~ `IB-08`，含纯 L2 537 五探针 `S1~S5`、`U03A/U03B` 开关 vs 测量双工况、时频域干扰热力图+极差、否定前置、J02/J03、A01/A02 与 M01 三合一句）。
+
+---
+
+### V-51：系统级鲁棒性总收口 3 项隐蔽缺陷修复（`ROB-01`、`POL-01`、`ROB-02`）
+- **压测与验收背景**：
+  - 在 `main @ 2cdb764` 完成 `IB-01`~`IB-08` 8/8 全部真 LLM 关闭及 4 大系统级压测（7 类脏数据 ETL Fuzzing、并发 409/Cancel/崩溃重启自愈、20 轮长会话记忆压测、4,000 列×15,000 行超宽表压测）后，定位并闭环根治最后 3 项隐蔽缺陷：
+- **逐项根因与修复方案**：
+  1. **`ROB-01`（P1 运行时崩溃：全 NULL 指标列被 ETL 裁剪后绘图触发 `BinderException`，`tools/render_chart.py`）**：
+     - **根因**：当 CSV 中目标指标（如 `taValue`/`usrRsrp`）及全部默认观测列均全为空而被 ETL 稀疏裁剪时，`eff_metric` 仍回退为不在 `avail` 中的 `metric` 并直接透传给 `build_scatter_chart_spec` / `build_cdf_chart_spec` / `build_heatmap_chart_spec`，导致 DuckDB `BinderException`；
+     - **修复**：在 `run_render_chart()` 进入 `CDF / SCATTER / HEATMAP` 分支前增加 `not eff_metric or eff_metric not in avail` 前置守卫，返回合法空图 `ChartSpec(series=[], coverage_status="partial")` 与友好边界声明（透传至 `ToolArtifact.limitations`），彻底消除全空指标列崩溃。
+  2. **`POL-01`（P1 真 LLM 方向极性反转幻觉，`verifier.py`、`agent/synthesizer.py`）**：
+     - **根因**：用户带错误前提提问（如“为啥吞吐掉了”，但实测 B 组 `suRank` 由 `1.75` 涨至 `3.25`、谱效由 `20.0` 涨至 `30.0`）时，真实 LLM 迎合前提写出“从 `{{claim:c1}}` 降至 `{{claim:c2}}`”；因占位符数值全部合法，既有纯数值核验器 100% 放行；
+     - **修复**：① 在 `verifier.py` 新增确定性方向极性核验器 `_check_directional_polarity()`，接入 `render_and_verify_direct_answer()` 与 `diagnose_template_against_claims()`，精确捕获“从低值降至高值”、“从高值升至低值”、“大小关系（高于/低于）反转”及“有符号增量 `delta/rel_pct` 与增减动词矛盾”（`error_kind="DIRECTIONAL_POLARITY_REVERSAL"`），自动触发 LangGraph Loop 3 自修复纠偏；② 在 `synthesizer.py::_build_llm_synthesis_input()` 系统 Prompt 新增红线规则 5，强制先核对数值大小与差值符号，若用户前提与实测方向相反必须在首句先纠偏，严禁迎合错误前提。
+  3. **`ROB-02`（P2 20 轮长会话 `langgraph_checkpoints.sqlite` 膨胀至 11.4 MB，`agent/graph.py`）**：
+     - **根因**：每轮 `run_turn()` 为独立 `thread_id` 写入 6~10 个中间 superstep 快照及全部 `writes` 通道日志，且完结后永不清理、未启用 `INCREMENTAL` 空闲页回收，导致 20 轮后检查点库膨胀至业务库 6.6 倍；
+     - **修复**：① `_create_checkpointer()` 对新建检查点库开启 `PRAGMA auto_vacuum=INCREMENTAL;`；② 新增线程安全的 `prune_session_checkpoints()` 并在 `_finalize_and_persist_turn()`、`_persist_aborted_turn()` 与 HITL 取消路径自动执行：压缩刚完结/中止线程仅保留 1 条终态快照（删除全部中间 superstep 与 `writes`，100% 兼容 `get_state(cfg)` 读取 `final_report` / `turn_artifacts`），并按每会话最近 `keep_recent_completed=3` 轮滑窗淘汰更早期已完结线程（同时严格保护所有 `WAITING_HITL` 挂起断点），随后执行 `PRAGMA incremental_vacuum` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 即时归还磁盘空间，将 20 轮检查点库从 `11.4 MB` 压降至 `< 1 MB` 且 O(1) 有界。
+- **回归测试套件**：
+  - 新增 `tests/test_v62_robustness_closure.py`（3 项专项回归用例：全空列 `F5_EMPTY_AND_ALLNULL` 端到端与三类图表零崩溃、`POL-01` 真实极性反转拦截+Loop 3 自修复闭环、`ROB-02` 20 轮长会话压测控容与 `WAITING_HITL` 存活恢复验证）。
+
 
 
 
