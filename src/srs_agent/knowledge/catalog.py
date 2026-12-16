@@ -194,16 +194,88 @@ class KnowledgeCatalog:
                 if len(zh_core) >= 2:
                     candidates.append((zh_core, fname, 2))
 
-        # 补充常见口语别名兜底（与字段字典一致）
-        extra_aliases = [
-            ("K因子", "kFactor"),
-            ("莱斯K因子", "kFactor"),
-            ("多普勒等级", "userDopplerLevel"),
-            ("提前量", "taValue"),
-        ]
+        # 补充常见口语别名与数组族工程简称兜底（含 IB-03 bfgain/postSinr 与 L2 537 常用别名）
+        extra_aliases: list[tuple[str, str]]
+        if source_type.lower() == "l1_srs":
+            extra_aliases = [
+                ("K因子", "kFactor"),
+                ("莱斯K因子", "kFactor"),
+                ("多普勒等级", "userDopplerLevel"),
+                ("提前量", "taValue"),
+                ("bfgain", "instBfSinrGain[0]"),
+                ("bfGain", "instBfSinrGain[0]"),
+                ("bf增益", "instBfSinrGain[0]"),
+                ("赋形增益", "instBfSinrGain[0]"),
+                ("波束赋形增益", "instBfSinrGain[0]"),
+                ("instBfSinrGain", "instBfSinrGain[0]"),
+                ("postSinr", "postSinrPerUe[0]"),
+                ("post_sinr", "postSinrPerUe[0]"),
+                ("滤波后SINR", "postSinrPerUe[0]"),
+                ("后验SINR", "postSinrPerUe[0]"),
+                ("合并后SINR", "postSinrPerUe[0]"),
+                ("postSinrPerUe", "postSinrPerUe[0]"),
+                ("freqAntNi", "freqAntNi[0]"),
+                ("srsLocCellNiPerSeg", "srsLocCellNiPerSeg[0]"),
+                ("cheReliaRho", "cheReliaRho[0]"),
+                ("portFreqRsrpUser", "portFreqRsrpUser[0]"),
+            ]
+        elif source_type.lower() == "l2_537":
+            extra_aliases = [
+                ("调度rank", "schRank"),
+                ("调度Rank", "schRank"),
+                ("调度流数", "schRank"),
+                ("误码率", "bler"),
+                ("误码", "bler"),
+                ("BLER", "bler"),
+                ("错包", "harqNackFlag"),
+                ("NACK", "harqNackFlag"),
+            ]
+        else:
+            extra_aliases = []
+
+        array_fams = self.arrays_by_source.get(source_type.lower()) or {}
+
+        def _resolve_target_col(raw_col: str) -> str | None:
+            if available_cols is None:
+                base = raw_col.split("[", 1)[0]
+                if raw_col in fields or base in array_fams or base in fields:
+                    return raw_col
+                return None
+            if raw_col in available_cols:
+                return raw_col
+            base = raw_col.split("[", 1)[0]
+            if base in available_cols:
+                return base
+            if f"{base}[0]" in available_cols:
+                return f"{base}[0]"
+            for col_c in sorted(available_cols):
+                if col_c.startswith(f"{base}["):
+                    return col_c
+            # 兼容 L2 537 列名变体（如 schRank vs schedRank，bler vs dlBler/tb0Bler，harqNackFlag vs tb0AckNack）
+            alt_map = {
+                "schRank": ("schedRank", "suRank"),
+                "bler": ("dlBler", "tb0Bler", "ulBler", "harqNackFlag", "tb0AckNack"),
+                "harqNackFlag": ("tb0AckNack", "bler"),
+                "instBfSinrGain[0]": ("instBfSinrGain", "bfgain", "bfGain"),
+                "postSinrPerUe[0]": ("postSinrPerUe", "postSinr", "postSinrPerUe[0]"),
+            }
+            for alt in alt_map.get(raw_col, ()):
+                if alt in available_cols:
+                    return alt
+            return None
+
         for al_s, fname in extra_aliases:
-            if fname in fields and (available_cols is None or fname in available_cols):
-                candidates.append((al_s, fname, 1))
+            resolved = _resolve_target_col(fname)
+            if resolved:
+                candidates.append((al_s, resolved, 1))
+
+        # 若文本显式写出带下标数组列（如 instBfSinrGain[1]、postSinrPerUe[0]），直接优先匹配
+        for m_arr in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{2,}\[\d+\])", text):
+            arr_tok = m_arr.group(1)
+            base_n = arr_tok.split("[", 1)[0]
+            if base_n in array_fams or (available_cols is not None and arr_tok in available_cols):
+                if available_cols is None or arr_tok in available_cols:
+                    candidates.append((arr_tok, arr_tok, 0))
 
         # 按 (优先级升序, 词长降序) 排序，避免短词抢占长词区间
         candidates.sort(key=lambda x: (x[2], -len(x[0])))
@@ -229,3 +301,34 @@ class KnowledgeCatalog:
                 break
 
         return [fname for fname, _ in sorted(hits.items(), key=lambda kv: kv[1])]
+
+    def extract_metrics_for_datasets(
+        self,
+        text: str,
+        datasets: list[Any] | None = None,
+        *,
+        available_cols: set[str] | None = None,
+    ) -> list[str]:
+        """按已挂载数据集的真实数据源类型提取目标指标（自动兼容纯 L1 SRS、纯 L2 537 与 L1+L2 混合会话）。"""
+        if not text:
+            return []
+        has_l1 = False
+        has_l2 = False
+        for ds in datasets or []:
+            sts = [str(s).lower() for s in (getattr(ds, "source_types", None) or [])]
+            if "l1_srs" in sts:
+                has_l1 = True
+            if "l2_537" in sts:
+                has_l2 = True
+        if not has_l1 and not has_l2:
+            has_l1 = True
+
+        out: list[str] = []
+        if has_l1:
+            out.extend(self.extract_metrics_from_text(text, source_type="l1_srs", available_cols=available_cols))
+        if has_l2 and (not has_l1 or not out or re.search(r"schRank|schedRank|suRank|bler|误码|NACK|harqNack|tb0AckNack|tb0SchMcs|cw0SuMcs|dlMcs|ulMcs", text, re.IGNORECASE)):
+            l2_found = self.extract_metrics_from_text(text, source_type="l2_537", available_cols=available_cols)
+            for m in l2_found:
+                if m not in out:
+                    out.append(m)
+        return out

@@ -71,6 +71,7 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
         r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum|bwpReConfigFlag|schErrCode)\s*(?:=|!=|≠|==)\s*(?:0x[0-9a-fA-F]+|\d+)",
         re.IGNORECASE,
     ),
+    re.compile(r"\b(?:rank|schRank|schedRank|suRank)\s*(?:>=|<=|>|<|==|=|＞|＜|≥|≤)\s*\d+\b", re.IGNORECASE),
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b"),              # 01:32 或 10:05:12.500 时间戳
     re.compile(r":00\b"),                                               # 自动补零秒说明 :00
     re.compile(r"\d{1,2}\s*[点时](?:\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?)?"),  # 中文时钟写法如 1点32分

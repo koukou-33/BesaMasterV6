@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from ..data.duckdb_session import open_session_duckdb
+from ..data.duckdb_session import bind_primary_metric_view, open_session_duckdb
 from ..data.waveform import (
     analyze_metric_coupling,
     extract_6d_waveform_profile,
@@ -76,12 +76,16 @@ def run_analyze_series(
         threads=rt.settings.duckdb_threads,
         memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
-        avail = set(meta["l1_columns"])
+        active_src, avail = bind_primary_metric_view(con, meta, metrics)
+        summary_dict["active_source_type"] = active_src
         if meta.get("actual_time_range"):
             summary_dict["actual_time_range"] = meta["actual_time_range"]
         ds_target = dataset_ids[0] if dataset_ids else None
 
-        if op_enum == AnalyzeSeriesOp.PROFILE:
+        if active_src == "none":
+            limitations.append("当前会话未挂载可读 L1 SRS 或 L2 537 数据，无法执行时序分析")
+            highlights = "缺少可读业务数据视图"
+        elif op_enum == AnalyzeSeriesOp.PROFILE:
             profs: dict[str, Any] = {}
             for m in metrics:
                 if m not in avail:
@@ -90,7 +94,7 @@ def run_analyze_series(
                 p = extract_6d_waveform_profile(con, m, dataset_id=ds_target)
                 profs[m] = p
                 row_count = max(row_count, int(p.get("sample_count", 0)))
-                unit_m = rt.catalog.get_field_unit(m)
+                unit_m = rt.catalog.get_field_unit(m, active_src)
                 if p.get("jitter_mean_abs_diff") is not None:
                     claims[f"$.profiles.{m}.jitter_mean_abs_diff"] = ClaimableMetric(
                         metric_path=f"$.profiles.{m}.jitter_mean_abs_diff",
@@ -132,7 +136,7 @@ def run_analyze_series(
                 sust_cnt = int(cp.get("sustained_step_episode_count") or 0)
                 spike_cnt = int(cp.get("isolated_spike_episode_count") or 0)
                 row_count = total_det
-                unit = rt.catalog.get_field_unit(m)
+                unit = rt.catalog.get_field_unit(m, active_src)
 
                 # T2 双口径计数声明：独立突变事件簇（持续阶跃 + 孤立尖峰）与原始逐帧跳变总数
                 claims["$.changepoint_scan.event_cluster_count"] = ClaimableMetric(
@@ -442,8 +446,8 @@ def run_analyze_series(
                 coup = analyze_metric_coupling(con, mx, my, dataset_id=ds_target, scs_khz=scs_khz)
                 summary_dict["coupling"] = coup
                 row_count = int(coup["paired_samples"])
-                ux = rt.catalog.get_field_unit(mx)
-                uy = rt.catalog.get_field_unit(my)
+                ux = rt.catalog.get_field_unit(mx, active_src)
+                uy = rt.catalog.get_field_unit(my, active_src)
 
                 def _reg_p(path: str, val: Any, label: str, unit_s: str = "") -> None:
                     if val is None:

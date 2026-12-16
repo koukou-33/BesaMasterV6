@@ -664,6 +664,35 @@ def build_deterministic_causal_report(
         if len(thr_lines) > 1:
             sections.append("\n".join(thr_lines))
 
+    drv_raw = coup_data.get("driver_attribution")
+    if isinstance(drv_raw, dict):
+        drv_verdict = str(drv_raw.get("verdict") or "")
+        drv_sw = list(drv_raw.get("switch_flip_metrics") or [])
+        drv_rf = list(drv_raw.get("rf_measurement_move_metrics") or [])
+    else:
+        drv_verdict = str(drv_raw or "")
+        drv_sw = list(coup_data.get("switch_flip_metrics") or [])
+        drv_rf = list(coup_data.get("rf_measurement_move_metrics") or [])
+    if drv_verdict and drv_verdict != "INCONCLUSIVE":
+        v_map = {
+            "SWITCH_DRIVEN": "开关/算法标志翻转驱动 (SWITCH_DRIVEN)",
+            "MEASUREMENT_DRIVEN": "无线信道测量变化驱动 (MEASUREMENT_DRIVEN)",
+            "MIXED_SWITCH_AND_MEASUREMENT": "开关翻转与无线测量共同驱动 (MIXED_SWITCH_AND_MEASUREMENT)",
+        }
+        v_lbl = v_map.get(drv_verdict, drv_verdict)
+        sw_names = [f"`{x}`" for x in drv_sw[:5]]
+        rf_names = [f"`{x}`" for x in drv_rf[:5]]
+        drv_lines = [f"**核心驱动归因判定（开关变化 vs 无线测量变化）**：{v_lbl}"]
+        if sw_names:
+            drv_lines.append(f"- **发生翻转的开关/算法标志**：{'、'.join(sw_names)}")
+        else:
+            drv_lines.append("- **开关/算法标志核查**：事件窗口内可观测特性开关与算法模式标志均保持恒定未翻转")
+        if rf_names:
+            drv_lines.append(f"- **伴随显著变化的底层无线测量**：{'、'.join(rf_names)}")
+        else:
+            drv_lines.append("- **底层无线测量核查**：可观测 RSRP/干扰/SINR 等测量基线在事件窗口内保持平稳")
+        sections.append("\n".join(drv_lines))
+
     disc_list = coup_data.get("discrete_flips") or []
     arr_list = coup_data.get("array_metric_changes") or []
     if disc_list or arr_list:
@@ -926,10 +955,29 @@ def build_deterministic_causal_chat_summary(
         "FALSIFIED": "已证伪",
         "INSUFFICIENT_DATA": "数据待补",
     }
+    drv_raw = coup_data.get("driver_attribution")
+    if isinstance(drv_raw, dict):
+        drv_verdict = str(drv_raw.get("verdict") or "")
+        drv_sw = list(drv_raw.get("switch_flip_metrics") or [])
+        drv_rf = list(drv_raw.get("rf_measurement_move_metrics") or [])
+    else:
+        drv_verdict = str(drv_raw or "")
+        drv_sw = list(coup_data.get("switch_flip_metrics") or [])
+        drv_rf = list(coup_data.get("rf_measurement_move_metrics") or [])
     if top_h.get("id"):
         st_zh = st_short_map.get(str(top_h.get("status") or ""), str(top_h.get("status") or ""))
         title_clean = sanitize_prose_numbers(str(top_h.get("title") or ""))
         lines.append(f"- **首要根因**：`{top_h['id']}` {title_clean}（{st_zh}）")
+    elif drv_verdict and drv_verdict != "INCONCLUSIVE":
+        v_short = {
+            "SWITCH_DRIVEN": "开关/算法标志翻转驱动",
+            "MEASUREMENT_DRIVEN": "无线信道测量变化驱动",
+            "MIXED_SWITCH_AND_MEASUREMENT": "开关翻转与无线测量共同驱动",
+        }.get(drv_verdict, drv_verdict)
+        sw_s = "、".join(f"`{x}`" for x in drv_sw[:3])
+        rf_s = "、".join(f"`{x}`" for x in drv_rf[:3])
+        extra_d = f"（翻转：{sw_s}）" if sw_s else (f"（变动：{rf_s}，开关保持恒定）" if rf_s else "")
+        lines.append(f"- **驱动归因**：{v_short}{extra_d}")
     else:
         clues = coup_data.get("hypothesis_clues") or []
         if clues:
@@ -1084,6 +1132,216 @@ def build_deterministic_pairwise_chat_summary(
             lines.append(f"- **物理解读**：{cl0}")
 
     return "\n".join(lines[:4])
+
+
+def _build_subgroup_ni_sections(
+    artifacts: list[ToolArtifact],
+    claim_index: dict[tuple[str, str], str],
+) -> tuple[str, str]:
+    """IB-01：将 SUBGROUP_RANK（如 symIdx 符号级排行与 freqAntNi/srsLocCellNiPerSeg 频域干扰分布）
+    渲染为零幻觉报告块与精简对话栏摘要行（全量 {{claim:id}} 绑定）。
+    """
+    sub_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SUBGROUP_RANK), None)
+    if sub_art is None:
+        return "", ""
+    sd = sub_art.summary_dict or {}
+    grp = str(sd.get("group_col") or sd.get("group_by") or "group")
+    metric = str(sd.get("metric") or "")
+    ranking = sd.get("subgroups") or sd.get("ranking") or []
+    spread = sd.get("subgroup_spread") or {}
+    ni_arr = sd.get("freq_domain_ni_arrays") or []
+    ni_sp = sd.get("freq_domain_ni_spread") or {}
+
+    def _sc(mp: str) -> str | None:
+        cid = claim_index.get((sub_art.artifact_id, mp))
+        return f"{{{{claim:{cid}}}}}" if cid else None
+
+    rep_lines: list[str] = []
+    chat_bits: list[str] = []
+
+    if ranking:
+        rep_lines.append(f"**时域/分组分布排行（按 `{grp}` 聚合 `{metric}`）**")
+        for i, row in enumerate(ranking[:6]):
+            g_val = str(row.get("group_value") if row.get("group_value") is not None else (row.get("group") or ""))
+            g_tag = f"`{grp}={g_val}`" if grp == "symIdx" else f"分组 `{g_val}`"
+            c_p50 = _sc(f"$.subgroups[{i}].p50") or _sc(f"$.ranking[{i}].p50")
+            c_mean = _sc(f"$.subgroups[{i}].mean") or _sc(f"$.ranking[{i}].mean")
+            c_n = _sc(f"$.subgroups[{i}].n") or _sc(f"$.ranking[{i}].n")
+            segs = [
+                s
+                for s in (
+                    f"P50={c_p50}" if c_p50 else "",
+                    f"均值={c_mean}" if c_mean else "",
+                    f"样本={c_n}" if c_n else "",
+                )
+                if s
+            ]
+            if segs:
+                rep_lines.append(f"- {g_tag}：" + "，".join(segs))
+        c_sp = _sc("$.subgroup_spread.delta")
+        if c_sp and spread.get("high_group") is not None and spread.get("low_group") is not None:
+            hg = f"`{grp}={spread['high_group']}`" if grp == "symIdx" else f"`{spread['high_group']}`"
+            lg = f"`{grp}={spread['low_group']}`" if grp == "symIdx" else f"`{spread['low_group']}`"
+            rep_lines.append(f"- **极差对比**：最高 {hg} 相对最低 {lg} 差值 {c_sp}。")
+            chat_bits.append(f"时域 `{grp}` 极差 {c_sp}（高点 {hg} vs 低点 {lg}）")
+
+    if ni_arr:
+        rep_lines.append("**频域/分段干扰阵列分布**")
+        ni_items: list[str] = []
+        if isinstance(ni_arr, list):
+            for fi, fs in enumerate(ni_arr[:8]):
+                col_name = str(fs.get("col") or "")
+                c_np50 = _sc(f"$.freq_domain_ni_arrays[{fi}].p50")
+                if col_name and c_np50:
+                    ni_items.append(f"`{col_name}` P50={c_np50}")
+        elif isinstance(ni_arr, dict):
+            for col_name in list(ni_arr.keys())[:8]:
+                c_np50 = _sc(f"$.freq_domain_ni_arrays.{col_name}.p50")
+                if c_np50:
+                    ni_items.append(f"`{col_name}` P50={c_np50}")
+        if ni_items:
+            rep_lines.append("- 各频域/分段分量中位数：" + "、".join(ni_items) + "。")
+        c_nsp = _sc("$.freq_domain_ni_spread.delta")
+        if c_nsp and ni_sp.get("high_col") and ni_sp.get("low_col"):
+            rep_lines.append(
+                f"- **频域干扰极差**：`{ni_sp['high_col']}` 相对 `{ni_sp['low_col']}` 高出 {c_nsp}，呈现显著频域非均匀干扰特征。"
+            )
+            chat_bits.append(f"频域极差 {c_nsp}（`{ni_sp['high_col']}` vs `{ni_sp['low_col']}`）")
+
+    rep_block = "\n".join(rep_lines) if rep_lines else ""
+    chat_line = ("- **时频域分布**：" + "；".join(chat_bits)) if chat_bits else ""
+    return rep_block, chat_line
+
+
+def _build_sql_exploration_sections(
+    artifacts: list[ToolArtifact],
+    claim_index: dict[tuple[str, str], str],
+) -> tuple[str, list[str]]:
+    """IB-08：将只读聚合 SQL_EXPLORATION 结果（如 L2 537 rank>1 vs rank<=1 误码/BLER/NACK 分组对比）
+    渲染为零幻觉 Markdown 表格与对话摘要行（全量 {{claim:id}} 绑定）。
+    """
+    sql_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SQL_EXPLORATION), None)
+    if sql_art is None:
+        return "", []
+    sd = sql_art.summary_dict or {}
+    rows = sd.get("sql_rows") or []
+    cols = sd.get("columns") or (list(rows[0].keys()) if rows and isinstance(rows[0], dict) else [])
+    if not rows or not cols:
+        return "", []
+
+    purpose = str(sd.get("purpose") or "条件分组交叉统计")
+    # 筛选具有有效 claim 或标签的列（最多 8 列保持可读）
+    show_cols = list(cols)[:8]
+    tbl_lines = [
+        f"**{purpose}**",
+        "| " + " | ".join(f"`{c}`" for c in show_cols) + " |",
+        "| " + " | ".join("---" for _ in show_cols) + " |",
+    ]
+    chat_lines: list[str] = []
+    for i, r in enumerate(rows[:12]):
+        cells: list[str] = []
+        row_bits: list[str] = []
+        grp_lbl = ""
+        for c in show_cols:
+            val = r.get(c)
+            cid = claim_index.get((sql_art.artifact_id, f"$.sql_rows[{i}].{c}"))
+            if cid:
+                tag = f"{{{{claim:{cid}}}}}"
+                cells.append(tag)
+                if c in ("total_cnt", "avg_bler", "p50_bler", "high_bler_pct", "nack_pct", "err_code_pct"):
+                    row_bits.append(f"`{c}`={tag}")
+            elif isinstance(val, (int, float)) and not isinstance(val, bool):
+                cells.append("—")
+            else:
+                s_val = str(val if val is not None else "—")
+                cells.append(s_val)
+                if not grp_lbl:
+                    grp_lbl = s_val
+        tbl_lines.append("| " + " | ".join(cells) + " |")
+        if row_bits and i < 2:
+            chat_lines.append(f"- **{grp_lbl or '分组'}**：" + "，".join(row_bits[:4]))
+
+    return "\n".join(tbl_lines), chat_lines
+
+
+def _build_secondary_intent_sections(
+    ctx: AnalysisContext,
+    artifacts: list[ToolArtifact],
+    claim_index: dict[tuple[str, str], str],
+) -> tuple[list[str], list[str]]:
+    """IB-07：为复合问句中由 secondary_intents 并发采集的次级证据（数据质量盘点 / 突变扫描 / 特性审计）
+    生成零幻觉补充章节与对话摘要行，避免复合问题只回答其中一项。
+    """
+    rep_secs: list[str] = []
+    chat_secs: list[str] = []
+    sec_set = set(ctx.intent.secondary_intents or [])
+
+    if PrimaryIntent.DATA_AUDIT in sec_set and ctx.intent.primary_intent != PrimaryIntent.DATA_AUDIT:
+        schema_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SCHEMA_OVERVIEW), None)
+        if schema_art is not None:
+            ds_map = (schema_art.summary_dict or {}).get("datasets") or {}
+            s_lines = ["**附：数据质量与覆盖度盘点（复合任务并发核查）**"]
+            for did, dobj in list(ds_map.items())[:2]:
+                c_vr = claim_index.get((schema_art.artifact_id, f"$.datasets.{did}.valid_rows"))
+                c_dr = claim_index.get((schema_art.artifact_id, f"$.datasets.{did}.audit_dropped_rows"))
+                c_cc = claim_index.get((schema_art.artifact_id, f"$.datasets.{did}.cell_count"))
+                cov = dobj.get("coverage_status") or "unknown"
+                parts = [
+                    p
+                    for p in (
+                        f"有效样本 {{{{claim:{c_vr}}}}}" if c_vr else "",
+                        f"流控/异常剔除 {{{{claim:{c_dr}}}}}" if c_dr else "",
+                        f"覆盖小区 {{{{claim:{c_cc}}}}}" if c_cc else "",
+                        f"覆盖状态 `{cov}`",
+                    )
+                    if p
+                ]
+                if parts:
+                    s_lines.append("- " + "，".join(parts) + "。")
+            if len(s_lines) > 1:
+                rep_secs.append("\n".join(s_lines))
+                chat_secs.append("- **数据质量**：" + s_lines[1].lstrip("- ").rstrip("。"))
+
+    if PrimaryIntent.ANOMALY_DIAGNOSE in sec_set and ctx.intent.primary_intent != PrimaryIntent.ANOMALY_DIAGNOSE:
+        cp_art = next((a for a in artifacts if a.evidence_type == EvidenceType.CHANGEPOINT_SCAN), None)
+        if cp_art is not None:
+            cp_d = (cp_art.summary_dict or {}).get("changepoint_scan") or {}
+            cps_s = cp_d.get("changepoints") or []
+            m_cp = str(cp_d.get("metric") or "指标")
+            c_ep = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.event_cluster_count"))
+            c_raw = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.total_detected_changepoints"))
+            cp_lines = [f"**附：`{m_cp}` 突变扫描结果（复合任务并发核查）**"]
+            if cps_s:
+                cnt_s = (
+                    f"共识别 {{{{claim:{c_ep}}}}} 独立事件"
+                    if c_ep
+                    else (f"共检出 {{{{claim:{c_raw}}}}} 突变" if c_raw else "检出显著突变")
+                )
+                cp_lines.append(f"- 总体：{cnt_s}。")
+                for i, ev in enumerate(cps_s[:4]):
+                    cb = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_before"))
+                    ca = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].value_after"))
+                    cd = claim_index.get((cp_art.artifact_id, f"$.changepoint_scan.changepoints[{i}].step_delta"))
+                    if cb and ca and cd:
+                        cp_lines.append(
+                            f"- 小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}) {ev['pattern']}："
+                            f"{{{{claim:{cb}}}}} → {{{{claim:{ca}}}}}（跳变 {{{{claim:{cd}}}}}）。"
+                        )
+                ev0 = cps_s[0]
+                cb0 = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.changepoints[0].value_before"))
+                ca0 = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.changepoints[0].value_after"))
+                if cb0 and ca0:
+                    chat_secs.append(
+                        f"- **`{m_cp}` 突变**：{cnt_s}（代表事件：小区 {ev0['cell_key']} SFN {ev0['sfn']} {{{{claim:{cb0}}}}}→{{{{claim:{ca0}}}}}）"
+                    )
+            else:
+                c_obs = claim_index.get((cp_art.artifact_id, "$.changepoint_scan.total_samples"))
+                obs_s = f"在 {{{{claim:{c_obs}}}}} 有效样本内" if c_obs else "在当前样本内"
+                cp_lines.append(f"- `{m_cp}` {obs_s}未检出显著阶跃突变，整体走势平稳。")
+                chat_secs.append(f"- **`{m_cp}` 突变**：{obs_s}未检出显著阶跃突变")
+            rep_secs.append("\n".join(cp_lines))
+
+    return rep_secs, chat_secs
 
 
 def build_deterministic_chat_summary_template(
@@ -1306,7 +1564,11 @@ def build_deterministic_chat_summary_template(
         )
         return f"{warn_pfx}{body}"
 
-    if cp_art is not None:
+    _, sub_chat_line = _build_subgroup_ni_sections(artifacts, claim_index)
+    _, sql_chat_lines = _build_sql_exploration_sections(artifacts, claim_index)
+    _, sec_chat_lines = _build_secondary_intent_sections(ctx, artifacts, claim_index)
+
+    if cp_art is not None and not (act_art is not None and ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT):
         cp_data = cp_art.summary_dict.get("changepoint_scan") or {}
         cps = cp_data.get("changepoints") or []
         divs = cp_data.get("cross_cell_divergences") or []
@@ -1336,7 +1598,11 @@ def build_deterministic_chat_summary_template(
                     lines.append(
                         f"- 小区 {ev['cell_key']} 于 {ev['wall_time']} (SFN {ev['sfn']}) {ev['pattern']}：{cid_b} → {cid_a}（跳变 {cid_d}）"
                     )
-            if cp_data.get("has_same_frame_asymmetric_changepoint"):
+            if sql_chat_lines:
+                lines.extend(sql_chat_lines[:2])
+            elif sub_chat_line:
+                lines.append(sub_chat_line)
+            elif cp_data.get("has_same_frame_asymmetric_changepoint"):
                 stable_cells = [c["cell_key"] for c in (cp_data.get("cell_summaries") or []) if c.get("stable")]
                 if stable_cells:
                     lines.append(f"- 同帧对照：小区 {', '.join(stable_cells[:3])} 保持平稳，确认为跨小区不对称突变")
@@ -1345,7 +1611,8 @@ def build_deterministic_chat_summary_template(
                 if cid_ad:
                     dv0 = divs[0]
                     lines.append(f"- 跨小区最大同帧差值 {cid_ad}（{dv0['wall_time']}，SFN {dv0['sfn']}）")
-            return "\n".join(lines[:4])
+            lines.extend(sec_chat_lines[:2])
+            return "\n".join(lines[:6])
 
         if int(cp_data.get("total_samples") or 0) == 0:
             atr = cp_data.get("actual_time_range") or actual_time_range
@@ -1361,12 +1628,17 @@ def build_deterministic_chat_summary_template(
             f"{warn_pfx}**`{metric_name}` 整体走势平稳**{time_tag}：",
             obs_line,
         ]
-        if divs:
+        if sql_chat_lines:
+            lines.extend(sql_chat_lines[:2])
+        if sub_chat_line:
+            lines.append(sub_chat_line)
+        if divs and not sql_chat_lines:
             cid_ad = _cpc("$.changepoint_scan.cross_cell_divergences[0].abs_diff")
             if cid_ad:
                 dv0 = divs[0]
                 lines.append(f"- 跨小区最大同帧差值 {cid_ad}（{dv0['wall_time']}，SFN {dv0['sfn']}）")
-        return "\n".join(lines[:3])
+        lines.extend(sec_chat_lines[:2])
+        return "\n".join(lines[:6])
 
     if act_art is not None:
         act_map = act_art.summary_dict.get("activation") or {}
@@ -1378,6 +1650,15 @@ def build_deterministic_chat_summary_template(
             return f"{{{{claim:{cid}}}}}" if cid else None
 
         lines = [f"{warn_pfx}**SPF（`{flag_col}`）特性生效审计摘要**{time_tag}："]
+        if not act_map:
+            lim_msg = (
+                sanitize_prose_numbers(str(act_art.limitations[0]))
+                if act_art.limitations
+                else "当前数据集未包含 L1 SRS 特性标志位数据，无法统计 SPF 生效比例"
+            )
+            lines.append(f"- **能力边界**：{lim_msg}")
+            lines.extend(sec_chat_lines[:2])
+            return "\n".join(lines[:5])
         for did, ar in list(act_map.items())[:2]:
             d_lbl = ds_labels.get(did) or did
             c_valid = _ac(f"$.activation.{did}.funnel.valid_flow_rows")
@@ -1420,7 +1701,8 @@ def build_deterministic_chat_summary_template(
                         lines.append(f"- **未生效原因**：5 条件全满足仍未生效（残余待查 {c_res}）")
             if ar.get("coverage_status") == "partial":
                 lines.append("- **覆盖提示**：存在流控丢弃（partial），以上为已观测切片构成")
-        return "\n".join(lines[:5])
+        lines.extend(sec_chat_lines[:2])
+        return "\n".join(lines[:6])
 
     if (
         stats_art is not None
@@ -1511,7 +1793,12 @@ def build_deterministic_chat_summary_template(
                 ]
                 if segs:
                     lines.append(f"- `{m_name}`{c_hint}：" + "，".join(segs))
-        return "\n".join(lines[:5])
+        if sub_chat_line:
+            lines.append(sub_chat_line)
+        if sql_chat_lines:
+            lines.extend(sql_chat_lines[:2])
+        lines.extend(sec_chat_lines[:2])
+        return "\n".join(lines[:6])
 
     if schema_art is not None and ctx.intent.primary_intent == PrimaryIntent.DATA_AUDIT:
         sd_s = schema_art.summary_dict or {}
@@ -1966,7 +2253,15 @@ def build_deterministic_report_template(
             prefix=prefix,
         )
 
-    if cp_art is not None:
+    sub_rep_block, _ = _build_subgroup_ni_sections(artifacts, claim_index)
+    sql_rep_block, _ = _build_sql_exploration_sections(artifacts, claim_index)
+    sec_rep_blocks, _ = _build_secondary_intent_sections(ctx, artifacts, claim_index)
+
+    def _append_extra_rep(base_text: str) -> str:
+        extras = [b for b in (sub_rep_block, sql_rep_block, *sec_rep_blocks) if b]
+        return f"{base_text}\n\n" + "\n\n".join(extras) if extras else base_text
+
+    if cp_art is not None and not (act_art is not None and ctx.intent.primary_intent == PrimaryIntent.FEATURE_AUDIT):
         metric_name = cp_data.get("metric") or (ctx.intent.target_metrics[0] if ctx.intent.target_metrics else "指标")
         div_note = _build_div_note()
         total_det = int(cp_data.get("total_detected_changepoints") or len(cps))
@@ -2024,7 +2319,7 @@ def build_deterministic_report_template(
                 disp_s = f"精选展示 {c_disp}代表事件" if c_disp else "精选展示代表事件"
                 b_suffix = f"；分时段原始跳变分布：{'、'.join(b_parts)}" if b_parts else ""
                 header_cnt += f"（按时间分段与平台显著性{disp_s}{b_suffix}）"
-            return (
+            return _append_extra_rep(
                 f"{unparsed_warn_prefix}{prefix}{header_cnt}：\n"
                 + "\n".join(ev_lines)
                 + asym_block
@@ -2045,12 +2340,23 @@ def build_deterministic_report_template(
             otr_txt = f"（共 {c_obs}样本）"
         else:
             otr_txt = ""
-        return f"{unparsed_warn_prefix}{prefix}`{metric_name}` 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳。{div_note}"
+        return _append_extra_rep(
+            f"{unparsed_warn_prefix}{prefix}`{metric_name}` 在指定范围内未检出显著阶跃突变{otr_txt}，整体走势平稳。{div_note}"
+        )
 
     if act_art is not None:
         act_map = act_art.summary_dict.get("activation") or {}
         ds_labels = act_art.summary_dict.get("dataset_labels") or {}
         flag_col = act_art.summary_dict.get("flag_field") or "codeUsrSpfFlag"
+        if not act_map:
+            lim_msg = (
+                sanitize_prose_numbers(str(act_art.limitations[0]))
+                if act_art.limitations
+                else "当前数据集未包含 L1 SRS 特性标志位数据，无法统计 SPF 特性生效比例"
+            )
+            return _append_extra_rep(
+                f"{unparsed_warn_prefix}{prefix}**SPF（`{flag_col}`）特性生效审计受限**：\n- {lim_msg}。"
+            )
         asks_off_reason = bool(re.search(r"(未生效|不生效|OFF|原因|为什么)", ctx.question, re.IGNORECASE))
         ds_blocks: list[str] = []
         for did, ar in act_map.items():
@@ -2199,7 +2505,7 @@ def build_deterministic_report_template(
 
             ds_blocks.append(f"**数据集「{d_label}」SPF（`{flag_col}`）生效情况**\n" + "\n".join(seg_bullets))
 
-        return f"{unparsed_warn_prefix}{prefix}" + "\n\n".join(ds_blocks)
+        return _append_extra_rep(f"{unparsed_warn_prefix}{prefix}" + "\n\n".join(ds_blocks))
 
     stats_art = next((a for a in artifacts if a.evidence_type == EvidenceType.STATS_SUMMARY), None)
     if (
@@ -2306,7 +2612,7 @@ def build_deterministic_report_template(
                     m_lines.append("- " + "，".join(g_parts))
             metric_blocks.append("\n".join(m_lines))
 
-        return (
+        return _append_extra_rep(
             f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成分小区指标观测核验：\n\n"
             + "\n\n".join(metric_blocks)
         )
@@ -2317,9 +2623,11 @@ def build_deterministic_report_template(
 
     if claims:
         bullet_parts = [f"- **{c.claim_text}**：{{{{claim:{c.claim_id}}}}}" for c in claims[:6]]
-        return (
+        return _append_extra_rep(
             f"{unparsed_warn_prefix}{prefix}基于已冻结证据产物完成 `{ctx.intent.primary_intent.value}` 核验：\n"
             + "\n".join(bullet_parts)
         )
 
-    return f"{unparsed_warn_prefix}{prefix}已完成 `{ctx.intent.primary_intent.value}` 盘点，详见下方证据产物与局限性说明。"
+    return _append_extra_rep(
+        f"{unparsed_warn_prefix}{prefix}已完成 `{ctx.intent.primary_intent.value}` 盘点，详见下方证据产物与局限性说明。"
+    )

@@ -249,16 +249,33 @@ def open_session_duckdb(
 
         if l2_main_paths:
             l2_cols = _get_unified_columns(con, l2_main_paths)
+            l2_cols_set = set(l2_cols)
             meta["l2_columns"] = l2_cols
             l2_plist = _parquet_list_sql(l2_main_paths)
+            l2_scope_where = _build_scope_where(scope, l2_cols_set)
             con.execute(
                 f"""
                 CREATE TEMP VIEW v_l2_537_valid AS
                 SELECT m.role_arm, m.alias_label, src.*
                 FROM read_parquet({l2_plist}, union_by_name=true) AS src
-                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id;
+                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                WHERE {l2_scope_where};
                 """
             )
+            if not l1_main_paths and "uwTime" in l2_cols_set:
+                try:
+                    tr_l2 = con.execute(
+                        f"""
+                        SELECT MIN(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0')),
+                               MAX(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0'))
+                        FROM read_parquet({l2_plist}, union_by_name=true)
+                        WHERE uwTime IS NOT NULL
+                        """
+                    ).fetchone()
+                    if tr_l2 and tr_l2[0] and tr_l2[1]:
+                        meta["actual_time_range"] = [str(tr_l2[0]), str(tr_l2[1])]
+                except Exception:
+                    pass
 
         if l1_main_paths and l2_main_paths:
             # 跨源 ASOF JOIN：将每次 L2 537 调度关联至同 (dataset_id, cell_key, crnti) 前序最近一次有效 L1 SRS 测量
@@ -300,3 +317,38 @@ def open_session_duckdb(
         if bind_cm is not None:
             bind_cm.__exit__(None, None, None)
         con.close()
+
+
+def bind_primary_metric_view(
+    con: duckdb.DuckDBPyConnection,
+    meta: dict[str, Any],
+    requested_metrics: list[str] | tuple[str, ...] = (),
+) -> tuple[str, set[str]]:
+    """为通用统计/时序/绘图工具选择主数据视图，并在纯 L2 537 或全 L2 指标场景下无缝绑定 `v_l2_537_valid`。
+
+    返回 `(active_source_type, available_columns_set)`：
+    - `active_source_type` 为 `"l1_srs"`、`"l2_537"` 或 `"none"`；
+    - 当选择 `"l2_537"` 时，仅在当前工具连接上临时将 `v_l1_srs_valid` 别名指向 `v_l2_537_valid`，
+      不伪造 `meta["has_l1"]` 或 `v_audit_rows`，确保既有 L1 指标/波形/图表引擎零重构复用且纯 537 零崩溃。
+    """
+    has_l1 = bool(meta.get("has_l1"))
+    has_l2 = bool(meta.get("has_l2"))
+    l1_cols = set(meta.get("l1_columns") or [])
+    l2_cols = set(meta.get("l2_columns") or [])
+    req = [m for m in requested_metrics if m]
+
+    use_l2 = False
+    if has_l2 and not has_l1:
+        use_l2 = True
+    elif has_l2 and has_l1 and req:
+        if not any(m in l1_cols for m in req) and any(m in l2_cols for m in req):
+            use_l2 = True
+
+    if use_l2:
+        fs_sel = "" if "flow_status" in l2_cols else ", 'VALID_FLOW' AS flow_status"
+        con.execute(f"CREATE OR REPLACE TEMP VIEW v_l1_srs_valid AS SELECT *{fs_sel} FROM v_l2_537_valid;")
+        con.execute(f"CREATE OR REPLACE TEMP VIEW v_l1_srs_raw AS SELECT *{fs_sel} FROM v_l2_537_valid;")
+        return "l2_537", l2_cols | {"flow_status"}
+    if has_l1:
+        return "l1_srs", l1_cols
+    return "none", set()

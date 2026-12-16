@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from ..data.duckdb_session import open_session_duckdb
+from ..data.duckdb_session import bind_primary_metric_view, open_session_duckdb
 from ..data.header_norm import sql_ident
 from ..reporting.chart_spec import (
     build_causal_coupling_chart_spec,
@@ -197,12 +197,30 @@ def run_render_chart(
         threads=rt.settings.duckdb_threads,
         memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
-        avail = set(meta["l1_columns"])
+        has_l1 = bool(meta.get("has_l1"))
+        active_src, avail = bind_primary_metric_view(con, meta, [metric] if metric else [])
+        default_order = (
+            ("schRank", "schedRank", "bler", "tb0SchMcs", "dlMcs", "allocRbNum", "rbNum")
+            if active_src == "l2_537"
+            else ("srsUeNiDb", "usrRsrp", "preSinr", "taValue")
+        )
         eff_metric = metric if metric in avail else next(
-            (m for m in ("srsUeNiDb", "usrRsrp", "preSinr", "taValue") if m in avail), metric
+            (m for m in default_order if m in avail), metric
         )
 
-        if req_ct == ChartType.CDF:
+        if active_src == "none":
+            spec = build_pie_or_bar_chart_spec(
+                artifact_id="pending",
+                title=f"{eff_metric} 暂无可绘制数据",
+                categories=[],
+                dataset_labels=labels,
+                drill_level=drill_level,
+                mutually_exclusive=mutually_exclusive,
+                coverage_status="partial",
+            )
+            pts_cnt = 0
+            hl = "缺少可读 L1 SRS 或 L2 537 数据视图，无法绘图"
+        elif req_ct == ChartType.CDF:
             spec = build_cdf_chart_spec(
                 con, artifact_id="pending", metric=eff_metric, dataset_labels=labels, available_cols=avail, drill_level=drill_level
             )
@@ -247,7 +265,10 @@ def run_render_chart(
             chart_title = f"{cat_col} 构成统计"
             pie_cov = "complete"
 
-            if cat_col == "spf_off_reasons":
+            if cat_col in ("spf_off_reasons", "codeUsrSpfFlag") and not has_l1:
+                chart_title = f"{cat_col}（缺失 L1 SRS 数据）"
+                pie_cov = "partial"
+            elif cat_col == "spf_off_reasons":
                 from ..data.metrics import compute_activation_ratios_three_tier
 
                 ds_t = dataset_ids[0] if dataset_ids else None
@@ -332,11 +353,12 @@ def run_render_chart(
                             categories = [{"name": "标志位为空 (NULL)", "value": cnt}]
                     chart_title = "codeUsrSpfFlag (SPF 生效状态) 构成统计（标志位全空/缺失）"
                     pie_cov = "partial"
-                try:
-                    if int(con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()[0]) > 0:
-                        pie_cov = "partial"
-                except Exception:
-                    pass
+                if has_l1:
+                    try:
+                        if int(con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()[0]) > 0:
+                            pie_cov = "partial"
+                    except Exception:
+                        pass
             elif cat_col in avail:
                 cq = sql_ident(cat_col)
                 rows = con.execute(

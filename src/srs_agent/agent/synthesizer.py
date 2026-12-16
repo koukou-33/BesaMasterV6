@@ -145,6 +145,8 @@ def _build_prefix_and_warnings(
             prefix_notes.append(tf_txt)
     if ctx.subject_assertion:
         prefix_notes.append(f"已沿用前提「{ctx.subject_assertion}」")
+    if ctx.intent.oos_boundary_note and "多数据集作用域说明" in ctx.intent.oos_boundary_note:
+        prefix_notes.append("当前仅聚焦分析单组数据集（详见下方范围与边界说明）")
     prefix = f"（{'；'.join(prefix_notes)}）" if prefix_notes else ""
 
     unparsed_warn_prefix = ""
@@ -369,6 +371,9 @@ def _build_llm_synthesis_input(
                         }
                         for i, s in enumerate((coup_data.get("stable_reference_metrics") or [])[:4])
                     ],
+                    "driver_attribution": coup_data.get("driver_attribution"),
+                    "switch_flip_metrics": coup_data.get("switch_flip_metrics") or [],
+                    "rf_measurement_move_metrics": coup_data.get("rf_measurement_move_metrics") or [],
                     "hypothesis_verdicts": [
                         {
                             "id": h.get("id"),
@@ -458,9 +463,31 @@ def _build_llm_synthesis_input(
                 }
             )
 
+    sub_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SUBGROUP_RANK), None)
+    if sub_art is not None:
+        sd_sub = sub_art.summary_dict or {}
+        structured_input["subgroup_rank"] = {
+            "group_col": sd_sub.get("group_col") or sd_sub.get("group_by"),
+            "metric": sd_sub.get("metric"),
+            "subgroups": (sd_sub.get("subgroups") or sd_sub.get("ranking") or [])[:8],
+            "subgroup_spread": sd_sub.get("subgroup_spread"),
+            "freq_domain_ni_arrays": sd_sub.get("freq_domain_ni_arrays"),
+            "freq_domain_ni_spread": sd_sub.get("freq_domain_ni_spread"),
+        }
+
+    sql_art = next((a for a in artifacts if a.evidence_type == EvidenceType.SQL_EXPLORATION), None)
+    if sql_art is not None and (sql_art.summary_dict or {}).get("sql_rows"):
+        structured_input["sql_exploration"] = {
+            "purpose": sql_art.summary_dict.get("purpose"),
+            "sql_rows": (sql_art.summary_dict.get("sql_rows") or [])[:12],
+        }
+
+    if ctx.intent.oos_boundary_note:
+        structured_input["scope_notice"] = ctx.intent.oos_boundary_note
+
     field_contexts: dict[str, Any] = {}
     for fname in cand_field_names[:8]:
-        fc = rt.catalog.get_field_context(fname)
+        fc = rt.catalog.get_field_context(fname) or rt.catalog.get_field_context(fname, source_type="l2_537")
         if fc:
             field_contexts[fname] = fc
     structured_input["field_contexts"] = field_contexts

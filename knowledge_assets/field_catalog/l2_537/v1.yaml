@@ -89,6 +89,26 @@ fields:
     data_level: ue
     zh_name: HARQ NACK 错包标志
     unit: flag
+    aliases: [HARQ NACK, NACK, 错包, 错包标志, 误码标志, 重传标志]
+    sentinels: []
+  bler:
+    status: VERIFIED
+    dtype: float32
+    physical_role: SINR
+    data_level: ue
+    zh_name: 块误码率 BLER
+    unit: ratio
+    aliases: [BLER, 误码率, 误码, 块误码率, 错包率, 误块率]
+    sentinels: []
+    notes: "下行/上行调度块误码率（0..1 或 0..100 百分比口径），用于评估高 Rank/高 MCS 下的链路译码可靠性。"
+  tb0AckNack:
+    status: VERIFIED
+    dtype: int8
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: TB0 HARQ ACK/NACK 反馈标志
+    unit: flag
+    aliases: [TB0 ACK/NACK, ACK/NACK, TB0 NACK]
     sentinels: []
   taCmd:
     status: VERIFIED
@@ -143,6 +163,7 @@ fields:
     data_level: record
     zh_name: 调度错误码
     unit: code
+    aliases: [调度错误码, 错误码]
     sentinels: []
     notes: "0x0（或 0）表示调度正常；L2 537 联合分析默认筛选 schErrCode == 0x0。"
   schType:
@@ -211,6 +232,7 @@ fields:
     data_level: ue
     zh_name: SU 评估/推荐流数 Rank
     unit: count
+    aliases: [评估Rank, SU Rank, 推荐流数]
     sentinels: []
   schRank:
     status: VERIFIED
@@ -219,6 +241,7 @@ fields:
     data_level: ue
     zh_name: 实际调度流数 Rank
     unit: count
+    aliases: [调度Rank, 调度rank, 实际调度Rank, 调度流数, rank]
     sentinels: []
   cw0SuMcs:
     status: VERIFIED
@@ -227,6 +250,7 @@ fields:
     data_level: ue
     zh_name: CW0 SU 评估 MCS
     unit: index
+    aliases: [评估MCS, SU MCS]
     sentinels: []
   tb0SchMcs:
     status: VERIFIED
@@ -235,5 +259,6 @@ fields:
     data_level: ue
     zh_name: TB0 实际调度 MCS
     unit: index
+    aliases: [调度MCS, 实际MCS, MCS]
     sentinels: []
 array_families: {}

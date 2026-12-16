@@ -111,11 +111,61 @@ def run_inspect_schema(
                     label=f"{labels[did]} 覆盖小区数",
                     coverage_status=cov,  # type: ignore[arg-type]
                 )
+        elif meta["has_l2"]:
+            for did in dataset_ids:
+                dlit = did.replace("'", "''")
+                row = con.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS valid_rows,
+                        COUNT(DISTINCT cell_key) AS cells,
+                        COUNT(DISTINCT domain_id) AS domains,
+                        COUNT(DISTINCT segment_id) AS segs,
+                        MIN(radio_slot) AS min_slot,
+                        MAX(radio_slot) AS max_slot
+                    FROM v_l2_537_valid
+                    WHERE dataset_id = '{dlit}'
+                    """
+                ).fetchone()
+                v_rows = int(row[0] or 0) if row else 0
+                total_valid += v_rows
+                cell_rows = con.execute(
+                    f"SELECT DISTINCT cell_key FROM v_l2_537_valid WHERE dataset_id = '{dlit}' ORDER BY cell_key"
+                ).fetchall()
+                cell_keys_list = [r[0] for r in cell_rows]
+                ds_summaries[did] = {
+                    "alias": labels[did],
+                    "source_type": "l2_537",
+                    "valid_rows": v_rows,
+                    "audit_dropped_rows": 0,
+                    "coverage_status": "complete",
+                    "cell_keys": cell_keys_list,
+                    "cell_count": len(cell_keys_list),
+                    "domain_count": int(row[2] or 0) if row else 0,
+                    "segment_count": int(row[3] or 0) if row else 0,
+                    "slot_range": [row[4], row[5]] if row else [None, None],
+                }
+                claims[f"$.datasets.{did}.valid_rows"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.valid_rows",
+                    value=v_rows,
+                    unit="条",
+                    label=f"{labels[did]} L2 537 调度有效行数",
+                    coverage_status="complete",
+                )
+                claims[f"$.datasets.{did}.cell_count"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.cell_count",
+                    value=len(cell_keys_list),
+                    unit="个",
+                    label=f"{labels[did]} L2 537 覆盖小区数",
+                    coverage_status="complete",
+                )
 
         l1_cols = meta["l1_columns"]
+        l2_cols = meta["l2_columns"]
         if keyword_filter:
             kw = keyword_filter.lower()
             l1_cols = [c for c in l1_cols if kw in c.lower()]
+            l2_cols = [c for c in l2_cols if kw in c.lower()]
 
         summary_dict = {
             "datasets": ds_summaries,
@@ -123,14 +173,15 @@ def run_inspect_schema(
             "has_l1_arrays": meta["has_l1_arrays"],
             "has_l2_537": meta["has_l2"],
             "active_l1_columns_count": len(meta["l1_columns"]),
+            "active_l2_columns_count": len(meta["l2_columns"]),
             "matched_l1_columns": l1_cols[:80],
-            "l2_columns": meta["l2_columns"][:40],
+            "l2_columns": l2_cols[:40],
         }
 
     cov_global = "partial" if any_partial else "complete"
     highlights = (
         f"共盘点 {len(dataset_ids)} 份数据集，合计有效行 {total_valid:,} 条，"
-        f"L1 活跃列 {len(meta['l1_columns'])} 列，覆盖态={cov_global}"
+        f"L1 活跃列 {len(meta['l1_columns'])} 列，L2 活跃列 {len(meta['l2_columns'])} 列，覆盖态={cov_global}"
     )
     return rt.register_artifact(
         tool_name="inspect_schema",

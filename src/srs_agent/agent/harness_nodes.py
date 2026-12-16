@@ -24,7 +24,8 @@ from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
 from ..cancel import get_active_cancel_token
-from ..data.duckdb_session import _SCHEMA_CACHE, open_session_duckdb
+from ..data.duckdb_session import _SCHEMA_CACHE, bind_primary_metric_view, open_session_duckdb
+from ..data.header_norm import sql_ident
 from ..data.waveform import extract_causal_coupling_series
 from ..knowledge.causal_graph import find_causal_graph_for_metric
 from ..knowledge.playbook import PlaybookLibrary
@@ -147,8 +148,8 @@ def get_cached_dataset_physical_meta(
     rt: ToolRuntime,
     dataset_ids: list[str],
 ) -> tuple[list[str], set[str], int]:
-    """O(1) 进程内缓存获取挂载数据集的 (known_cells, l1_columns, total_slots)；
-    在 T4 REUSE_ONLY 等后续轮次直接命中内存字典，0 次 DuckDB 连接、0 次磁盘 I/O！
+    """O(1) 进程内缓存获取挂载数据集的 (known_cells, active_columns, total_slots)；
+    优先读取 L1 SRS，纯 L2 537 会话自动回退读取 L2 537 Parquet；在后续轮次直接命中内存字典。
     """
     parquet_paths: list[str] = []
     for did in dataset_ids:
@@ -157,6 +158,14 @@ def get_cached_dataset_physical_meta(
                 mp = str(sf["main_parquet"])
                 if Path(mp).is_file():
                     parquet_paths.append(mp)
+
+    if not parquet_paths:
+        for did in dataset_ids:
+            for sf in rt.db.get_source_files(did, source_type="l2_537"):
+                if sf.get("status") == "READY" and sf.get("main_parquet"):
+                    mp = str(sf["main_parquet"])
+                    if Path(mp).is_file():
+                        parquet_paths.append(mp)
 
     if not parquet_paths:
         return [], set(), 0
@@ -259,10 +268,23 @@ def resolve_target_metrics(
     question: str,
     intent: IntentParseResult,
     memory: SessionWorkingMemory,
+    *,
+    datasets: list[DatasetAsset] | None = None,
+    available_cols: set[str] | None = None,
 ) -> list[str]:
     if intent.target_metrics:
+        if available_cols:
+            # 将通用别名列对齐至实际存在列（如 schRank vs schedRank / instBfSinrGain[0]）
+            aligned = rt.catalog.extract_metrics_for_datasets(
+                question, datasets, available_cols=available_cols
+            )
+            if aligned and not any(m in available_cols for m in intent.target_metrics):
+                intent.target_metrics = list(aligned)
+                return aligned
         return list(intent.target_metrics)
-    found = rt.catalog.extract_metrics_from_text(question, source_type="l1_srs")
+    found = rt.catalog.extract_metrics_for_datasets(
+        question, datasets, available_cols=available_cols
+    )
     if found:
         intent.target_metrics = list(found)
         return found
@@ -270,7 +292,79 @@ def resolve_target_metrics(
         intent.target_metrics = list(memory.active_plan.focus.target_metrics)
         intent.inherited_from_context = True
         return list(memory.active_plan.focus.target_metrics)
+    has_l1 = any("l1_srs" in (d.source_types or []) for d in (datasets or []))
+    has_l2 = any("l2_537" in (d.source_types or []) for d in (datasets or []))
+    if has_l2 and not has_l1:
+        l2_cands = [
+            c
+            for c in ("schRank", "schedRank", "bler", "harqNackFlag", "tb0SchMcs", "dlMcs", "allocRbNum")
+            if (available_cols is None or c in available_cols)
+        ]
+        if l2_cands:
+            return l2_cands[:3]
     return ["usrRsrp", "srsUeNiDb", "preSinr"]
+
+
+def _build_l2_rank_error_cross_sql(
+    avail_cols: set[str],
+    question: str,
+) -> tuple[str, str]:
+    """为纯 L2 537 条件交叉查询（如 '调度rank高(>1)，误码也高'）构造安全只读 SQL（IB-08）。"""
+    rank_col = next((c for c in ("schRank", "schedRank", "suRank") if c in avail_cols), None)
+    bler_col = next((c for c in ("bler", "dlBler", "tb0Bler", "ulBler", "iBler") if c in avail_cols), None)
+    nack_col = next((c for c in ("harqNackFlag", "tb0AckNack") if c in avail_cols), None)
+    err_col = "schErrCode" if "schErrCode" in avail_cols else None
+
+    m_thr = re.search(r"[>＞]\s*(\d+)", question)
+    rank_thr = int(m_thr.group(1)) if m_thr else 1
+
+    if not rank_col:
+        return (
+            "SELECT cell_key, COUNT(*) AS cnt FROM v_l2_537_valid GROUP BY cell_key LIMIT 20",
+            "L2 537 小区样本盘点",
+        )
+
+    rq = sql_ident(rank_col)
+    agg_exprs = [
+        "COUNT(*) AS total_cnt",
+        f"ROUND(AVG(TRY_CAST({rq} AS DOUBLE)), 3) AS avg_rank",
+    ]
+    if bler_col:
+        bq = sql_ident(bler_col)
+        agg_exprs.extend(
+            [
+                f"ROUND(AVG(TRY_CAST({bq} AS DOUBLE)), 4) AS avg_bler",
+                f"ROUND(QUANTILE_CONT(TRY_CAST({bq} AS DOUBLE), 0.50), 4) AS p50_bler",
+                f"ROUND(QUANTILE_CONT(TRY_CAST({bq} AS DOUBLE), 0.95), 4) AS p95_bler",
+                f"SUM(CASE WHEN TRY_CAST({bq} AS DOUBLE) > (CASE WHEN (SELECT MAX(TRY_CAST({bq} AS DOUBLE)) FROM v_l2_537_valid) > 1.5 THEN 10.0 ELSE 0.1 END) THEN 1 ELSE 0 END) AS high_bler_cnt",
+                f"ROUND(100.0 * AVG(CASE WHEN TRY_CAST({bq} AS DOUBLE) > (CASE WHEN (SELECT MAX(TRY_CAST({bq} AS DOUBLE)) FROM v_l2_537_valid) > 1.5 THEN 10.0 ELSE 0.1 END) THEN 1.0 ELSE 0.0 END), 2) AS high_bler_pct",
+            ]
+        )
+    if nack_col:
+        nq = sql_ident(nack_col)
+        agg_exprs.extend(
+            [
+                f"SUM(CASE WHEN TRY_CAST({nq} AS DOUBLE) > 0 THEN 1 ELSE 0 END) AS nack_cnt",
+                f"ROUND(100.0 * AVG(CASE WHEN TRY_CAST({nq} AS DOUBLE) > 0 THEN 1.0 ELSE 0.0 END), 2) AS nack_pct",
+            ]
+        )
+    if err_col:
+        eq = sql_ident(err_col)
+        agg_exprs.extend(
+            [
+                f"SUM(CASE WHEN {eq} IS NOT NULL AND TRIM(CAST({eq} AS VARCHAR)) NOT IN ('0', '0x0', '0X0', '') THEN 1 ELSE 0 END) AS err_code_cnt",
+                f"ROUND(100.0 * AVG(CASE WHEN {eq} IS NOT NULL AND TRIM(CAST({eq} AS VARCHAR)) NOT IN ('0', '0x0', '0X0', '') THEN 1.0 ELSE 0.0 END), 2) AS err_code_pct",
+            ]
+        )
+
+    sql = (
+        f"SELECT CASE WHEN TRY_CAST({rq} AS DOUBLE) > {rank_thr} THEN 'rank>{rank_thr}(高Rank)' "
+        f"ELSE 'rank<={rank_thr}(低Rank)' END AS rank_group, "
+        f"{', '.join(agg_exprs)} "
+        f"FROM v_l2_537_valid WHERE {rq} IS NOT NULL GROUP BY rank_group ORDER BY rank_group"
+    )
+    purpose = f"L2 537 调度 {rank_col}>{rank_thr} 与误码/BLER/NACK 分组交叉对比"
+    return sql, purpose
 
 
 def _format_ui_focus_summary(memory: SessionWorkingMemory) -> str:
@@ -332,6 +426,9 @@ def _evidence_to_planned_call(
     scope: ScopeFilter,
     changepoint_markers: list[dict[str, Any]] | None = None,
     rationale: str = "",
+    avail_cols: set[str] | None = None,
+    has_l1: bool = True,
+    has_l2: bool = False,
 ) -> PlannedToolCall:
     grain = intent.start_grain
     if ev == EvidenceType.SCHEMA_OVERVIEW:
@@ -345,9 +442,13 @@ def _evidence_to_planned_call(
             rationale=rationale or "盘点数据集结构与覆盖度",
         )
     if ev == EvidenceType.JOINT_L1_L2_ANALYSIS:
+        # IB-05 (J03)：若问句同时要求按 AMBR 看特性生效与 rank/MCS/谱效/权值趋势，使用 full 模式同步产出 rank/MCS 时序图
         focus_mode = (
             "feature_activation"
-            if intent.primary_intent == PrimaryIntent.FEATURE_AUDIT
+            if (
+                intent.primary_intent == PrimaryIntent.FEATURE_AUDIT
+                and not re.search(r"rank|mcs|谱效|权值|吞吐|速率", question, re.IGNORECASE)
+            )
             else "full"
         )
         return PlannedToolCall(
@@ -378,15 +479,25 @@ def _evidence_to_planned_call(
             EvidenceType.SUBGROUP_RANK: ComputeStatsOp.RANK_SUBGROUPS.value,
             EvidenceType.ACTIVATION_RATIO: ComputeStatsOp.ACTIVATION_RATIO.value,
         }
+        is_tf_ni = bool(
+            re.search(r"时频域|时频|符号级|symIdx|干扰分布", question, re.IGNORECASE)
+        )
         eff_grain = (
             DrillLevel.SOUNDING_ROUND
             if ev == EvidenceType.ACTIVATION_RATIO
             else (
                 DrillLevel.CELL
                 if ev in (EvidenceType.CONFOUNDER_CHECK, EvidenceType.STRATIFIED_COMPARISON)
-                else grain
+                else (
+                    DrillLevel.SYM_RB
+                    if (ev == EvidenceType.SUBGROUP_RANK and is_tf_ni)
+                    else grain
+                )
             )
         )
+        extra_p: dict[str, Any] = {}
+        if ev == EvidenceType.SUBGROUP_RANK and is_tf_ni:
+            extra_p["group_by"] = "symIdx"
         return PlannedToolCall(
             call_id=call_id,
             tool_name="compute_stats",
@@ -395,6 +506,7 @@ def _evidence_to_planned_call(
             metrics=metrics,
             drill_level=eff_grain,
             scope_override=scope,
+            extra_params=extra_p,
             expected_evidence=ev,
             rationale=rationale or f"执行统计计算 ({op_map[ev]})",
         )
@@ -442,13 +554,21 @@ def _evidence_to_planned_call(
             cat_field = "spf_off_reasons"
         elif ct == ChartType.PIE.value and is_feat:
             cat_field = "codeUsrSpfFlag"
+        hm_grain = (
+            DrillLevel.SYM_RB
+            if (
+                ct == ChartType.HEATMAP.value
+                and re.search(r"时频域|时频|符号级|symIdx|干扰分布", question, re.IGNORECASE)
+            )
+            else grain
+        )
         return PlannedToolCall(
             call_id=call_id,
             tool_name="render_chart",
             op=ct,
             dataset_ids=ds_ids,
             metrics=[metrics[0]] if metrics else ["usrRsrp"],
-            drill_level=grain,
+            drill_level=hm_grain,
             scope_override=scope,
             extra_params={
                 "category_field": cat_field,
@@ -472,16 +592,22 @@ def _evidence_to_planned_call(
             rationale=rationale or "单点记录与稀疏长数组微观回查",
         )
     if ev == EvidenceType.KNOWLEDGE_RETRIEVAL:
+        kb_sources = ["l2_537"] if (has_l2 and not has_l1) else (["l1_srs", "l2_537"] if has_l2 else ["l1_srs"])
         return PlannedToolCall(
             call_id=call_id,
             tool_name="search_knowledge",
             dataset_ids=ds_ids,
             metrics=metrics,
             drill_level=DrillLevel.CELL,
-            extra_params={"query": question, "source_types": ["l1_srs"], "top_k": 5},
+            extra_params={"query": question, "source_types": kb_sources, "top_k": 5},
             expected_evidence=ev,
             rationale=rationale or "检索第一性原理与字段规格知识库",
         )
+    if has_l2 and not has_l1:
+        sql_txt, sql_purpose = _build_l2_rank_error_cross_sql(avail_cols or set(), question)
+    else:
+        sql_txt = "SELECT cell_key, COUNT(*) AS cnt FROM v_l1_srs_valid GROUP BY cell_key"
+        sql_purpose = "默认小区盘点"
     return PlannedToolCall(
         call_id=call_id,
         tool_name="run_safe_sql",
@@ -489,11 +615,11 @@ def _evidence_to_planned_call(
         drill_level=DrillLevel.CELL,
         scope_override=scope,
         extra_params={
-            "sql": "SELECT cell_key, COUNT(*) AS cnt FROM v_l1_srs_valid GROUP BY cell_key",
-            "purpose": "默认小区盘点",
+            "sql": sql_txt,
+            "purpose": sql_purpose,
         },
         expected_evidence=ev,
-        rationale=rationale or "执行安全只读 SQL 盘点",
+        rationale=rationale or f"执行安全只读 SQL ({sql_purpose})",
     )
 
 
@@ -526,7 +652,7 @@ def interpret_and_update_plan_node(
     enabled_ids = [m.dataset_id for m in mounts if m.enabled]
     mount_hash = compute_mount_config_hash(mounts)
 
-    known_cells, _, _ = get_cached_dataset_physical_meta(rt, enabled_ids)
+    known_cells, avail_cols, _ = get_cached_dataset_physical_meta(rt, enabled_ids)
 
     memory = rt.db.load_session_working_memory(session_id)
     if sess.subject_assertion:
@@ -617,7 +743,14 @@ def interpret_and_update_plan_node(
         interp.redline_overrides.extend(rl6_locks)
 
     # 补全目标指标（避免后续 Planner 与报告落空）
-    resolve_target_metrics(rt, question, intent, memory)
+    resolve_target_metrics(
+        rt,
+        question,
+        intent,
+        memory,
+        datasets=datasets,
+        available_cols=avail_cols,
+    )
     if (
         memory.active_plan is not None
         and not memory.active_plan.focus.target_metrics
@@ -638,6 +771,41 @@ def interpret_and_update_plan_node(
         extra_ev.append(EvidenceType.METRIC_COUPLING)
     if PrimaryIntent.FEATURE_AUDIT in intent.secondary_intents:
         extra_ev.append(EvidenceType.ACTIVATION_RATIO)
+    # IB-07 (M01)：复合问句并发盘点数据质量或突变扫描时，追加对应证据类型
+    if PrimaryIntent.ANOMALY_DIAGNOSE in intent.secondary_intents:
+        extra_ev.append(EvidenceType.CHANGEPOINT_SCAN)
+    if PrimaryIntent.DATA_AUDIT in intent.secondary_intents:
+        extra_ev.append(EvidenceType.SCHEMA_OVERVIEW)
+    # IB-01 (U01)：时频域 / 干扰分布特征分析追加符号级分组排行 + 时频热力图
+    if intent.primary_intent in (
+        PrimaryIntent.METRIC_OBSERVE,
+        PrimaryIntent.ANOMALY_DIAGNOSE,
+    ) and re.search(
+        r"时频域|时频|频域|符号级|symIdx|子带|RB\s*分布|干扰分布",
+        question,
+        re.IGNORECASE,
+    ):
+        if EvidenceType.SUBGROUP_RANK not in extra_ev:
+            extra_ev.append(EvidenceType.SUBGROUP_RANK)
+        if EvidenceType.HEATMAP_CHART not in extra_ev:
+            extra_ev.append(EvidenceType.HEATMAP_CHART)
+    # IB-08 (S1/Q_USER)：纯 L2 537 调度 rank 与误码/BLER/NACK 联合条件查询追加只读交叉 SQL
+    enabled_ds_objs = [d for d in datasets if d.dataset_id in set(enabled_ids)]
+    has_l1_enabled = any("l1_srs" in (d.source_types or []) for d in enabled_ds_objs)
+    has_l2_enabled = any("l2_537" in (d.source_types or []) for d in enabled_ds_objs)
+    if (
+        has_l2_enabled
+        and not has_l1_enabled
+        and intent.primary_intent not in (
+            PrimaryIntent.SESSION_CONTROL,
+            PrimaryIntent.EXPLORATORY_OR_OOS,
+        )
+        and re.search(r"rank|流数", question, re.IGNORECASE)
+        and re.search(r"误码|bler|nack|错包|错误码|误块", question, re.IGNORECASE)
+    ):
+        if EvidenceType.SQL_EXPLORATION not in extra_ev:
+            extra_ev.append(EvidenceType.SQL_EXPLORATION)
+
     goals = playbooks.build_goal_ledger(intent.matched_playbook_id, extra_evidence_types=extra_ev)
 
     fast_mode: Literal["NONE", "SESSION_CONTROL", "OOS_REFUSAL"] = "NONE"
@@ -912,7 +1080,18 @@ def harness_planner_node(
         )
 
     target_ds_ids = resolve_target_dataset_ids(intent, mounts)
-    metrics = resolve_target_metrics(rt, state["question"], intent, memory)
+    _, avail_cols, _ = get_cached_dataset_physical_meta(rt, target_ds_ids)
+    target_ds_objs = [d for d in datasets if d.dataset_id in set(target_ds_ids)] or datasets
+    has_l1 = any("l1_srs" in (d.source_types or []) for d in target_ds_objs)
+    has_l2 = any("l2_537" in (d.source_types or []) for d in target_ds_objs)
+    metrics = resolve_target_metrics(
+        rt,
+        state["question"],
+        intent,
+        memory,
+        datasets=target_ds_objs,
+        available_cols=avail_cols,
+    )
     cur_scope_hash = compute_scope_hash(eff_scope, target_ds_ids, mount_hash)
 
     assembler = ContextAssembler(
@@ -1023,6 +1202,9 @@ def harness_planner_node(
                     scope=eff_scope,
                     changepoint_markers=detected_cps,
                     rationale=f"Closure Gate 回环补齐缺失证据 {ev_enum.value}",
+                    avail_cols=avail_cols,
+                    has_l1=has_l1,
+                    has_l2=has_l2,
                 )
                 if ev_enum == EvidenceType.METRIC_COUPLING and missing_causal:
                     call.extra_params["force_round2_checks"] = missing_causal
@@ -1291,6 +1473,9 @@ def harness_planner_node(
                     metrics=metrics,
                     scope=eff_scope,
                     changepoint_markers=detected_cps,
+                    avail_cols=avail_cols,
+                    has_l1=has_l1,
+                    has_l2=has_l2,
                 )
                 for idx, ev in enumerate(batch_evs)
             ]
@@ -1384,10 +1569,18 @@ def _execute_metric_coupling_call(
 
     eval_hyp_fn = _graph_mod.evaluate_causal_hypotheses
 
-    explicit_in_q = rt.catalog.extract_metrics_from_text(question, source_type="l1_srs")
+    ds_objs = [ds for did in ds_ids if (ds := rt.db.get_dataset(did)) is not None]
+    _, avail_cols_hint, _ = get_cached_dataset_physical_meta(rt, ds_ids)
+    explicit_in_q = rt.catalog.extract_metrics_for_datasets(
+        question,
+        ds_objs,
+        available_cols=avail_cols_hint or None,
+    )
     is_open_co_move = bool(
         re.search(
             r"(有没有什么指标|什么指标|哪些指标|其他指标|关联指标|跟随|一起变|同时变|共同变|伴随"
+            r"|(?:和|与|跟)什么(?:相关|有关)|相关(?:因素|指标)"
+            r"|是?开关(?:变化|翻转)?还是(?:测量|信道)|(?:测量|信道)(?:变化)?还是开关"
             r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘|挖掘.{0,8}(?:因果|关系)|根因|因果)",
             question,
             re.IGNORECASE,
@@ -1428,7 +1621,7 @@ def _execute_metric_coupling_call(
                     threads=rt.settings.duckdb_threads,
                     memory_limit=rt.settings.duckdb_memory_limit,
                 ) as (con, meta):
-                    avail = set(meta["l1_columns"])
+                    _, avail = bind_primary_metric_view(con, meta, [mx, my])
                     if mx in avail and my in avail:
                         series_bundle = extract_causal_coupling_series(
                             con,
@@ -1611,7 +1804,7 @@ def _execute_metric_coupling_call(
                     threads=rt.settings.duckdb_threads,
                     memory_limit=rt.settings.duckdb_memory_limit,
                 ) as (con, meta):
-                    avail = set(meta["l1_columns"])
+                    _, avail = bind_primary_metric_view(con, meta, [primary_metric, *chart_metrics])
                     valid_chart_metrics = [m for m in chart_metrics if m in avail]
                     if valid_chart_metrics and primary_metric in avail:
                         series_bundle = extract_causal_coupling_series(
@@ -1696,6 +1889,7 @@ def _execute_single_planned_call(
             dataset_ids=ds_ids,
             metrics=metrics,
             drill_level=call.drill_level,
+            group_by=call.extra_params.get("group_by"),
             mounts=mounts,
             scope=eff_scope,
         )

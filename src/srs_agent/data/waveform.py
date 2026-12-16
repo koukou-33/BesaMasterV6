@@ -1285,7 +1285,7 @@ _PRIORITY_PHYSICAL_METRICS = [
 ]
 
 _DISCRETE_NAME_RE = re.compile(
-    r"(flag|mode|cfg|config|state|switch|reconfig|bwpid|layernum|antnum)",
+    r"(flag|mode|cfg|config|state|switch|reconfig|bwpid|layernum|antnum|algind|gaincalc|enflag|sw$)",
     re.IGNORECASE,
 )
 
@@ -1302,12 +1302,18 @@ _DISCRETE_EXPLICIT_COLS = {
     "codeUsrSpfSw",
     "isAiranActInd",
     "spfModelType",
+    "postSinrIrcFlag",
+    "bfGainAlgInd",
+    "isBfGainCalc",
+    "spfFreqEnFlag",
+    "spfFreqCdtEnFlag",
 }
 
 _FLAT_ARRAY_COL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\]$")
 _PRIORITY_ARRAY_FAMILIES = [
     "cheReliaRho",
     "instBfSinrGain",
+    "postSinrPerUe",
     "portFreqRsrpUser",
     "isRsrp",
     "freqAntNi",
@@ -2645,6 +2651,31 @@ def scan_co_moving_metrics(
         target_cell = None
         base_where = _build_where(with_cell=False)
 
+    # 若首轮显式给定了 sfn / wall_time（尚无 radio_slot），直接从活跃视图解析精确事件中心 ev_slot（IB-03）
+    if ev_slot is None and event_anchor:
+        if "frmNum" in avail_set and event_anchor.get("sfn") is not None:
+            sfn_v = int(event_anchor["sfn"])
+            wt_cond = ""
+            if event_anchor.get("wall_time") and "uwTime" in avail_set:
+                wt_p = str(event_anchor["wall_time"]).split(".")[0].strip()
+                wt_cond = f" AND LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0') = {_sql_str(wt_p)}"
+            ev_r = con.execute(
+                f"SELECT MIN(radio_slot) FROM v_l1_srs_valid WHERE ({base_where}) AND TRY_CAST(frmNum AS BIGINT) = {sfn_v}{wt_cond}"
+            ).fetchone()
+            if (not ev_r or ev_r[0] is None) and wt_cond:
+                ev_r = con.execute(
+                    f"SELECT MIN(radio_slot) FROM v_l1_srs_valid WHERE ({base_where}) AND TRY_CAST(frmNum AS BIGINT) = {sfn_v}"
+                ).fetchone()
+            if ev_r and ev_r[0] is not None:
+                ev_slot = int(ev_r[0])
+        elif event_anchor.get("wall_time") and "uwTime" in avail_set:
+            wt_p = str(event_anchor["wall_time"]).split(".")[0].strip()
+            ev_r = con.execute(
+                f"SELECT MIN(radio_slot) FROM v_l1_srs_valid WHERE ({base_where}) AND LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0') = {_sql_str(wt_p)}"
+            ).fetchone()
+            if ev_r and ev_r[0] is not None:
+                ev_slot = int(ev_r[0])
+
     # 先拉取锚点时间序列以确定精确事件中心 ev_slot 与自适应窗口
     anchor_only_rows = con.execute(
         f"""
@@ -3027,6 +3058,72 @@ def scan_co_moving_metrics(
         else:
             hypothesis_clues.append(f"在当前窗口内未发现与 {anchor_metric} 显著同步跳变的伴随指标，偏向该指标自身测量/估计通道局部异常")
 
+    # 通用“开关翻转 vs 无线测量变化”物理归因判别（IB-03 核心能力）
+    _rf_meas_set = {
+        "usrRsrp",
+        "preSinr",
+        "preSinrUeCurr",
+        "srsUeNiDb",
+        "kFactor",
+        "srsMaxTmDelay",
+        "taValue",
+        "dbgAgcGain",
+        "userLevelRsrp",
+        "userLevelNi",
+    }
+    def _is_true_switch_or_flag(col_name: str) -> bool:
+        if not col_name or col_name in ("crnti",) or col_name in _rf_meas_set:
+            return False
+        return (col_name in _DISCRETE_EXPLICIT_COLS) or bool(_DISCRETE_NAME_RE.search(col_name))
+
+    switch_flips = [
+        f
+        for f in discrete_flips
+        if f.get("flipped") and _is_true_switch_or_flag(str(f.get("metric") or ""))
+    ]
+    rf_meas_moves = [
+        c
+        for c in co_moving
+        if str(c.get("metric") or "") in _rf_meas_set
+        and str(c.get("metric") or "") != anchor_metric
+    ]
+    switch_flip_names = [str(f["metric"]) for f in switch_flips[:4]]
+    rf_meas_names = [str(c["metric"]) for c in rf_meas_moves[:4]]
+    stable_rf_names = [
+        str(s["metric"])
+        for s in stable_refs
+        if str(s.get("metric") or "") in _rf_meas_set
+    ][:4]
+    stable_switch_names = [
+        str(f["metric"])
+        for f in discrete_flips
+        if not f.get("flipped") and _is_true_switch_or_flag(str(f.get("metric") or ""))
+    ][:4]
+
+    driver_attribution = "INCONCLUSIVE"
+    if switch_flips and not rf_meas_moves:
+        driver_attribution = "SWITCH_DRIVEN"
+        st_rf_desc = "、".join(stable_rf_names) if stable_rf_names else "RSRP/preSinr/NI"
+        hypothesis_clues.insert(
+            0,
+            f"【归因判别：开关/算法标志翻转驱动】事件窗内离散开关列（{'、'.join(switch_flip_names)}）发生显著状态翻转，"
+            f"而连续无线测量基线（{st_rf_desc}）保持平稳未同步恶化，判定本次 {anchor_metric} 突变由开关/算法状态切换引起而非无线信道测量变化",
+        )
+    elif rf_meas_moves and not switch_flips:
+        driver_attribution = "MEASUREMENT_DRIVEN"
+        st_sw_desc = "、".join(stable_switch_names) if stable_switch_names else "可观测开关/配置标志"
+        hypothesis_clues.insert(
+            0,
+            f"【归因判别：无线信道测量变化驱动】事件窗内 {st_sw_desc} 均保持恒定未翻转，"
+            f"而连续射频测量指标（{'、'.join(rf_meas_names)}）同步显著变化，判定本次 {anchor_metric} 突变由无线信道/干扰测量变化引起而非开关切换",
+        )
+    elif switch_flips and rf_meas_moves:
+        driver_attribution = "MIXED_SWITCH_AND_MEASUREMENT"
+        hypothesis_clues.insert(
+            0,
+            f"【归因判别：开关翻转与信道测量变化并发】事件窗内离散开关（{'、'.join(switch_flip_names)}）与无线测量指标（{'、'.join(rf_meas_names)}）同时变化，需按领先/滞后帧序区分是测量恶化触发开关回退还是开关切换引发增益跳变",
+        )
+
     co_top = co_moving[:top_k]
     return {
         # 向后兼容全部既有键
@@ -3048,6 +3145,9 @@ def scan_co_moving_metrics(
         "event_radio_slot": ev_slot,
         "co_moving": co_top,
         "discrete_flips": discrete_flips,
+        "driver_attribution": driver_attribution,
+        "switch_flip_metrics": switch_flip_names,
+        "rf_measurement_move_metrics": rf_meas_names,
         "did_comparison": did_comparison,
         "lead_lag_analysis": lead_lag_analysis,
         "threshold_rules": threshold_rules,

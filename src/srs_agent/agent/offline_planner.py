@@ -225,7 +225,10 @@ def plan_input_offline(
     q = (question or "").strip()
     enabled_ids = [m.dataset_id for m in mounts if m.enabled]
     eff_cells = list(known_cells or [])
-    explicit_metrics = catalog.extract_metrics_from_text(q, source_type="l1_srs") if catalog else []
+    enabled_ds_objs = [d for d in datasets if d.dataset_id in set(enabled_ids)]
+    explicit_metrics = (
+        catalog.extract_metrics_for_datasets(q, enabled_ds_objs) if catalog else []
+    )
 
     if pre_ctx is None:
         pre_ctx = preparse_pre_llm_redlines(

@@ -6,7 +6,7 @@ import inspect
 import time
 from typing import Any
 
-from ..data.duckdb_session import open_session_duckdb
+from ..data.duckdb_session import bind_primary_metric_view, open_session_duckdb
 from ..data.header_norm import sql_ident
 from ..data.metrics import (
     check_ab_confounders,
@@ -94,23 +94,30 @@ def run_compute_stats(
         threads=rt.settings.duckdb_threads,
         memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
-        avail = set(meta["l1_columns"])
+        has_l1 = bool(meta.get("has_l1"))
+        active_src, avail = bind_primary_metric_view(con, meta, target_metrics)
+        summary_dict["active_source_type"] = active_src
         if meta.get("actual_time_range"):
             summary_dict["actual_time_range"] = meta["actual_time_range"]
         valid_metrics = [m for m in target_metrics if m in avail]
         if not valid_metrics and op_enum not in (ComputeStatsOp.CHECK_CONFOUNDERS, ComputeStatsOp.ACTIVATION_RATIO):
             limitations.append(f"所请求指标 {target_metrics} 在当前数据集中均不可用")
 
-        aud_total = con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()
-        if aud_total and int(aud_total[0] or 0) > 0:
-            cov_status = "partial"
+        if has_l1:
+            aud_total = con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()
+            if aud_total and int(aud_total[0] or 0) > 0:
+                cov_status = "partial"
 
-        if op_enum == ComputeStatsOp.SUMMARY:
+        if active_src == "none":
+            limitations.append("当前会话未挂载可读 L1 SRS 或 L2 537 业务数据")
+            highlights = "缺少可读业务数据视图"
+            cov_status = "partial"
+        elif op_enum == ComputeStatsOp.SUMMARY:
             from ..data.metrics import compute_metric_summary_by_cell
 
             per_metric: dict[str, Any] = {}
             for m in valid_metrics:
-                unit = rt.catalog.get_field_unit(m)
+                unit = rt.catalog.get_field_unit(m, active_src)
                 st = _call_with_optional_unit(
                     compute_metric_summary, con, m, sentinels=sentinels_map.get(m), unit=unit
                 )
@@ -320,6 +327,7 @@ def run_compute_stats(
                 DrillLevel.FREQ_RB: "freqUserRbStart",
                 DrillLevel.SYM_RB: "symIdx",
             }.get(drill_level, "cell_key")
+            unit_sg = rt.catalog.get_field_unit(m, active_src) if m else ""
             if m and grp_col in avail:
                 ranked = rank_subgroups_by_effect(
                     con,
@@ -340,12 +348,127 @@ def run_compute_stats(
                         unit="",
                         label=f"Top-1 异常子群 {grp_col}={top['group_value']} 效应量",
                     )
-                    highlights = f"Top-1 局部差异子群: {grp_col}={top['group_value']} (effect_size={top['effect_size']})"
+                    # 注册 Top-6 子群的 P50 / 均值 / 样本数，支撑时频域（如 symIdx）零幻觉定量报告（IB-01）
+                    for s_idx, sg in enumerate(ranked[:6]):
+                        gv = sg.get("group_value")
+                        if sg.get("p50") is not None:
+                            claims[f"$.subgroups[{s_idx}].p50"] = ClaimableMetric(
+                                metric_path=f"$.subgroups[{s_idx}].p50",
+                                value=round(float(sg["p50"]), 3),
+                                unit=unit_sg,
+                                label=f"子群 {grp_col}={gv} {m} P50",
+                            )
+                        elif sg.get("mean") is not None:
+                            claims[f"$.subgroups[{s_idx}].mean"] = ClaimableMetric(
+                                metric_path=f"$.subgroups[{s_idx}].mean",
+                                value=round(float(sg["mean"]), 3),
+                                unit=unit_sg,
+                                label=f"子群 {grp_col}={gv} {m} 均值",
+                            )
+                        if sg.get("n") is not None:
+                            claims[f"$.subgroups[{s_idx}].n"] = ClaimableMetric(
+                                metric_path=f"$.subgroups[{s_idx}].n",
+                                value=int(sg["n"]),
+                                unit="条",
+                                label=f"子群 {grp_col}={gv} 样本数",
+                            )
+                    # 计算 Top-1 与最平稳子群（或其余子群中位）的极差，突出 TDD 符号/子带干扰差
+                    sg_p50s = [
+                        (sg.get("group_value"), float(sg["p50"]))
+                        for sg in ranked
+                        if sg.get("p50") is not None
+                    ]
+                    if len(sg_p50s) >= 2:
+                        hi_g, hi_v = max(sg_p50s, key=lambda x: x[1])
+                        lo_g, lo_v = min(sg_p50s, key=lambda x: x[1])
+                        spread = round(hi_v - lo_v, 3)
+                        summary_dict["subgroup_spread"] = {
+                            "high_group": hi_g,
+                            "high_p50": round(hi_v, 3),
+                            "low_group": lo_g,
+                            "low_p50": round(lo_v, 3),
+                            "delta": spread,
+                        }
+                        claims["$.subgroup_spread.delta"] = ClaimableMetric(
+                            metric_path="$.subgroup_spread.delta",
+                            value=spread,
+                            unit="dB" if "dB" in unit_sg else unit_sg,
+                            label=f"{grp_col} 最高({hi_g})与最低({lo_g})子群 {m} P50 极差",
+                        )
+                    highlights = (
+                        f"Top-1 局部差异子群: {grp_col}={top['group_value']} "
+                        f"(effect_size={top['effect_size']}, p50={top.get('p50')})"
+                    )
                 else:
                     highlights = f"按 {grp_col} 未检出显著子群差异"
+
+                # IB-01 频域干扰数组分解：若数据集包含 freqAntNi[*] 或 srsLocCellNiPerSeg[*]，补充各频段/天线 P50 统计
+                freq_ni_cols = sorted(
+                    [
+                        c
+                        for c in avail
+                        if c.startswith("freqAntNi[") or c.startswith("srsLocCellNiPerSeg[")
+                    ],
+                    key=lambda x: (x.split("[")[0], int(x.split("[")[1].rstrip("]")) if "[" in x and x.split("[")[1].rstrip("]").isdigit() else 0),
+                )
+                if freq_ni_cols and (m == "srsUeNiDb" or "ni" in m.lower()):
+                    freq_stats: list[dict[str, Any]] = []
+                    for fc in freq_ni_cols[:16]:
+                        fq = sql_ident(fc)
+                        frow = con.execute(
+                            f"""
+                            SELECT COUNT({fq}), QUANTILE_CONT({fq}, 0.50), AVG({fq})
+                            FROM v_l1_srs_valid
+                            WHERE {fq} IS NOT NULL AND {fq} NOT IN (32767, -32768, 65535)
+                            """
+                        ).fetchone()
+                        if frow and int(frow[0] or 0) > 0 and frow[1] is not None:
+                            item = {
+                                "col": fc,
+                                "valid_cnt": int(frow[0]),
+                                "p50": round(float(frow[1]), 3),
+                                "mean": round(float(frow[2]), 3) if frow[2] is not None else None,
+                            }
+                            freq_stats.append(item)
+                    if freq_stats:
+                        summary_dict["freq_domain_ni_arrays"] = freq_stats
+                        for fi, fs in enumerate(freq_stats[:8]):
+                            claims[f"$.freq_domain_ni_arrays[{fi}].p50"] = ClaimableMetric(
+                                metric_path=f"$.freq_domain_ni_arrays[{fi}].p50",
+                                value=fs["p50"],
+                                unit="dBm",
+                                label=f"频域干扰数组 {fs['col']} P50",
+                            )
+                        if len(freq_stats) >= 2:
+                            hi_f = max(freq_stats, key=lambda x: x["p50"])
+                            lo_f = min(freq_stats, key=lambda x: x["p50"])
+                            f_spread = round(hi_f["p50"] - lo_f["p50"], 3)
+                            summary_dict["freq_domain_ni_spread"] = {
+                                "high_col": hi_f["col"],
+                                "high_p50": hi_f["p50"],
+                                "low_col": lo_f["col"],
+                                "low_p50": lo_f["p50"],
+                                "delta": f_spread,
+                            }
+                            claims["$.freq_domain_ni_spread.delta"] = ClaimableMetric(
+                                metric_path="$.freq_domain_ni_spread.delta",
+                                value=f_spread,
+                                unit="dB",
+                                label=f"频域干扰数组最高({hi_f['col']})与最低({lo_f['col']})极差",
+                            )
+                            highlights += f"；频域数组 {hi_f['col']}(P50={hi_f['p50']}) vs {lo_f['col']}(P50={lo_f['p50']}, Δ={f_spread} dB)"
             else:
                 limitations.append(f"子群扫描缺少指标或分组列 {grp_col}")
                 highlights = "子群扫描列不可用"
+
+        elif op_enum == ComputeStatsOp.ACTIVATION_RATIO and not has_l1:
+            cov_status = "partial"
+            limitations.append(
+                f"当前仅挂载 L2 537 调度数据，缺少 L1 SRS 原始文件及特性生效标志列（{flag_field}），无法统计特性生效比例与未生效原因"
+            )
+            summary_dict["activation"] = {}
+            summary_dict["flag_field"] = flag_field
+            highlights = f"缺少 L1 SRS 数据，无法统计 {flag_field} 特性生效情况"
 
         elif op_enum == ComputeStatsOp.ACTIVATION_RATIO:
             per_ds: dict[str, Any] = {}

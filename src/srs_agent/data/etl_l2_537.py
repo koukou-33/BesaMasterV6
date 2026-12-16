@@ -59,10 +59,17 @@ _L2_537_BIGINT_COLS: frozenset[str] = frozenset(
         "tb0schmcs",
         "tb1schmcs",
         "dlmcs",
+        "ulmcs",
+        "harqnackflag",
+        "tb0acknack",
+        "tb1acknack",
+        "tacmd",
     }
 )
 
-_L2_537_DOUBLE_COLS: frozenset[str] = frozenset({"bler"})
+_L2_537_DOUBLE_COLS: frozenset[str] = frozenset(
+    {"bler", "tb0bler", "tb1bler", "dlbler", "ulbler", "ibler"}
+)
 
 _SYSTEM_COORD_COLS_LOWER: frozenset[str] = frozenset(
     {

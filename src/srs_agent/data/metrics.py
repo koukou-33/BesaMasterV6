@@ -332,10 +332,13 @@ def check_ab_confounders(
         prof["cell_count"] = int(cnt_row[1] or 0)
         prof["segment_count"] = int(cnt_row[2] or 0)
 
-        audit_row = con.execute(
-            f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{did}'"
-        ).fetchone()
-        prof["audit_dropped_rows"] = int(audit_row[0] or 0) if audit_row else 0
+        try:
+            audit_row = con.execute(
+                f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{did}'"
+            ).fetchone()
+            prof["audit_dropped_rows"] = int(audit_row[0] or 0) if audit_row else 0
+        except Exception:
+            prof["audit_dropped_rows"] = 0
         prof["coverage_status"] = "partial" if prof["audit_dropped_rows"] > 0 else "complete"
 
         if "srsUeNiDb" in available_cols:

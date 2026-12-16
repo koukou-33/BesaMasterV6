@@ -37,12 +37,12 @@ OOS_RE = re.compile(
     re.IGNORECASE,
 )
 L1_L2_IN_DOMAIN_ANCHOR_RE = re.compile(
-    r"(?:taValue|usrRsrp|preSinr|srsUeNiDb|bwpId|bwpReConfigFlag|resourceDtxStatus"
+    r"(?:taValue|usrRsrp|preSinr|postSinr|postSinrPerUe|srsUeNiDb|bwpId|bwpReConfigFlag|resourceDtxStatus"
     r"|codeUsrSpfFlag|srsSpfSwitch|symIdx|isRsrp|portFreqRsrpUser|cheReliaRho"
-    r"|instBfSinrGain|suRank|schRank|cw0SuMcs|tb0SchMcs|tb0TbByteLength"
-    r"|tb1TbByteLength|allocRbNum"
-    r"|(?<![A-Za-z0-9_])(?:SFN|CRNTI|C-RNTI|BWP|SRS|SPF|RSRP|SINR|NI|TA|DTX|AMBR)(?![A-Za-z0-9_])"
-    r"|L1\s*指标|L2\s*(?:指标|537)|BWP\s*重配|时间提前量|底噪|频选|谱效|权值占比|流控|坏行|哨兵)",
+    r"|instBfSinrGain|bfgain|suRank|schRank|schedRank|cw0SuMcs|tb0SchMcs|tb0TbByteLength"
+    r"|tb1TbByteLength|allocRbNum|bler|harqNackFlag|tb0AckNack|freqAntNi"
+    r"|(?<![A-Za-z0-9_])(?:SFN|CRNTI|C-RNTI|BWP|SRS|SPF|RSRP|SINR|NI|TA|DTX|AMBR|BLER|NACK|MCS|PMI)(?![A-Za-z0-9_])"
+    r"|L1\s*指标|L2\s*(?:指标|537)|BWP\s*重配|时间提前量|底噪|频选|谱效|权值|SRS权|PMI权|开环权|吞吐|误码|流控|坏行|哨兵)",
     re.IGNORECASE,
 )
 RECORD_DRILL_RE = re.compile(
@@ -93,21 +93,29 @@ FEATURE_AUDIT_RE = re.compile(
     re.IGNORECASE,
 )
 JOINT_L2_KPI_RE = re.compile(
-    r"(谱效|权值占比|SRS权占比|PMI权占比|开环权占比|SU占比|MU占比|SU和MU"
-    r"|suRank|schRank|cw0SuMcs|tb0SchMcs|cheReliaRho|instBfSinrGain|portFreqRsrpUser|联合分析|5步|五步)",
+    r"(谱效|吞吐|速率|权值|SRS权|PMI权|开环权|SU占比|MU占比|SU和MU"
+    r"|suRank|schRank|schedRank|cw0SuMcs|tb0SchMcs|dlMcs|ulMcs|cheReliaRho|instBfSinrGain|portFreqRsrpUser"
+    r"|(?<![A-Za-z0-9_])(?:rank|MCS)(?![A-Za-z0-9_])|联合分析|5步|五步)",
+    re.IGNORECASE,
+)
+SWITCH_VS_MEAS_RE = re.compile(
+    r"(?:是?开关(?:变化|翻转)?还是(?:测量|信道)|(?:测量|信道)(?:变化)?还是开关|开关驱动还是测量|开关还是测量)",
     re.IGNORECASE,
 )
 CAUSAL_DEEP_DIVE_RE = re.compile(
     r"(什么指标.{0,12}变|有哪些指标.{0,12}变|哪些指标.{0,12}变|其他指标.{0,12}变|关联指标"
     r"|跟随.{0,8}变|跟着.{0,8}变|一起变|同时变|共同变|伴随.{0,8}变"
-    r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘.{0,8}关系|挖掘.{0,8}(?:因果|关系)|根因分析|因果分析)",
+    r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘.{0,8}关系|挖掘.{0,8}(?:因果|关系)|根因分析|因果分析"
+    r"|是?开关(?:变化|翻转)?还是(?:测量|信道)|(?:测量|信道)(?:变化)?还是开关)",
     re.IGNORECASE,
 )
 COUPLING_RE = re.compile(
     r"(同步|联动|符合预期|相关性|相关系数|耦合|跟.{0,12}有关系"
+    r"|(?:和|与|跟)什么(?:相关|有关)|相关(?:因素|指标)"
     r"|跟随|跟着.{0,8}变|一起变|同时变|共同变|伴随|随.{0,8}一起"
     r"|什么指标.{0,12}变|有哪些指标.{0,12}变|哪些指标.{0,12}变|关联指标|其他指标.{0,12}变"
-    r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘.{0,8}关系|挖掘.{0,8}(?:因果|关系)|根因分析|因果分析)",
+    r"|可能是什么引起|什么引起|什么导致|什么原因导致|进一步挖掘.{0,8}关系|挖掘.{0,8}(?:因果|关系)|根因分析|因果分析"
+    r"|是?开关(?:变化|翻转)?还是(?:测量|信道)|(?:测量|信道)(?:变化)?还是开关)",
     re.IGNORECASE,
 )
 PAIRWISE_TREND_INTERPRET_RE = re.compile(
@@ -122,9 +130,38 @@ DATA_AUDIT_RE = re.compile(
 )
 ANOMALY_OR_GAP_RE = re.compile(
     r"(什么时候开始|恶化|掉坑|突变|没有突变|为什么.*高|毛刺|大气波导|局部差异|时间点是什么时候|差距较大|差距大|差异较大|差异大|偏大|不同步"
-    r"|(?:有|共)?(?:几|多少)次(?:变化|跳变|突变|波动|抬升|回落))",
+    r"|(?:有|共)?(?:几|多少)次(?:变化|跳变|突变|波动|抬升|回落)|误码.{0,4}高|BLER.{0,4}高)",
     re.IGNORECASE,
 )
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不是|不要|别看|别管|不看|无需|不用|排除|并非|先不看|不必看|不需要|不想看|而非|而不是)[^，,。；;？?!！\n]{0,8}$",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_DUAL_PRONOUN_RE = re.compile(
+    r"(?:这两个|这俩|二者|两者|它们俩)(?!\s*(?:小区|指标|字段|列|参数))",
+    re.IGNORECASE,
+)
+_PURE_L2_ANALYTICS_RE = re.compile(
+    r"(?:bler|误码|错包|nack|harqNack|tb0AckNack|调度\s*rank\s*高|rank\s*高.{0,8}[>＞]|schRank.{0,12}bler|bler.{0,12}schRank)",
+    re.IGNORECASE,
+)
+_EXPLICIT_JOINT_5STEP_RE = re.compile(
+    r"(?:联合分析|跨层|5步|五步|ambr|谱效|权值|SRS权|PMI权|开环权|SU占比|MU占比|SU和MU|拉齐)",
+    re.IGNORECASE,
+)
+
+
+def _has_non_negated_match(pattern: re.Pattern[str], text: str) -> bool:
+    """判断正则是否存在未被前置否定词（如 '不是要看' / '不要做' / '先别管'）修饰的正向命中（IB-04）。"""
+    if not text:
+        return False
+    for m in pattern.finditer(text):
+        prefix = text[max(0, m.start() - 12) : m.start()]
+        if _NEGATION_PREFIX_RE.search(prefix):
+            continue
+        return True
+    return False
+
 
 _CLOCK_TOKEN = (
     r"(?<!\d)(?:\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
@@ -177,7 +214,7 @@ _SHALLOW_REGRESSION_INTENTS: frozenset[PrimaryIntent] = frozenset(
 
 def is_intra_dataset_cell_comparison(q: str) -> bool:
     """判断问句是否在比较同一份数据集内部的不同小区（如 101 小区 vs 302 小区），而非跨数据集 A/B 对比。"""
-    if MULTI_DATASET_AB_RE.search(q):
+    if _has_non_negated_match(MULTI_DATASET_AB_RE, q):
         return False
     return len(CELL_MENTION_RE.findall(q)) >= 2 or bool(CROSS_CELL_PHRASE_RE.search(q))
 
@@ -554,6 +591,29 @@ def preparse_pre_llm_redlines(
                 time_parse_note = ev_note
                 unparsed_time_warning = None
 
+    # IB-03：首轮用户显式给出 SFN（如 "01:33:52 sfn198"）但历史 known_events 为空时，构造首轮 event_anchor
+    if resolved_event_anchor is None and not FULL_RANGE_RESET_RE.search(q):
+        m_sfn_first = _EVENT_SFN_REF_RE.search(q)
+        if m_sfn_first:
+            sfn_num = int(m_sfn_first.group(1))
+            wt_center = (
+                detected_time_range[0]
+                if (is_single_sec_point and detected_time_range is not None)
+                else None
+            )
+            exp_wtr = None
+            if wt_center:
+                t_lo = shift_hms(wt_center, -15)
+                t_hi = shift_hms(wt_center, 10)
+                if t_lo and t_hi:
+                    exp_wtr = [t_lo, t_hi]
+            resolved_event_anchor = {
+                "metric": (explicit_metrics[0] if explicit_metrics else "taValue"),
+                "sfn": sfn_num,
+                "wall_time": wt_center,
+                "expanded_wall_time_range": exp_wtr,
+            }
+
     control_actions = extract_rl2_control_actions(q, enabled_ids)
     has_brush = bool(scope and (scope.slot_range is not None or scope.rb_range is not None))
     hit_rl1_micro = has_brush or bool(RECORD_DRILL_RE.search(q))
@@ -598,10 +658,10 @@ def classify_primary_intent_rules(
     *,
     explicit_metric_count: int = 0,
 ) -> PrimaryIntent:
-    """确定性十类意图分类基准规则。"""
+    """确定性十类意图分类基准规则（内置否定前缀保护 IB-04）。"""
     if has_ctrl and not re.search(r"对比|占比|变化|为什么|排查|统计|看看|分析|相关|体检", q):
         return PrimaryIntent.SESSION_CONTROL
-    if MULTI_BENCHMARK_RE.search(q) or (
+    if _has_non_negated_match(MULTI_BENCHMARK_RE, q) or (
         enabled_cnt >= 3 and re.search(r"统计.*(?:中位数|P95|占比)", q)
     ):
         return PrimaryIntent.MULTI_BENCHMARK
@@ -611,16 +671,16 @@ def classify_primary_intent_rules(
     if is_intra_dataset_cell_comparison(q):
         if CAUSAL_DEEP_DIVE_RE.search(q) or is_pairwise_trend:
             return PrimaryIntent.METRIC_COUPLING
-        return PrimaryIntent.ANOMALY_DIAGNOSE if ANOMALY_OR_GAP_RE.search(q) else PrimaryIntent.METRIC_OBSERVE
-    if MULTI_DATASET_AB_RE.search(q) or AB_VERB_RE.search(q):
+        return PrimaryIntent.ANOMALY_DIAGNOSE if _has_non_negated_match(ANOMALY_OR_GAP_RE, q) else PrimaryIntent.METRIC_OBSERVE
+    if _has_non_negated_match(MULTI_DATASET_AB_RE, q) or _has_non_negated_match(AB_VERB_RE, q):
         return PrimaryIntent.AB_COMPARISON
-    if FEATURE_AUDIT_RE.search(q):
+    if _has_non_negated_match(FEATURE_AUDIT_RE, q):
         return PrimaryIntent.FEATURE_AUDIT
     if COUPLING_RE.search(q) or is_pairwise_trend:
         return PrimaryIntent.METRIC_COUPLING
-    if ANOMALY_OR_GAP_RE.search(q):
+    if _has_non_negated_match(ANOMALY_OR_GAP_RE, q):
         return PrimaryIntent.ANOMALY_DIAGNOSE
-    if DATA_AUDIT_RE.search(q):
+    if _has_non_negated_match(DATA_AUDIT_RE, q):
         return PrimaryIntent.DATA_AUDIT
     if re.search(r"变化|趋势|分布|怎么样|看看|画出", q, re.IGNORECASE):
         return PrimaryIntent.METRIC_OBSERVE
@@ -838,31 +898,35 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
     is_pairwise_trend_q = len(explicit_metrics) >= 2 and bool(
         COUPLING_RE.search(q) or PAIRWISE_TREND_INTERPRET_RE.search(q)
     )
-    if primary == PrimaryIntent.AB_COMPARISON and not MULTI_DATASET_AB_RE.search(q):
+    if primary == PrimaryIntent.AB_COMPARISON and not _has_non_negated_match(MULTI_DATASET_AB_RE, q):
         if is_intra_dataset_cell_comparison(q) or (
-            len(enabled_ids) == 1 and ("小区" in q or bool(ANOMALY_OR_GAP_RE.search(q)))
+            len(enabled_ids) == 1 and ("小区" in q or _has_non_negated_match(ANOMALY_OR_GAP_RE, q))
         ):
             _override_primary(
                 PrimaryIntent.METRIC_COUPLING
                 if (CAUSAL_DEEP_DIVE_RE.search(q) or is_pairwise_trend_q)
                 else (
                     PrimaryIntent.ANOMALY_DIAGNOSE
-                    if ANOMALY_OR_GAP_RE.search(q)
+                    if _has_non_negated_match(ANOMALY_OR_GAP_RE, q)
                     else PrimaryIntent.METRIC_OBSERVE
                 ),
                 "intra_dataset_cell_comparison",
             )
-        elif not AB_VERB_RE.search(q) and rule_with_ctx_primary != PrimaryIntent.AB_COMPARISON:
+        elif (
+            not _has_non_negated_match(AB_VERB_RE, q)
+            and rule_with_ctx_primary != PrimaryIntent.AB_COMPARISON
+            and not (len(enabled_ids) == 2 and _AMBIGUOUS_DUAL_PRONOUN_RE.search(q))
+        ):
             _override_primary(rule_with_ctx_primary, "unjustified_ab_comparison")
 
     if (
         primary == PrimaryIntent.MULTI_BENCHMARK
-        and not MULTI_BENCHMARK_RE.search(q)
+        and not _has_non_negated_match(MULTI_BENCHMARK_RE, q)
         and len(enabled_ids) < 3
         and rule_with_ctx_primary != PrimaryIntent.MULTI_BENCHMARK
     ):
         _override_primary(rule_with_ctx_primary, "unjustified_multi_benchmark")
-    if MULTI_BENCHMARK_RE.search(q) and (
+    if _has_non_negated_match(MULTI_BENCHMARK_RE, q) and (
         primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT)
         or (
             primary == PrimaryIntent.AB_COMPARISON
@@ -872,8 +936,8 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
     ):
         _override_primary(PrimaryIntent.MULTI_BENCHMARK, "multi_benchmark_keyword_lock")
 
-    # 4) FEATURE_AUDIT 双向护栏（含 V-42 按 AMBR 专向询问生效比例硬锁）
-    has_feature_signal = bool(FEATURE_AUDIT_RE.search(q)) or (
+    # 4) FEATURE_AUDIT 双向护栏（含否定前缀保护 IB-04 与 V-42 按 AMBR 专向询问生效比例硬锁）
+    has_feature_signal = _has_non_negated_match(FEATURE_AUDIT_RE, q) or (
         is_feature_ctx
         and bool(FOLLOWUP_FEATURE_RE.search(q) or re.search(r"ambr|537", q, re.IGNORECASE))
         and not explicit_metrics
@@ -895,7 +959,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
     elif primary == PrimaryIntent.FEATURE_AUDIT and not has_feature_signal and not is_feature_ctx:
         _override_primary(rule_with_ctx_primary, "unjustified_feature_audit")
 
-    # 5) METRIC_COUPLING 双向护栏
+    # 5) METRIC_COUPLING 双向护栏（IB-02 单指标 1-to-N 全局相关性探索 + IB-03 开关 vs 测量归因）
     has_coupling_signal = (
         bool(CAUSAL_DEEP_DIVE_RE.search(q))
         or is_pairwise_trend_q
@@ -918,18 +982,19 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
 
     # 6) ANOMALY_DIAGNOSE 锁定
     if (
-        ANOMALY_OR_GAP_RE.search(q)
+        _has_non_negated_match(ANOMALY_OR_GAP_RE, q)
         and not has_coupling_signal
         and primary in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.DATA_AUDIT)
     ):
         _override_primary(PrimaryIntent.ANOMALY_DIAGNOSE, "anomaly_keyword_lock")
 
     # 7) DATA_AUDIT 双向锁定（显式盘点禁降级；非显式盘点但含明确指标观测/控制后观测问法时禁 LLM 误判为 DATA_AUDIT）
-    if is_explicit_data_audit and rule_primary == PrimaryIntent.DATA_AUDIT and primary == PrimaryIntent.METRIC_OBSERVE:
+    is_non_negated_data_audit = _has_non_negated_match(DATA_AUDIT_RE, q)
+    if is_non_negated_data_audit and rule_primary == PrimaryIntent.DATA_AUDIT and primary == PrimaryIntent.METRIC_OBSERVE:
         _override_primary(PrimaryIntent.DATA_AUDIT, "data_audit_keyword_lock")
     elif (
         primary == PrimaryIntent.DATA_AUDIT
-        and not is_explicit_data_audit
+        and not is_non_negated_data_audit
         and rule_primary == PrimaryIntent.METRIC_OBSERVE
         and (bool(explicit_metrics) or bool(control_actions))
         and bool(re.search(r"变化|趋势|分布|怎么样|看看|看下|再看|画出", q, re.IGNORECASE))
@@ -966,9 +1031,9 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         unparsed_time_warning = None
         inherited_flag = True
 
-    # 10) 单点秒时刻进入 METRIC_COUPLING 时自动扩展 [-15s, +10s]
+    # 10) 单点秒时刻进入 METRIC_COUPLING / ANOMALY_DIAGNOSE 时均自动扩展 [-15s, +10s]，防止单秒切光对比基线（IB-03）
     if (
-        primary == PrimaryIntent.METRIC_COUPLING
+        primary in (PrimaryIntent.METRIC_COUPLING, PrimaryIntent.ANOMALY_DIAGNOSE)
         and detected_time_range is not None
         and detected_time_range[0]
         and detected_time_range[1]
@@ -984,20 +1049,44 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
 
     guardrail_reason = "; ".join(override_reasons) if override_reasons else None
 
-    if primary == PrimaryIntent.FEATURE_AUDIT and re.search(r"干扰|NI|RSRP|耦合|关系", q, re.IGNORECASE):
-        secondary.append(PrimaryIntent.METRIC_COUPLING)
-    if primary == PrimaryIntent.AB_COMPARISON and re.search(r"SPF|生效|占比", q, re.IGNORECASE):
-        secondary.append(PrimaryIntent.FEATURE_AUDIT)
+    # IB-07：填充并发次要意图（去重且经否定前缀过滤），供 Planner 预算允许时追加核心次要原子工具
+    def _add_secondary(sec_i: PrimaryIntent) -> None:
+        if sec_i != primary and sec_i not in secondary:
+            secondary.append(sec_i)
 
+    if primary == PrimaryIntent.FEATURE_AUDIT and re.search(r"干扰|NI|RSRP|耦合|关系", q, re.IGNORECASE):
+        _add_secondary(PrimaryIntent.METRIC_COUPLING)
+    if primary == PrimaryIntent.AB_COMPARISON and _has_non_negated_match(FEATURE_AUDIT_RE, q):
+        _add_secondary(PrimaryIntent.FEATURE_AUDIT)
+    if primary != PrimaryIntent.ANOMALY_DIAGNOSE and _has_non_negated_match(ANOMALY_OR_GAP_RE, q) and explicit_metrics:
+        _add_secondary(PrimaryIntent.ANOMALY_DIAGNOSE)
+    if primary != PrimaryIntent.DATA_AUDIT and is_non_negated_data_audit:
+        _add_secondary(PrimaryIntent.DATA_AUDIT)
+    if primary != PrimaryIntent.FEATURE_AUDIT and has_feature_signal:
+        _add_secondary(PrimaryIntent.FEATURE_AUDIT)
+
+    has_l1_mounted = any(
+        "l1_srs" in (ds_map[did].source_types or [])
+        for did in enabled_ids
+        if did in ds_map
+    )
     is_joint_l1_l2_query = bool(
         re.search(
-            r"(537|ambr|联合分析|跨层|谱效|权值占比|SRS权占比|PMI权占比|开环权占比|SU占比|MU占比|SU和MU"
-            r"|suRank|schRank|cw0SuMcs|tb0SchMcs|cheReliaRho|portFreqRsrpUser|bwpReConfigFlag|拉齐)",
+            r"(537|ambr|联合分析|跨层|谱效|吞吐|速率|权值|SRS权|PMI权|开环权|SU占比|MU占比|SU和MU"
+            r"|suRank|schRank|schedRank|cw0SuMcs|tb0SchMcs|dlMcs|ulMcs|cheReliaRho|instBfSinrGain|portFreqRsrpUser|bwpReConfigFlag|拉齐"
+            r"|(?<![A-Za-z0-9_])(?:rank|MCS)(?![A-Za-z0-9_]))",
             q,
             re.IGNORECASE,
         )
     )
-    if has_l2_mounted and is_joint_l1_l2_query and primary not in (
+    # IB-08：纯 L2 537（无 L1 SRS）且询问 BLER/误码/NACK 条件交叉或指标相关性时，走原生 L2 通用统计/耦合/SQL 而非固化 5 步 L1+L2 联合分析
+    is_pure_l2_specific_analytics = (
+        has_l2_mounted
+        and not has_l1_mounted
+        and bool(_PURE_L2_ANALYTICS_RE.search(q))
+        and not bool(_EXPLICIT_JOINT_5STEP_RE.search(q))
+    )
+    if has_l2_mounted and is_joint_l1_l2_query and not is_pure_l2_specific_analytics and primary not in (
         PrimaryIntent.SESSION_CONTROL,
         PrimaryIntent.MICRO_DRILLDOWN,
         PrimaryIntent.EXPLORATORY_OR_OOS,
@@ -1005,7 +1094,10 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         if (
             not is_ambr_feature_focus
             and len(enabled_ids) >= 2
-            and re.search(r"对比|对照|拉齐|两组|A/B|优化前后|开关前后", q, re.IGNORECASE)
+            and _has_non_negated_match(
+                re.compile(r"对比|对照|拉齐|两组|A/B|优化前后|开关前后|两个版本|两份", re.IGNORECASE),
+                q,
+            )
         ):
             primary = PrimaryIntent.AB_COMPARISON
             secondary = []
@@ -1043,7 +1135,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
             oos_boundary_note=oos_boundary_note,
         )
 
-    bindings, ambiguity = _resolve_dataset_bindings(
+    bindings, ambiguity, multi_ds_scope_note = _resolve_dataset_bindings_with_notice(
         q=q,
         primary=primary,
         enabled_mounts=enabled_mounts,
@@ -1051,6 +1143,10 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         ds_map=ds_map,
         is_ambr_feature_focus=is_ambr_feature_focus,
     )
+    if multi_ds_scope_note:
+        oos_boundary_note = (
+            f"{oos_boundary_note}；{multi_ds_scope_note}" if oos_boundary_note else multi_ds_scope_note
+        )
 
     return IntentParseResult(
         primary_intent=primary,
@@ -1079,9 +1175,9 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
 
 
 def infer_start_grain(q: str, detected_assertion: str | None = None) -> DrillLevel:
-    if re.search(r"symIdx|符号|大气波导|CLI", q, re.IGNORECASE):
+    if re.search(r"symIdx|符号|时频域|时频|大气波导|CLI", q, re.IGNORECASE):
         return DrillLevel.SYM_RB
-    if re.search(r"RB|频域|窄带", q, re.IGNORECASE):
+    if re.search(r"RB|频域|子带|窄带", q, re.IGNORECASE):
         return DrillLevel.FREQ_RB
     if re.search(r"resourceId|天线|轮发资源", q, re.IGNORECASE):
         return DrillLevel.RESOURCE
@@ -1090,6 +1186,84 @@ def infer_start_grain(q: str, detected_assertion: str | None = None) -> DrillLev
     if re.search(r"CRNTI|用户|连接段|UDT", q, re.IGNORECASE) and not detected_assertion:
         return DrillLevel.SEGMENT
     return DrillLevel.CELL
+
+
+def _resolve_dataset_bindings_with_notice(
+    *,
+    q: str,
+    primary: PrimaryIntent,
+    enabled_mounts: list[SessionDatasetMount],
+    enabled_ids: list[str],
+    ds_map: dict[str, DatasetAsset],
+    is_ambr_feature_focus: bool,
+) -> tuple[dict[str, str], str | None, str | None]:
+    bindings, ambiguity = _resolve_dataset_bindings(
+        q=q,
+        primary=primary,
+        enabled_mounts=enabled_mounts,
+        enabled_ids=enabled_ids,
+        ds_map=ds_map,
+        is_ambr_feature_focus=is_ambr_feature_focus,
+    )
+    scope_note: str | None = None
+
+    # IB-06 (A02)：挂载 2 份数据集 + 模糊指代（"这两个"/"二者"）且未显式指定数据集或小区号 -> 触发 WAITING_HITL 澄清
+    if (
+        ambiguity is None
+        and len(enabled_ids) == 2
+        and _AMBIGUOUS_DUAL_PRONOUN_RE.search(q)
+        and not CELL_MENTION_RE.search(q)
+        and not _has_non_negated_match(MULTI_DATASET_AB_RE, q)
+    ):
+        ds0 = ds_map.get(enabled_ids[0])
+        ds1 = ds_map.get(enabled_ids[1])
+        n0 = ds0.display_name if ds0 else enabled_ids[0]
+        n1 = ds1.display_name if ds1 else enabled_ids[1]
+        ambiguity = (
+            f"当前会话同时启用了 2 份数据集（「{n0}」与「{n1}」），问句中的「这两个/二者」指代不明确："
+            "请确认您是要对比这两份数据集（A/B 对比），还是仅查看其中某一份数据集内的不同小区对比？"
+        )
+        return bindings, ambiguity, None
+
+    # IB-06 (A01)：挂载 >=2 份数据集但单集执行且未点名某份数据集 -> 显式声明仅聚焦第 1 份数据集，绝不静默丢弃 B 组
+    if (
+        ambiguity is None
+        and len(enabled_ids) >= 2
+        and list(bindings.keys()) == ["SINGLE"]
+    ):
+        q_low = q.lower()
+        explicitly_named = any(
+            (m.alias_in_session and m.alias_in_session.lower() in q_low)
+            or (
+                m.dataset_id in ds_map
+                and ds_map[m.dataset_id].display_name.lower() in q_low
+            )
+            for m in enabled_mounts
+        ) or bool(re.search(r"A\s*组|B\s*组|第\s*[12一二]\s*份", q, re.IGNORECASE))
+        if not explicitly_named:
+            sel_id = bindings["SINGLE"]
+            sel_m = next((m for m in enabled_mounts if m.dataset_id == sel_id), None)
+            sel_name = (
+                sel_m.alias_in_session
+                if (sel_m and sel_m.alias_in_session)
+                else (ds_map[sel_id].display_name if sel_id in ds_map else sel_id)
+            )
+            other_names = [
+                (
+                    m.alias_in_session
+                    if m.alias_in_session
+                    else (ds_map[m.dataset_id].display_name if m.dataset_id in ds_map else m.dataset_id)
+                )
+                for m in enabled_mounts
+                if m.dataset_id != sel_id
+            ]
+            scope_note = (
+                f"多数据集作用域说明：当前会话共启用 {len(enabled_ids)} 份数据集，"
+                f"因未指定具体数据集，本轮仅聚焦分析「{sel_name}」（未纳入「{'、'.join(other_names[:2])}」）；"
+                "如需分析其他数据集或跨数据集 A/B 对比请显式说明。"
+            )
+
+    return bindings, ambiguity, scope_note
 
 
 def _resolve_dataset_bindings(
@@ -1137,6 +1311,10 @@ def _resolve_dataset_bindings(
                 if ds and ds.display_name.lower() in q_low:
                     matched = m.dataset_id
                     break
+        if matched is None and re.search(r"(?:只看|单看|仅看|看)\s*B\s*组", q, re.IGNORECASE):
+            matched = next((m.dataset_id for m in enabled_mounts if m.role_arm == "B"), None)
+        elif matched is None and re.search(r"(?:只看|单看|仅看|看)\s*A\s*组", q, re.IGNORECASE):
+            matched = next((m.dataset_id for m in enabled_mounts if m.role_arm == "A"), None)
         if matched is not None:
             bindings = {"SINGLE": matched}
         elif is_ambr_feature_focus and len(enabled_ids) >= 2:
