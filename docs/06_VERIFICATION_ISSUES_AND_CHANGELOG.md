@@ -898,3 +898,62 @@
 | **`SYS-03`** | 统一单环与时延/容错 | `llm/client.py`、`agent/investigator.py`、`agent/harness_nodes.py` | **Phase 1** | `tests/test_v70_llm_protocol.py`、实网 `STANDARD` P50 `≤12s` / KV Cache `≥65%` |
 | **`SYS-02`** | Windows 单进程与防注入 | `tools/stat_tools.py`、`safe_sql.py` | **Phase 1 ~ 2** | `SQL-01~12`、`test_v70_stat_tools_accuracy.py`（`where_sql` 注入 100% 阻断） |
 | **`BIAS-03`** | 科学不变量与深挖门禁 | `agent/critic_gate.py`、`tools/stat_tools.py` | **Phase 2** | `BT-02/03/05/06/07/10`、`OM-07/08`（实网 `BT-01~10 ≥ 90%`） |
+
+---
+
+### V-55：BesaMaster `v7.0-Lean` SQL-First CodeAgent 统一单环重构落地与 Gate 1~5 全量验收闭环（`GEN-01`、`SOL-01`、`BIAS-01~03`、`SYS-01~03`）
+
+- **实施背景与基线锚点**：
+  - 基于 `main @ 4ae5ab8`（V-54 问题基线与 `docs/09` / `docs/10` 定稿规格），完成 **BesaMaster `v7.0-Lean` SQL-First CodeAgent** 全栈重构（新增 14 个核心/评测/测试文件，向后兼容改造 22 个 `src/` 模块，100% 冻结 Layer 1 ETL 与存量知识资产契约，完整保留 `is_live=False`、`--playbook-only` 及遗留 `chat_json`-only 测试路径）。
+
+- **一、V-54 全部 8 项问题基线闭环追踪矩阵**：
+
+| V-54 问题编号 | 交付闭环模块 | 落地机制与关键契约 | 闭环状态 |
+| :--- | :--- | :--- | :---: |
+| **`GEN-01`** (`G2~G5`, `OM-01~20`) | `agent/investigator.py`、`tools/drilldown_and_sql.py`、`tools/stat_tools.py`、`tools/discover_workspace.py`、`knowledge/skills.py`、`tools/render_chart.py`、`reporting/chart_spec.py` | 上线统一在线单环 `investigator_agent`（6 原子原语 + `propose_conclusion`）：`discover_workspace` 4,000 列语义检索、`load_skill` 按需渐进加载 6 类领域 SOP、`run_sql` 受控自由 DuckDB SQL、`run_stat_tool` 6 大参数化统计原语、`emit_chart` 动态多类型可视化 | **已闭环（Mock 30/30，Live 待接入 Key 实测）** |
+| **`SOL-01`** | `agent/redlines.py`、`agent/harness_nodes.py`、`agent/investigator.py`、`agent/critic_gate.py`（`INV-5`） | 会话启用 A/B 双臂时由 0-LLM `intake_guard` 持久化锁定 `has_ab_arms=True` 与 `ab_arm_dataset_ids`（除非用户显式限定单组），常驻注入主脑动态简报，并由 Layer A `INV-5` 对单臂漏查触发确定性回环补齐 | **已闭环** |
+| **`BIAS-01`** | `data/duckdb_session.py`、`safe_sql.py` | 预注册 `rf_dbm_mean(x)`（`[-200, 100] dBm` 防 `32767` 指数溢出）及 `rf_p50`/`rf_p95`/`rf_iqr` 4 个 `TEMP MACRO`；`safe_sql.py` C++ AST 穿透 `CAST`/`COALESCE` 精准拦截对绝对功率 `dBm` 列的裸 `AVG()`，同时放行相对差值 `dB` 算术表达 | **已闭环** |
+| **`BIAS-02`** | `tools/drilldown_and_sql.py`、`tools/stat_tools.py`、`verifier.py`、`agent/synthesizer.py`、`schemas.py` | 实施 100% 引擎单向 **Provenance 2.0**：仅允许 DuckDB / `run_stat_tool` 引擎生成 `ClaimableMetric`（严禁 LLM 手填数值），携带 `provenance_kind`/`sql_or_op_digest`/`sample_size` 透传至 `VerifiedClaim`；存在 `v_audit_rows > 0` 时比率指标强制标为 `partial` | **已闭环** |
+| **`BIAS-03`** | `agent/critic_gate.py`、`tools/stat_tools.py`、`agent/synthesizer.py` | 上线 `<5ms` 0-LLM Layer A 科学不变量门禁（`INV-1~INV-6`，`≤1` 次回环），按 `ConclusionKind` 豁免纯描述观测并强检因果/优劣混杂审计、按结构化 `PremiseVerdict` 对 `REFUTED` 强制首句反迎合纠偏、锁定 `sounding_round` 去重与高残余 `decision_stump_scan` 联动；`DEEP_DIVE` 档位启用锚点隔离 Layer B Skeptic Critic | **已闭环** |
+| **`SYS-01`** | `safe_sql.py`、`tools/drilldown_and_sql.py` | `ValidatedSqlPlan` AST 精确提取引用视图与列集（兼容方括号列与 `ARRAY_EXTRACT`），断盘前仅做按需表+列极窄物化（`COUNT(*)` 单列投射、宽表无小 `LIMIT` 裸 `SELECT *` 拦截、严禁物化 `v_l1_srs_arrays`），`256MB` 限额下 4,000 列宽表零 OOM | **已闭环** |
+| **`SYS-02`** | `safe_sql.py`、`tools/stat_tools.py` | 保持本地 Windows 纯单进程零冷启架构（无 `scipy`/`numpy` 外部依赖，纯 Python stdlib 确定性统计引擎 + `seed=42`）；`run_stat_tool` 全部 `where_sql`/`group_*_where`/`target_condition_sql` 强制拼装过 `safe_sql` C++ AST 白名单校验 | **已闭环** |
+| **`SYS-03`** | `llm/client.py`、`agent/investigator.py`、`agent/harness_nodes.py`、`tools/drilldown_and_sql.py`、`logging_ctx.py`、`data/metadata_db.py` | Node 1 升级为 0-LLM `intake_guard`（仅放行 `RL-1~3`/`Tier-0`/显式 `explicit_shortcut="joint_5step"`）；`llm/client.py` 新增 `chat_messages` 双协议自动降级（`native_tools` → `json_codeact`）、`deepseek-reasoner` `reasoning_content` 隔离与 `prompt_cache_hit_tokens` 落库；逐字节锁定 `messages[0]` 静态系统前缀；`run_sql` Top-12 Claim 限流与 `BinderException` Top-5 相似列名自修提示 | **已闭环** |
+
+- **二、新增与改造模块清单**：
+  1. **新增核心模块（5 个）**：
+     - `src/srs_agent/knowledge/skills.py`：`SkillRegistry` 按需渐进 SOP 注册表（6 项技能、`<250` tokens 紧凑索引，并纳入 `srs-agent validate` 静态门禁）。
+     - `src/srs_agent/tools/discover_workspace.py`：`run_discover_workspace`（4,000 列语义检索、字段元信息、3 个非空样例值、覆盖率/小区/时间窗/AMBR 盘点）。
+     - `src/srs_agent/tools/stat_tools.py`：`run_stat_tool` 纯 Python stdlib 确定性统计引擎（6 显式 `op`：`compare_groups`、`audit_confounders`、`decision_stump_scan`、`co_moving_causal_scan`、`array_channel_stats`、`domain_workflow`），内置 `where_sql` AST 防注入与 `rxAntNum` 截断流式数组聚合。
+     - `src/srs_agent/agent/investigator.py`：Node 2 统一在线主脑，维护字节锁定 KV Cache 系统前缀、动态工作区/记忆/`SOL-01` 简报、6 原语 + `propose_conclusion` 工具集及步数/连续报错熔断器。
+     - `src/srs_agent/agent/critic_gate.py`：Node 4 双层门禁（Layer A 0-LLM `INV-1~INV-6` + `DEEP_DIVE` 专属锚点隔离 Layer B Skeptic Critic）。
+  2. **新增 Phase 0 盲测与 v7.0 测试套件（9 个文件）**：
+     - `evals/holdout_v70/{__init__.py,datasets.py,cases.py}` 与 `evals/run_v70_holdout.py`：30 题冻结 Holdout 盲测基准（`OM-01~20` 含 `G2~G5` + `BT-01~10`）、合成外场 CSV 夹具、独立 DuckDB 真值 Oracle 与 4 支柱客观评分器，支持 `--mode mock|offline|live --max-cost-rmb`。
+     - 5 套 v7.0 专项单测与红队套件：`tests/test_v70_safe_sql_and_pruning.py`、`tests/test_v70_stat_tools_accuracy.py`、`tests/test_v70_intake_and_sol01.py`、`tests/test_v70_critic_and_verifier.py`、`tests/test_v70_llm_protocol.py`。
+  3. **向后兼容改造模块（22 个 `src/` 文件）**：
+     - 契约与遥测底座：`schemas.py`、`config.py`、`logging_ctx.py`、`data/metadata_db.py`、`agent/state.py`、`knowledge/validator.py`（新增 `EffortTier`/`ConclusionKind`/`PremiseVerdict`/`ConclusionProposal`、Provenance 2.0 字段、`prompt_cache_hit_tokens` SQLite 增量迁移及 `playbook_only` 配置）。
+     - SQL 沙箱与宏：`data/duckdb_session.py`、`safe_sql.py`、`tools/drilldown_and_sql.py`（4 个射频 `TEMP MACRO`、AST 列裁剪与 `dBm` 裸 `AVG()` 拦截、Top-5 缺列模糊提示、Top-12 自动 Claim 与流控 `partial` 自动打标）。
+     - 双协议 LLM 与动态图表：`llm/client.py`（新增 `chat_messages` 与 `native_tools` → `json_codeact` 黏性降级，保留 `chat_json` 不变）；`reporting/chart_spec.py`、`tools/render_chart.py`（新增 `build_custom_chart_spec` 与 `run_emit_chart`）。
+     - 核验合成 2.0 与单环编排：`verifier.py`、`agent/synthesizer.py`（Provenance 2.0 透传、`PremiseVerdict` 反迎合横幅、`next_mining_leads` 与 2 轮 Verify-Repair 耗尽后的通用确定性表格安全兜底）；`agent/redlines.py`、`agent/harness_nodes.py`、`agent/graph.py`（`is_v70_codeagent_enabled()` 能力门禁、0-LLM `intake_guard`、`SOL-01` 锁、单环接线、新增 `sql_or_tool_step`/`gate_evaluated`/`mining_leads_ready` SSE 事件及 `_ALLOWED_MSGPACK_MODULES` 更新）。
+     - API / SSE / CLI 与 Web 工作台：`app/api_server.py`、`app/turn_runner.py`、`app/cli.py`、`app/static/index.html`、`app/static/styles.css`（支持 `effort_tier`/`explicit_shortcut` 参数、CLI `diagnose --effort {STANDARD,DEEP_DIVE} --shortcut joint_5step --playbook-only` 与 `srs-agent eval-holdout`、前端 `STANDARD`/`DEEP_DIVE` 档位切换、折叠式 SQL/工具 SSE 卡片、报告核验数值 Provenance 2.0 悬停溯源气泡与可点击 `next_mining_leads` 追问芯片，同时严格保留 V-52 `UX-01~07` 布局契约）。
+
+- **三、Gate 1~5 独立全量实测验收成绩单**：
+
+| 验收门禁 | 执行命令 | 实测结果 | 状态 |
+| :--- | :--- | :--- | :---: |
+| **Gate 1：知识与技能静态契约** | `srs-agent validate` | 退出码 `0`（`知识资产契约校验 100% 通过。`） | **PASS** |
+| **Gate 2a：全量回归（存量 + v7.0）** | `pytest -q -m "not live_deepseek"` | **235 passed, 0 failed, 0 skipped**（耗时 `328.51s`，含 121 存量 + 114 v7.0） | **PASS** |
+| **Gate 2b：单轮 30 题 Golden Set** | `PYTHONPATH=src python3 evals/run_eval.py` | **30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`，`all_passed=true`） | **PASS** |
+| **Gate 2c：严格 Msgpack 多轮评测** | `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` | **7/7**（`14` 核验轮次，`numeric_hallucination_rate=0.0`，全指标 `1.0`，`STDERR_BYTES=0`） | **PASS** |
+| **Gate 3 & 4：v7.0 专项与 SQL 红队** | `pytest -q tests/test_v70_*.py`（5 套件） | **114 passed, 0 failed, 0 skipped**（耗时 `50.08s`：`safe_sql_and_pruning` 68 / `stat_tools_accuracy` 24 / `critic_and_verifier` 11 / `llm_protocol` 6 / `intake_and_sol01` 5） | **PASS** |
+| **Gate 5a：Phase 0 Holdout 盲测（Mock）** | `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock` | **30/30 (100.0%)**（`OM: 20/20`、`G2~G5: 4/4`、`BT: 10/10`、P1–P4=`1.000`、`ZeroHalluc=100.0%`、`Oracles=1931.2ms`；**Perfect PASS: 30/30**，**Sabotaged CAUGHT: 30/30**） | **PASS** |
+| **Gate 5b：CLI Holdout 冒烟** | `srs-agent eval-holdout --mode mock --cases OM-01,BT-01` | 退出码 `0`；**2/2 (100.0%)**（`Perfect PASS: 2/2`，`Sabotaged CAUGHT: 2/2`，`Oracles=153.9ms`） | **PASS** |
+
+- **架构与代码洁净度审计**：
+  - `src/` 下零 `evals` 静态导入（`rg "from evals|import evals" src/` = **0**；`app/cli.py` 仅在 `eval-holdout` 子命令内按需动态加载）；
+  - `src/srs_agent/tools/stat_tools.py` 零 `scipy`/`numpy` 依赖（纯 Python stdlib + DuckDB）；
+  - `src/srs_agent/app/static/index.html` 内联 `<script>` 通过 `node --check` 语法零报错；`styles.css` 零 `transition: all`。
+
+- **阶段边界与后续待执行项说明**：
+  - **Phase 3 保持按规程延后**：依据 `docs/09` 准入门禁，`run_python` 子进程沙箱与 `crystallizer 2.0` 继续延后，仅当 Phase 2 实网 Holdout 暴露出无法由 `run_sql + run_stat_tool` 覆盖且可带来 `≥ +5pp` 收益的缺口时再立项启动。
+  - **Gate 5 Live DeepSeek 实网盲测就绪待跑**：本次验证环境未配置完整实网 DeepSeek 端点与凭据（`DEEPSEEK_API_KEY` / `SRS_LLM_BASE_URL` / `SRS_LLM_MODEL`），`evals/run_v70_holdout.py --mode live --max-cost-rmb 5.0`（及 `srs-agent eval-holdout --mode live --max-cost-rmb 5.0`）已完全就绪，补齐实网凭据后即可直接执行验收。
+
