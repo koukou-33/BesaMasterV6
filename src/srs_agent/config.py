@@ -24,6 +24,34 @@ def _default_duckdb_threads() -> int:
     return 2
 
 
+def _env_bool(*names: str, default: bool = False) -> bool:
+    for name in names:
+        raw = os.getenv(name)
+        if raw is not None and raw.strip() != "":
+            return raw.strip().lower() in ("1", "true", "yes", "on")
+    return default
+
+
+def _env_int(*names: str, default: int) -> int:
+    for name in names:
+        raw = os.getenv(name)
+        if raw is not None and raw.strip() != "":
+            try:
+                return max(1, int(raw.strip()))
+            except ValueError:
+                pass
+    return default
+
+
+def _default_effort_tier() -> str:
+    raw = (
+        os.getenv("SRS_AGENT_DEFAULT_EFFORT_TIER")
+        or os.getenv("SRS_DEFAULT_EFFORT_TIER")
+        or "STANDARD"
+    ).strip().upper()
+    return raw if raw in ("STANDARD", "DEEP_DIVE") else "STANDARD"
+
+
 class AppSettings(BaseModel):
     llm_base_url: str = Field(default_factory=lambda: os.getenv("SRS_LLM_BASE_URL", ""))
     llm_api_key: str = Field(default_factory=lambda: os.getenv("SRS_LLM_API_KEY", ""))
@@ -44,6 +72,27 @@ class AppSettings(BaseModel):
 
     max_agent_steps: int = Field(default_factory=lambda: int(os.getenv("SRS_MAX_AGENT_STEPS", "12")))
     max_agent_seconds: int = Field(default_factory=lambda: int(os.getenv("SRS_MAX_AGENT_SECONDS", "180")))
+    playbook_only: bool = Field(
+        default_factory=lambda: _env_bool(
+            "SRS_AGENT_PLAYBOOK_ONLY",
+            "PLAYBOOK_ONLY",
+            "SRS_PLAYBOOK_ONLY",
+            default=False,
+        )
+    )
+    default_effort_tier: str = Field(default_factory=_default_effort_tier)
+    v70_max_steps_standard: int = Field(
+        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_STEPS_STANDARD", default=8)
+    )
+    v70_max_steps_deep_dive: int = Field(
+        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_STEPS_DEEP_DIVE", default=16)
+    )
+    v70_max_llm_calls_standard: int = Field(
+        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_LLM_CALLS_STANDARD", default=8)
+    )
+    v70_max_llm_calls_deep_dive: int = Field(
+        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_LLM_CALLS_DEEP_DIVE", default=16)
+    )
     log_llm_payload: bool = Field(
         default_factory=lambda: os.getenv("SRS_LOG_LLM_PAYLOAD", "false").lower() == "true"
     )

@@ -37,20 +37,36 @@ class _TurnLLMUsageTracker:
         self.llm_calls: int = 0
         self.llm_tokens_in: int = 0
         self.llm_tokens_out: int = 0
+        self.prompt_cache_hit_tokens: int = 0
 
-    def record(self, tokens_in: int = 0, tokens_out: int = 0, *, calls: int = 1) -> None:
+    def record(
+        self,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        *,
+        calls: int = 1,
+        prompt_cache_hit_tokens: int = 0,
+    ) -> None:
         with self._lock:
             self.llm_calls += max(0, int(calls))
             self.llm_tokens_in += max(0, int(tokens_in))
             self.llm_tokens_out += max(0, int(tokens_out))
+            self.prompt_cache_hit_tokens += max(0, int(prompt_cache_hit_tokens))
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self, *, include_cache_hit_tokens: bool = False) -> dict[str, int]:
         with self._lock:
-            return {
+            data: dict[str, int] = {
                 "llm_calls": self.llm_calls,
                 "llm_tokens_in": self.llm_tokens_in,
                 "llm_tokens_out": self.llm_tokens_out,
             }
+            if include_cache_hit_tokens or self.prompt_cache_hit_tokens > 0:
+                data["prompt_cache_hit_tokens"] = self.prompt_cache_hit_tokens
+            return data
+
+    def summary(self) -> dict[str, int]:
+        """返回始终包含 prompt_cache_hit_tokens 的完整轮次 Token 汇总字典。"""
+        return self.snapshot(include_cache_hit_tokens=True)
 
 
 _CTX_TURN_LLM_USAGE: contextvars.ContextVar[_TurnLLMUsageTracker | None] = contextvars.ContextVar(
@@ -70,8 +86,11 @@ class _LLMUsageScope:
         self._tracker = tracker
         self._token: contextvars.Token[_TurnLLMUsageTracker | None] | None = token
 
-    def get_usage(self) -> dict[str, int]:
-        return self._tracker.snapshot()
+    def get_usage(self, *, include_cache_hit_tokens: bool = False) -> dict[str, int]:
+        return self._tracker.snapshot(include_cache_hit_tokens=include_cache_hit_tokens)
+
+    def get_summary(self) -> dict[str, int]:
+        return self._tracker.summary()
 
     def __enter__(self) -> _LLMUsageScope:
         return self
@@ -94,8 +113,12 @@ def reset_turn_llm_usage() -> _LLMUsageScope:
     return start_turn_llm_usage_scope()
 
 
-def record_llm_call_usage(tokens_in: int | None = 0, tokens_out: int | None = 0) -> None:
-    """在当前 contextvars 轮次作用域内累加 1 次 LLM 调用及其输入/输出 Token 数。"""
+def record_llm_call_usage(
+    tokens_in: int | None = 0,
+    tokens_out: int | None = 0,
+    prompt_cache_hit_tokens: int | None = 0,
+) -> None:
+    """在当前 contextvars 轮次作用域内累加 1 次 LLM 调用及其输入/输出/KV 缓存命中 Token 数。"""
     tracker = _CTX_TURN_LLM_USAGE.get()
     if tracker is None:
         tracker = _TurnLLMUsageTracker()
@@ -108,19 +131,43 @@ def record_llm_call_usage(tokens_in: int | None = 0, tokens_out: int | None = 0)
         t_out = int(tokens_out or 0)
     except (TypeError, ValueError):
         t_out = 0
-    tracker.record(t_in, t_out, calls=1)
+    try:
+        t_cache = int(prompt_cache_hit_tokens or 0)
+    except (TypeError, ValueError):
+        t_cache = 0
+    tracker.record(t_in, t_out, calls=1, prompt_cache_hit_tokens=t_cache)
 
 
 # 兼容设计文档 5.1 节简写命名
 record_llm_usage = record_llm_call_usage
 
 
-def get_turn_llm_usage() -> dict[str, int]:
-    """读取当前轮次上下文累计的 `{llm_calls, llm_tokens_in, llm_tokens_out}`。"""
+def get_turn_llm_usage(*, include_cache_hit_tokens: bool = False) -> dict[str, int]:
+    """读取当前轮次上下文累计的 `{llm_calls, llm_tokens_in, llm_tokens_out[, prompt_cache_hit_tokens]}`。
+
+    当 `prompt_cache_hit_tokens > 0` 或显式传入 `include_cache_hit_tokens=True` 时包含 `prompt_cache_hit_tokens`，
+    以同时满足 v7.0 KV Cache 计量与存量 v6.2 精确字典断言兼容。
+    """
     tracker = _CTX_TURN_LLM_USAGE.get()
     if tracker is None:
-        return {"llm_calls": 0, "llm_tokens_in": 0, "llm_tokens_out": 0}
-    return tracker.snapshot()
+        base = {"llm_calls": 0, "llm_tokens_in": 0, "llm_tokens_out": 0}
+        if include_cache_hit_tokens:
+            base["prompt_cache_hit_tokens"] = 0
+        return base
+    return tracker.snapshot(include_cache_hit_tokens=include_cache_hit_tokens)
+
+
+def get_turn_llm_usage_summary() -> dict[str, int]:
+    """读取始终包含 `prompt_cache_hit_tokens` 的轮次 LLM Token 汇总字典。"""
+    return get_turn_llm_usage(include_cache_hit_tokens=True)
+
+
+def get_turn_prompt_cache_hit_tokens() -> int:
+    """读取当前轮次累计的 KV Cache 命中 Token 数。"""
+    tracker = _CTX_TURN_LLM_USAGE.get()
+    if tracker is None:
+        return 0
+    return int(tracker.summary()["prompt_cache_hit_tokens"])
 
 
 _SENSITIVE_KEY_RE = re.compile(

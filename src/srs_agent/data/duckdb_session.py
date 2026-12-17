@@ -91,6 +91,32 @@ def _build_scope_where(scope: ScopeFilter | None, cols_set: set[str]) -> str:
     return " AND ".join(clauses)
 
 
+RF_MACRO_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE OR REPLACE TEMP MACRO rf_dbm_mean(x) AS (
+        10.0 * LOG10(NULLIF(AVG(
+            CASE WHEN TRY_CAST(x AS DOUBLE) BETWEEN -200.0 AND 100.0
+                 THEN POWER(10.0, TRY_CAST(x AS DOUBLE) / 10.0)
+                 ELSE NULL END
+        ), 0.0))
+    );
+    """,
+    "CREATE OR REPLACE TEMP MACRO rf_p50(x) AS (QUANTILE_CONT(TRY_CAST(x AS DOUBLE), 0.50));",
+    "CREATE OR REPLACE TEMP MACRO rf_p95(x) AS (QUANTILE_CONT(TRY_CAST(x AS DOUBLE), 0.95));",
+    """
+    CREATE OR REPLACE TEMP MACRO rf_iqr(x) AS (
+        QUANTILE_CONT(TRY_CAST(x AS DOUBLE), 0.75) - QUANTILE_CONT(TRY_CAST(x AS DOUBLE), 0.25)
+    );
+    """,
+)
+
+
+def register_rf_macros(con: duckdb.DuckDBPyConnection) -> None:
+    """在当前 DuckDB 连接上注册防溢出 5G 射频统计 TEMP MACRO（rf_dbm_mean / rf_p50 / rf_p95 / rf_iqr）。"""
+    for stmt in RF_MACRO_STATEMENTS:
+        con.execute(stmt)
+
+
 @contextmanager
 def open_session_duckdb(
     db: MetadataDB,
@@ -101,6 +127,7 @@ def open_session_duckdb(
     catalog_sentinels: dict[str, list[int | float]] | None = None,
     threads: int = 2,
     memory_limit: str = "2GB",
+    defer_views: bool = False,
 ) -> Iterator[tuple[duckdb.DuckDBPyConnection, dict[str, Any]]]:
     """构建独立 `:memory:` DuckDB 实例并动态挂载 v_l1_srs_valid / v_l1_srs_raw / v_audit_rows（及可选 L2 537）。"""
     l1_main_paths: list[str] = []
@@ -137,6 +164,7 @@ def open_session_duckdb(
             bind_cm.__enter__()
         con.execute(f"SET threads={int(threads)};")
         con.execute(f"SET memory_limit='{memory_limit}';")
+        register_rf_macros(con)
 
         # 挂载 dataset_id -> role_arm / alias 映射表
         con.execute("CREATE TEMP TABLE __ds_mounts(dataset_id VARCHAR, role_arm VARCHAR, alias_label VARCHAR);")
@@ -158,6 +186,7 @@ def open_session_duckdb(
             "has_l1_arrays": bool(l1_arr_paths),
             "has_l2": bool(l2_main_paths),
             "file_map": file_map,
+            "_view_recipes": {},
         }
 
         # 若同时挂载 L1 SRS 与 L2 537 且 537 含 ambr + crnti，则预先构建去重 1:1 映射表并投影 ambr 至 L1 视图（V-53）
@@ -205,6 +234,9 @@ def open_session_duckdb(
             cols_set = set(cols)
             meta["l1_columns"] = list(cols) + (["ambr"] if has_ambr_join else [])
             plist = _parquet_list_sql(l1_main_paths)
+            read_src_sql = (
+                f"read_parquet({plist})" if len(l1_main_paths) == 1 else f"read_parquet({plist}, union_by_name=true)"
+            )
             scope_where = _build_scope_where(scope, cols_set)
 
             # 合并字典哨兵与会话级 exclude_values（仅对命中列生成 CASE WHEN，避免 400 列全拼）
@@ -217,21 +249,6 @@ def open_session_duckdb(
                     if col in cols_set and vals:
                         merged_sentinels[col] = list(set(merged_sentinels.get(col, [])) | set(vals))
 
-            valid_selects = ["m.role_arm", "m.alias_label"]
-            if has_ambr_join:
-                valid_selects.append("am.ambr_val AS ambr")
-            for c in cols:
-                q = sql_ident(c)
-                if c in merged_sentinels:
-                    s_vals = merged_sentinels[c]
-                    lit_list = ", ".join(
-                        ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
-                        for v in s_vals
-                    )
-                    valid_selects.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
-                else:
-                    valid_selects.append(f"src.{q}")
-
             ue_layer_cond = "AND (src.ueLayerNum IN (1, 2, 4, 8) OR src.ueLayerNum IS NULL)" if "ueLayerNum" in cols_set else ""
             l1_crnti_col = next((c for c in cols if c.lower() == "crnti"), "crnti")
             ambr_join_sql = (
@@ -239,96 +256,151 @@ def open_session_duckdb(
                 if has_ambr_join
                 else ""
             )
-            raw_ambr_sel = "am.ambr_val AS ambr, " if has_ambr_join else ""
 
-            con.execute(
-                f"""
-                CREATE TEMP VIEW v_l1_srs_raw AS
-                SELECT m.role_arm, m.alias_label, {raw_ambr_sel}src.*
-                FROM read_parquet({plist}, union_by_name=true) AS src
-                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
-                {ambr_join_sql}
-                WHERE {scope_where};
-                """
-            )
+            l1_full_cols = ["role_arm", "alias_label"] + (["ambr"] if has_ambr_join else []) + list(cols)
+            meta["_view_recipes"]["v_l1_srs_valid"] = {
+                "read_src_sql": read_src_sql,
+                "columns": l1_full_cols,
+                "has_ambr_join": has_ambr_join,
+                "ambr_join_sql": ambr_join_sql,
+                "merged_sentinels": merged_sentinels,
+                "where_sql": f"src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where})",
+            }
+            meta["_view_recipes"]["v_l1_srs_raw"] = {
+                "read_src_sql": read_src_sql,
+                "columns": l1_full_cols,
+                "has_ambr_join": has_ambr_join,
+                "ambr_join_sql": ambr_join_sql,
+                "merged_sentinels": {},
+                "where_sql": scope_where,
+            }
+            meta["_view_recipes"]["v_audit_rows"] = {
+                "read_src_sql": read_src_sql,
+                "columns": ["role_arm", "alias_label"] + list(cols),
+                "has_ambr_join": False,
+                "ambr_join_sql": "",
+                "merged_sentinels": {},
+                "where_sql": "src.flow_status != 'VALID_FLOW' OR src.csv_structure_status != 'COMPLETE'",
+            }
 
-            con.execute(
-                f"""
-                CREATE TEMP VIEW v_l1_srs_valid AS
-                SELECT {", ".join(valid_selects)}
-                FROM read_parquet({plist}, union_by_name=true) AS src
-                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
-                {ambr_join_sql}
-                WHERE src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where});
-                """
-            )
+            if not defer_views:
+                valid_selects = ["m.role_arm", "m.alias_label"]
+                if has_ambr_join:
+                    valid_selects.append("am.ambr_val AS ambr")
+                for c in cols:
+                    q = sql_ident(c)
+                    if c in merged_sentinels:
+                        s_vals = merged_sentinels[c]
+                        lit_list = ", ".join(
+                            ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
+                            for v in s_vals
+                        )
+                        valid_selects.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
+                    else:
+                        valid_selects.append(f"src.{q}")
 
-            con.execute(
-                f"""
-                CREATE TEMP VIEW v_audit_rows AS
-                SELECT m.role_arm, m.alias_label, src.*
-                FROM read_parquet({plist}, union_by_name=true) AS src
-                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
-                WHERE src.flow_status != 'VALID_FLOW'
-                   OR src.csv_structure_status != 'COMPLETE';
-                """
-            )
+                raw_ambr_sel = "am.ambr_val AS ambr, " if has_ambr_join else ""
 
-            if "uwTime" in cols_set:
-                try:
-                    tr = con.execute(
-                        f"""
-                        SELECT MIN(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0')),
-                               MAX(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0'))
-                        FROM read_parquet({plist}, union_by_name=true)
-                        WHERE flow_status = 'VALID_FLOW' AND uwTime IS NOT NULL
-                        """
-                    ).fetchone()
-                    if tr and tr[0] and tr[1]:
-                        meta["actual_time_range"] = [str(tr[0]), str(tr[1])]
-                except Exception:
-                    pass
-
-            if l1_arr_paths:
-                aplist = _parquet_list_sql(l1_arr_paths)
                 con.execute(
                     f"""
-                    CREATE TEMP VIEW v_l1_srs_arrays AS
-                    SELECT * FROM read_parquet({aplist}, union_by_name=true);
+                    CREATE TEMP VIEW v_l1_srs_raw AS
+                    SELECT m.role_arm, m.alias_label, {raw_ambr_sel}src.*
+                    FROM {read_src_sql} AS src
+                    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                    {ambr_join_sql}
+                    WHERE {scope_where};
                     """
                 )
 
+                con.execute(
+                    f"""
+                    CREATE TEMP VIEW v_l1_srs_valid AS
+                    SELECT {", ".join(valid_selects)}
+                    FROM {read_src_sql} AS src
+                    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                    {ambr_join_sql}
+                    WHERE src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where});
+                    """
+                )
+
+                con.execute(
+                    f"""
+                    CREATE TEMP VIEW v_audit_rows AS
+                    SELECT m.role_arm, m.alias_label, src.*
+                    FROM {read_src_sql} AS src
+                    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                    WHERE src.flow_status != 'VALID_FLOW'
+                       OR src.csv_structure_status != 'COMPLETE';
+                    """
+                )
+
+                if "uwTime" in cols_set:
+                    try:
+                        tr = con.execute(
+                            f"""
+                            SELECT MIN(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0')),
+                                   MAX(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0'))
+                            FROM {read_src_sql}
+                            WHERE flow_status = 'VALID_FLOW' AND uwTime IS NOT NULL
+                            """
+                        ).fetchone()
+                        if tr and tr[0] and tr[1]:
+                            meta["actual_time_range"] = [str(tr[0]), str(tr[1])]
+                    except Exception:
+                        pass
+
+                if l1_arr_paths:
+                    aplist = _parquet_list_sql(l1_arr_paths)
+                    con.execute(
+                        f"""
+                        CREATE TEMP VIEW v_l1_srs_arrays AS
+                        SELECT * FROM read_parquet({aplist}, union_by_name=true);
+                        """
+                    )
+
         if l2_main_paths:
-            l2_cols = _get_unified_columns(con, l2_main_paths)
+            l2_cols = l2_cols_pre or _get_unified_columns(con, l2_main_paths)
             l2_cols_set = set(l2_cols)
             meta["l2_columns"] = l2_cols
             l2_plist = _parquet_list_sql(l2_main_paths)
-            l2_scope_where = _build_scope_where(scope, l2_cols_set)
-            con.execute(
-                f"""
-                CREATE TEMP VIEW v_l2_537_valid AS
-                SELECT m.role_arm, m.alias_label, src.*
-                FROM read_parquet({l2_plist}, union_by_name=true) AS src
-                LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
-                WHERE {l2_scope_where};
-                """
+            l2_read_src_sql = (
+                f"read_parquet({l2_plist})" if len(l2_main_paths) == 1 else f"read_parquet({l2_plist}, union_by_name=true)"
             )
-            if not l1_main_paths and "uwTime" in l2_cols_set:
-                try:
-                    tr_l2 = con.execute(
-                        f"""
-                        SELECT MIN(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0')),
-                               MAX(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0'))
-                        FROM read_parquet({l2_plist}, union_by_name=true)
-                        WHERE uwTime IS NOT NULL
-                        """
-                    ).fetchone()
-                    if tr_l2 and tr_l2[0] and tr_l2[1]:
-                        meta["actual_time_range"] = [str(tr_l2[0]), str(tr_l2[1])]
-                except Exception:
-                    pass
+            l2_scope_where = _build_scope_where(scope, l2_cols_set)
+            meta["_view_recipes"]["v_l2_537_valid"] = {
+                "read_src_sql": l2_read_src_sql,
+                "columns": ["role_arm", "alias_label"] + list(l2_cols),
+                "has_ambr_join": False,
+                "ambr_join_sql": "",
+                "merged_sentinels": {},
+                "where_sql": l2_scope_where,
+            }
+            if not defer_views:
+                con.execute(
+                    f"""
+                    CREATE TEMP VIEW v_l2_537_valid AS
+                    SELECT m.role_arm, m.alias_label, src.*
+                    FROM {l2_read_src_sql} AS src
+                    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                    WHERE {l2_scope_where};
+                    """
+                )
+                if not l1_main_paths and "uwTime" in l2_cols_set:
+                    try:
+                        tr_l2 = con.execute(
+                            f"""
+                            SELECT MIN(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0')),
+                                   MAX(LPAD(SPLIT_PART(TRIM(CAST(uwTime AS VARCHAR)), '.', 1), 8, '0'))
+                            FROM {l2_read_src_sql}
+                            WHERE uwTime IS NOT NULL
+                            """
+                        ).fetchone()
+                        if tr_l2 and tr_l2[0] and tr_l2[1]:
+                            meta["actual_time_range"] = [str(tr_l2[0]), str(tr_l2[1])]
+                    except Exception:
+                        pass
 
-        if l1_main_paths and l2_main_paths:
+        if not defer_views and l1_main_paths and l2_main_paths:
             # 跨源 ASOF JOIN：将每次 L2 537 调度关联至同 (dataset_id, cell_key, crnti) 前序最近一次有效 L1 SRS 测量
             l1_pref = ", ".join(
                 f"l1.{sql_ident(c)} AS {sql_ident('l1_srs__' + c)}"

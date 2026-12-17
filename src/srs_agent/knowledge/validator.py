@@ -290,7 +290,24 @@ def validate_knowledge_assets(assets_root: Path) -> list[str]:
     # 4. 校验 playbooks/causal_graphs/*.yaml
     _validate_causal_graphs(assets_root, errors)
 
+    # 5. 校验 v7.0 按需诊断 SOP Skills（6 大 Skill 完整性、源资产存在性及索引紧凑度）
+    _validate_skills(assets_root, errors)
+
     return errors
+
+
+def _validate_skills(assets_root: Path, errors: list[str]) -> None:
+    from .skills import SKILL_IDS, SkillRegistry
+
+    registry = SkillRegistry(assets_root)
+    skill_errors = registry.validate_skills()
+    for err in skill_errors:
+        errors.append(f"skills: {err}")
+    # 二次兜底断言：确保 6 个核心 skill_id 均在索引中
+    idx_ids = [item.get("skill_id") for item in registry.list_skill_index()]
+    for sid in SKILL_IDS:
+        if sid not in idx_ids:
+            errors.append(f"skills: 缺失核心 Skill 索引 {sid!r}")
 
 
 _REQUIRED_CAUSAL_HYP_KEYS = (

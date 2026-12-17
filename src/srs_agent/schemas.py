@@ -337,6 +337,40 @@ class AnalysisContext(BaseModel):
             self.mount_config_hash = compute_mount_config_hash(self.mounts)
 
 
+class EffortTier(str, Enum):
+    """v7.0-Lean 用户可选推理与审计档位。"""
+
+    STANDARD = "STANDARD"
+    DEEP_DIVE = "DEEP_DIVE"
+
+
+class ConclusionKind(str, Enum):
+    """候选结论性质分类（用于 P1-1 区分纯描述查询与因果/优劣定性，避免 INV-2 误伤）。"""
+
+    DESCRIPTIVE_OBSERVATION = "DESCRIPTIVE_OBSERVATION"
+    CAUSAL_ATTRIBUTION = "CAUSAL_ATTRIBUTION"
+    AB_EVALUATION = "AB_EVALUATION"
+    FEATURE_GAIN_VERDICT = "FEATURE_GAIN_VERDICT"
+
+
+class PremiseVerdict(BaseModel):
+    """P1-2 结构化用户隐含前提核验回执（0-LLM 确定性符号比对，彻底取代中文正则猜方向）。"""
+
+    premise_id: str
+    premise_text: str
+    expected_direction: Literal["UP", "DOWN", "HIGHER", "LOWER", "EXISTS", "ZERO"]
+    verified_claim_id: str
+    actual_numeric_value: float | None = None
+    verdict: Literal["CONFIRMED", "REFUTED", "INCONCLUSIVE"] = "CONFIRMED"
+
+    @field_validator("actual_numeric_value", mode="before")
+    @classmethod
+    def _clean_actual_numeric(cls, v: Any) -> Any:
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+            return None
+        return v
+
+
 class ClaimableMetric(BaseModel):
     """工具产物预展开的可引用原子指标项（消除 LLM 在折叠上下文后盲猜 JSONPath 与心算差值）。"""
 
@@ -346,6 +380,9 @@ class ClaimableMetric(BaseModel):
     label: str = ""
     is_exact_ratio: bool = False
     coverage_status: Literal["complete", "partial", "assumed_complete", "unknown"] = "complete"
+    provenance_kind: Literal["deterministic_tool", "sandbox_sql", "stat_tool"] = "deterministic_tool"
+    sql_or_op_digest: str | None = None
+    sample_size: int | None = None
 
 
 class ArtifactRef(BaseModel):
@@ -466,6 +503,9 @@ class VerifiedClaim(BaseModel):
     value: float | int | str | None
     unit: str
     evidence_kind: Literal["fact", "principle_inference", "boundary"]
+    provenance_kind: Literal["deterministic_tool", "sandbox_sql", "stat_tool"] = "deterministic_tool"
+    sql_or_op_digest: str | None = None
+    sample_size: int | None = None
 
 
 class SuspectFieldRef(BaseModel):
@@ -509,6 +549,8 @@ class FinalReport(BaseModel):
     code_handoff_payload: CodeHandoffPayload | None = None
     suggested_expert_actions: list[str] = Field(default_factory=list)
     rendered_markdown: str = ""
+    next_mining_leads: list[dict[str, str]] = Field(default_factory=list)
+    premise_verdicts: list[PremiseVerdict] = Field(default_factory=list)
 
 
 # ============================================================================
@@ -1149,4 +1191,20 @@ class InputInterpretationResult(BaseModel):
     interpreter_source: Literal["llm", "offline_rule", "pre_redline"] = "llm"
     redline_overrides: list[str] = Field(default_factory=list)
     reasoning: str = ""
+
+
+# ============================================================================
+# BesaMaster v7.0-Lean: Unified Investigator Conclusion Proposal Contract
+# ============================================================================
+
+
+class ConclusionProposal(BaseModel):
+    """investigator_agent 收口时提交给 Node 4 anti_bias_gate 的结构化提案。"""
+
+    conclusion_kind: ConclusionKind = ConclusionKind.DESCRIPTIVE_OBSERVATION
+    summary_points: list[str] = Field(default_factory=list)
+    premise_verdicts: list[PremiseVerdict] = Field(default_factory=list)
+    memory_facts_to_upsert: list[DomainFact] = Field(default_factory=list)
+    next_mining_leads: list[dict[str, str]] = Field(default_factory=list)
+
 

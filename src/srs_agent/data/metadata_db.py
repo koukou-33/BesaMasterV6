@@ -88,6 +88,27 @@ def _migrate_v62_columns(con: sqlite3.Connection) -> None:
                 con.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
 
 
+def _migrate_v70_columns(con: sqlite3.Connection) -> None:
+    """在 MetadataDB._init_schema() 尾部调用的 v7.0-Lean 幂等列迁移，100% 兼容存量 v6.0~v6.2 srs_agent.sqlite。"""
+    table_migrations: dict[str, list[tuple[str, str]]] = {
+        "analysis_turns": [
+            ("effort_tier", "TEXT DEFAULT 'STANDARD'"),
+            ("prompt_cache_hit_tokens", "INTEGER DEFAULT 0"),
+        ],
+        "turn_metrics": [
+            ("prompt_cache_hit_tokens", "INTEGER DEFAULT 0"),
+            ("effort_tier", "TEXT DEFAULT 'STANDARD'"),
+        ],
+    }
+    for table, additions in table_migrations.items():
+        existing_cols = {r["name"] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+        if not existing_cols:
+            continue
+        for col_name, col_ddl in additions:
+            if col_name not in existing_cols:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
+
+
 class MetadataDB:
     """管理 datasets / source_files / sessions / session_datasets / session_facts / investigation_plans / analysis_turns / etl_audit_logs / turn_metrics。"""
 
@@ -255,6 +276,8 @@ class MetadataDB:
                     memory_version_after INTEGER DEFAULT 0,
                     reused_artifact_ids_json TEXT DEFAULT '[]',
                     causal_context_json TEXT DEFAULT '{}',
+                    effort_tier TEXT DEFAULT 'STANDARD',
+                    prompt_cache_hit_tokens INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL,
                     finished_at TEXT,
                     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
@@ -285,6 +308,8 @@ class MetadataDB:
                     llm_calls INTEGER DEFAULT 0,
                     llm_tokens_in INTEGER DEFAULT 0,
                     llm_tokens_out INTEGER DEFAULT 0,
+                    prompt_cache_hit_tokens INTEGER DEFAULT 0,
+                    effort_tier TEXT DEFAULT 'STANDARD',
                     turn_status TEXT DEFAULT 'COMPLETED',
                     output_mode TEXT DEFAULT '',
                     created_at TEXT NOT NULL
@@ -292,6 +317,7 @@ class MetadataDB:
                 """
             )
             _migrate_v62_columns(con)
+            _migrate_v70_columns(con)
 
     # ---------------- Datasets ----------------
     def upsert_dataset(self, ds: DatasetAsset) -> DatasetAsset:
@@ -659,6 +685,8 @@ class MetadataDB:
             d["causal_context"] = json.loads(d.pop("causal_context_json") or "{}")
         else:
             d["causal_context"] = {}
+        d["effort_tier"] = str(d.get("effort_tier") or "STANDARD")
+        d["prompt_cache_hit_tokens"] = int(d.get("prompt_cache_hit_tokens") or 0)
         return d
 
     def save_turn(
@@ -682,9 +710,15 @@ class MetadataDB:
         memory_version_after: int = 0,
         reused_artifact_ids: list[str] | None = None,
         causal_context: dict[str, Any] | None = None,
+        effort_tier: str | None = None,
+        prompt_cache_hit_tokens: int | None = None,
     ) -> None:
         now = _now_iso()
         finished = now if status in ("COMPLETED", "COMPLETED_FACT_ONLY", "PARTIAL_BUDGET", "FAILED", "CANCELLED") else None
+        effort_tier_provided = 1 if (effort_tier is not None and str(effort_tier).strip() != "") else 0
+        norm_effort_tier = str(effort_tier).strip().upper() if effort_tier_provided else "STANDARD"
+        cache_tokens_provided = 1 if prompt_cache_hit_tokens is not None else 0
+        eff_cache_tokens = max(0, int(prompt_cache_hit_tokens or 0))
         with self._conn() as con:
             con.execute(
                 """
@@ -693,8 +727,9 @@ class MetadataDB:
                     status, stop_reason, error_code, error_message, mount_config_hash,
                     checkpoint_json, report_json, artifacts_json,
                     plan_id, plan_action, memory_version_after, reused_artifact_ids_json, causal_context_json,
+                    effort_tier, prompt_cache_hit_tokens,
                     created_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(analysis_id) DO UPDATE SET
                     parsed_intent_json=excluded.parsed_intent_json,
                     status=excluded.status,
@@ -710,6 +745,8 @@ class MetadataDB:
                     memory_version_after=CASE WHEN excluded.memory_version_after > 0 THEN excluded.memory_version_after ELSE analysis_turns.memory_version_after END,
                     reused_artifact_ids_json=excluded.reused_artifact_ids_json,
                     causal_context_json=excluded.causal_context_json,
+                    effort_tier=CASE WHEN ? THEN excluded.effort_tier ELSE analysis_turns.effort_tier END,
+                    prompt_cache_hit_tokens=CASE WHEN ? THEN excluded.prompt_cache_hit_tokens ELSE analysis_turns.prompt_cache_hit_tokens END,
                     finished_at=excluded.finished_at
                 """,
                 (
@@ -731,8 +768,12 @@ class MetadataDB:
                     int(memory_version_after or 0),
                     safe_json_dumps(reused_artifact_ids or []),
                     safe_json_dumps(causal_context or {}),
+                    norm_effort_tier,
+                    eff_cache_tokens,
                     now,
                     finished,
+                    effort_tier_provided,
+                    cache_tokens_provided,
                 ),
             )
 
@@ -802,10 +843,13 @@ class MetadataDB:
         llm_calls: int = 0,
         llm_tokens_in: int = 0,
         llm_tokens_out: int = 0,
+        prompt_cache_hit_tokens: int = 0,
+        effort_tier: str = "STANDARD",
         turn_status: str = "COMPLETED",
     ) -> None:
         eff_gate_rejections = int(gate_rejections if gate_rejections is not None else gate_loopbacks)
         eff_gate_loopbacks = int(gate_loopbacks if gate_loopbacks > 0 or gate_rejections is None else eff_gate_rejections)
+        norm_effort_tier = str(effort_tier or "STANDARD").strip().upper() or "STANDARD"
         with self._conn() as con:
             con.execute(
                 """
@@ -813,9 +857,10 @@ class MetadataDB:
                     analysis_id, session_id, primary_intent, plan_id, plan_action,
                     total_steps, reused_artifact_cnt, latency_ms,
                     gate_rejections, gate_loopbacks, verifier_repairs, cache_hits,
-                    llm_calls, llm_tokens_in, llm_tokens_out, turn_status,
-                    output_mode, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    llm_calls, llm_tokens_in, llm_tokens_out,
+                    prompt_cache_hit_tokens, effort_tier,
+                    turn_status, output_mode, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     analysis_id,
@@ -833,6 +878,8 @@ class MetadataDB:
                     int(llm_calls),
                     int(llm_tokens_in),
                     int(llm_tokens_out),
+                    max(0, int(prompt_cache_hit_tokens or 0)),
+                    norm_effort_tier,
                     str(turn_status or "COMPLETED"),
                     output_mode,
                     _now_iso(),
@@ -858,6 +905,8 @@ class MetadataDB:
         llm_calls: int = 0,
         llm_tokens_in: int = 0,
         llm_tokens_out: int = 0,
+        prompt_cache_hit_tokens: int = 0,
+        effort_tier: str = "STANDARD",
         turn_status: str = "COMPLETED",
     ) -> None:
         """向后兼容 v6.1 record_turn_metrics 入口，透明转发至 save_turn_metrics。"""
@@ -878,6 +927,8 @@ class MetadataDB:
             llm_calls=llm_calls,
             llm_tokens_in=llm_tokens_in,
             llm_tokens_out=llm_tokens_out,
+            prompt_cache_hit_tokens=prompt_cache_hit_tokens,
+            effort_tier=effort_tier,
             turn_status=turn_status,
         )
 
@@ -901,7 +952,8 @@ class MetadataDB:
                        SUM(verifier_repairs),
                        SUM(llm_calls),
                        SUM(llm_tokens_in),
-                       SUM(llm_tokens_out)
+                       SUM(llm_tokens_out),
+                       SUM(prompt_cache_hit_tokens)
                 FROM turn_metrics
                 """
             ).fetchone()
@@ -918,6 +970,7 @@ class MetadataDB:
             "total_llm_calls": int(tm[8] or 0),
             "total_llm_tokens_in": int(tm[9] or 0),
             "total_llm_tokens_out": int(tm[10] or 0),
+            "total_prompt_cache_hit_tokens": int(tm[11] or 0),
         }
 
     # ---------------- v6.2 4-Layer Working Memory & Investigation Plans ----------------

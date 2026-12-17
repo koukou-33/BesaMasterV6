@@ -207,6 +207,7 @@ class AgentGraphState(TypedDict, total=False):
     llm_calls_count: int
     llm_tokens_in: int
     llm_tokens_out: int
+    prompt_cache_hit_tokens: int
     causal_context: dict[str, Any]
     gate_outcome: dict[str, Any]
     is_frozen: bool
@@ -224,3 +225,52 @@ class AgentGraphState(TypedDict, total=False):
         "COMPLETED_FACT_ONLY",
         "PARTIAL_BUDGET",
     ]
+
+    # 7. BesaMaster v7.0-Lean 统一单环 CodeAgent 状态（100% 纯 JSON 原生类型，严守 STRICT_MSGPACK）
+    effort_tier: str
+    explicit_shortcut: str | None
+    execution_track: Literal["v70_codeagent", "v62_legacy"]
+    has_ab_arms: bool
+    ab_arm_dataset_ids: dict[str, str]
+    user_restricted_single_arm: bool
+    preparsed_hints: dict[str, Any]
+    investigator_messages: list[dict[str, Any]]
+    investigator_steps: int
+    consecutive_sql_errors: dict[str, int]
+    audit_events: list[dict[str, Any]]
+    queried_dataset_ids: list[str]
+    conclusion_proposal: dict[str, Any] | None
+    critic_loopbacks: int
+    critic_feedback: str | None
+    next_mining_leads: list[dict[str, str]]
+
+
+def default_v70_state_fields(
+    *,
+    effort_tier: str = "STANDARD",
+    explicit_shortcut: str | None = None,
+    execution_track: Literal["v70_codeagent", "v62_legacy"] = "v62_legacy",
+) -> dict[str, Any]:
+    """返回纯 JSON 原生的 v7.0-Lean 初始状态字段字典（供 graph.py 构造 initial_state 与回退状态复用）。"""
+    norm_tier = str(effort_tier or "STANDARD").strip().upper()
+    if norm_tier not in ("STANDARD", "DEEP_DIVE"):
+        norm_tier = "STANDARD"
+    return {
+        "prompt_cache_hit_tokens": 0,
+        "effort_tier": norm_tier,
+        "explicit_shortcut": str(explicit_shortcut) if explicit_shortcut else None,
+        "execution_track": execution_track,
+        "has_ab_arms": False,
+        "ab_arm_dataset_ids": {},
+        "user_restricted_single_arm": False,
+        "preparsed_hints": {},
+        "investigator_messages": [],
+        "investigator_steps": 0,
+        "consecutive_sql_errors": {},
+        "audit_events": [],
+        "queried_dataset_ids": [],
+        "conclusion_proposal": None,
+        "critic_loopbacks": 0,
+        "critic_feedback": None,
+        "next_mining_leads": [],
+    }

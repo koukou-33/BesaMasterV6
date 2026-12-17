@@ -1,14 +1,19 @@
-"""原子工具 5：drilldown_and_sql（毫秒级单点/区间回查 + 纵深锁死只读 SQL 沙箱）。"""
+"""原子工具 5：drilldown_and_sql（毫秒级单点/区间回查 + 纵深锁死列裁剪只读 SQL 沙箱）。"""
 
 from __future__ import annotations
 
+import difflib
+import re
 import time
-from typing import Any
+from typing import Any, Iterable
+
+import duckdb
 
 from ..data.duckdb_session import open_session_duckdb
-from ..data.header_norm import build_clean_array_sql_expr
-from ..safe_sql import UnsafeSqlError, run_sandboxed_sql
+from ..data.header_norm import build_clean_array_sql_expr, sql_ident
+from ..safe_sql import UnsafeSqlError, analyze_and_validate_readonly_sql, run_sandboxed_sql
 from ..schemas import (
+    ClaimableMetric,
     DrillLevel,
     EvidenceType,
     ScopeFilter,
@@ -17,6 +22,203 @@ from ..schemas import (
     sanitize_json_value,
 )
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+
+_WIDE_VIEW_COL_THRESHOLD: int = 64
+_WIDE_VIEW_STAR_MAX_LIMIT: int = 50
+_AUTO_CLAIM_MAX_ROWS: int = 12
+_TRUNCATION_HINT_THRESHOLD: int = 15
+
+_AUTO_CLAIM_SKIP_COLS_LOWER: frozenset[str] = frozenset(
+    {
+        "record_id",
+        "file_row_id",
+        "crnti",
+        "tti",
+        "dataset_id",
+        "file_id",
+        "frmnum",
+        "radio_slot",
+        "ambr",
+    }
+)
+
+_SAMPLE_SIZE_COL_NAMES: frozenset[str] = frozenset(
+    {
+        "cnt",
+        "n",
+        "n_rows",
+        "row_cnt",
+        "sample_cnt",
+        "sample_size",
+        "total_rows",
+        "rows",
+        "count",
+    }
+)
+
+_RATIO_COL_RE = re.compile(r"(pct|ratio|rate)", re.IGNORECASE)
+_MEM_LIMIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(mb|mib|gb|gib|kb|kib)\s*$", re.IGNORECASE)
+_BINDER_COL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r'Referenced column "([^"]+)" not found', re.IGNORECASE),
+    re.compile(r'does not have a column named "([^"]+)"', re.IGNORECASE),
+    re.compile(r'Column "([^"]+)" not found', re.IGNORECASE),
+)
+
+
+class SqlColumnNotFoundError(ValueError):
+    """DuckDB BinderException 缺列异常，携带基于真实活跃视图列与字典别名排序的 Top-5 候选列。"""
+
+    def __init__(
+        self,
+        missing_col: str,
+        suggestions: list[dict[str, Any]],
+        message: str = "",
+    ) -> None:
+        self.missing_col = missing_col
+        self.suggestions = list(suggestions)
+        self.candidate_columns = [str(s.get("column") or "") for s in self.suggestions if s.get("column")]
+        if not message:
+            parts: list[str] = []
+            for s in self.suggestions:
+                col = str(s.get("column") or "")
+                zh = str(s.get("zh_name") or "").strip()
+                unit = str(s.get("unit") or "").strip()
+                if zh and unit:
+                    parts.append(f"{col}({zh}, {unit})")
+                elif zh:
+                    parts.append(f"{col}({zh})")
+                elif unit:
+                    parts.append(f"{col}({unit})")
+                elif col:
+                    parts.append(col)
+            if parts:
+                message = (
+                    f"SQL 列名不存在: '{missing_col}'。"
+                    f"活跃视图中最相似的 Top-{len(parts)} 候选列: {', '.join(parts)}。"
+                    "请核对真实列名后改写 SQL（含方括号的数组展开列请使用双引号，如 \"postSinrPerUe[0]\"）。"
+                )
+            else:
+                message = (
+                    f"SQL 列名不存在: '{missing_col}'。请先调用 discover_workspace 检索真实列名后再重写 SQL。"
+                )
+        super().__init__(message)
+
+
+def parse_missing_column_from_binder_error(err_msg: str) -> str | None:
+    """从 DuckDB BinderException 文本中解析缺失的列名。"""
+    text = str(err_msg or "")
+    for pat in _BINDER_COL_PATTERNS:
+        m = pat.search(text)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+def _lookup_column_catalog_meta(col: str, catalog: Any | None) -> tuple[str, str, list[str]]:
+    """从 KnowledgeCatalog 提取指定列的 (zh_name, unit, aliases)。"""
+    if catalog is None or not col:
+        return "", "", []
+    base = re.sub(r"\[\d+\]$", "", col.strip())
+    for st in ("l1_srs", "l2_537"):
+        fields_map = getattr(catalog, "fields_by_source", {}).get(st) or {}
+        arrays_map = getattr(catalog, "arrays_by_source", {}).get(st) or {}
+        meta = fields_map.get(col) or fields_map.get(base) or arrays_map.get(base)
+        if isinstance(meta, dict):
+            zh = str(meta.get("zh_name") or "").strip()
+            unit = str(meta.get("unit") or "").strip()
+            aliases = [str(a).strip() for a in (meta.get("aliases") or []) if str(a).strip()]
+            return zh, unit, aliases
+    return "", "", []
+
+
+def rank_similar_columns(
+    missing_col: str,
+    active_columns: Iterable[str],
+    catalog: Any | None = None,
+    *,
+    top_k: int = 5,
+) -> list[dict[str, Any]]:
+    """按大小写不敏感前缀/子串 + SequenceMatcher 综合相似度对活跃视图列排序，返回 Top-K 候选列。"""
+    q = str(missing_col or "").strip()
+    if not q:
+        return []
+    q_low = q.lower()
+    q_base = re.sub(r"\[\d+\]$", "", q_low)
+
+    dedup_cols: list[str] = []
+    seen_low: set[str] = set()
+    for c in active_columns:
+        cs = str(c or "").strip()
+        if cs and cs.lower() not in seen_low:
+            seen_low.add(cs.lower())
+            dedup_cols.append(cs)
+
+    def _pair_score(query_s: str, target_s: str) -> float:
+        if not query_s or not target_s:
+            return 0.0
+        if query_s == target_s:
+            return 1.0
+        ratio = difflib.SequenceMatcher(None, query_s, target_s).ratio()
+        if target_s.startswith(query_s) or query_s.startswith(target_s):
+            return 0.85 + 0.14 * ratio
+        if query_s in target_s or target_s in query_s:
+            return 0.70 + 0.25 * ratio
+        return ratio
+
+    scored: list[tuple[float, int, str, str, str]] = []
+    for col in dedup_cols:
+        c_low = col.lower()
+        c_base = re.sub(r"\[\d+\]$", "", c_low)
+        best = max(_pair_score(q_low, c_low), _pair_score(q_base, c_base))
+        zh, unit, aliases = _lookup_column_catalog_meta(col, catalog)
+        for al in aliases:
+            best = max(best, _pair_score(q_low, al.lower()))
+        if zh:
+            best = max(best, _pair_score(q_low, zh.lower()))
+        scored.append((best, len(col), col, zh, unit))
+
+    scored.sort(key=lambda x: (-x[0], x[1], x[2]))
+    return [
+        {
+            "column": col,
+            "zh_name": zh,
+            "unit": unit,
+            "score": round(score, 4),
+        }
+        for score, _clen, col, zh, unit in scored[: max(1, int(top_k))]
+    ]
+
+
+def _resolve_sql_memory_limit(configured: str | None, cap_mb: int = 512) -> str:
+    """尊重配置中更严格的 DuckDB 内存上限（如 256MB 压测），同时为常规 SQL 沙箱设置 512MB 封顶。"""
+    raw = str(configured or "").strip()
+    m = _MEM_LIMIT_RE.match(raw)
+    if not m:
+        return f"{cap_mb}MB"
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit in ("kb", "kib"):
+        mb = val / 1024.0
+    elif unit in ("mb", "mib"):
+        mb = val
+    else:
+        mb = val * 1024.0
+    if mb <= cap_mb:
+        return raw
+    return f"{cap_mb}MB"
+
+
+def _extract_row_sample_size(row: dict[str, Any], default_n: int) -> int:
+    """若 SQL 结果行包含样本计数列（如 cnt/n/sample_cnt），提取该分组样本量 N，否则回退为总行数。"""
+    for k, v in row.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        k_low = str(k).lower()
+        if k_low in _SAMPLE_SIZE_COL_NAMES or k_low.endswith("_cnt"):
+            iv = int(v)
+            if iv >= 0:
+                return iv
+    return int(default_n)
 
 
 def run_explain_result(
@@ -132,6 +334,75 @@ def run_explain_result(
     )
 
 
+def _build_narrow_recipe_select_sql(
+    recipe: dict[str, Any],
+    needed_cols: list[str] | None,
+    *,
+    star_limit: int | None = None,
+) -> str:
+    """根据 open_session_duckdb 的视图配方直接构造极窄列投影 SQL（规避 4,000 列 VIEW 绑定开销）。"""
+    read_src_sql = str(recipe["read_src_sql"])
+    where_sql = str(recipe.get("where_sql") or "TRUE")
+    has_ambr_join = bool(recipe.get("has_ambr_join"))
+    ambr_join_sql = str(recipe.get("ambr_join_sql") or "")
+    merged_sentinels: dict[str, list[Any]] = recipe.get("merged_sentinels") or {}
+
+    if needed_cols is None:
+        # 完整列投影（仅限 <=64 列视图或已带 LIMIT <= 50 的宽表抽样）
+        raw_cols = [c for c in (recipe.get("columns") or []) if c not in ("role_arm", "alias_label") and not (has_ambr_join and c == "ambr")]
+        select_exprs: list[str] = ["m.role_arm", "m.alias_label"]
+        if has_ambr_join:
+            select_exprs.append("am.ambr_val AS ambr")
+        if merged_sentinels:
+            for c in raw_cols:
+                q = sql_ident(c)
+                if c in merged_sentinels:
+                    s_vals = merged_sentinels[c]
+                    lit_list = ", ".join(
+                        ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
+                        for v in s_vals
+                    )
+                    select_exprs.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
+                else:
+                    select_exprs.append(f"src.{q}")
+        else:
+            select_exprs.append("src.*")
+        join_mounts = "LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id"
+        join_ambr = ambr_join_sql if has_ambr_join else ""
+        lim_clause = f" LIMIT {int(star_limit)}" if star_limit is not None else ""
+        return (
+            f"SELECT {', '.join(select_exprs)} FROM {read_src_sql} AS src "
+            f"{join_mounts} {join_ambr} WHERE {where_sql}{lim_clause}"
+        )
+
+    need_mounts = any(c in ("role_arm", "alias_label") for c in needed_cols)
+    need_ambr = has_ambr_join and any(c == "ambr" for c in needed_cols)
+    proj_exprs: list[str] = []
+    for c in needed_cols:
+        if c == "role_arm":
+            proj_exprs.append("m.role_arm")
+        elif c == "alias_label":
+            proj_exprs.append("m.alias_label")
+        elif c == "ambr" and has_ambr_join:
+            proj_exprs.append("am.ambr_val AS ambr")
+        else:
+            q = sql_ident(c)
+            if c in merged_sentinels:
+                s_vals = merged_sentinels[c]
+                lit_list = ", ".join(
+                    ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
+                    for v in s_vals
+                )
+                proj_exprs.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
+            else:
+                proj_exprs.append(f"src.{q}")
+
+    join_mounts = "LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id" if need_mounts else ""
+    join_ambr = ambr_join_sql if need_ambr else ""
+    proj_sql = ", ".join(proj_exprs) if proj_exprs else "1 AS __dummy"
+    return f"SELECT {proj_sql} FROM {read_src_sql} AS src {join_mounts} {join_ambr} WHERE {where_sql}"
+
+
 def run_safe_sql_tool(
     rt: ToolRuntime,
     *,
@@ -141,15 +412,21 @@ def run_safe_sql_tool(
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
 ) -> ToolArtifact:
-    """在 `SET enable_external_access = false;` + 白名单视图沙箱中执行只读 SQL。"""
-    from ..schemas import ClaimableMetric
-
+    """在 AST 按需列裁剪物化 + `SET enable_external_access = false;` 白名单沙箱中执行只读 SQL。"""
     t0 = time.perf_counter()
+
+    # 1. 前置 C++ AST 校验与裁剪计划提取（含 dBm 裸 AVG 护栏与 v_l1_srs_arrays 阻断）
+    try:
+        plan = analyze_and_validate_readonly_sql(sql, catalog=rt.catalog)
+    except UnsafeSqlError as exc:
+        rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
+        raise
+
     qfp = compute_query_fingerprint(
         {
             "tool": "run_safe_sql",
             "ds": sorted(dataset_ids),
-            "sql": sql.strip(),
+            "sql": plan.clean_sql,
             "scope": scope.model_dump() if scope else {},
         }
     )
@@ -157,6 +434,12 @@ def run_safe_sql_tool(
         return cached
 
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+    eff_mem_limit = _resolve_sql_memory_limit(getattr(rt.settings, "duckdb_memory_limit", "512MB"), cap_mb=512)
+    audit_row_cnt = 0
+    materialized_cols_map: dict[str, list[str]] = {}
+    mat_ms = 0.0
+    defer_views = "v_segment_window" not in plan.referenced_views
+
     with open_session_duckdb(
         rt.db,
         dataset_ids=dataset_ids,
@@ -164,62 +447,224 @@ def run_safe_sql_tool(
         scope=scope,
         catalog_sentinels=sentinels_map,
         threads=rt.settings.duckdb_threads,
-        memory_limit="512MB",
+        memory_limit=eff_mem_limit,
+        defer_views=defer_views,
     ) as (con, meta):
-        # 在执行 SET enable_external_access = false 锁死文件系统前，先将活跃视图物化至内存临时表，
-        # 既保证 100% 物理切断外部文件读取（如 read_text('.env')），又确保沙箱内查询正常访问业务视图
-        for vname, enabled in (
-            ("v_l1_srs_valid", meta["has_l1"]),
-            ("v_l1_srs_raw", meta["has_l1"]),
-            ("v_audit_rows", meta["has_l1"]),
-            ("v_l2_537_valid", meta["has_l2"]),
-            ("v_segment_window", meta["has_l1"] and meta["has_l2"]),
-        ):
-            if enabled:
-                con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname};")
-                con.execute(f"DROP VIEW {vname};")
-                con.execute(f"ALTER TABLE __mat_{vname} RENAME TO {vname};")
+        recipes: dict[str, dict[str, Any]] = meta.get("_view_recipes") or {}
+
+        # 2. 在裁剪/删除 v_audit_rows 前先检查流控/结构异常行数（INV-1 / SQL-26 自动打标 partial）
+        if meta.get("has_l1"):
+            try:
+                aud_recipe = recipes.get("v_audit_rows")
+                if aud_recipe:
+                    aud_row = con.execute(
+                        f"SELECT COUNT(*) FROM {aud_recipe['read_src_sql']} AS src WHERE {aud_recipe['where_sql']}"
+                    ).fetchone()
+                else:
+                    aud_row = con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()
+                audit_row_cnt = int(aud_row[0] or 0) if aud_row else 0
+            except Exception:
+                audit_row_cnt = 0
+
+        view_enabled = {
+            "v_l1_srs_valid": bool(meta.get("has_l1")),
+            "v_l1_srs_raw": bool(meta.get("has_l1")),
+            "v_audit_rows": bool(meta.get("has_l1")),
+            "v_l2_537_valid": bool(meta.get("has_l2")),
+            "v_segment_window": bool(meta.get("has_l1") and meta.get("has_l2")),
+        }
+
+        missing_views = [v for v in sorted(plan.referenced_views) if not view_enabled.get(v, False)]
+        if missing_views:
+            avail_views = sorted(v for v, ok in view_enabled.items() if ok)
+            raise ValueError(
+                f"当前会话未挂载视图 {missing_views}；当前可用视图: {avail_views}"
+            )
+
+        # 3. SYS-01 按需表+列极窄物化（优先走直接 Parquet 极窄配方，规避 4,000 列 VIEW 绑定开销）
+        t_mat = time.perf_counter()
+        real_view_cols_by_view: dict[str, list[str]] = {}
+
+        for vname in sorted(plan.referenced_views):
+            recipe = recipes.get(vname)
+            if recipe is not None:
+                actual_cols = list(recipe.get("columns") or [])
+            else:
+                actual_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {vname}").fetchall()]
+            real_view_cols_by_view[vname] = actual_cols
+            actual_by_lower = {c.lower(): c for c in actual_cols}
+
+            view_has_star = vname in plan.star_views
+            if view_has_star:
+                if len(actual_cols) > _WIDE_VIEW_COL_THRESHOLD and (
+                    plan.top_limit is None or plan.top_limit > _WIDE_VIEW_STAR_MAX_LIMIT
+                ):
+                    msg = (
+                        f"宽表视图 '{vname}' 包含 {len(actual_cols)} 列（>{_WIDE_VIEW_COL_THRESHOLD} 列），"
+                        f"禁止无小 LIMIT 的 SELECT *，请显式指定所需列名（可先用 discover_workspace 查列名）"
+                        f"或添加 LIMIT <= {_WIDE_VIEW_STAR_MAX_LIMIT}。"
+                    )
+                    rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": msg}, level="WARNING")
+                    raise UnsafeSqlError(msg)
+                if len(actual_cols) > _WIDE_VIEW_COL_THRESHOLD:
+                    mat_lim = max(1, min(_WIDE_VIEW_STAR_MAX_LIMIT, int(plan.top_limit or _WIDE_VIEW_STAR_MAX_LIMIT)))
+                    if recipe is not None:
+                        mat_sql = _build_narrow_recipe_select_sql(recipe, None, star_limit=mat_lim)
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
+                    else:
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname} LIMIT {mat_lim};")
+                    materialized_cols_map[vname] = [f"* (LIMIT {mat_lim})"]
+                else:
+                    if recipe is not None:
+                        mat_sql = _build_narrow_recipe_select_sql(recipe, None)
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
+                    else:
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname};")
+                    materialized_cols_map[vname] = list(actual_cols)
+            else:
+                needed_cols: list[str] = []
+                seen_low: set[str] = set()
+                for rc in sorted(plan.referenced_columns):
+                    rc_low = rc.lower()
+                    real_c = actual_by_lower.get(rc_low)
+                    if real_c is not None and rc_low not in seen_low:
+                        needed_cols.append(real_c)
+                        seen_low.add(rc_low)
+                if not needed_cols:
+                    fallback_col = actual_by_lower.get("dataset_id") or (actual_cols[0] if actual_cols else None)
+                    if fallback_col is not None:
+                        needed_cols = [fallback_col]
+                if recipe is not None:
+                    mat_sql = _build_narrow_recipe_select_sql(recipe, needed_cols)
+                    con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
+                else:
+                    proj_sql = ", ".join(sql_ident(c) for c in needed_cols) if needed_cols else "1 AS __dummy"
+                    con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT {proj_sql} FROM {vname};")
+                materialized_cols_map[vname] = needed_cols
+
+        # 先按依赖逆序卸载全部原始 Parquet 视图（含未引用视图及 v_l1_srs_arrays），再将极窄临时表就地重命名
+        if not defer_views:
+            for v_drop in (
+                "v_segment_window",
+                "v_l1_srs_valid",
+                "v_l1_srs_raw",
+                "v_audit_rows",
+                "v_l2_537_valid",
+                "v_l1_srs_arrays",
+            ):
+                con.execute(f"DROP VIEW IF EXISTS {v_drop};")
+
+        for vname in sorted(plan.referenced_views):
+            con.execute(f"ALTER TABLE __mat_{vname} RENAME TO {vname};")
+
+        mat_ms = (time.perf_counter() - t_mat) * 1000.0
+
+        # 4. 锁死外部文件访问并在超时护栏下执行受控 SQL；捕获 BinderException 返回 Top-5 相似列
         try:
             rows = run_sandboxed_sql(
                 con,
-                sql,
+                plan.clean_sql,
                 timeout_seconds=rt.settings.sql_timeout_s,
                 max_rows=500,
                 lock_external_access=True,
+                catalog=rt.catalog,
+                enforce_dbm_guard=True,
             )
+        except duckdb.BinderException as exc:
+            missing_col = parse_missing_column_from_binder_error(str(exc))
+            if missing_col:
+                all_active_cols: list[str] = []
+                for cols_list in real_view_cols_by_view.values():
+                    all_active_cols.extend(cols_list)
+                suggestions = rank_similar_columns(missing_col, all_active_cols, catalog=rt.catalog, top_k=5)
+                rt.logger.emit(
+                    "tool_exec",
+                    "sql_column_not_found",
+                    {
+                        "sql": sql,
+                        "missing_col": missing_col,
+                        "suggestions": [s["column"] for s in suggestions],
+                    },
+                    level="WARNING",
+                )
+                raise SqlColumnNotFoundError(missing_col=missing_col, suggestions=suggestions) from exc
+            raise
         except UnsafeSqlError as exc:
             rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
             raise
 
+    # 5. 引擎单向 Auto-Claim 2.0（BIAS-02 / SYS-03）：最多注册前 12 行，自动注入 provenance / N / partial
     claims: dict[str, ClaimableMetric] = {}
-    sql_rows_for_summary = rows[:12]
-    if 0 < len(rows) <= 12:
-        for i, row in enumerate(sql_rows_for_summary):
-            if not isinstance(row, dict):
+    sql_rows_for_summary = rows[:_AUTO_CLAIM_MAX_ROWS]
+    sql_digest = plan.clean_sql[:220]
+    cm_fields = set(getattr(ClaimableMetric, "model_fields", {}).keys())
+    has_prov_fields = {"provenance_kind", "sql_or_op_digest", "sample_size"}.issubset(cm_fields)
+
+    for i, row in enumerate(sql_rows_for_summary):
+        if not isinstance(row, dict):
+            continue
+        grp_lbl = ""
+        for gk in ("role_arm", "rank_group", "group_label", "cell_key", "bucket", "grp"):
+            if gk in row and row[gk] is not None:
+                grp_lbl = f"[{row[gk]}] "
+                break
+        row_sample_n = _extract_row_sample_size(row, len(rows))
+        for col_k, val in row.items():
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
-            grp_lbl = ""
-            for gk in ("rank_group", "group_label", "cell_key", "bucket", "grp"):
-                if gk in row and row[gk] is not None:
-                    grp_lbl = f"[{row[gk]}] "
-                    break
-            for col_k, val in row.items():
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    continue
-                if col_k in ("record_id", "file_row_id", "crnti", "ambr", "tti"):
-                    continue
-                col_low = col_k.lower()
-                unit_s = (
-                    "%"
-                    if col_low.endswith("_pct") or "pct" in col_low
-                    else ("条" if col_low.endswith("_cnt") or col_low in ("cnt", "n", "rows", "total_rows") else "")
-                )
-                rval = round(float(val), 4) if isinstance(val, float) else int(val)
-                claims[f"$.sql_rows[{i}].{col_k}"] = ClaimableMetric(
-                    metric_path=f"$.sql_rows[{i}].{col_k}",
-                    value=rval,
-                    unit=unit_s,
-                    label=f"{purpose or 'SQL'} {grp_lbl}{col_k}".strip(),
-                )
+            col_low = str(col_k).lower()
+            if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER:
+                continue
+            unit_s = (
+                "%"
+                if col_low.endswith("_pct") or "pct" in col_low
+                else ("条" if col_low.endswith("_cnt") or col_low in _SAMPLE_SIZE_COL_NAMES else "")
+            )
+            rval = round(float(val), 4) if isinstance(val, float) else int(val)
+            is_partial_ratio = bool(audit_row_cnt > 0 and _RATIO_COL_RE.search(col_k))
+            cm_kwargs: dict[str, Any] = {
+                "metric_path": f"$.sql_rows[{i}].{col_k}",
+                "value": rval,
+                "unit": unit_s,
+                "label": f"{purpose or 'SQL'} {grp_lbl}{col_k}".strip(),
+                "is_exact_ratio": is_partial_ratio,
+                "coverage_status": "partial" if is_partial_ratio else "complete",
+            }
+            if has_prov_fields:
+                cm_kwargs["provenance_kind"] = "sandbox_sql"
+                cm_kwargs["sql_or_op_digest"] = sql_digest
+                cm_kwargs["sample_size"] = row_sample_n
+            claims[f"$.sql_rows[{i}].{col_k}"] = ClaimableMetric(**cm_kwargs)
+
+    truncation_hint: str | None = None
+    if len(rows) > _TRUNCATION_HINT_THRESHOLD:
+        truncation_hint = (
+            f"查询共返回 {len(rows)} 行明细，系统仅自动将前 {_AUTO_CLAIM_MAX_ROWS} 行注册为可引用 Claim；"
+            "如需引用全局汇总指标，请编写 GROUP BY / LIMIT 聚合 SQL 并直接在 SELECT 中计算差值(delta)或占比(pct)。"
+        )
+
+    limitations: list[str] = []
+    if audit_row_cnt > 0:
+        limitations.append(
+            f"检测到 v_audit_rows 存在 {audit_row_cnt} 条流控截断或结构异常行，比率/占比类衍生指标已自动标记 coverage_status='partial'。"
+        )
+
+    hl = f"受控只读 SQL 返回 {len(rows)} 行" + (f" ({purpose})" if purpose else "")
+    if truncation_hint:
+        hl = f"{truncation_hint} | {hl}"
+
+    summary_dict: dict[str, Any] = {
+        "purpose": purpose,
+        "row_count": len(rows),
+        "sql": plan.clean_sql,
+        "sql_rows": sql_rows_for_summary,
+        "audit_row_cnt": audit_row_cnt,
+        "referenced_views": sorted(plan.referenced_views),
+        "materialized_columns": materialized_cols_map,
+        "materialization_ms": round(mat_ms, 2),
+    }
+    if truncation_hint:
+        summary_dict["truncation_hint"] = truncation_hint
 
     return rt.register_artifact(
         tool_name="drilldown_and_sql",
@@ -238,9 +683,11 @@ def run_safe_sql_tool(
             scope=scope,
         ),
         row_count=len(rows),
-        brief_highlights=f"受控只读 SQL 返回 {len(rows)} 行" + (f" ({purpose})" if purpose else ""),
-        summary_dict={"purpose": purpose, "row_count": len(rows), "sql": sql, "sql_rows": sql_rows_for_summary},
+        brief_highlights=hl,
+        summary_dict=summary_dict,
         claimable_metrics=claims,
         sample_rows=rows[:50],
+        limitations=limitations,
         latency_ms=(time.perf_counter() - t0) * 1000.0,
     )
+

@@ -1,15 +1,17 @@
-"""受控只读 SQL 安全沙箱（v6.2）
+"""受控只读 SQL 安全沙箱（v7.0-Lean）
 
-防御纵深（零外部依赖三层防线）：
+防御纵深（零外部依赖三层防线 + 物理量纲与按需裁剪 AST 分析）：
 1. 单遍有限状态词法分析器（strip_sql_comments_and_literals）+ 快速前置检查：
    正确处理单引号字符串（含 '' 与 E'\\'' 转义）、双引号标识符（含 "" 转义）、
    PostgreSQL 美元引号字面量（$tag$...$tag$）、行注释（--...\\n）及嵌套块注释（/* /* */ */），
    拒绝任何未闭合字面量/注释、多语句分号与 DDL/DML 越权关键字；
-2. DuckDB 原生 C++ libpg_query AST 白名单校验（SELECT json_serialize_sql(?)）：
+2. DuckDB 原生 C++ libpg_query AST 白名单校验与计划提取（SELECT json_serialize_sql(?)）：
    在独立线程局部且锁死 `SET enable_external_access = false;` 的 `:memory:` 连接上解析真实 AST，
    与执行引擎 0% 解析差异；递归遍历 CTE（含 RECURSIVE）、JOIN（含逗号隐式 JOIN）、子查询及所有表达式，
    仅允许无 schema/catalog 限定的白名单视图与本查询内可见 CTE，对 TABLE_FUNCTION / SHOW_REF / PIVOT
-   及系统/外部文件函数执行 fail-closed 拦截；
+   及系统/外部文件函数执行 fail-closed 拦截；同时拦截对 `v_l1_srs_arrays` 的直接查询、拦截对 `dBm`
+   绝对功率列的裸 `AVG()`/`MEAN()` 调用（BIAS-01），并提取 `referenced_views`、`referenced_columns`、
+   `has_star_projection`、`star_views` 与 `top_limit` 供宽表按需列裁剪物化（SYS-01）；
 3. 引擎层单语句只读护栏（con.extract_statements）+ `SET enable_external_access = false;` +
    独立守护线程 `con.interrupt()` 超时硬中断（默认 15s），防止笛卡尔积 DoS 拖垮工作台。
 """
@@ -19,10 +21,12 @@ from __future__ import annotations
 import json
 import re
 import threading
+from dataclasses import dataclass
 from typing import Any
 
 import duckdb
 
+from .data.metrics import is_linear_power_field
 from .schemas import sanitize_json_value
 
 ALLOWED_VIEWS: frozenset[str] = frozenset(
@@ -47,6 +51,7 @@ _DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
 _BLOCKED_FUNCTION_PREFIXES: tuple[str, ...] = (
     "duckdb_",
+    "ducklake_",
     "pragma_",
     "read_",
     "parquet_",
@@ -57,6 +62,7 @@ _BLOCKED_FUNCTION_PREFIXES: tuple[str, ...] = (
     "delta_",
     "excel_",
     "st_read",
+    "copy_",
 )
 
 _BLOCKED_FUNCTION_NAMES: frozenset[str] = frozenset(
@@ -68,10 +74,103 @@ _BLOCKED_FUNCTION_NAMES: frozenset[str] = frozenset(
         "query_table",
         "sniff_csv",
         "httpfs",
+        "ducklake",
+        "which_secret",
+        "force_install",
         "current_database",
         "current_catalog",
         "current_schemas",
+        "current_user",
+        "session_user",
         "version",
+    }
+)
+
+_ARRAY_SUFFIX_RE = re.compile(r"\[\d+\]$")
+_TLV_DUP_PREFIX_RE = re.compile(r"^tlv\d+_dup\d+_", re.IGNORECASE)
+_CAMEL_SPLIT_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|\d+")
+
+_DBM_HEURISTIC_EXCLUDE_TOKENS: frozenset[str] = frozenset(
+    {
+        "delta",
+        "diff",
+        "offset",
+        "gain",
+        "ratio",
+        "flag",
+        "len",
+        "cnt",
+        "count",
+        "idx",
+        "id",
+        "thd",
+        "thresh",
+        "threshold",
+        "switch",
+        "num",
+        "mode",
+        "type",
+        "status",
+        "sinr",
+        "snr",
+        "rsrq",
+        "bler",
+        "mcs",
+        "rank",
+    }
+)
+
+_DBM_HEURISTIC_POWER_TOKENS: frozenset[str] = frozenset(
+    {
+        "rsrp",
+        "rssi",
+        "pwr",
+        "power",
+        "noise",
+        "interf",
+        "interference",
+    }
+)
+
+_DBM_NI_CONTEXT_TOKENS: frozenset[str] = frozenset(
+    {
+        "ue",
+        "ant",
+        "cell",
+        "srs",
+        "freq",
+        "beam",
+        "db",
+        "dbm",
+        "seg",
+        "comb",
+        "loc",
+        "user",
+        "level",
+    }
+)
+
+_NON_DBM_EXPLICIT_UNITS: frozenset[str] = frozenset(
+    {
+        "db",
+        "index",
+        "ratio",
+        "%",
+        "pct",
+        "ms",
+        "us",
+        "s",
+        "raw",
+        "rb",
+        "bytes",
+        "bps",
+        "mbps",
+        "khz",
+        "mhz",
+        "hz",
+        "slot",
+        "frame",
+        "count",
     }
 )
 
@@ -80,6 +179,18 @@ _AST_PARSER_TLS = threading.local()
 
 class UnsafeSqlError(ValueError):
     """SQL 安全沙箱拦截异常。"""
+
+
+@dataclass(frozen=True)
+class ValidatedSqlPlan:
+    """经 DuckDB C++ AST 校验后的只读 SQL 执行计划与按需裁剪元数据。"""
+
+    clean_sql: str
+    referenced_views: frozenset[str]
+    referenced_columns: frozenset[str]
+    has_star_projection: bool
+    top_limit: int | None
+    star_views: frozenset[str] = frozenset()
 
 
 def _get_ast_parser_conn() -> duckdb.DuckDBPyConnection:
@@ -225,20 +336,192 @@ def strip_sql_comments_and_literals(sql: str) -> str:
     return cleaned
 
 
-def _check_function_node(node: dict[str, Any]) -> None:
-    """校验 AST 中任意 FUNCTION/WINDOW 节点：严禁 schema/catalog 限定或系统/外部文件函数。"""
+def _lookup_catalog_field_info(col: str, catalog: Any | None) -> tuple[str, str]:
+    """从 KnowledgeCatalog 查询字段的 (unit, physical_role)，兼容数组下标与 tlv 重复前缀。"""
+    if catalog is None or not col:
+        return "", ""
+    base = _ARRAY_SUFFIX_RE.sub("", col.strip())
+    base_no_dup = _TLV_DUP_PREFIX_RE.sub("", base)
+    candidates = [col.strip()]
+    if base and base not in candidates:
+        candidates.append(base)
+    if base_no_dup and base_no_dup not in candidates:
+        candidates.append(base_no_dup)
+
+    unit = ""
+    role = ""
+    for st in ("l1_srs", "l2_537"):
+        if not unit and hasattr(catalog, "get_field_unit"):
+            try:
+                u = str(catalog.get_field_unit(col, st) or "").strip()
+                if u:
+                    unit = u
+            except Exception:
+                pass
+        fields_map = getattr(catalog, "fields_by_source", {}).get(st) or {}
+        arrays_map = getattr(catalog, "arrays_by_source", {}).get(st) or {}
+        for cand in candidates:
+            meta = fields_map.get(cand) or arrays_map.get(cand)
+            if isinstance(meta, dict):
+                if not unit:
+                    u = str(meta.get("unit") or "").strip()
+                    if u:
+                        unit = u
+                if not role:
+                    r = str(meta.get("physical_role") or "").strip().upper()
+                    if r:
+                        role = r
+                if unit and role:
+                    return unit, role
+    return unit, role
+
+
+def _is_dbm_power_column(col: str, catalog: Any | None = None) -> bool:
+    """判定列是否为 dBm 绝对功率/干扰字段（BIAS-01：严禁直接算术 AVG/MEAN，且不误伤 dB 相对增益/差值列）。"""
+    raw = str(col or "").strip()
+    if not raw:
+        return False
+
+    unit, role = _lookup_catalog_field_info(raw, catalog)
+    unit_low = unit.lower()
+    if unit_low == "dbm":
+        return True
+    if role in ("SIGNAL_POWER", "INTERFERENCE_NOISE"):
+        return True
+    if unit_low in _NON_DBM_EXPLICIT_UNITS:
+        return False
+
+    if is_linear_power_field(raw, unit=unit or None):
+        return True
+
+    base = _ARRAY_SUFFIX_RE.sub("", raw)
+    base = _TLV_DUP_PREFIX_RE.sub("", base)
+    tokens = {t.lower() for t in _CAMEL_SPLIT_RE.findall(base)}
+    for part in base.lower().split("_"):
+        if part:
+            tokens.add(part)
+
+    if tokens & _DBM_HEURISTIC_EXCLUDE_TOKENS:
+        return False
+    if "dbm" in tokens or base.lower().endswith("dbm"):
+        return True
+    if tokens & _DBM_HEURISTIC_POWER_TOKENS:
+        return True
+    if "ni" in tokens and (tokens & _DBM_NI_CONTEXT_TOKENS):
+        return True
+    return False
+
+
+def _extract_unwrapped_columns_for_avg(expr: Any) -> list[str]:
+    """仅穿透 CAST / TRY_CAST 与 COALESCE 提取底层列；严禁穿透算术运算符（确保 AVG(a - b) 相对差值合法放行）。"""
+    if not isinstance(expr, dict):
+        return []
+    if "expression" in expr and isinstance(expr["expression"], dict) and "class" not in expr:
+        return _extract_unwrapped_columns_for_avg(expr["expression"])
+
+    node_cls = expr.get("class")
+    node_type = expr.get("type")
+
+    if node_cls == "COLUMN_REF" or node_type == "COLUMN_REF":
+        names = expr.get("column_names") or []
+        return [str(names[-1])] if names else []
+
+    if node_type == "ARRAY_EXTRACT":
+        children = expr.get("children") or []
+        if children and isinstance(children[0], dict):
+            base_cols = _extract_unwrapped_columns_for_avg(children[0])
+            if base_cols:
+                out = list(base_cols)
+                if len(children) >= 2 and isinstance(children[1], dict):
+                    lit = children[1].get("literal") or {}
+                    idx_txt = str(lit.get("text") or "").strip()
+                    if idx_txt.isdigit():
+                        out.append(f"{base_cols[0]}[{idx_txt}]")
+                return out
+        return []
+
+    if node_cls == "CAST" or node_type == "OPERATOR_CAST":
+        return _extract_unwrapped_columns_for_avg(expr.get("child"))
+
+    if node_type == "OPERATOR_COALESCE":
+        cols: list[str] = []
+        for ch in expr.get("children") or []:
+            cols.extend(_extract_unwrapped_columns_for_avg(ch))
+        return cols
+
+    if (node_cls == "FUNCTION" or node_type == "FUNCTION") and str(expr.get("function_name") or "").lower() == "coalesce":
+        cols = []
+        for arg in expr.get("arguments") or expr.get("children") or []:
+            cols.extend(_extract_unwrapped_columns_for_avg(arg))
+        return cols
+
+    return []
+
+
+def _check_function_node(
+    node: dict[str, Any],
+    *,
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool = True,
+) -> None:
+    """校验 AST 中任意 FUNCTION/WINDOW 节点：严禁 schema/catalog 限定、系统/外部文件函数与 dBm 裸 AVG/MEAN。"""
     schema = str(node.get("schema") or "").strip()
-    catalog = str(node.get("catalog") or "").strip()
+    catalog_name = str(node.get("catalog") or "").strip()
     qpath = (node.get("qualified_name") or {}).get("path") or []
     fn_raw = str(node.get("function_name") or "").strip()
     fn_low = fn_raw.lower()
 
-    if schema or catalog or len(qpath) > 1:
-        disp = ".".join(str(p) for p in qpath) if qpath else f"{catalog}.{schema}.{fn_raw}".strip(".")
+    if schema or catalog_name or len(qpath) > 1:
+        disp = ".".join(str(p) for p in qpath) if qpath else f"{catalog_name}.{schema}.{fn_raw}".strip(".")
         raise UnsafeSqlError(f"禁止调用带 Schema/Catalog 限定的函数: {disp}()")
 
     if fn_low in _BLOCKED_FUNCTION_NAMES or any(fn_low.startswith(p) for p in _BLOCKED_FUNCTION_PREFIXES):
         raise UnsafeSqlError(f"拦截外部文件/系统函数调用: {fn_raw}()")
+
+    if enforce_dbm_guard and fn_low in ("avg", "mean"):
+        args = node.get("arguments") or node.get("children") or []
+        for arg in args:
+            for col in _extract_unwrapped_columns_for_avg(arg):
+                if _is_dbm_power_column(col, catalog=catalog):
+                    raise UnsafeSqlError(
+                        f"物理量纲护栏拦截：绝对功率字段 '{col}' (dBm) 禁止直接调用算术 {fn_raw.upper()}()，"
+                        f"请改用线性域功率均值宏 rf_dbm_mean({col}) 或分位数宏 rf_p50({col})。"
+                    )
+
+
+def _collect_direct_real_views(
+    tref: dict[str, Any] | None,
+    *,
+    allowed_views_lower: frozenset[str],
+    visible_ctes: frozenset[str],
+    out: dict[str, str],
+) -> None:
+    """收集当前 SELECT_NODE 的 FROM/JOIN 中直接引用的真实白名单视图（不跨入子查询），映射 alias/表名 -> 规范视图名。"""
+    if not isinstance(tref, dict):
+        return
+    ttype = tref.get("type")
+    if ttype == "BASE_TABLE":
+        tname = str(tref.get("table_name") or "").strip()
+        tlow = tname.lower()
+        if tlow and tlow not in visible_ctes and tlow in allowed_views_lower:
+            out[tlow] = tlow
+            alias = str(tref.get("alias") or "").strip().lower()
+            if alias:
+                out[alias] = tlow
+        return
+    if ttype == "JOIN":
+        _collect_direct_real_views(
+            tref.get("left"),
+            allowed_views_lower=allowed_views_lower,
+            visible_ctes=visible_ctes,
+            out=out,
+        )
+        _collect_direct_real_views(
+            tref.get("right"),
+            allowed_views_lower=allowed_views_lower,
+            visible_ctes=visible_ctes,
+            out=out,
+        )
 
 
 def _walk_expr(
@@ -246,9 +529,12 @@ def _walk_expr(
     *,
     allowed_views_lower: frozenset[str],
     visible_ctes: frozenset[str],
-    state: dict[str, int],
+    state: dict[str, Any],
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool = True,
+    direct_real_views: dict[str, str] | None = None,
 ) -> None:
-    """递归校验表达式子树（覆盖 SELECT 列表、WHERE、HAVING、JOIN ON、CASE、函数参数、QUALIFY、子查询等）。"""
+    """递归校验表达式子树并提取引用列、STAR 投影及 dBm 裸 AVG 违规。"""
     if isinstance(obj, list):
         for item in obj:
             _walk_expr(
@@ -256,6 +542,9 @@ def _walk_expr(
                 allowed_views_lower=allowed_views_lower,
                 visible_ctes=visible_ctes,
                 state=state,
+                catalog=catalog,
+                enforce_dbm_guard=enforce_dbm_guard,
+                direct_real_views=direct_real_views,
             )
         return
 
@@ -273,6 +562,8 @@ def _walk_expr(
                 allowed_views_lower=allowed_views_lower,
                 visible_ctes=visible_ctes,
                 state=state,
+                catalog=catalog,
+                enforce_dbm_guard=enforce_dbm_guard,
             )
         elif isinstance(subq, dict):
             raise UnsafeSqlError("检测到无法解析的子查询节点")
@@ -282,11 +573,46 @@ def _walk_expr(
                 allowed_views_lower=allowed_views_lower,
                 visible_ctes=visible_ctes,
                 state=state,
+                catalog=catalog,
+                enforce_dbm_guard=enforce_dbm_guard,
+                direct_real_views=direct_real_views,
             )
         return
 
-    if node_cls in ("FUNCTION", "WINDOW") or node_type in ("FUNCTION", "WINDOW"):
-        _check_function_node(obj)
+    if node_cls == "STAR" or node_type == "STAR":
+        state["has_star_projection"] = True
+        if direct_real_views:
+            rel_name = str(obj.get("relation_name") or "").strip().lower()
+            if not rel_name:
+                state["star_views"].update(direct_real_views.values())
+            elif rel_name in direct_real_views:
+                state["star_views"].add(direct_real_views[rel_name])
+
+    if node_cls == "COLUMN_REF" or node_type == "COLUMN_REF":
+        col_names = obj.get("column_names") or []
+        if col_names:
+            col_id = str(col_names[-1]).strip()
+            if col_id:
+                state["referenced_columns"].add(col_id)
+
+    if node_type == "ARRAY_EXTRACT":
+        children = obj.get("children") or []
+        if len(children) >= 2 and isinstance(children[0], dict):
+            c0 = children[0]
+            if c0.get("class") == "COLUMN_REF" or c0.get("type") == "COLUMN_REF":
+                names = c0.get("column_names") or []
+                if names:
+                    base = str(names[-1]).strip()
+                    if base:
+                        state["referenced_columns"].add(base)
+                        if isinstance(children[1], dict):
+                            lit = children[1].get("literal") or {}
+                            idx_txt = str(lit.get("text") or "").strip()
+                            if idx_txt.isdigit():
+                                state["referenced_columns"].add(f"{base}[{idx_txt}]")
+
+    if node_cls in ("FUNCTION", "WINDOW") or node_type in ("FUNCTION", "WINDOW", "WINDOW_AGGREGATE"):
+        _check_function_node(obj, catalog=catalog, enforce_dbm_guard=enforce_dbm_guard)
 
     if node_type in ("SELECT_NODE", "SET_OPERATION_NODE", "RECURSIVE_CTE_NODE"):
         _walk_query_node(
@@ -294,6 +620,8 @@ def _walk_expr(
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         return
 
@@ -304,6 +632,9 @@ def _walk_expr(
                 allowed_views_lower=allowed_views_lower,
                 visible_ctes=visible_ctes,
                 state=state,
+                catalog=catalog,
+                enforce_dbm_guard=enforce_dbm_guard,
+                direct_real_views=direct_real_views,
             )
 
 
@@ -312,9 +643,11 @@ def _walk_table_ref(
     *,
     allowed_views_lower: frozenset[str],
     visible_ctes: frozenset[str],
-    state: dict[str, int],
+    state: dict[str, Any],
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool = True,
 ) -> None:
-    """递归校验 FROM / JOIN 表引用（fail-closed：拦截 TABLE_FUNCTION / SHOW_REF / PIVOT / 未知节点）。"""
+    """递归校验 FROM / JOIN 表引用（fail-closed：拦截 TABLE_FUNCTION / SHOW_REF / PIVOT / v_l1_srs_arrays / 未知节点）。"""
     if tref is None:
         return
     if not isinstance(tref, dict):
@@ -338,6 +671,12 @@ def _walk_table_ref(
             pass
         elif tlow in allowed_views_lower:
             state["real_view_refs"] += 1
+            state["referenced_views"].add(tlow)
+        elif tlow == "v_l1_srs_arrays":
+            raise UnsafeSqlError(
+                "禁止在 run_sql 中直接查询稀疏长数组视图 'v_l1_srs_arrays'（避免全表数组物化 OOM）；"
+                "请改用 run_stat_tool(op=\"array_channel_stats\", params={\"array_col\": ...}) 进行按 rxAntNum 截断的流式通道统计。"
+            )
         else:
             raise UnsafeSqlError(
                 f"禁止访问未授权表或路径 {tname!r}；允许视图: {sorted(allowed_views_lower)}"
@@ -348,39 +687,61 @@ def _walk_table_ref(
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         _walk_expr(
             tref.get("at_clause"),
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         return
 
     if ttype == "JOIN":
+        for uc in tref.get("using_columns") or []:
+            if isinstance(uc, str) and uc.strip():
+                state["referenced_columns"].add(uc.strip())
+            elif isinstance(uc, dict):
+                names = uc.get("column_names") or []
+                if names:
+                    state["referenced_columns"].add(str(names[-1]).strip())
+                elif uc.get("name"):
+                    state["referenced_columns"].add(str(uc["name"]).strip())
+
         _walk_table_ref(
             tref.get("left"),
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         _walk_table_ref(
             tref.get("right"),
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         _walk_expr(
             tref.get("condition"),
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         _walk_expr(
             tref.get("ranking_expression"),
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         return
 
@@ -393,12 +754,16 @@ def _walk_table_ref(
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         _walk_expr(
             tref.get("sample"),
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         return
 
@@ -408,6 +773,8 @@ def _walk_table_ref(
             allowed_views_lower=allowed_views_lower,
             visible_ctes=visible_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         return
 
@@ -420,7 +787,9 @@ def _walk_query_node(
     *,
     allowed_views_lower: frozenset[str],
     visible_ctes: frozenset[str],
-    state: dict[str, int],
+    state: dict[str, Any],
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool = True,
 ) -> None:
     """递归校验 QueryNode（SELECT_NODE / SET_OPERATION_NODE / RECURSIVE_CTE_NODE）及其 cte_map。"""
     if not isinstance(node, dict):
@@ -445,6 +814,8 @@ def _walk_query_node(
             allowed_views_lower=allowed_views_lower,
             visible_ctes=frozenset(local_ctes),
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         if cte_key:
             local_ctes.add(cte_key)
@@ -452,11 +823,21 @@ def _walk_query_node(
     scoped_ctes = frozenset(local_ctes)
 
     if ntype == "SELECT_NODE":
+        from_table = node.get("from_table")
         _walk_table_ref(
-            node.get("from_table"),
+            from_table,
             allowed_views_lower=allowed_views_lower,
             visible_ctes=scoped_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
+        )
+        direct_views: dict[str, str] = {}
+        _collect_direct_real_views(
+            from_table,
+            allowed_views_lower=allowed_views_lower,
+            visible_ctes=scoped_ctes,
+            out=direct_views,
         )
         for key, val in node.items():
             if key in ("type", "cte_map", "from_table"):
@@ -467,6 +848,9 @@ def _walk_query_node(
                     allowed_views_lower=allowed_views_lower,
                     visible_ctes=scoped_ctes,
                     state=state,
+                    catalog=catalog,
+                    enforce_dbm_guard=enforce_dbm_guard,
+                    direct_real_views=direct_views,
                 )
         return
 
@@ -479,6 +863,8 @@ def _walk_query_node(
                     allowed_views_lower=allowed_views_lower,
                     visible_ctes=scoped_ctes,
                     state=state,
+                    catalog=catalog,
+                    enforce_dbm_guard=enforce_dbm_guard,
                 )
         for child in node.get("children") or []:
             if isinstance(child, dict):
@@ -487,12 +873,16 @@ def _walk_query_node(
                     allowed_views_lower=allowed_views_lower,
                     visible_ctes=scoped_ctes,
                     state=state,
+                    catalog=catalog,
+                    enforce_dbm_guard=enforce_dbm_guard,
                 )
         _walk_expr(
             node.get("modifiers"),
             allowed_views_lower=allowed_views_lower,
             visible_ctes=scoped_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
         return
 
@@ -504,6 +894,8 @@ def _walk_query_node(
             allowed_views_lower=allowed_views_lower,
             visible_ctes=scoped_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
     rec_name = str(node.get("cte_name") or "").strip().lower()
     rec_ctes = frozenset(scoped_ctes | ({rec_name} if rec_name else set()))
@@ -514,17 +906,49 @@ def _walk_query_node(
             allowed_views_lower=allowed_views_lower,
             visible_ctes=rec_ctes,
             state=state,
+            catalog=catalog,
+            enforce_dbm_guard=enforce_dbm_guard,
         )
     _walk_expr(
         node.get("modifiers"),
         allowed_views_lower=allowed_views_lower,
         visible_ctes=rec_ctes,
         state=state,
+        catalog=catalog,
+        enforce_dbm_guard=enforce_dbm_guard,
     )
 
 
-def _validate_sql_ast(sql: str, allowed_views_lower: frozenset[str]) -> None:
-    """Layer 2：使用 DuckDB 原生 C++ json_serialize_sql 解析并校验真实 AST。"""
+def _extract_top_limit(top_node: dict[str, Any]) -> int | None:
+    """从顶层查询 modifiers 提取 LIMIT 整数值（仅 ROW_COUNT 常量 LIMIT）。"""
+    for mod in top_node.get("modifiers") or []:
+        if not isinstance(mod, dict) or mod.get("type") != "LIMIT_MODIFIER":
+            continue
+        limit_type = str(mod.get("limit_type") or "ROW_COUNT").upper()
+        if limit_type not in ("ROW_COUNT", ""):
+            return None
+        lim = mod.get("limit")
+        if not isinstance(lim, dict):
+            continue
+        lit = lim.get("literal")
+        if isinstance(lit, dict) and str(lit.get("kind") or "").upper() in ("INTEGER", "NUMERIC", ""):
+            txt = str(lit.get("text") or "").strip()
+            if txt.isdigit():
+                return int(txt)
+        val = lim.get("value")
+        if isinstance(val, dict) and isinstance(val.get("value"), int):
+            return int(val["value"])
+    return None
+
+
+def _validate_sql_ast(
+    sql: str,
+    allowed_views_lower: frozenset[str],
+    *,
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool = True,
+) -> ValidatedSqlPlan:
+    """Layer 2：使用 DuckDB 原生 C++ json_serialize_sql 解析、校验真实 AST 并产出 ValidatedSqlPlan。"""
     parser_con = _get_ast_parser_conn()
     try:
         row = parser_con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()
@@ -551,19 +975,42 @@ def _validate_sql_ast(sql: str, allowed_views_lower: frozenset[str]) -> None:
     if not isinstance(top_node, dict) or top_node.get("type") not in {"SELECT_NODE", "SET_OPERATION_NODE"}:
         raise UnsafeSqlError("仅允许单条只读 SELECT / WITH / 集合运算查询")
 
-    state = {"real_view_refs": 0}
+    state: dict[str, Any] = {
+        "real_view_refs": 0,
+        "referenced_views": set(),
+        "referenced_columns": set(),
+        "has_star_projection": False,
+        "star_views": set(),
+    }
     _walk_query_node(
         top_node,
         allowed_views_lower=allowed_views_lower,
         visible_ctes=frozenset(),
         state=state,
+        catalog=catalog,
+        enforce_dbm_guard=enforce_dbm_guard,
     )
     if state["real_view_refs"] < 1:
         raise UnsafeSqlError("查询必须显式引用至少一个业务安全视图（如 v_l1_srs_valid）")
 
+    return ValidatedSqlPlan(
+        clean_sql=sql,
+        referenced_views=frozenset(state["referenced_views"]),
+        referenced_columns=frozenset(state["referenced_columns"]),
+        has_star_projection=bool(state["has_star_projection"]),
+        top_limit=_extract_top_limit(top_node),
+        star_views=frozenset(state["star_views"]),
+    )
 
-def validate_readonly_sql(sql: str, allowed_views: frozenset[str] = ALLOWED_VIEWS) -> str:
-    """三层防线前两层静态校验：单遍词法检查 + DuckDB 原生 AST 递归白名单校验。"""
+
+def analyze_and_validate_readonly_sql(
+    sql: str,
+    *,
+    allowed_views: frozenset[str] = ALLOWED_VIEWS,
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool = True,
+) -> ValidatedSqlPlan:
+    """三层防线前两层静态校验与 AST 执行计划分析（默认开启 BIAS-01 dBm 裸 AVG 拦截）。"""
     raw = (sql or "").strip()
     if not raw:
         raise UnsafeSqlError("SQL 不能为空")
@@ -587,8 +1034,29 @@ def validate_readonly_sql(sql: str, allowed_views: frozenset[str] = ALLOWED_VIEW
         raise UnsafeSqlError(f"拦截非只读或越权关键字: {m_kw.group(1).upper()}")
 
     allowed_lower = frozenset(v.lower() for v in allowed_views)
-    _validate_sql_ast(raw, allowed_lower)
-    return raw
+    return _validate_sql_ast(
+        raw,
+        allowed_lower,
+        catalog=catalog,
+        enforce_dbm_guard=enforce_dbm_guard,
+    )
+
+
+def validate_readonly_sql(
+    sql: str,
+    allowed_views: frozenset[str] = ALLOWED_VIEWS,
+    *,
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool | None = None,
+) -> str:
+    """向后兼容的静态 + AST 校验入口（委托 analyze_and_validate_readonly_sql）。"""
+    effective_dbm_guard = (catalog is not None) if enforce_dbm_guard is None else bool(enforce_dbm_guard)
+    return analyze_and_validate_readonly_sql(
+        sql,
+        allowed_views=allowed_views,
+        catalog=catalog,
+        enforce_dbm_guard=effective_dbm_guard,
+    ).clean_sql
 
 
 def run_sandboxed_sql(
@@ -599,9 +1067,27 @@ def run_sandboxed_sql(
     max_rows: int = 500,
     lock_external_access: bool = True,
     allowed_views: frozenset[str] = ALLOWED_VIEWS,
+    catalog: Any | None = None,
+    enforce_dbm_guard: bool = True,
 ) -> list[dict[str, Any]]:
-    """在已挂载好 TEMP VIEW 的 `:memory:` DuckDB 连接上安全执行只读查询。"""
-    safe_sql = validate_readonly_sql(sql, allowed_views=allowed_views)
+    """在已挂载好 TEMP VIEW / TEMP TABLE 的 `:memory:` DuckDB 连接上安全执行只读查询。"""
+    plan = analyze_and_validate_readonly_sql(
+        sql,
+        allowed_views=allowed_views,
+        catalog=catalog,
+        enforce_dbm_guard=enforce_dbm_guard,
+    )
+    safe_sql = plan.clean_sql
+
+    # 确保独立 DuckDB 连接上也具备 4 个防溢出射频统计宏（可在锁死 external_access 前后安全注册）
+    if hasattr(con, "execute"):
+        try:
+            from .data.duckdb_session import register_rf_macros
+
+            register_rf_macros(con)
+        except Exception:
+            pass
+
     if lock_external_access:
         con.execute("SET enable_external_access = false;")
 
@@ -637,3 +1123,4 @@ def run_sandboxed_sql(
         timer.cancel()
 
     return [sanitize_json_value(dict(zip(cols, r))) for r in rows]
+
