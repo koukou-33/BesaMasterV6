@@ -1693,7 +1693,7 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
                 ds_seen.add("B")
         queried_ds_sets.append(ds_seen)
 
-        met = tout.get("metrics") or {}
+        met = tout.get("metrics") or tout.get("turn_metrics") or {}
         total_latency_ms += float(met.get("latency_ms") or 0.0)
         total_llm_calls += int(met.get("llm_calls") or 0)
         total_repairs += int(met.get("verifier_repairs") or 0)
@@ -1889,11 +1889,13 @@ def score_case_result(
     for idx_t, tmpl in enumerate(b["turn_templates"]):
         if not tmpl.strip():
             continue
+        turn_q = case.turns[idx_t] if idx_t < len(case.turns) else (case.turns[-1] if case.turns else "")
         diag = diagnose_template_against_claims(
             tmpl,
             b["claims"],
             strict_placeholder_only=True,
             target_field=f"turn_{idx_t + 1}",
+            question=turn_q,
         )
         bare_violations += len(diag["bare_number_tokens"])
         invalid_tags += len(diag["invalid_claim_tags"])

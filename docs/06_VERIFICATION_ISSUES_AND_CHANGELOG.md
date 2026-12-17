@@ -51,7 +51,10 @@
 | **V-51** | 2026-12-16 | **系统级鲁棒性总收口 3 项隐蔽缺陷修复**（`ROB-01`、`POL-01`、`ROB-02`） | 针对 4 大系统级压测与真 LLM 人工审读发现的最后 3 项收口缺陷完成闭环治理：在 `render_chart.py` 为全 NULL 被稀疏裁剪的缺失指标增加前置守卫，返回合法空图 Spec 与友好边界说明彻底根治 `BinderException`（`ROB-01`）；在 `verifier.py` 新增确定性方向极性核验 `_check_directional_polarity()`（拦截「从低值降至高值」「从高值升至低值」「大小关系反转」及有符号差值方向矛盾并触发 Loop 3 自修复），并在 `synthesizer.py` 新增规则 5 严禁迎合用户错误前提（`POL-01`）；为 `langgraph_checkpoints.sqlite` 启用 `PRAGMA auto_vacuum=INCREMENTAL` 并新增 `prune_session_checkpoints()`，轮末压缩当前线程中间 superstep/writes 并按每会话最近 3 轮滑窗清理历史已完结线程（100% 保护 `WAITING_HITL` 断点），消除 20 轮长会话 11.4 MB 存储膨胀（`ROB-02`） | `ea50efc` | 已修复并回归通过 |
 | **V-52** | 2026-12-16 | **真实场测实用性与 Web 工作台可用性 13 项缺陷闭环**（`UAT-01~06`、`UX-01~07`） | 修复 L2 537 字符串 `ambr`/`tb0AckNack` 转型抹空与自然排序、平稳白噪声伪变点与大气波导机理召回、因果图剥离被动 `codeUsrSpfFlag` 防 `H4` 反超 `H1`、多源字段校验、多指标补采与 `Slot×Sym×Ktc×RB` 四维干扰热力图，并完成左侧双源勾选补挂、多面板防截断与紧凑回查表等 7 项前端体验升级 | `b40c20e` | 已修复并回归通过 |
 | **V-53** | 2026-12-16 | **双源下“按 AMBR 查 L1 指标变化与分布”防误劫持** | 隔离仅以 `ambr` 作为分组维度查看 L1 指标（干扰/RSRP/SINR/TA）与固化 5 步跨层联合分析，在 DuckDB `v_l1_srs_valid`/`raw` 零膨胀投影 `crnti→ambr` 并支持分 AMBR 统计、散点与时频热力图分面 | `97d9676` | 已修复并回归通过 |
-| **V-54** | 2026-12-16 | **外场泛化盲区、防偏差与系统内存/时延问题基线归档及 `v7.0-Lean` 架构定稿**（`GEN-01`、`SOL-01`、`BIAS-01~03`、`SYS-01~03`） | 系统性归档 `97d9676` 基线实测与研发×测试联合评审识别的 **5 大业务/无线防偏差问题**（`G2~G5` 未见长尾组合泛化撞墙、多轮追问 A/B 双臂隐式丢 B 组、`dBm` 裸算术 `AVG` 与正哨兵指数溢出、`G4` 禁口算差值失真与手填 Claim 伪造风险、区分描述与因果的混杂/反迎合/残余深挖门禁）与 **3 大系统/安全/时延问题**（现网 `run_safe_sql_tool` 锁盘前 5 视图 `SELECT *` 全表物化 4,000 列 OOM 隐患、本地 Windows 子进程逃逸/冷启与 `where_sql` 旁路注入防护、串行多轮 LLM 时延膨胀与多轨状态割裂），收敛输出 `v7.0-Lean` 架构与 30 题 Holdout 盲测详设定稿（`docs/09`、`docs/10`） | `fba8ed2`+ | 基线已立项定稿（待 Phase 0~2 闭环验收） |
+| **V-54** | 2026-12-16 | **外场泛化盲区、防偏差与系统内存/时延问题基线归档及 `v7.0-Lean` 架构定稿**（`GEN-01`、`SOL-01`、`BIAS-01~03`、`SYS-01~03`） | 系统性归档 `97d9676` 基线实测与研发×测试联合评审识别的 **5 大业务/无线防偏差问题**（`G2~G5` 未见长尾组合泛化撞墙、多轮追问 A/B 双臂隐式丢 B 组、`dBm` 裸算术 `AVG` 与正哨兵指数溢出、`G4` 禁口算差值失真与手填 Claim 伪造风险、区分描述与因果的混杂/反迎合/残余深挖门禁）与 **3 大系统/安全/时延问题**（现网 `run_safe_sql_tool` 锁盘前 5 视图 `SELECT *` 全表物化 4,000 列 OOM 隐患、本地 Windows 子进程逃逸/冷启与 `where_sql` 旁路注入防护、串行多轮 LLM 时延膨胀与多轨状态割裂），收敛输出 `v7.0-Lean` 架构与 30 题 Holdout 盲测详设定稿（`docs/09`、`docs/10`） | `fba8ed2`+ | 基线已立项定稿（已由 V-55 落地） |
+| **V-55** | 2026-12-16 | **`BesaMaster v7.0-Lean` SQL-First CodeAgent 架构重构落地**（Phase 0–2 + 30 题 Holdout 评测框架） | 落地 `v7.0-Lean` 全栈架构：30 题 Holdout（`OM-01~20` + `BT-01~10`）基准与 4 支柱评测器、列裁剪与 `defer_views` 只读安全 SQL、6 算子纯 Python 统计工具库、2 层反偏差 Critic Gate（`INV-1~6` + Layer B Skeptic）、字节锁定静态 System Prompt 在线调查器与 Provenance 2.0 Web 工作台升级 | `9a1a10e` | 已实现并回归通过 |
+| **V-56** | 2026-12-17 | **`v7.0-Lean` 真实 DeepSeek 实网退化 7 大根因全面修复**（`P0-1~P0-4`、`P1-1~P1-3` 与 `INV-6` 误匹配加固） | 修复实网 DeepSeek 暴露的 7 项根因缺陷（动态真实列名注入与 `load_skill` 缺列标注、并行 SQL 按推理轮次计熔断、`claim_registry` 按 `artifact_id` 隔离、`STANDARD` 预算收敛与 `PARTIAL_BUDGET` 误标治理、`*_pct` 单位护栏与计数列防误杀、可视化纪律与 `Tier-0` 事实复用），14 轮实景 `COMPLETED` 率从 `7.1%` 跃升至 `92.9%`、SQL 报错 `-95.8%` | `474acc7` | 已修复并实网复测验证 |
+| **V-57** | 2026-12-17 | **Gate 5 签收前 5 项精准收口 + Web UI Provenance 2.0 超过 12 项默认折叠** | 针对 `V-56` 实网与 30 题 Holdout 首次真模型盲测暴露的最后 5 项收口问题与 1 项轻量 UI 建议完成闭环：① Verifier 豁免 AMBR 档位（`1000M/500M/200M`）、`rank=1~4`/`BWP`/`RB 起点` 及原问句受控筛选阈值/窗口字面量，合成 Prompt 透传 `has_unit`/`renders_as`，确定性保底表 `direct_answer_template` 严格改用 `{{claim:<id>}}` 消除 `OM-01` 478 处裸数字误报并按 Top-K 裁剪杜绝泄露第 4 名 `crnti=10006`；② 扩展 `INV-6` 覆盖 `BT-03/05/06/09` 质疑句式与辛普森反转 `REFUTED` 强锁，反迎合横幅首句必含显式否定（“未下降，反而上升”/“并未退化”/“零翻转”）；③ `INV-2` 拦截 `AVG(CASE WHEN ... dBm ...)` 及同查询输出污染旧均值（`BT-01/07`）并在主脑与合成器双端禁报污染/算术旧口径；④ `decision_stump_scan` 补齐高纯度规则 `95%+` 共现必要协同条件挖掘（`OM-07` 自动检出 `freqUserRbNum = 24 AND ktcIdx = 2`，`Lift=6.67x`），主脑禁 `ORDER BY uwTime LIMIT 12` 并新增子问完备性自检清单；⑤ `graph.py` 直出 `turn_metrics` 且 `evals/run_v70_holdout.py` 合并读取 SQLite `get_turn_metrics()` 修复遥测/费用读 0 与 `--max-cost-rmb` 硬熔断失效；⑥ 工作台 `#reportProvenanceStrip` 超过 12 项默认折叠为 `+N 项展开 / 收起` | 本次提交 | 已修复并回归通过 |
 
 ---
 
@@ -993,5 +996,40 @@
   - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`；
   - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**。
   - 现已就绪，请按报告红线使用真实 DeepSeek 环境执行二次实网回归验收（4 大外场 Case + `G1~G5` 及 `evals/run_v70_holdout.py --mode live --max-cost-rmb 5.0`）。
+
+---
+
+### V-57：`v7.0-Lean` Gate 5 签收前 5 项精准收口与 Web 工作台 Provenance 2.0 折叠优化
+
+- **问题来源**：`V-56`（`474acc7`）在真实 `deepseek-chat` 14 轮实景与首次 30 题官方 Holdout 盲测（`OM=14/20`、`BT=4/10`、`P1=0.914`）中暴露出最后 5 项收口阻塞点与 1 项轻量 UI 建议：`Verify-Repair` 触发率 `92.9%` 拖慢 P50 约 `5~6s`、`OM-01` 保底表触发 478 处裸数字误报并带出排名第 4 的 `crnti=10006`、`BT-03/05/06/09` 漏填 `premise_verdicts=REFUTED` 或缺首句显式否定、`BT-01/07` 将禁报算术/污染旧均值同时写入报告、`OM-07` `decision_stump_scan` 漏出共现特征 `ktcIdx` 及 `OM-03/15/16/20` 漏算子项/时间戳、`evals/run_v70_holdout.py` 遥测与费用读为 0 致 `--max-cost-rmb` 熔断失效，以及工作台 `Provenance 2.0` 药丸超 12 项占高。
+- **根因确认与闭环修复**：
+  1. **【P0 · 压低 Verify-Repair 触发率并根治 `OM-01` 保底表 478 处裸数字误报与超限实体泄露】**（`verifier.py`、`synthesizer.py`、`evals/holdout_v70/cases.py`）：
+     - 在 `verifier.py` 扩展 `_RF_BAND_UNIT_ALTS` 与 `_EXEMPT_CONTEXT_PATTERNS`，豁免 AMBR 档位（`50/100/200/300/500/1000M`）、`rank=1~4`、`BWP`、`RB 起点/起始`；新增 `build_question_literal_exempt_patterns(question)` 仅对用户原问句中受控上下文绑定的筛选阈值/档位/窗口短语（如 `preSinr > 20 dB`、`freqUserRbNum < 32`、`至少 20 次`、`前 5 个无线帧`、`RB 0~48`）放行，同时保持对任意编造裸统计数字 100% 严格拦截，并透传 `question` 至 `verify_report_template`、`diagnose_template_against_claims`、`render_and_verify_direct_answer` 及 Holdout Pillar 3 核验；
+     - 在 `synthesizer.py` `_build_v70_synth_prompts` 为每条 `claim_table` 显式标注 `has_unit` 与 `renders_as`，避免首轮重复拼写单位触发修复；
+     - 修复 `build_universal_deterministic_fallback_report`：保留人类可读 5 列表格 `direct_answer`，但将 `direct_answer_template` 严格改用 `{{claim:<id>}}` 占位符构建（`diagnose_template_against_claims(..., strict_placeholder_only=True)` 严格 **0 裸数字违例**），并新增 `_filter_claims_by_top_k_question` 在问句显式要求 `Top-K / 前 K 个` 时裁剪超限 `rows[idx >= K]` 断言（根治 `OM-01` 泄露第 4 名 `crnti=10006`）且保底展示表上限收口至 24 条业务优先指标。
+  2. **【P0 · 强化反迎合前提裁决（`BT-03/05/06/09`）】**（`critic_gate.py`、`investigator.py`、`synthesizer.py`）：
+     - 扩展 `critic_gate.py` `_DIRECTIONAL_PREMISE_RE` 覆盖 `"掉得这么严重 / 掉了 / 吞吐掉"`（`BT-05`）、`"是不是…关了/改了…开关/配置"`（`BT-06`）、`"严重缺陷 / 最差 / 明显增益"`（`BT-09`），同时保持 `"对比各小区"` 与中性 `"异常"` 零误触发；
+     - 在 `INV-6` 新增辛普森反转强锁：当 `audit_confounders` 检出 `simpson_reversal=True` 且用户含方向性前提时，强制要求 `premise_verdicts` 给出 `verdict='REFUTED'`（`BT-03`）；
+     - 升级 `build_anti_sycophancy_banners` 在 `DOWN/LOWER` 被正值证伪时首句显式输出 `"实测未下降、并未退化，反而上升"`，在 `EXISTS` 被 0 值证伪时输出 `"实测未发生（零翻转），并未出现该异常/变更"`；同步强化 `investigator.py` System Prompt 强制填报 `premise_verdicts`。
+  3. **【P1 · 严禁查出并写入污染/算术旧均值（`BT-01/07`）】**（`critic_gate.py`、`investigator.py`、`synthesizer.py`）：
+     - 升级 `critic_gate.py` `_BARE_DBM_AVG_SQL_RE` 拦截 `AVG(CASE WHEN ... usrRsrp ... END)` 等条件算术 dBm 平均写法（`BT-01`）；并在 `INV-2` 新增双均值污染检测：当 SQL 含 `65535/32767/-32768` 过滤却仍同时输出 `raw_mean/unfiltered_mean` 污染列（较清洗均值偏移 ≥ 3×）时拦截回环（`BT-07`）；
+     - 在 `investigator.py` 与 `synthesizer.py` 双端铁律中明确禁止把算术 dBm 均值或未剔除哨兵的污染均值作为 SQL 列或报告对比值写出。
+  4. **【P1 · `OM-07` 共现协同特征挖掘 + 防 `LIMIT 12` 截断掉坑窗 + 子问完备性清单】**（`tools/stat_tools.py`、`investigator.py`）：
+     - 定位 `OM-07` 根因：在 `spf_residual` 数据中 `freqUserRbNum = 24` 样本 100% 为 `ktcIdx = 2` 的子集，原 pairwise 组合因 `comb_mask == m1` 跳过且 `brief_highlights` 仅报 Top-1 单特征导致 `ktcIdx = 2` 未浮出；在 `_exec_decision_stump_scan` 中扩大 `pair_inputs` 至 24，为高纯度规则（`hit_rate >= 0.8`）自动检出 `95%+` 共现的强协同条件（`lift >= 1.3`），产出 `co_occurring_conditions` / `joint_rule_expr`（`freqUserRbNum = 24 AND ktcIdx = 2`，`Lift=6.67x`）并在 `brief_highlights` 与 Claim 标签同步展示 Top-1 联合表达式与 Top-2 规则；
+     - 在 `investigator.py` 静态 System Prompt 新增 `Time-Series Anomaly Window Discipline`（严禁 `ORDER BY uwTime LIMIT 12` 盲截前 12 秒，改用极值排序 / `LAG()` / `changepoint`）与 `Pre-Conclusion Sub-Question Completeness Checklist`（收口前逐项核查总差值与半段差值、前 N 帧差值、精确切换墙钟 `uwTime`、全部 Top-K 跳变幅值与伴随 BLER 差值）。
+  5. **【P1 · 修复 Holdout 遥测与费用读 0 导致 `--max-cost-rmb` 熔断失效】**（`agent/graph.py`、`evals/run_v70_holdout.py`、`evals/holdout_v70/cases.py`）：
+     - `SRSOrchestrator.run_turn` 返回体直出 `"turn_metrics": metrics_payload`；
+     - `evals/run_v70_holdout.py` 合并读取 `tout.get("turn_metrics")` 与 SQLite `rt.db.get_turn_metrics(analysis_id)` 回填 `tout["metrics"]`，并在 `summary` 中显式汇总 `total_llm_calls` / `total_verifier_repairs` / `total_tokens_in` / `total_tokens_out` / `total_cache_hit_tokens` 与真实 `total_cost_rmb`，恢复 `--max-cost-rmb` 硬成本熔断；`cases.py` `_extract_turn_bundle` 同步兼容 `turn_metrics`。
+  6. **【Gate 6 · Web UI Provenance 2.0 超过 12 项默认折叠】**（`src/srs_agent/app/static/index.html`、`styles.css`）：
+     - `renderProvenanceStripHtml` 超过 12 项时默认折叠后续药丸（`.report-provenance-chips.is-collapsed .claim-prov-chip.is-overflow`）并在标题栏右侧渲染无障碍切换按钮 `+{N} 项展开 / 收起`（零 `transition: all`）。
+- **全量回归与门禁验证**：
+  - 新增 [`tests/test_v70_v57_closing_fixes.py`](../tests/test_v70_v57_closing_fixes.py)（**17/17 PASS**，覆盖全部 5 项收口缺陷、成本熔断实测与 UI 折叠）；
+  - `srs-agent validate`：**100% PASS**；
+  - 全量 `pytest -q -m "not live_deepseek"`：**259 passed, 0 failed, 0 skipped**（`351.33s`）；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（`14` 轮，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**；
+  - `node --check` 内联 `<script>` 语法 **OK**、`styles.css` `transition: all` = **0**、`src/srs_agent/` 零 `evals` 导入（`0 imports`）。
+
 
 

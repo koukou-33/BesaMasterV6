@@ -242,9 +242,34 @@ def run_holdout_benchmark(
                 turn_outputs = _run_agent_turns(orch, session_id, case, effort_tier=effort_tier)
                 wall_ms = round((time.perf_counter() - t_run_0) * 1000.0, 2)
                 for tout in turn_outputs:
-                    met = tout.setdefault("metrics", {})
-                    if not met.get("latency_ms"):
-                        met["latency_ms"] = wall_ms / max(1, len(turn_outputs))
+                    # 优先从 SQLite 持久化 turn_metrics 表与 run_turn 返回的 turn_metrics 合并真实遥测，避免 llm_calls/tokens/cost 误读为 0
+                    aid = str(tout.get("analysis_id") or "").strip()
+                    db_tm = rt.db.get_turn_metrics(aid) if aid else None
+                    ret_tm = tout.get("turn_metrics") if isinstance(tout.get("turn_metrics"), dict) else {}
+                    existing_met = tout.get("metrics") if isinstance(tout.get("metrics"), dict) else {}
+                    merged_met: dict[str, Any] = dict(existing_met)
+                    for src in (ret_tm, db_tm or {}):
+                        if not isinstance(src, dict):
+                            continue
+                        for k in (
+                            "latency_ms",
+                            "llm_calls",
+                            "verifier_repairs",
+                            "llm_tokens_in",
+                            "llm_tokens_out",
+                            "prompt_cache_hit_tokens",
+                            "gate_loopbacks",
+                            "total_steps",
+                            "cache_hits",
+                        ):
+                            v = src.get(k)
+                            if v is not None and (merged_met.get(k) in (None, 0, 0.0) or float(v) > 0):
+                                merged_met[k] = v
+                    if not merged_met.get("latency_ms"):
+                        merged_met["latency_ms"] = wall_ms / max(1, len(turn_outputs))
+                    if not merged_met.get("prompt_cache_hit_tokens") and tout.get("prompt_cache_hit_tokens"):
+                        merged_met["prompt_cache_hit_tokens"] = int(tout["prompt_cache_hit_tokens"])
+                    tout["metrics"] = merged_met
                 pillars = score_case_result(case, oracle, turn_outputs, max_cost_rmb=max_cost_rmb)
                 passed = _case_passed(pillars)
 
@@ -322,6 +347,11 @@ def run_holdout_benchmark(
         "latency_s_p50": _percentile(lat_s, 50),
         "latency_s_p95": _percentile(lat_s, 95),
         "avg_llm_calls": _avg([float(r.llm_calls) for r in results]),
+        "total_llm_calls": sum(r.llm_calls for r in results),
+        "total_verifier_repairs": sum(r.verifier_repairs for r in results),
+        "total_tokens_in": sum(r.tokens_in for r in results),
+        "total_tokens_out": sum(r.tokens_out for r in results),
+        "total_cache_hit_tokens": sum(r.prompt_cache_hit_tokens for r in results),
         "total_cost_rmb": cumulative_cost_rmb,
         "max_cost_rmb": max_cost_rmb,
         "budget_circuit_breaker_triggered": budget_stopped,
