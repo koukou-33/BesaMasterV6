@@ -117,7 +117,35 @@
       <div class="pane-bd" id="turnStream"></div>
       <div class="composer-quickbar" id="jointQuickBar">
         <span id="jointQuickHint">已检测到 L2 537 + L1 SRS 挂载，可直接发起固化 5 步联合对照分析</span>
-        <button class="link-action" onclick="runQuickJointAnalysis()">执行 5 步联合分析</button>
+        <button type="button" class="link-action" id="jointQuickRunBtn" onclick="runQuickJointAnalysis()">执行 5 步联合分析</button>
+      </div>
+      <div class="composer-toolbar" id="composerToolbar">
+        <div class="composer-effort-group">
+          <span class="composer-toolbar-label">审计档位</span>
+          <div class="seg-group effort-tier-toggle" id="effortTierToggle" role="radiogroup" aria-label="推理与审计档位">
+            <button
+              type="button"
+              class="effort-tier-btn active-btn"
+              id="effortStandardBtn"
+              data-effort="STANDARD"
+              role="radio"
+              aria-checked="true"
+              onclick="setEffortTier('STANDARD')"
+              title="标准模式：0-LLM Layer A 科学不变量门禁，快速收敛"
+            >标准</button>
+            <button
+              type="button"
+              class="effort-tier-btn"
+              id="effortDeepDiveBtn"
+              data-effort="DEEP_DIVE"
+              role="radio"
+              aria-checked="false"
+              onclick="setEffortTier('DEEP_DIVE')"
+              title="深度挖掘：扩展步数上限并启用独立无锚定 Skeptic Critic 深度审计"
+            >深度挖掘</button>
+          </div>
+        </div>
+        <span class="composer-effort-hint" id="effortTierHint">0-LLM 科学门禁 · 快速收敛</span>
       </div>
       <div class="chat-composer">
         <textarea
@@ -266,6 +294,9 @@
     </div>
   </div>
 
+  <!-- v7.0 Provenance 2.0 无障碍悬停溯源气泡（全局定位避免被 overflow 裁剪） -->
+  <div class="claim-prov-popover" id="claimProvPopover" role="tooltip" hidden aria-hidden="true"></div>
+
 <script>
 let sessions = [], datasets = [], activeSessionId = null;
 let currentChart = null, currentSpec = null, currentChartAid = null;
@@ -279,6 +310,9 @@ let selectedUploadFiles = [];
 let turnLoadSeq = 0;
 let activeTurnIdx = -1;
 let currentLayoutMode = "both";
+let activeEffortTier = "STANDARD";
+let activeReportVerifiedClaims = [];
+const turnTraceCache = new Map(); // analysis_id -> { toolSteps: Map, gateBadges: [], leads: [], effortTier, promptCacheHitTokens }
 
 async function api(path, opts) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -476,11 +510,519 @@ function renderMarkdownSafe(md, opts = {}) {
 }
 
 let activeReportMode = "rich";
+let activeReportObj = null;
 
-function setReportContent(mdText) {
+function setEffortTier(tier) {
+  const norm = String(tier || "STANDARD").toUpperCase() === "DEEP_DIVE" ? "DEEP_DIVE" : "STANDARD";
+  activeEffortTier = norm;
+  const wrap = document.getElementById("effortTierToggle");
+  const stdBtn = document.getElementById("effortStandardBtn");
+  const deepBtn = document.getElementById("effortDeepDiveBtn");
+  const hintEl = document.getElementById("effortTierHint");
+  if (wrap) wrap.classList.toggle("is-deep-dive", norm === "DEEP_DIVE");
+  if (stdBtn) {
+    const active = norm === "STANDARD";
+    stdBtn.classList.toggle("active-btn", active);
+    stdBtn.setAttribute("aria-checked", active ? "true" : "false");
+  }
+  if (deepBtn) {
+    const active = norm === "DEEP_DIVE";
+    deepBtn.classList.toggle("active-btn", active);
+    deepBtn.setAttribute("aria-checked", active ? "true" : "false");
+  }
+  if (hintEl) {
+    hintEl.textContent = norm === "DEEP_DIVE"
+      ? "扩展步数 · 独立 Skeptic Critic 深度审计"
+      : "0-LLM 科学门禁 · 快速收敛";
+  }
+}
+
+function getOrCreateTurnTrace(analysisId) {
+  const key = String(analysisId || "").trim();
+  if (!key) return null;
+  if (!turnTraceCache.has(key)) {
+    turnTraceCache.set(key, {
+      toolSteps: new Map(),
+      gateBadges: [],
+      leads: [],
+      effortTier: null,
+      promptCacheHitTokens: 0
+    });
+  }
+  return turnTraceCache.get(key);
+}
+
+function formatLatencyMs(ms) {
+  if (ms === null || ms === undefined || ms === "") return "";
+  const v = Number(ms);
+  if (!Number.isFinite(v) || v < 0) return "";
+  if (v >= 1000) return `${(v / 1000).toFixed(2)}s`;
+  return `${Math.round(v)}ms`;
+}
+
+function formatCompactTokens(n) {
+  if (n === null || n === undefined || n === "") return "";
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return "";
+  if (v >= 10000) return `${(v / 1000).toFixed(1)}k`;
+  return Math.round(v).toLocaleString("en-US");
+}
+
+function getToolStepPillMeta(toolName, op) {
+  const tn = String(toolName || "").trim().toLowerCase();
+  const opStr = String(op || "").trim();
+  if (tn === "run_sql" || tn === "safe_sql" || tn === "sql") {
+    return { text: opStr ? `SQL · ${opStr}` : "SQL", cls: "is-sql" };
+  }
+  if (tn === "run_stat_tool" || tn === "stat_tool") {
+    return { text: opStr ? `STAT · ${opStr}` : "STAT", cls: "is-stat" };
+  }
+  if (tn === "emit_chart" || tn === "render_chart") {
+    return { text: opStr ? `CHART · ${opStr}` : "CHART", cls: "is-chart" };
+  }
+  if (tn === "discover_workspace") {
+    return { text: "SCHEMA", cls: "is-tool" };
+  }
+  if (tn === "load_skill") {
+    return { text: opStr ? `SKILL · ${opStr}` : "SKILL", cls: "is-tool" };
+  }
+  const base = toolName ? String(toolName) : "TOOL";
+  return { text: opStr ? `${base} · ${opStr}` : base, cls: "is-tool" };
+}
+
+function normalizeToolStepPhase(phase) {
+  const p = String(phase || "started").trim().toLowerCase();
+  if (p === "completed" || p === "done" || p === "ok") return "completed";
+  if (p === "error" || p === "failed") return "error";
+  return "started";
+}
+
+function renderToolStepCardInnerHtml(step) {
+  const phase = normalizeToolStepPhase(step?.phase);
+  const pill = getToolStepPillMeta(step?.tool_name, step?.op);
+  const stepNo = step?.step_no != null && step?.step_no !== "" ? `#${step.step_no}` : "";
+  const label = String(step?.ui_step_label || (step?.tool_name ? `${step.tool_name}${step.op ? ` · ${step.op}` : ""}` : "执行工具调用"));
+  const latStr = formatLatencyMs(step?.latency_ms);
+  const claimsCnt = Number(step?.registered_claims_cnt);
+  const hasClaims = Number.isFinite(claimsCnt) && claimsCnt > 0;
+  const phaseText = phase === "completed" ? "完成" : (phase === "error" ? "出错" : "执行中");
+  const preview = typeof step?.sql_or_params_preview === "string"
+    ? step.sql_or_params_preview
+    : (step?.sql_or_params_preview != null ? JSON.stringify(step.sql_or_params_preview, null, 2) : "");
+  const errHint = typeof step?.error_hint === "string" ? step.error_hint.trim() : "";
+
+  return `
+    <summary class="tool-step-summary" onclick="event.stopPropagation()">
+      <span class="tool-step-left">
+        <span class="tool-step-dot phase-${phase}" aria-hidden="true"></span>
+        ${stepNo ? `<span class="tool-step-no">${escapeHtml(stepNo)}</span>` : ""}
+        <span class="tool-step-pill ${pill.cls}">${escapeHtml(pill.text)}</span>
+        <span class="tool-step-label">${escapeHtml(label)}</span>
+      </span>
+      <span class="tool-step-meta">
+        ${hasClaims ? `<span class="tool-step-claims" title="引擎自动注册的可引用核验指标数">+${Math.round(claimsCnt)} Claims</span>` : ""}
+        ${latStr ? `<span class="tool-step-latency">${escapeHtml(latStr)}</span>` : ""}
+        <span class="tool-step-phase phase-${phase}">${phaseText}</span>
+      </span>
+    </summary>
+    <div class="tool-step-body" onclick="event.stopPropagation()">
+      ${preview ? `<pre class="tool-step-code">${escapeHtml(preview)}</pre>` : ""}
+      ${errHint ? `<div class="tool-step-error-hint">${escapeHtml(errHint)}</div>` : ""}
+      ${(!preview && !errHint) ? '<div class="tool-step-empty">无附加 SQL 或参数预览</div>' : ""}
+    </div>
+  `;
+}
+
+function renderToolStepsListHtml(stepsIterable) {
+  const list = Array.isArray(stepsIterable) ? stepsIterable : Array.from(stepsIterable || []);
+  if (!list.length) return "";
+  return list.map(step => {
+    const phase = normalizeToolStepPhase(step?.phase);
+    const cid = String(step?.call_id || "");
+    return `<details class="tool-step-card phase-${phase}" data-call-id="${escapeHtml(cid)}">${renderToolStepCardInnerHtml(step)}</details>`;
+  }).join("");
+}
+
+function formatGateBadgeMeta(evData) {
+  const rawLayer = String(evData?.layer || "A").trim().toUpperCase();
+  const isLayerB = rawLayer === "B" || rawLayer === "LAYER B" || rawLayer === "LAYER_B";
+  const layerLabel = isLayerB ? "Layer B" : (rawLayer.startsWith("LAYER") ? rawLayer.replace(/^LAYER[\s_]*/i, "Layer ") : `Layer ${rawLayer}`);
+  const rawVerdict = String(evData?.verdict || "PASS").trim().toUpperCase();
+  let verdictShort = rawVerdict;
+  let cls = "is-pass";
+  if (rawVerdict.includes("LOOPBACK")) {
+    verdictShort = "LOOPBACK";
+    cls = "is-loopback";
+  } else if (rawVerdict.includes("FREEZE")) {
+    verdictShort = "BUDGET_FREEZE";
+    cls = "is-freeze";
+  } else if (rawVerdict === "PASS") {
+    verdictShort = "PASS";
+    cls = isLayerB ? "is-deep-dive" : "is-pass";
+  }
+  const rules = Array.isArray(evData?.triggered_rules)
+    ? evData.triggered_rules.map(r => String(r || "").trim()).filter(Boolean)
+    : [];
+  const round = evData?.loopback_round != null && Number(evData.loopback_round) > 0
+    ? Number(evData.loopback_round)
+    : 0;
+  const text = isLayerB
+    ? (verdictShort === "PASS" ? "Layer B DEEP_DIVE · PASS" : `Layer B DEEP_DIVE · ${verdictShort}`)
+    : `${layerLabel} ${verdictShort}`;
+  const rulesSuffix = rules.length ? ` (${rules.slice(0, 3).join(", ")}${rules.length > 3 ? "…" : ""})` : "";
+  const titleParts = [text];
+  if (rules.length) titleParts.push(`触发规则: ${rules.join(", ")}`);
+  if (round > 0) titleParts.push(`回环轮次: #${round}`);
+  return {
+    text: `${text}${rulesSuffix}`,
+    cls,
+    title: titleParts.join(" | "),
+    layerLabel,
+    verdictShort,
+    rules,
+    round
+  };
+}
+
+function renderGateBadgesHtml(badges) {
+  if (!Array.isArray(badges) || !badges.length) return "";
+  return badges.map(b => {
+    const m = formatGateBadgeMeta(b);
+    return `<span class="gate-badge ${m.cls}" title="${escapeHtml(m.title)}">${escapeHtml(m.text)}</span>`;
+  }).join("");
+}
+
+function normalizeMiningLeads(rawLeads) {
+  if (!Array.isArray(rawLeads) || !rawLeads.length) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawLeads) {
+    let label = "";
+    let question = "";
+    if (typeof item === "string") {
+      label = item.trim();
+      question = item.trim();
+    } else if (item && typeof item === "object") {
+      question = String(item.question || item.prompt || item.query || item.label || "").trim();
+      label = String(item.label || item.title || item.text || question).trim();
+    }
+    if (!question || seen.has(question)) continue;
+    seen.add(question);
+    out.push({ label: label || question, question });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+function renderMiningLeadsHtml(rawLeads, location = "chat") {
+  const leads = normalizeMiningLeads(rawLeads);
+  if (!leads.length) return "";
+  return `
+    <div class="mining-leads-bar is-${escapeHtml(location)}" onclick="event.stopPropagation()" aria-label="推荐继续深挖">
+      <span class="mining-leads-title">下一步深挖</span>
+      <div class="mining-leads-list">
+        ${leads.map(item => `
+          <button
+            type="button"
+            class="mining-lead-chip"
+            data-lead-question="${escapeHtml(item.question)}"
+            onclick="triggerMiningLeadClick(event, this)"
+            title="点击追问：${escapeHtml(item.question)}"
+          >
+            <span class="mining-lead-chip-text">${escapeHtml(item.label)}</span>
+            <span class="mining-lead-chip-arrow" aria-hidden="true">→</span>
+          </button>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function triggerMiningLeadClick(ev, btnEl) {
+  if (ev) ev.stopPropagation();
+  if (!btnEl || isTurnBusy()) return;
+  const q = String(btnEl.dataset.leadQuestion || "").trim();
+  if (!q) return;
+  const inputEl = document.getElementById("qInput");
+  if (inputEl) {
+    inputEl.value = q;
+    autoGrowInput(inputEl);
+    inputEl.focus();
+  }
+  sendQuestion();
+}
+
+function getProvenanceMeta(kind) {
+  const k = String(kind || "deterministic_tool").trim().toLowerCase();
+  if (k === "sandbox_sql") {
+    return { short: "SQL", label: "Sandbox SQL (DuckDB AST)", cls: "prov-sql", kind: "sandbox_sql" };
+  }
+  if (k === "stat_tool") {
+    return { short: "STAT", label: "Parameterized Stat Tool", cls: "prov-stat", kind: "stat_tool" };
+  }
+  return { short: "TOOL", label: "Deterministic Tool", cls: "prov-tool", kind: "deterministic_tool" };
+}
+
+function renderAntiSycophancyCalloutHtml(premiseVerdicts) {
+  if (!Array.isArray(premiseVerdicts) || !premiseVerdicts.length) return "";
+  const refuted = premiseVerdicts.filter(v => String(v?.verdict || "").trim().toUpperCase() === "REFUTED");
+  if (!refuted.length) return "";
+  const itemsHtml = refuted.map(v => {
+    const pText = String(v.premise_text || v.premise_id || "提问隐含预设");
+    const expDir = v.expected_direction ? `预设方向 ${v.expected_direction}` : "";
+    const actVal = (v.actual_numeric_value !== null && v.actual_numeric_value !== undefined)
+      ? `实测值 ${v.actual_numeric_value}`
+      : "";
+    const claimRef = v.verified_claim_id ? `证据 ${v.verified_claim_id}` : "";
+    const details = [expDir, actVal, claimRef].filter(Boolean).join(" · ");
+    return `
+      <li class="anti-sycophancy-item">
+        <span class="anti-sycophancy-premise">${escapeHtml(pText)}</span>
+        ${details ? `<span class="anti-sycophancy-detail">${escapeHtml(details)}</span>` : ""}
+      </li>
+    `;
+  }).join("");
+  return `
+    <div class="anti-sycophancy-callout" id="antiSycophancyCallout" role="alert">
+      <div class="anti-sycophancy-hd">
+        <span class="anti-sycophancy-badge">反迎合纠偏 · REFUTED</span>
+        <span class="anti-sycophancy-title">实测数据与提问预设方向相反，以下结论已按引擎真值强制纠偏</span>
+      </div>
+      <ul class="anti-sycophancy-list">${itemsHtml}</ul>
+    </div>
+  `;
+}
+
+function formatClaimValueDisplay(c) {
+  if (!c) return "";
+  const v = c.value !== null && c.value !== undefined ? String(c.value) : "—";
+  return c.unit ? `${v} ${c.unit}` : v;
+}
+
+function renderProvenanceStripHtml(verifiedClaims) {
+  if (!Array.isArray(verifiedClaims) || !verifiedClaims.length) return "";
+  const chipsHtml = verifiedClaims.map((c, idx) => {
+    const pm = getProvenanceMeta(c?.provenance_kind);
+    const hasN = c?.sample_size !== null && c?.sample_size !== undefined && Number.isFinite(Number(c.sample_size));
+    const nStr = hasN ? `N=${Number(c.sample_size).toLocaleString("en-US")}` : "";
+    const valStr = formatClaimValueDisplay(c);
+    const ariaParts = [
+      `断言 ${c.claim_id || idx + 1}`,
+      pm.label,
+      valStr,
+      nStr,
+      c.sql_or_op_digest ? `来源 ${c.sql_or_op_digest}` : ""
+    ].filter(Boolean);
+    return `
+      <button
+        type="button"
+        class="claim-prov-trigger claim-prov-chip"
+        data-claim-idx="${idx}"
+        data-provenance-kind="${escapeHtml(pm.kind)}"
+        aria-label="${escapeHtml(ariaParts.join(" · "))}"
+      >
+        <span class="prov-pill ${pm.cls}">${pm.short}</span>
+        <span class="claim-prov-id">${escapeHtml(c.claim_id || `c${idx + 1}`)}</span>
+        <span class="claim-prov-val">${escapeHtml(valStr)}</span>
+        ${nStr ? `<span class="prov-n-pill">${escapeHtml(nStr)}</span>` : ""}
+      </button>
+    `;
+  }).join("");
+  return `
+    <section class="report-provenance-strip" id="reportProvenanceStrip" aria-label="核验断言 Provenance 2.0 溯源速览">
+      <div class="report-provenance-hd">
+        <span>核验断言溯源（Provenance 2.0 · 悬停查看 SQL/算子与样本量）</span>
+        <span class="report-provenance-cnt">${verifiedClaims.length} 项</span>
+      </div>
+      <div class="report-provenance-chips">${chipsHtml}</div>
+    </section>
+  `;
+}
+
+function enrichReportClaimsTable(containerEl, verifiedClaims) {
+  if (!containerEl || !Array.isArray(verifiedClaims) || !verifiedClaims.length) return;
+  const byId = new Map();
+  verifiedClaims.forEach((c, idx) => {
+    if (c && c.claim_id) byId.set(String(c.claim_id).trim(), { claim: c, idx });
+  });
+  if (!byId.size) return;
+
+  containerEl.querySelectorAll("table tbody tr").forEach(tr => {
+    const firstTd = tr.querySelector("td");
+    if (!firstTd) return;
+    const rawKey = (firstTd.textContent || "").trim().replace(/^`|`$/g, "");
+    const hit = byId.get(rawKey);
+    if (!hit) return;
+    const { claim, idx } = hit;
+    const pm = getProvenanceMeta(claim.provenance_kind);
+    const hasN = claim.sample_size !== null && claim.sample_size !== undefined && Number.isFinite(Number(claim.sample_size));
+    const nStr = hasN ? `N=${Number(claim.sample_size).toLocaleString("en-US")}` : "";
+    tr.setAttribute("data-provenance-kind", pm.kind);
+    const wrap = document.createElement("span");
+    wrap.className = "claim-prov-trigger claim-prov-inline";
+    wrap.tabIndex = 0;
+    wrap.setAttribute("data-claim-idx", String(idx));
+    wrap.setAttribute("data-provenance-kind", pm.kind);
+    wrap.setAttribute("role", "button");
+    wrap.setAttribute("aria-label", `查看 ${claim.claim_id} 的 ${pm.label} 溯源详情`);
+    wrap.innerHTML = `<span class="prov-pill ${pm.cls}">${pm.short}</span>${nStr ? `<span class="prov-n-pill">${escapeHtml(nStr)}</span>` : ""}`;
+    firstTd.appendChild(document.createTextNode(" "));
+    firstTd.appendChild(wrap);
+  });
+}
+
+let provHideTimer = null;
+
+function hideClaimProvPopover(immediate = false) {
+  const pop = document.getElementById("claimProvPopover");
+  if (!pop) return;
+  if (provHideTimer) {
+    clearTimeout(provHideTimer);
+    provHideTimer = null;
+  }
+  const doHide = () => {
+    pop.hidden = true;
+    pop.setAttribute("aria-hidden", "true");
+    pop.classList.remove("is-visible");
+  };
+  if (immediate) {
+    doHide();
+  } else {
+    provHideTimer = setTimeout(doHide, 130);
+  }
+}
+
+function showClaimProvPopover(triggerEl) {
+  const pop = document.getElementById("claimProvPopover");
+  if (!pop || !triggerEl) return;
+  const idx = Number(triggerEl.getAttribute("data-claim-idx"));
+  const claim = Number.isInteger(idx) ? activeReportVerifiedClaims[idx] : null;
+  if (!claim) return;
+
+  if (provHideTimer) {
+    clearTimeout(provHideTimer);
+    provHideTimer = null;
+  }
+
+  const pm = getProvenanceMeta(claim.provenance_kind);
+  const valStr = formatClaimValueDisplay(claim);
+  const hasN = claim.sample_size !== null && claim.sample_size !== undefined && Number.isFinite(Number(claim.sample_size));
+  const nDisplay = hasN ? `N = ${Number(claim.sample_size).toLocaleString("en-US")}` : "未标注";
+  const digest = typeof claim.sql_or_op_digest === "string" ? claim.sql_or_op_digest.trim() : "";
+
+  pop.innerHTML = `
+    <div class="claim-prov-pop-hd">
+      <span class="prov-pill ${pm.cls}">${pm.short}</span>
+      <span class="claim-prov-pop-kind">${escapeHtml(pm.label)}</span>
+      <span class="claim-prov-pop-id">${escapeHtml(claim.claim_id || "")}</span>
+    </div>
+    <div class="claim-prov-pop-grid">
+      <div class="claim-prov-pop-kv"><span>核验值</span><strong>${escapeHtml(valStr)}</strong></div>
+      <div class="claim-prov-pop-kv"><span>有效样本量</span><strong>${escapeHtml(nDisplay)}</strong></div>
+      ${claim.metric_path ? `<div class="claim-prov-pop-kv is-full"><span>指标路径</span><code>${escapeHtml(claim.metric_path)}</code></div>` : ""}
+      ${claim.artifact_id ? `<div class="claim-prov-pop-kv is-full"><span>产物编号</span><code>${escapeHtml(claim.artifact_id)}</code></div>` : ""}
+    </div>
+    ${digest ? `<div class="claim-prov-pop-digest-wrap"><div class="claim-prov-pop-digest-lbl">SQL / 算子溯源摘要</div><pre class="claim-prov-pop-digest">${escapeHtml(digest)}</pre></div>` : ""}
+    ${claim.claim_text ? `<div class="claim-prov-pop-desc">${escapeHtml(claim.claim_text)}</div>` : ""}
+  `;
+
+  pop.hidden = false;
+  pop.setAttribute("aria-hidden", "false");
+  pop.style.left = "-9999px";
+  pop.style.top = "-9999px";
+
+  const rect = triggerEl.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 720;
+  const pad = 12;
+
+  let left = rect.left + (rect.width / 2) - (popRect.width / 2);
+  left = Math.max(pad, Math.min(vw - popRect.width - pad, left));
+  let top = rect.top - popRect.height - 8;
+  if (top < pad) {
+    top = rect.bottom + 8;
+  }
+  if (top + popRect.height > vh - pad) {
+    top = Math.max(pad, vh - popRect.height - pad);
+  }
+
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(top)}px`;
+  pop.classList.add("is-visible");
+}
+
+function initClaimProvenancePopover() {
+  const richEl = document.getElementById("reportRich");
+  const pop = document.getElementById("claimProvPopover");
+  if (!richEl || !pop) return;
+
+  richEl.addEventListener("mouseover", (e) => {
+    const trig = e.target.closest(".claim-prov-trigger");
+    if (trig) showClaimProvPopover(trig);
+  });
+  richEl.addEventListener("mouseout", (e) => {
+    const trig = e.target.closest(".claim-prov-trigger");
+    if (trig && (!e.relatedTarget || !trig.contains(e.relatedTarget))) {
+      hideClaimProvPopover(false);
+    }
+  });
+  richEl.addEventListener("focusin", (e) => {
+    const trig = e.target.closest(".claim-prov-trigger");
+    if (trig) showClaimProvPopover(trig);
+  });
+  richEl.addEventListener("focusout", (e) => {
+    const trig = e.target.closest(".claim-prov-trigger");
+    if (trig) hideClaimProvPopover(false);
+  });
+  richEl.addEventListener("scroll", () => hideClaimProvPopover(true), { passive: true });
+
+  pop.addEventListener("mouseenter", () => {
+    if (provHideTimer) { clearTimeout(provHideTimer); provHideTimer = null; }
+  });
+  pop.addEventListener("mouseleave", () => hideClaimProvPopover(false));
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") hideClaimProvPopover(true);
+  });
+}
+
+function appendReportMiningLeads(rawLeads) {
+  const leads = normalizeMiningLeads(rawLeads);
+  if (!leads.length) return;
+  const richEl = document.getElementById("reportRich");
+  if (!richEl) return;
+  const oldFooter = richEl.querySelector("#reportMiningLeadsFooter");
+  if (oldFooter) oldFooter.remove();
+  const footer = document.createElement("div");
+  footer.id = "reportMiningLeadsFooter";
+  footer.className = "report-mining-leads-footer";
+  footer.innerHTML = renderMiningLeadsHtml(leads, "report");
+  richEl.appendChild(footer);
+}
+
+function setReportContent(mdText, reportObj = null) {
+  hideClaimProvPopover(true);
+  activeReportObj = reportObj && typeof reportObj === "object" ? reportObj : null;
+  activeReportVerifiedClaims = Array.isArray(activeReportObj?.verified_claims)
+    ? activeReportObj.verified_claims
+    : [];
+
   const raw = mdText || "发起诊断后，在此展示经 verifier.py 核验的结构化诊断报告。";
   document.getElementById("reportBox").textContent = raw;
-  document.getElementById("reportRich").innerHTML = renderMarkdownSafe(raw, { editorial: true });
+  const richEl = document.getElementById("reportRich");
+
+  const antiSycHtml = renderAntiSycophancyCalloutHtml(activeReportObj?.premise_verdicts);
+  const mdHtml = renderMarkdownSafe(raw, { editorial: true });
+  const provStripHtml = renderProvenanceStripHtml(activeReportVerifiedClaims);
+  const leadsHtml = renderMiningLeadsHtml(activeReportObj?.next_mining_leads, "report");
+  const footerHtml = leadsHtml
+    ? `<div id="reportMiningLeadsFooter" class="report-mining-leads-footer">${leadsHtml}</div>`
+    : "";
+
+  richEl.innerHTML = antiSycHtml + mdHtml + provStripHtml + footerHtml;
+  if (activeReportVerifiedClaims.length) {
+    enrichReportClaimsTable(richEl, activeReportVerifiedClaims);
+  }
 }
 
 function setReportMode(mode) {
@@ -703,7 +1245,7 @@ function runQuickJointAnalysis() {
   const q = enabledCnt >= 2
     ? "拉齐相同AMBR对比两组数据的537谱效、权值占比、SU/MU占比和SRS联合分析"
     : "基于537和SRS做AMBR联合分析，统计谱效、权值占比、SU/MU占比并绘图";
-  sendQuestion(q);
+  sendQuestion(q, null, { explicitShortcut: "joint_5step" });
 }
 
 async function selectSession(sid) {
@@ -1348,8 +1890,14 @@ async function displayTurn(turn, idx, seq) {
     resetChartPanel("当前会话尚未发起诊断，暂无证据图表");
     return;
   }
+  const cachedTrace = turn.analysis_id ? turnTraceCache.get(turn.analysis_id) : null;
+  let reportForView = turn.report ? { ...turn.report } : null;
+  if (reportForView && (!Array.isArray(reportForView.next_mining_leads) || !reportForView.next_mining_leads.length) && cachedTrace?.leads?.length) {
+    reportForView.next_mining_leads = cachedTrace.leads;
+  }
   setReportContent(
-    turn.report?.rendered_markdown || turn.report?.direct_answer || turn.checkpoint?.hitl_prompt || "本轮暂无报告正文"
+    turn.report?.rendered_markdown || turn.report?.direct_answer || turn.checkpoint?.hitl_prompt || "本轮暂无报告正文",
+    reportForView
   );
 
   const allArts = turn.artifacts || [];
@@ -2118,7 +2666,7 @@ async function loadTurns() {
           <button class="prompt-row" onclick="sendQuestion('盘点数据字段与流控质量')">盘点数据字段与流控质量</button>
           <button class="prompt-row" onclick="sendQuestion('看看taValue变化')">观测 taValue 时序变化与哨兵分布</button>
           <button class="prompt-row" onclick="sendQuestion('这份数据的spf生效情况怎么样')">审计 SPF 生效漏斗与未生效多因拆解</button>
-          <button class="prompt-row" onclick="sendQuestion('拉齐相同AMBR对比两组数据的537谱效、权值占比、SU/MU占比和SRS联合分析')">执行 537 + SRS 相同 AMBR 5 步联合对照</button>
+          <button class="prompt-row" onclick="sendQuestion('拉齐相同AMBR对比两组数据的537谱效、权值占比、SU/MU占比和SRS联合分析', null, { explicitShortcut: 'joint_5step' })">执行 537 + SRS 相同 AMBR 5 步联合对照</button>
         </div>
       </div>
     `;
@@ -2137,7 +2685,25 @@ async function loadTurns() {
       const isLongAns = !hasChatSummary && !isHitl && (ansText.length > 260 || (ansText.match(/\n/g) || []).length >= 5);
       const hasDetailedReport = Boolean(t.report?.rendered_markdown || t.report?.direct_answer);
       const isActive = idx === turns.length - 1;
+      const cachedTrace = t.analysis_id ? turnTraceCache.get(t.analysis_id) : null;
+
+      const rawEffort = String(
+        t.effort_tier || t.metrics?.effort_tier || pi.effort_tier || cachedTrace?.effortTier || ""
+      ).trim().toUpperCase();
+      const rawCacheHits = Number(
+        t.prompt_cache_hit_tokens ??
+        t.metrics?.prompt_cache_hit_tokens ??
+        t.llm_usage?.prompt_cache_hit_tokens ??
+        cachedTrace?.promptCacheHitTokens ??
+        0
+      );
+
       const metaItems = [`<span class="${st.cls}">${st.text}</span>`];
+      if (rawEffort === "DEEP_DIVE") {
+        metaItems.push('<span class="turn-effort-badge is-deep-dive" title="深度挖掘审计档位">DEEP_DIVE</span>');
+      } else if (rawEffort === "STANDARD") {
+        metaItems.push('<span class="turn-effort-badge is-standard" title="标准审计档位">STANDARD</span>');
+      }
       if (pi.primary_intent) metaItems.push(`<span>${escapeHtml(pi.primary_intent)}</span>`);
       if (metricsTxt) metaItems.push(`<span>指标 ${escapeHtml(metricsTxt)}</span>`);
       if (pi.inherited_from_context || t.plan_action === "DEEPEN_INVESTIGATION" || t.plan_action === "SUPPLEMENT_FACTS") {
@@ -2145,12 +2711,35 @@ async function loadTurns() {
       }
       if (t.plan_action === "CROSS_PLAN_CORRELATE") metaItems.push('<span class="ctx-note">跨计划关联</span>');
       if (pi.detected_time_range) metaItems.push('<span class="ctx-note">时间过滤</span>');
+      if (Number.isFinite(rawCacheHits) && rawCacheHits > 0) {
+        metaItems.push(`<span class="turn-cache-badge" title="KV Cache 前缀命中 Token 数">Cache ${escapeHtml(formatCompactTokens(rawCacheHits))}</span>`);
+      }
 
       const entryClasses = ["turn-entry"];
       if (isActive) entryClasses.push("active");
       if (isRunning) entryClasses.push("is-streaming");
       if (t.status === "FAILED") entryClasses.push("error-entry");
       if (t.status === "CANCELLED") entryClasses.push("cancelled-entry");
+
+      const cachedSteps = cachedTrace && cachedTrace.toolSteps && cachedTrace.toolSteps.size
+        ? Array.from(cachedTrace.toolSteps.values())
+        : (Array.isArray(t.tool_steps) ? t.tool_steps : []);
+      const toolStepsHtml = cachedSteps.length
+        ? `<div class="turn-tool-steps">${renderToolStepsListHtml(cachedSteps)}</div>`
+        : "";
+
+      const cachedGates = (cachedTrace && Array.isArray(cachedTrace.gateBadges) && cachedTrace.gateBadges.length)
+        ? cachedTrace.gateBadges
+        : (Array.isArray(t.gate_events) ? t.gate_events : []);
+      const gateBadgesHtml = cachedGates.length
+        ? `<div class="turn-gate-badges">${renderGateBadgesHtml(cachedGates)}</div>`
+        : "";
+
+      const hasRefutedPremise = Array.isArray(t.report?.premise_verdicts) &&
+        t.report.premise_verdicts.some(v => String(v?.verdict || "").trim().toUpperCase() === "REFUTED");
+      const refutedBadgeHtml = hasRefutedPremise
+        ? '<div class="turn-refuted-pill" role="alert"><span class="anti-sycophancy-badge">反迎合纠偏 · REFUTED</span><span>实测数据与提问预设方向相反，详见右侧报告</span></div>'
+        : "";
 
       let bodyHtml = "";
       if (isHitl) {
@@ -2169,6 +2758,11 @@ async function loadTurns() {
         `;
       }
 
+      const rawLeads = (Array.isArray(t.report?.next_mining_leads) && t.report.next_mining_leads.length)
+        ? t.report.next_mining_leads
+        : (cachedTrace?.leads || []);
+      const leadsHtml = (!isHitl && !isRunning) ? renderMiningLeadsHtml(rawLeads, "chat") : "";
+
       const reportLinkHtml = hasDetailedReport
         ? `<button type="button" class="turn-report-link" aria-current="${isActive ? "true" : "false"}" onclick="focusTurnReport(event, ${idx})">${isActive ? "右侧已同步详尽报告" : "右侧查看详尽报告 →"}</button>`
         : "";
@@ -2178,7 +2772,11 @@ async function loadTurns() {
             <span class="turn-q-marker">问</span>
             <div class="turn-q">${escapeHtml(t.question)}</div>
           </div>
+          ${toolStepsHtml}
+          ${gateBadgesHtml}
+          ${refutedBadgeHtml}
           ${bodyHtml}
+          ${leadsHtml}
           <div class="turn-meta">
             <div class="turn-meta-info">${metaItems.join('<span class="turn-meta-sep">·</span>')}</div>
             ${reportLinkHtml}
@@ -2296,8 +2894,12 @@ function abortLocalStreamView() {
 function buildStreamingEntryController(articleEl, initialStepLabel = "解析输入与记忆") {
   const box = document.getElementById("turnStream");
   const stepEl = articleEl.querySelector(".turn-step-line");
+  const toolStepsEl = articleEl.querySelector(".turn-tool-steps");
+  const gateBadgesEl = articleEl.querySelector(".turn-gate-badges");
   const bodySlot = articleEl.querySelector(".turn-stream-slot");
+  const leadsSlot = articleEl.querySelector(".turn-leads-slot");
   const statusEl = articleEl.querySelector(".turn-stream-status");
+  const metaInfoEl = articleEl.querySelector(".turn-meta-info");
   const stopInlineBtn = articleEl.querySelector(".turn-inline-stop");
 
   const scrollBottom = () => {
@@ -2307,12 +2909,72 @@ function buildStreamingEntryController(articleEl, initialStepLabel = "解析输�
   const steps = initialStepLabel ? [{ label: initialStepLabel, kind: "normal", completed: false }] : [];
   if (stepEl) stepEl.innerHTML = renderStepTrailHtml(steps);
 
+  const toolStepsMap = new Map(); // call_id -> { el, data }
+  const gateBadgesList = [];
+  let cachedLeads = [];
+  let metaEffortTier = "";
+  let metaCacheHitTokens = 0;
+
+  const syncTraceCache = (aid) => {
+    const tr = getOrCreateTurnTrace(aid);
+    if (!tr) return;
+    toolStepsMap.forEach((entry, cid) => tr.toolSteps.set(cid, entry.data));
+    if (gateBadgesList.length) tr.gateBadges = gateBadgesList.slice();
+    if (cachedLeads.length) tr.leads = cachedLeads.slice();
+    if (metaEffortTier) tr.effortTier = metaEffortTier;
+    if (metaCacheHitTokens > 0) tr.promptCacheHitTokens = metaCacheHitTokens;
+  };
+
+  const renderLiveMetaBadges = () => {
+    if (!metaInfoEl) return;
+    let effEl = metaInfoEl.querySelector(".turn-effort-badge");
+    if (metaEffortTier === "DEEP_DIVE" || metaEffortTier === "STANDARD") {
+      if (!effEl) {
+        const sep = document.createElement("span");
+        sep.className = "turn-meta-sep turn-live-eff-sep";
+        sep.textContent = "·";
+        effEl = document.createElement("span");
+        metaInfoEl.appendChild(sep);
+        metaInfoEl.appendChild(effEl);
+      }
+      effEl.className = `turn-effort-badge ${metaEffortTier === "DEEP_DIVE" ? "is-deep-dive" : "is-standard"}`;
+      effEl.textContent = metaEffortTier;
+      effEl.title = metaEffortTier === "DEEP_DIVE" ? "深度挖掘审计档位" : "标准审计档位";
+    }
+    let cacheEl = metaInfoEl.querySelector(".turn-cache-badge");
+    if (metaCacheHitTokens > 0) {
+      if (!cacheEl) {
+        const sep = document.createElement("span");
+        sep.className = "turn-meta-sep turn-live-cache-sep";
+        sep.textContent = "·";
+        cacheEl = document.createElement("span");
+        metaInfoEl.appendChild(sep);
+        metaInfoEl.appendChild(cacheEl);
+      }
+      cacheEl.className = "turn-cache-badge";
+      cacheEl.textContent = `Cache ${formatCompactTokens(metaCacheHitTokens)}`;
+      cacheEl.title = "KV Cache 前缀命中 Token 数";
+    }
+  };
+
   return {
     el: articleEl,
     analysisId: articleEl.getAttribute("data-analysis-id") || "",
     setAnalysisId(aid) {
       this.analysisId = aid || "";
       articleEl.setAttribute("data-analysis-id", this.analysisId);
+      syncTraceCache(this.analysisId);
+    },
+    updateMetaBadges({ effortTier, promptCacheHitTokens } = {}) {
+      if (effortTier) {
+        metaEffortTier = String(effortTier).trim().toUpperCase();
+      }
+      if (promptCacheHitTokens !== undefined && promptCacheHitTokens !== null) {
+        const v = Number(promptCacheHitTokens);
+        if (Number.isFinite(v) && v > 0) metaCacheHitTokens = Math.round(v);
+      }
+      renderLiveMetaBadges();
+      syncTraceCache(this.analysisId);
     },
     pushStep(label, kind = "normal", completed = false) {
       const clean = String(label || "").trim();
@@ -2328,6 +2990,80 @@ function buildStreamingEntryController(articleEl, initialStepLabel = "解析输�
         stepEl.hidden = false;
         stepEl.innerHTML = renderStepTrailHtml(steps);
       }
+      scrollBottom();
+    },
+    upsertToolStep(evData) {
+      if (!evData || typeof evData !== "object") return;
+      const callId = String(
+        evData.call_id ||
+        `step_${evData.step_no != null ? evData.step_no : (toolStepsMap.size + 1)}_${evData.tool_name || "tool"}`
+      );
+      const prev = toolStepsMap.get(callId);
+      const merged = {
+        ...(prev ? prev.data : {}),
+        ...evData,
+        call_id: callId,
+        sql_or_params_preview: (evData.sql_or_params_preview !== undefined && evData.sql_or_params_preview !== null && evData.sql_or_params_preview !== "")
+          ? evData.sql_or_params_preview
+          : (prev ? prev.data.sql_or_params_preview : ""),
+        ui_step_label: evData.ui_step_label || (prev ? prev.data.ui_step_label : "")
+      };
+      const phase = normalizeToolStepPhase(merged.phase);
+      merged.phase = phase;
+
+      if (toolStepsEl) {
+        toolStepsEl.hidden = false;
+        let cardEl = prev ? prev.el : null;
+        if (cardEl && cardEl.isConnected) {
+          const wasOpen = cardEl.open;
+          cardEl.className = `tool-step-card phase-${phase}`;
+          cardEl.innerHTML = renderToolStepCardInnerHtml(merged);
+          cardEl.open = wasOpen;
+        } else {
+          cardEl = document.createElement("details");
+          cardEl.className = `tool-step-card phase-${phase}`;
+          cardEl.setAttribute("data-call-id", callId);
+          cardEl.innerHTML = renderToolStepCardInnerHtml(merged);
+          toolStepsEl.appendChild(cardEl);
+        }
+        toolStepsMap.set(callId, { el: cardEl, data: merged });
+      } else {
+        toolStepsMap.set(callId, { el: null, data: merged });
+      }
+
+      const stepLabel = merged.ui_step_label || (merged.tool_name ? `${merged.tool_name}${merged.op ? ` · ${merged.op}` : ""}` : "");
+      if (stepLabel) {
+        this.pushStep(stepLabel, phase === "error" ? "repair" : "normal", phase === "completed");
+      }
+      syncTraceCache(this.analysisId);
+      scrollBottom();
+    },
+    pushGateBadge(evData) {
+      if (!evData || typeof evData !== "object") return;
+      gateBadgesList.push(evData);
+      const meta = formatGateBadgeMeta(evData);
+      if (gateBadgesEl) {
+        gateBadgesEl.hidden = false;
+        gateBadgesEl.innerHTML = renderGateBadgesHtml(gateBadgesList);
+      }
+      this.pushStep(
+        evData.ui_step_label || `反偏差门禁 ${meta.text}`,
+        meta.verdictShort === "LOOPBACK" || meta.verdictShort === "BUDGET_FREEZE" ? "repair" : "normal",
+        meta.verdictShort === "PASS"
+      );
+      syncTraceCache(this.analysisId);
+      scrollBottom();
+    },
+    renderMiningLeads(rawLeads) {
+      const leads = normalizeMiningLeads(rawLeads);
+      if (!leads.length) return;
+      cachedLeads = leads;
+      if (leadsSlot) {
+        leadsSlot.hidden = false;
+        leadsSlot.innerHTML = renderMiningLeadsHtml(leads, "chat");
+      }
+      appendReportMiningLeads(leads);
+      syncTraceCache(this.analysisId);
       scrollBottom();
     },
     renderHitl(hitlData) {
@@ -2351,12 +3087,24 @@ function buildStreamingEntryController(articleEl, initialStepLabel = "解析输�
       const summaryTxt = (typeof rep.chat_summary === "string" && rep.chat_summary.trim())
         ? rep.chat_summary.trim()
         : (rep.direct_answer || "");
+      const hasRefuted = Array.isArray(rep.premise_verdicts) &&
+        rep.premise_verdicts.some(v => String(v?.verdict || "").trim().toUpperCase() === "REFUTED");
+      const refutedHtml = hasRefuted
+        ? '<div class="turn-refuted-pill" role="alert"><span class="anti-sycophancy-badge">反迎合纠偏 · REFUTED</span><span>实测数据与提问预设方向相反，详见右侧报告</span></div>'
+        : "";
       if (summaryTxt && bodySlot) {
         bodySlot.hidden = false;
-        bodySlot.innerHTML = `<div class="turn-a-wrap is-summary"><div class="turn-a-md">${renderMarkdownSafe(summaryTxt)}</div></div>`;
+        bodySlot.innerHTML = `${refutedHtml}<div class="turn-a-wrap is-summary"><div class="turn-a-md">${renderMarkdownSafe(summaryTxt)}</div></div>`;
       }
-      if (rep.rendered_markdown || rep.direct_answer) {
-        setReportContent(rep.rendered_markdown || rep.direct_answer);
+      const repWithLeads = { ...rep };
+      if ((!Array.isArray(repWithLeads.next_mining_leads) || !repWithLeads.next_mining_leads.length) && cachedLeads.length) {
+        repWithLeads.next_mining_leads = cachedLeads;
+      }
+      if (repWithLeads.rendered_markdown || repWithLeads.direct_answer) {
+        setReportContent(repWithLeads.rendered_markdown || repWithLeads.direct_answer, repWithLeads);
+      }
+      if (Array.isArray(rep.next_mining_leads) && rep.next_mining_leads.length) {
+        this.renderMiningLeads(rep.next_mining_leads);
       }
       if (statusEl) {
         statusEl.className = "status-ok turn-stream-status";
@@ -2383,7 +3131,7 @@ function buildStreamingEntryController(articleEl, initialStepLabel = "解析输�
   };
 }
 
-function createOptimisticStreamingTurn(question) {
+function createOptimisticStreamingTurn(question, effortTier = activeEffortTier) {
   const box = document.getElementById("turnStream");
   if (box.querySelector(".empty-chat")) {
     box.innerHTML = "";
@@ -2405,7 +3153,10 @@ function createOptimisticStreamingTurn(question) {
       <div class="turn-q">${escapeHtml(question)}</div>
     </div>
     <div class="turn-step-line"></div>
+    <div class="turn-tool-steps" hidden></div>
+    <div class="turn-gate-badges" hidden></div>
     <div class="turn-stream-slot" hidden></div>
+    <div class="turn-leads-slot" hidden></div>
     <div class="turn-meta">
       <div class="turn-meta-info">
         <span class="ctx-note turn-stream-status">实时诊断中</span>
@@ -2415,7 +3166,9 @@ function createOptimisticStreamingTurn(question) {
   `;
   box.appendChild(art);
   box.scrollTop = box.scrollHeight;
-  return buildStreamingEntryController(art, "解析输入与记忆");
+  const bundle = buildStreamingEntryController(art, "解析输入与记忆");
+  if (effortTier) bundle.updateMetaBadges({ effortTier });
+  return bundle;
 }
 
 function convertTurnEntryToStreaming(articleEl, questionFallback, initialStep = "已确认口径，恢复诊断执行") {
@@ -2430,7 +3183,10 @@ function convertTurnEntryToStreaming(articleEl, questionFallback, initialStep = 
       <div class="turn-q">${escapeHtml(qText)}</div>
     </div>
     <div class="turn-step-line"></div>
+    <div class="turn-tool-steps" hidden></div>
+    <div class="turn-gate-badges" hidden></div>
     <div class="turn-stream-slot" hidden></div>
+    <div class="turn-leads-slot" hidden></div>
     <div class="turn-meta">
       <div class="turn-meta-info">
         <span class="ctx-note turn-stream-status">实时诊断中</span>
@@ -2526,6 +3282,12 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
     es.addEventListener("status", (e) => {
       const d = safeParse(e.data);
       if (d.ui_step_label) entryBundle.pushStep(d.ui_step_label);
+      if (d.effort_tier || d.prompt_cache_hit_tokens) {
+        entryBundle.updateMetaBadges({
+          effortTier: d.effort_tier,
+          promptCacheHitTokens: d.prompt_cache_hit_tokens
+        });
+      }
     });
 
     es.addEventListener("resync_required", (e) => {
@@ -2586,6 +3348,11 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
       entryBundle.pushStep(mapPlannerDecisionStep(d));
     });
 
+    es.addEventListener("sql_or_tool_step", (e) => {
+      const d = safeParse(e.data);
+      entryBundle.upsertToolStep(d);
+    });
+
     es.addEventListener("tool_started", (e) => {
       const d = safeParse(e.data);
       const fallback = d.tool_name ? `执行 ${d.tool_name}${d.op ? ` · ${d.op}` : ""}` : "采集数据证据";
@@ -2631,6 +3398,11 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
       }
     });
 
+    es.addEventListener("gate_evaluated", (e) => {
+      const d = safeParse(e.data);
+      entryBundle.pushGateBadge(d);
+    });
+
     es.addEventListener("gate_loopback", (e) => {
       const d = safeParse(e.data);
       const roundStr = d.loop_round ? ` (${d.loop_round}/${d.max_gate_loops || 2})` : "";
@@ -2650,16 +3422,35 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
       setStreamingUiBusy(false);
     });
 
+    es.addEventListener("mining_leads_ready", (e) => {
+      const d = safeParse(e.data);
+      const leads = Array.isArray(d.leads) ? d.leads : (Array.isArray(d.next_mining_leads) ? d.next_mining_leads : []);
+      if (leads.length && sessionId === activeSessionId) {
+        entryBundle.renderMiningLeads(leads);
+      }
+    });
+
     const onReportEvent = (e) => {
       const d = safeParse(e.data);
       const rep = d.report || ((d.rendered_markdown || d.direct_answer || d.chat_summary) ? d : null);
+      if (d.effort_tier || d.prompt_cache_hit_tokens || d.metrics?.prompt_cache_hit_tokens) {
+        entryBundle.updateMetaBadges({
+          effortTier: d.effort_tier || d.metrics?.effort_tier,
+          promptCacheHitTokens: d.prompt_cache_hit_tokens ?? d.metrics?.prompt_cache_hit_tokens
+        });
+      }
       entryBundle.pushStep(d.ui_step_label || "零幻觉核验通过", "normal", true);
       if (rep && sessionId === activeSessionId) {
         entryBundle.renderReportPreview(rep);
       }
+      const eventLeads = Array.isArray(d.next_mining_leads) ? d.next_mining_leads : (Array.isArray(d.leads) ? d.leads : []);
+      if (eventLeads.length && sessionId === activeSessionId) {
+        entryBundle.renderMiningLeads(eventLeads);
+      }
     };
     es.addEventListener("report_ready", onReportEvent);
     es.addEventListener("report", onReportEvent);
+    es.addEventListener("turn_completed", onReportEvent);
 
     es.addEventListener("turn_error", (e) => {
       const d = safeParse(e.data);
@@ -2673,7 +3464,20 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
       }
     });
 
-    es.addEventListener("done", finalizeStream);
+    es.addEventListener("done", (e) => {
+      const d = safeParse(e.data);
+      if (d.effort_tier || d.prompt_cache_hit_tokens) {
+        entryBundle.updateMetaBadges({
+          effortTier: d.effort_tier,
+          promptCacheHitTokens: d.prompt_cache_hit_tokens
+        });
+      }
+      const doneLeads = Array.isArray(d.next_mining_leads) ? d.next_mining_leads : (Array.isArray(d.leads) ? d.leads : []);
+      if (doneLeads.length && sessionId === activeSessionId) {
+        entryBundle.renderMiningLeads(doneLeads);
+      }
+      finalizeStream();
+    });
     es.onerror = finalizeStream;
   });
 }
@@ -2720,21 +3524,25 @@ async function cancelActiveTurn() {
   }
 }
 
-async function sendQuestion(customQ, customScope) {
+async function sendQuestion(customQ, customScope, opts = null) {
   if (!activeSessionId) return alert("请先创建会话");
   if (isTurnBusy()) return;
   const inputEl = document.getElementById("qInput");
   const q = (customQ != null ? customQ : inputEl.value).trim();
   if (!q) return;
   if (customQ == null) { inputEl.value = ""; autoGrowInput(inputEl); }
-  const payload = { question: q };
+  const effortTier = activeEffortTier || "STANDARD";
+  const payload = { question: q, effort_tier: effortTier };
   if (customScope) payload.scope = customScope;
+  if (opts && opts.explicitShortcut) {
+    payload.explicit_shortcut = String(opts.explicitShortcut);
+  }
 
   const sid = activeSessionId;
   activeTurnController = new AbortController();
   activeTurnSessionId = sid;
   setStreamingUiBusy(true);
-  const entryBundle = createOptimisticStreamingTurn(q);
+  const entryBundle = createOptimisticStreamingTurn(q, effortTier);
   setReportContent(`正在分析「${q}」，实时推理与证据采集中（可点击“停止”随时中断）...`);
 
   try {
@@ -3184,6 +3992,27 @@ function renderChartFromSpec(spec) {
   const existing = echarts.getInstanceByDom(el);
   if (existing) existing.dispose();
   el.innerHTML = "";
+
+  // v7.0 emit_chart 动态自定义 ECharts 5 图表直通渲染
+  const customOption = (spec.echarts_option && typeof spec.echarts_option === "object")
+    ? spec.echarts_option
+    : ((cbSpec.mode === "custom_echarts" && cbSpec.echarts_option && typeof cbSpec.echarts_option === "object") ? cbSpec.echarts_option : null);
+  if (customOption) {
+    updateBrushSwitchVisibility(false);
+    const facetCnt = Array.isArray(spec.facet_cells) ? spec.facet_cells.length : 1;
+    const customH = Math.max(containerH, facetCnt >= 3 ? (110 + facetCnt * 150) : containerH, 260);
+    const innerCustom = document.createElement("div");
+    innerCustom.className = "chart-canvas-inner";
+    innerCustom.style.height = `${customH}px`;
+    innerCustom.style.minHeight = `${customH}px`;
+    el.appendChild(innerCustom);
+    const chartCustom = echarts.init(innerCustom, light ? null : "dark");
+    currentChart = chartCustom;
+    const optClone = JSON.parse(JSON.stringify(customOption));
+    optClone.backgroundColor = bgChart;
+    chartCustom.setOption(optClone, true);
+    return;
+  }
 
   // 若为多梳齿 slot_sym_ktc_heatmap，先在 #chartBox 顶部挂载吸顶 Ktc 筛选芯片栏
   let ktcBarH = 0;
@@ -5017,7 +5846,11 @@ async function submitImport() {
   }
 }
 
-window.addEventListener("resize", () => { scheduleChartReflow(120); });
+window.addEventListener("resize", () => {
+  hideClaimProvPopover(true);
+  scheduleChartReflow(120);
+});
+initClaimProvenancePopover();
 refreshAll();
 </script>
 </body>

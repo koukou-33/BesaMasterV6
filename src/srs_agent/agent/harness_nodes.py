@@ -23,31 +23,45 @@ import duckdb
 from langgraph.config import get_stream_writer
 from langgraph.types import interrupt
 
-from ..cancel import get_active_cancel_token
+from ..cancel import OperationCancelledError, get_active_cancel_token
 from ..data.duckdb_session import _SCHEMA_CACHE, bind_primary_metric_view, open_session_duckdb
 from ..data.header_norm import sql_ident
 from ..data.waveform import extract_causal_coupling_series
 from ..knowledge.causal_graph import find_causal_graph_for_metric
 from ..knowledge.playbook import PlaybookLibrary
+from ..knowledge.skills import SKILL_IDS, SkillRegistry, run_load_skill
 from ..llm.client import InternalLLMClient
-from ..logging_ctx import bind_log_context, get_turn_llm_usage
+from ..logging_ctx import (
+    bind_log_context,
+    get_turn_llm_usage,
+    get_turn_prompt_cache_hit_tokens,
+)
 from ..reporting.renderer import render_final_report_markdown
 from ..reporting.templates_by_intent import sanitize_chat_summary_text
+from ..safe_sql import UnsafeSqlError
 from ..schemas import (
     AnalysisContext,
     AnalyzeSeriesOp,
     ArtifactRef,
     BudgetConfig,
     ChartType,
+    ClaimableMetric,
     ComputeStatsOp,
+    ConclusionKind,
+    ConclusionProposal,
     DatasetAsset,
+    DomainFact,
     DrillLevel,
     EvidenceType,
+    FactCategory,
     FinalReport,
+    FocusFrame,
     GoalItem,
     HypothesisStatus,
     InputInterpretationResult,
     IntentParseResult,
+    InvestigationPlan,
+    InvestigationStage,
     PlanAction,
     PrimaryIntent,
     ScopeFilter,
@@ -56,22 +70,40 @@ from ..schemas import (
     ToolArtifact,
     compute_mount_config_hash,
     compute_scope_hash,
+    safe_json_dumps,
+    sanitize_json_value,
 )
 from ..tools.analyze_series import run_analyze_series
 from ..tools.compute_stats import run_compute_stats
-from ..tools.drilldown_and_sql import run_explain_result, run_safe_sql_tool
+from ..tools.discover_workspace import run_discover_workspace
+from ..tools.drilldown_and_sql import (
+    SqlColumnNotFoundError,
+    run_explain_result,
+    run_safe_sql_tool,
+)
 from ..tools.inspect_schema import run_inspect_schema
 from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime, compute_zoom_invariant_semantic_fingerprint
-from ..tools.render_chart import render_causal_coupling_chart, run_render_chart
+from ..tools.render_chart import (
+    render_causal_coupling_chart,
+    run_emit_chart,
+    run_render_chart,
+)
 from ..tools.search_knowledge import run_search_knowledge
+from ..tools.stat_tools import run_stat_tool
 from .context_assembler import ContextAssembler
+from .critic_gate import evaluate_critic_gate
 from .gate import (
     SemanticDedupGuard,
     estimate_effective_window_slots,
     evaluate_cyclic_closure_gate,
 )
 from .input_interpreter import interpret_input_online_or_offline
+from .investigator import (
+    append_tool_result_message,
+    record_sql_error_state,
+    run_investigator_step,
+)
 from .memory import (
     _upsert_causal_evaluation_into_ledger,
     _upsert_known_event,
@@ -80,12 +112,23 @@ from .memory import (
     collect_reusable_artifacts,
     compute_uncovered_verification_metrics,
     get_linked_plans,
+    normalize_incoming_fact,
+    parse_fact_from_raw_text,
     refresh_hypothesis_physics_alignment,
     sync_legacy_subject_assertion_into_memory,
 )
-from .redlines import enforce_rl6_monotonic_focus_lock
-from .state import AgentGraphState, PlannedToolCall, PlannerDecision
-from .synthesizer import MAX_VERIFIER_REPAIRS, run_synthesis_superstep
+from .redlines import check_v70_intake_redlines, enforce_rl6_monotonic_focus_lock
+from .state import (
+    AgentGraphState,
+    PlannedToolCall,
+    PlannerDecision,
+    default_v70_state_fields,
+)
+from .synthesizer import (
+    MAX_VERIFIER_REPAIRS,
+    run_synthesis_superstep,
+    synthesize_v70_report,
+)
 
 EventCallback = Callable[[str, dict[str, Any]], None]
 
@@ -2607,3 +2650,1539 @@ def route_after_verify(
     if state.get("final_report") is None:
         return "repair_loop"
     return "end"
+
+
+# ============================================================================
+# BesaMaster v7.0-Lean: Unified Single-Loop CodeAgent Nodes (Nodes 1 ~ 5)
+# ============================================================================
+
+_V70_ROLE_ARM_EQ_RE = re.compile(r"\brole_arm\s*=\s*['\"]([AB])['\"]", re.IGNORECASE)
+_V70_ROLE_ARM_IN_RE = re.compile(
+    r"\brole_arm\s+IN\s*\(\s*([^)]+)\)",
+    re.IGNORECASE,
+)
+
+
+def is_v70_codeagent_enabled(llm_client: Any, settings: Any | None = None) -> bool:
+    """判定是否启用 BesaMaster v7.0-Lean 统一单环 CodeAgent 主轨。
+
+    100% 保护存量兼容：
+    - `settings.playbook_only=True` -> False（强制走 v6.2 确定性 Playbook 轨）
+    - 离线模式（`is_live=False`）或仅实现 `chat_json()` 的旧 mock LLM -> False（100% 走 v6.2 旧轨）
+    - 在线且具备 `chat_messages` 能力的 LLM 客户端 -> True（走 v7.0 单环 CodeAgent 轨）
+    """
+    if settings is not None and bool(getattr(settings, "playbook_only", False)):
+        return False
+    return bool(
+        llm_client is not None
+        and bool(getattr(llm_client, "is_live", False))
+        and callable(getattr(llm_client, "chat_messages", None))
+    )
+
+
+def _infer_covered_dataset_ids_for_query(
+    *,
+    call_ds_ids: list[str],
+    has_ab_arms: bool,
+    ab_arm_dataset_ids: dict[str, str],
+    sql_or_where_texts: list[str],
+    rows: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """推断单次 SQL / stat_tool 执行实际覆盖的 dataset_id 集合（供 SOL-01 INV-5 精确审计）。"""
+    base_ids = [str(d) for d in call_ds_ids if d]
+    if not has_ab_arms or len(ab_arm_dataset_ids) < 2:
+        return base_ids
+
+    arm_a_id = str(ab_arm_dataset_ids.get("A") or "")
+    arm_b_id = str(ab_arm_dataset_ids.get("B") or "")
+    combined_sql = "\n".join(t for t in sql_or_where_texts if t)
+
+    if combined_sql:
+        mentioned_arms: set[str] = set()
+        for m in _V70_ROLE_ARM_EQ_RE.finditer(combined_sql):
+            mentioned_arms.add(m.group(1).upper())
+        for m_in in _V70_ROLE_ARM_IN_RE.finditer(combined_sql):
+            inner = m_in.group(1)
+            for arm_lit in re.findall(r"['\"]([AB])['\"]", inner, re.IGNORECASE):
+                mentioned_arms.add(arm_lit.upper())
+        if arm_a_id and arm_a_id in combined_sql:
+            mentioned_arms.add("A")
+        if arm_b_id and arm_b_id in combined_sql:
+            mentioned_arms.add("B")
+        if mentioned_arms == {"A"} and arm_a_id:
+            return [arm_a_id]
+        if mentioned_arms == {"B"} and arm_b_id:
+            return [arm_b_id]
+
+    if isinstance(rows, list) and rows:
+        row_ds: list[str] = []
+        has_arm_or_ds_col = False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if "role_arm" in row or "dataset_id" in row:
+                has_arm_or_ds_col = True
+            raw_arm = str(row.get("role_arm") or "").strip().upper()
+            if raw_arm in ab_arm_dataset_ids:
+                did = str(ab_arm_dataset_ids[raw_arm])
+                if did and did not in row_ds:
+                    row_ds.append(did)
+            raw_did = str(row.get("dataset_id") or "").strip()
+            if raw_did and raw_did not in row_ds:
+                row_ds.append(raw_did)
+        if has_arm_or_ds_col and row_ds:
+            return row_ds
+
+    return base_ids
+
+
+def _merge_artifact_claims_into_registry(
+    claim_registry: dict[str, dict[str, Any]],
+    artifact: ToolArtifact,
+) -> tuple[dict[str, dict[str, Any]], int]:
+    """将工具产物中的 ClaimableMetric 合入纯 JSON claim_registry，返回本步新增紧凑摘要与数量。"""
+    mp_to_cid: dict[str, str] = {}
+    for cid, entry in claim_registry.items():
+        if isinstance(entry, dict) and entry.get("metric_path"):
+            mp_to_cid[str(entry["metric_path"])] = str(cid)
+
+    next_idx = len(claim_registry) + 1
+    new_briefs: dict[str, dict[str, Any]] = {}
+    added_cnt = 0
+
+    for raw_mp, raw_cm in (artifact.claimable_metrics or {}).items():
+        cm = (
+            raw_cm
+            if isinstance(raw_cm, ClaimableMetric)
+            else ClaimableMetric.model_validate(raw_cm)
+        )
+        mp = str(cm.metric_path or raw_mp)
+        if mp in mp_to_cid:
+            cid = mp_to_cid[mp]
+        else:
+            while f"c{next_idx}" in claim_registry:
+                next_idx += 1
+            cid = f"c{next_idx}"
+            next_idx += 1
+            mp_to_cid[mp] = cid
+            added_cnt += 1
+
+        dumped = cm.model_dump(mode="json")
+        claim_registry[cid] = dumped
+        new_briefs[cid] = {
+            "metric_path": mp,
+            "label": cm.label,
+            "value": cm.value,
+            "unit": cm.unit,
+            "sample_size": cm.sample_size,
+            "coverage_status": cm.coverage_status,
+        }
+    return new_briefs, added_cnt
+
+
+def _build_compact_v70_tool_payload(
+    *,
+    tool_name: str,
+    op_label: str,
+    artifact: ToolArtifact,
+    registered_claims: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 3500 chars 由 append_tool_result_message 兜底）。"""
+    sd = artifact.summary_dict if isinstance(artifact.summary_dict, dict) else {}
+    payload: dict[str, Any] = {
+        "artifact_id": artifact.artifact_id,
+        "tool_name": tool_name,
+        "op": op_label,
+        "row_count": artifact.row_count,
+        "coverage_status": artifact.coverage_status,
+        "brief_highlights": artifact.brief_highlights,
+    }
+    if registered_claims:
+        payload["registered_claims"] = registered_claims
+    if artifact.limitations:
+        payload["limitations"] = list(artifact.limitations[:4])
+
+    if tool_name == "discover_workspace":
+        for k in (
+            "views_available",
+            "datasets_summary",
+            "matched_columns",
+            "matched_count",
+            "total_columns_indexed",
+        ):
+            if k in sd:
+                payload[k] = sd[k]
+    elif tool_name == "load_skill":
+        for k in ("skill_id", "title", "anti_bias_checklist", "recommended_ops", "sql_patterns", "sop_text"):
+            if k in sd:
+                payload[k] = sd[k]
+    elif tool_name == "run_sql":
+        rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
+        if isinstance(rows, list):
+            payload["rows"] = rows[:15]
+            payload["total_rows"] = len(rows)
+        if sd.get("truncation_hint"):
+            payload["truncation_hint"] = sd["truncation_hint"]
+        if "audit_row_count" in sd:
+            payload["audit_row_count"] = sd["audit_row_count"]
+    elif tool_name == "run_stat_tool":
+        compact_sd = {
+            k: v
+            for k, v in sd.items()
+            if k not in ("raw_samples", "sample_values", "bootstrap_samples")
+        }
+        payload["stat_summary"] = compact_sd
+    elif tool_name == "emit_chart":
+        payload["chart"] = {
+            "chart_type": sd.get("chart_type") or op_label,
+            "title": sd.get("title"),
+            "row_count": artifact.row_count,
+            "empty": bool(sd.get("empty")),
+            "downsampled": bool(sd.get("downsampled")),
+            "has_chart_spec": bool(artifact.chart_spec_path),
+        }
+    else:
+        if sd:
+            payload["summary"] = sd
+    return sanitize_json_value(payload)
+
+
+def _trim_v70_checkpoint_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """在终态落盘前压缩过长的历史 tool 消息内容以控制 20 轮检查点体积 < 1MB，
+    同时 100% 字节级保留 messages[0]（静态系统前缀）与 messages[1]（动态轮次上下文）。
+    """
+    out: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages or []):
+        cp = dict(msg)
+        if idx >= 2 and cp.get("role") == "tool":
+            content = str(cp.get("content") or "")
+            if len(content) > 1000:
+                cp["content"] = content[:600] + "... [checkpoint_trimmed]"
+        out.append(cp)
+    return out
+
+
+# ---------------- v7.0 Node 1: 0-LLM Intake Guard ----------------
+
+
+def v70_intake_node(
+    state: AgentGraphState,
+    rt: ToolRuntime,
+    llm_client: InternalLLMClient | None = None,
+    playbooks: PlaybookLibrary | None = None,
+) -> dict[str, Any]:
+    """v7.0-Lean Node 1：100% 0-LLM 硬入口护栏、SOL-01 双臂常驻锁与 RL-4 参考线索提取。"""
+    del llm_client, playbooks  # Node 1 严禁调用任何 LLM（llm_calls == 0）
+
+    tok = get_active_cancel_token()
+    if tok is not None:
+        tok.check()
+
+    session_id = state["session_id"]
+    analysis_id = state["analysis_id"]
+    question = state["question"]
+    bind_log_context(node_name="v70_intake", step_no=0)
+
+    sess = rt.db.get_session(session_id)
+    if sess is None:
+        raise ValueError(f"会话不存在: {session_id}")
+
+    mounts = list(sess.mounted_datasets)
+    datasets = [ds for m in mounts if (ds := rt.db.get_dataset(m.dataset_id)) is not None]
+    enabled_ids = [m.dataset_id for m in mounts if m.enabled]
+    mount_hash = compute_mount_config_hash(mounts)
+
+    known_cells, _, _ = get_cached_dataset_physical_meta(rt, enabled_ids)
+
+    memory = rt.db.load_session_working_memory(session_id)
+    if sess.subject_assertion:
+        sync_legacy_subject_assertion_into_memory(
+            memory,
+            sess.subject_assertion,
+            known_cells=known_cells,
+        )
+
+    base_scope_dict = rt.db.get_session_scope(session_id)
+    base_scope = ScopeFilter.model_validate(base_scope_dict) if base_scope_dict else ScopeFilter()
+    raw_override = state.get("scope_override")
+    scope_override = ScopeFilter.model_validate(raw_override) if raw_override else None
+
+    merged_scope = base_scope.model_dump()
+    for fld, vals in memory.background.scope_constraints.exclude_values.items():
+        cur_vals = list(merged_scope.get("exclude_values", {}).get(fld, []))
+        for v in vals:
+            if v not in cur_vals:
+                cur_vals.append(v)
+        merged_scope.setdefault("exclude_values", {})[fld] = cur_vals
+    if scope_override is not None:
+        for k, v in scope_override.model_dump(exclude_defaults=True).items():
+            merged_scope[k] = v
+    eff_scope = ScopeFilter.model_validate(merged_scope)
+
+    # 从历史工作记忆/状态继承 SOL-01 双臂上下文
+    prior_ab_map: dict[str, str] = dict(state.get("ab_arm_dataset_ids") or {})
+    prior_has_ab = bool(state.get("has_ab_arms"))
+    if not prior_has_ab and memory.active_plan is not None:
+        plan_ds: list[str] = []
+        for entry in memory.active_plan.artifact_index:
+            for d in entry.dataset_ids or []:
+                if d and str(d) not in plan_ds:
+                    plan_ds.append(str(d))
+        if len(plan_ds) >= 2:
+            prior_has_ab = True
+            prior_ab_map = {"A": plan_ds[0], "B": plan_ds[1]}
+
+    intake = check_v70_intake_redlines(
+        question,
+        datasets=datasets,
+        mounts=mounts,
+        explicit_shortcut=state.get("explicit_shortcut"),
+        scope=eff_scope,
+        available_cells=known_cells,
+        memory=memory,
+        prior_has_ab_arms=prior_has_ab,
+        prior_ab_arm_dataset_ids=prior_ab_map,
+    )
+
+    # 确定性执行 RL-2 会话控制指令（0-LLM）
+    control_actions = list(intake.get("control_actions") or [])
+    if control_actions:
+        for act in control_actions:
+            if act.get("action") == "exclude_value":
+                fld = str(act["field"])
+                val = act["value"]
+                cur = list(base_scope.exclude_values.get(fld, []))
+                if val not in cur:
+                    cur.append(val)
+                base_scope.exclude_values[fld] = cur
+                eff_scope.exclude_values[fld] = list(cur)
+                rt.db.update_session(session_id, active_scope=base_scope.model_dump())
+            elif act.get("action") == "assign_role_arm":
+                for m in mounts:
+                    if m.dataset_id == act.get("dataset_id"):
+                        m.role_arm = act["role_arm"]
+                        rt.db.mount_dataset(m)
+        sess = rt.db.get_session(session_id) or sess
+        mounts = list(sess.mounted_datasets)
+        mount_hash = compute_mount_config_hash(mounts)
+        # 重新评估 SOL-01 双臂映射（防止 role_arm 指派后未同步）
+        intake = check_v70_intake_redlines(
+            question,
+            datasets=datasets,
+            mounts=mounts,
+            explicit_shortcut=state.get("explicit_shortcut"),
+            scope=eff_scope,
+            available_cells=known_cells,
+            memory=memory,
+            prior_has_ab_arms=prior_has_ab,
+            prior_ab_arm_dataset_ids=prior_ab_map,
+        )
+
+    # 0-LLM 背景事实抽取与 M1 记忆更新
+    pre_active_ids = {f.fact_id for f in memory.background.active_facts()}
+    extracted_facts, _ = parse_fact_from_raw_text(
+        question,
+        known_cells=known_cells,
+        source="USER_DIALOG",
+        turn_id=analysis_id,
+    )
+    for fact in extracted_facts:
+        norm_f = normalize_incoming_fact(fact, known_cells=known_cells, turn_id=analysis_id)
+        memory.background.upsert_fact(norm_f)
+
+    hints = dict(intake.get("preparsed_hints") or {})
+    if hints.get("detected_assertion") and hints["detected_assertion"] != sess.subject_assertion:
+        rt.db.update_session(session_id, subject_assertion=str(hints["detected_assertion"]))
+
+    if hints.get("explicit_scope_reset"):
+        eff_scope.wall_time_range = None
+        eff_scope.slot_range = None
+        eff_scope.rb_range = None
+
+    post_active_facts = memory.background.active_facts()
+    upserted_facts = [
+        f.model_dump(mode="json")
+        for f in post_active_facts
+        if f.fact_id not in pre_active_ids or f.source_turn_id == analysis_id
+    ]
+    superseded_ids = [
+        f.fact_id
+        for f in memory.background.domain_facts
+        if f.fact_id in pre_active_ids and f.status == "SUPERSEDED"
+    ]
+    if upserted_facts or superseded_ids:
+        digest_tags = [f.display_text or f"{f.fact_key}={f.value}" for f in post_active_facts[:8]]
+        emit_turn_event(
+            "memory_updated",
+            state,
+            node="v70_intake",
+            step_no=0,
+            payload={
+                "upserted_facts": upserted_facts,
+                "superseded_fact_ids": superseded_ids,
+                "active_facts_digest": digest_tags,
+                "ui_step_label": f"更新背景知识 ({', '.join(digest_tags[:3])})" if digest_tags else "更新背景知识",
+            },
+        )
+
+    has_ab_arms = bool(intake["has_ab_arms"])
+    ab_arm_dataset_ids = dict(intake["ab_arm_dataset_ids"])
+    user_restricted = bool(intake["user_restricted_single_arm"])
+    target_ds_ids = list(intake["target_dataset_ids"])
+    intake_route = str(intake["route"])
+    fast_reason = str(intake["fast_terminal_mode"])
+
+    # 更新 M2 active_plan 元数据（0-LLM，持久化 SOL-01 双臂上下文）
+    if intake_route not in ("FAST_TERMINAL", "TIER0_META"):
+        if memory.active_plan is None:
+            focus_intent = (
+                PrimaryIntent.AB_COMPARISON
+                if (has_ab_arms and not user_restricted)
+                else (
+                    PrimaryIntent.MICRO_DRILLDOWN
+                    if intake_route == "RL1_MICRO_DRILLDOWN"
+                    else PrimaryIntent.METRIC_OBSERVE
+                )
+            )
+            memory.active_plan = InvestigationPlan(
+                session_id=session_id,
+                title=question[:60] or "v7.0 自主调查计划",
+                problem_statement=question[:240] or "v7.0 自主调查",
+                root_question=question[:500] or "v7.0 自主调查",
+                topic_signature="v70_codeagent",
+                focus=FocusFrame(
+                    primary_intent=focus_intent,
+                    stage=InvestigationStage.OBSERVE,
+                    target_cells=list(known_cells),
+                    matched_playbook_id=(
+                        "cross_layer_l1_l2_v1"
+                        if intake_route == "EXPLICIT_SHORTCUT_JOINT_5STEP"
+                        else None
+                    ),
+                ),
+                created_at_turn_id=analysis_id,
+                updated_at_turn_id=analysis_id,
+            )
+        else:
+            if has_ab_arms and not user_restricted:
+                if memory.active_plan.focus.primary_intent == PrimaryIntent.METRIC_OBSERVE:
+                    memory.active_plan.focus.primary_intent = PrimaryIntent.AB_COMPARISON
+            if known_cells and not memory.active_plan.focus.target_cells:
+                memory.active_plan.focus.target_cells = list(known_cells)
+            if hints.get("explicit_scope_reset"):
+                memory.active_plan.focus.wall_time_range = None
+                memory.active_plan.focus.slot_range = None
+                memory.active_plan.focus.rb_range = None
+            memory.active_plan.updated_at_turn_id = analysis_id
+
+    # 构造向后兼容的 IntentParseResult（供 graph._finalize_and_persist_turn 与 metadata_db 消费）
+    if fast_reason == "SESSION_CONTROL":
+        p_intent = PrimaryIntent.SESSION_CONTROL
+        state_fast_mode: Literal["NONE", "SESSION_CONTROL", "OOS_REFUSAL"] = "SESSION_CONTROL"
+    elif fast_reason == "OOS_REFUSAL":
+        p_intent = PrimaryIntent.EXPLORATORY_OR_OOS
+        state_fast_mode = "OOS_REFUSAL"
+    elif intake_route == "RL1_MICRO_DRILLDOWN":
+        p_intent = PrimaryIntent.MICRO_DRILLDOWN
+        state_fast_mode = "NONE"
+    elif has_ab_arms and not user_restricted:
+        p_intent = PrimaryIntent.AB_COMPARISON
+        state_fast_mode = "NONE"
+    else:
+        p_intent = PrimaryIntent.METRIC_OBSERVE
+        state_fast_mode = "NONE"
+
+    if has_ab_arms and not user_restricted:
+        ds_bindings = dict(ab_arm_dataset_ids)
+        cardinality: Literal["SINGLE", "PAIR_AB", "MULTI_BATCH", "META_ONLY"] = "PAIR_AB"
+    elif target_ds_ids:
+        ds_bindings = {"SINGLE": target_ds_ids[0]}
+        cardinality = "SINGLE"
+    else:
+        ds_bindings = {}
+        cardinality = "META_ONLY"
+
+    parsed_intent_obj = IntentParseResult(
+        primary_intent=p_intent,
+        analysis_depth="DIAGNOSE" if intake_route == "INVESTIGATOR" else "OBSERVE",
+        dataset_cardinality=cardinality,
+        start_grain=DrillLevel.RECORD if intake_route == "RL1_MICRO_DRILLDOWN" else DrillLevel.CELL,
+        matched_playbook_id=(
+            "cross_layer_l1_l2_v1"
+            if intake_route == "EXPLICIT_SHORTCUT_JOINT_5STEP"
+            else None
+        ),
+        target_metrics=list(hints.get("metric_keywords") or [])[:6],
+        detected_subject_assertion=hints.get("detected_assertion"),
+        control_actions=control_actions,
+        dataset_bindings=ds_bindings,
+        confidence=0.98,
+        oos_boundary_note=intake.get("oos_boundary_note"),
+    )
+
+    eff_tier = str(
+        state.get("effort_tier")
+        or getattr(rt.settings, "default_effort_tier", "STANDARD")
+        or "STANDARD"
+    ).strip().upper()
+    v70_defaults = default_v70_state_fields(
+        effort_tier=eff_tier,
+        explicit_shortcut=intake.get("explicit_shortcut"),
+        execution_track="v70_codeagent",
+    )
+
+    # 针对显式快捷按钮或 RL-1 框选回查，直接预填确定性工具调用（0-LLM 路由至 Node 3）
+    initial_planner_decision: dict[str, Any] = {"action": "INVESTIGATE", "pending_tool_calls": []}
+    if intake_route == "EXPLICIT_SHORTCUT_JOINT_5STEP":
+        initial_planner_decision = {
+            "action": "SHORTCUT_JOINT_5STEP",
+            "pending_tool_calls": [
+                {
+                    "call_id": "v70_shortcut_joint_5step_1",
+                    "name": "joint_ambr_analysis",
+                    "arguments": {"focus_mode": "full"},
+                }
+            ],
+        }
+    elif intake_route == "RL1_MICRO_DRILLDOWN":
+        initial_planner_decision = {
+            "action": "SHORTCUT_RL1_MICRO",
+            "pending_tool_calls": [
+                {
+                    "call_id": "v70_shortcut_rl1_1",
+                    "name": "explain_result",
+                    "arguments": {"record_id": intake.get("record_id")},
+                }
+            ],
+        }
+
+    assembled_ctx: dict[str, Any] = {
+        "intake_route": intake_route,
+        "fast_terminal_reason": fast_reason,
+        "block_reason": intake.get("block_reason"),
+        "tier0_reply": intake.get("tier0_reply"),
+        "target_dataset_ids": target_ds_ids,
+        "record_id": intake.get("record_id"),
+        "has_brush": bool(intake.get("has_brush")),
+        "oos_boundary_note": intake.get("oos_boundary_note"),
+        "claim_registry": {},
+        "audit_row_count": 0,
+    }
+
+    rt.logger.emit(
+        "agent_trace",
+        "v70_intake_completed",
+        {
+            "analysis_id": analysis_id,
+            "route": intake_route,
+            "fast_terminal_mode": fast_reason,
+            "has_ab_arms": has_ab_arms,
+            "user_restricted_single_arm": user_restricted,
+            "explicit_shortcut": intake.get("explicit_shortcut"),
+            "effort_tier": v70_defaults["effort_tier"],
+            "llm_calls_in_intake": 0,
+        },
+    )
+
+    usage = get_turn_llm_usage()
+    return {
+        **v70_defaults,
+        "has_ab_arms": has_ab_arms,
+        "ab_arm_dataset_ids": ab_arm_dataset_ids,
+        "user_restricted_single_arm": user_restricted,
+        "preparsed_hints": hints,
+        "mounts": [m.model_dump(mode="json") for m in mounts],
+        "datasets": [d.model_dump(mode="json") for d in datasets],
+        "known_cells": known_cells,
+        "mount_config_hash": mount_hash,
+        "scope": eff_scope.model_dump(mode="json"),
+        "working_memory": memory.model_dump(mode="json"),
+        "linked_plans": [],
+        "plan_action": PlanAction.DEEPEN_INVESTIGATION.value,
+        "parsed_intent": parsed_intent_obj.model_dump(mode="json"),
+        "goals": [],
+        "fast_terminal_mode": state_fast_mode,
+        "upserted_facts_in_turn": upserted_facts,
+        "superseded_fact_ids_in_turn": superseded_ids,
+        "assembled_context": assembled_ctx,
+        "planner_decision": initial_planner_decision,
+        "planner_rounds": 0,
+        "steps_taken": 0,
+        "stalled_rounds": 0,
+        "gate_loopbacks": 0,
+        "cache_hits": rt.get_turn_cache_hits(),
+        "llm_calls_count": usage["llm_calls"],
+        "llm_tokens_in": usage["llm_tokens_in"],
+        "llm_tokens_out": usage["llm_tokens_out"],
+        "prompt_cache_hit_tokens": get_turn_prompt_cache_hit_tokens(),
+        "repair_attempts": 0,
+        "is_frozen": False,
+        "turn_status": "RUNNING",
+    }
+
+
+def route_after_v70_intake(
+    state: AgentGraphState,
+) -> Literal["v70_investigator", "v70_tool_executor", "v70_synthesizer"]:
+    ctx = state.get("assembled_context") or {}
+    route = str(ctx.get("intake_route") or "INVESTIGATOR")
+    if route in ("FAST_TERMINAL", "TIER0_META") or state.get("fast_terminal_mode") in (
+        "SESSION_CONTROL",
+        "OOS_REFUSAL",
+    ):
+        return "v70_synthesizer"
+    if route in ("EXPLICIT_SHORTCUT_JOINT_5STEP", "RL1_MICRO_DRILLDOWN"):
+        return "v70_tool_executor"
+    return "v70_investigator"
+
+
+# ---------------- v7.0 Node 2: Unified Investigator Agent ----------------
+
+
+def v70_investigator_node(
+    state: AgentGraphState,
+    rt: ToolRuntime,
+    llm_client: InternalLLMClient | None,
+    skill_registry: SkillRegistry | None = None,
+) -> dict[str, Any]:
+    """v7.0-Lean Node 2：统一在线调查主脑（静态 System 前缀锁 KV Cache + 双协议工具调用）。"""
+    tok = get_active_cancel_token()
+    if tok is not None:
+        tok.check()
+
+    inv_steps = int(state.get("investigator_steps") or 0)
+    bind_log_context(node_name="v70_investigator", step_no=inv_steps + 1)
+
+    registry = skill_registry or SkillRegistry(rt.settings.knowledge_dir)
+    step_out = run_investigator_step(
+        dict(state),
+        llm_client=llm_client,
+        skill_registry=registry,
+        settings=rt.settings,
+    )
+
+    usage = get_turn_llm_usage()
+    ctx_cache_hits = get_turn_prompt_cache_hit_tokens()
+    llm_calls = max(int(usage.get("llm_calls") or 0), int(step_out.get("llm_calls_count") or 0))
+    tokens_in = max(int(usage.get("llm_tokens_in") or 0), int(step_out.get("llm_tokens_in") or 0))
+    tokens_out = max(int(usage.get("llm_tokens_out") or 0), int(step_out.get("llm_tokens_out") or 0))
+    cache_hits = max(int(ctx_cache_hits or 0), int(step_out.get("prompt_cache_hit_tokens") or 0))
+
+    action = str(step_out.get("investigator_action") or "PROPOSE_CONCLUSION")
+    pending = list(step_out.get("pending_tool_calls") or [])
+    cb_reason = step_out.get("circuit_breaker_reason")
+
+    emit_turn_event(
+        "planner_decision",
+        state,
+        node="v70_investigator",
+        step_no=int(step_out.get("investigator_steps") or inv_steps + 1),
+        payload={
+            "decision_mode": action,
+            "planned_calls": [{"call_id": c.get("call_id"), "tool_name": c.get("name")} for c in pending],
+            "circuit_breaker_reason": cb_reason,
+            "ui_step_label": (
+                f"规划调用 {', '.join(str(c.get('name')) for c in pending[:2])}"
+                if pending
+                else "提交阶段结论至反偏差门禁"
+            ),
+        },
+    )
+
+    updates: dict[str, Any] = {
+        "investigator_messages": step_out["investigator_messages"],
+        "investigator_steps": int(step_out.get("investigator_steps") or inv_steps),
+        "llm_calls_count": llm_calls,
+        "llm_tokens_in": tokens_in,
+        "llm_tokens_out": tokens_out,
+        "prompt_cache_hit_tokens": cache_hits,
+        "critic_feedback": None,
+        "conclusion_proposal": step_out.get("conclusion_proposal"),
+        "next_mining_leads": list(
+            step_out.get("next_mining_leads") or state.get("next_mining_leads") or []
+        ),
+        "planner_decision": {
+            "action": action,
+            "pending_tool_calls": pending,
+            "circuit_breaker_reason": cb_reason,
+        },
+        "planner_rounds": int(state.get("planner_rounds") or 0) + 1,
+    }
+    if cb_reason:
+        updates["is_frozen"] = True
+    return updates
+
+
+def route_after_v70_investigator(
+    state: AgentGraphState,
+) -> Literal["v70_tool_executor", "v70_critic_gate"]:
+    dec = state.get("planner_decision") or {}
+    if dec.get("action") == "EXECUTE_TOOLS" and len(dec.get("pending_tool_calls") or []) > 0:
+        return "v70_tool_executor"
+    return "v70_critic_gate"
+
+
+# ---------------- v7.0 Node 3: Deterministic Tool Executor ----------------
+
+
+def v70_tool_executor_node(
+    state: AgentGraphState,
+    rt: ToolRuntime,
+    skill_registry: SkillRegistry | None = None,
+) -> dict[str, Any]:
+    """v7.0-Lean Node 3：执行 5 大确定性安全原语与快捷工作流，统一采集 Provenance 2.0 Claim 与 SSE 事件。"""
+    tok = get_active_cancel_token()
+    if tok is not None:
+        tok.check()
+
+    dec = state.get("planner_decision") or {}
+    action = str(dec.get("action") or "EXECUTE_TOOLS")
+    pending_calls = list(dec.get("pending_tool_calls") or [])
+
+    mounts = [SessionDatasetMount.model_validate(m) for m in (state.get("mounts") or [])]
+    eff_scope = ScopeFilter.model_validate(state.get("scope") or {})
+    memory = SessionWorkingMemory.model_validate(state["working_memory"])
+    mount_hash = str(state.get("mount_config_hash") or compute_mount_config_hash(mounts))
+
+    assembled_ctx = dict(state.get("assembled_context") or {})
+    claim_registry: dict[str, dict[str, Any]] = dict(assembled_ctx.get("claim_registry") or {})
+    audit_row_count = int(assembled_ctx.get("audit_row_count") or 0)
+
+    has_ab_arms = bool(state.get("has_ab_arms"))
+    ab_arm_dataset_ids: dict[str, str] = {
+        str(k): str(v) for k, v in (state.get("ab_arm_dataset_ids") or {}).items() if v
+    }
+    enabled_ids = [m.dataset_id for m in mounts if m.enabled]
+    target_ds_ids = list(assembled_ctx.get("target_dataset_ids") or enabled_ids)
+
+    steps_taken = int(state.get("steps_taken") or 0)
+    investigator_messages = list(state.get("investigator_messages") or [])
+    consecutive_sql_errors = dict(state.get("consecutive_sql_errors") or {})
+    audit_events = list(state.get("audit_events") or [])
+    queried_dataset_ids = list(state.get("queried_dataset_ids") or [])
+    new_refs: list[ArtifactRef] = []
+
+    registry = skill_registry or SkillRegistry(rt.settings.knowledge_dir)
+
+    # 预收集前序 ToolArtifact 供 emit_chart(source_artifact_id=...) 使用
+    prior_loaded_arts: list[ToolArtifact] = []
+    seen_prior_aids: set[str] = set()
+    for raw_ref in state.get("turn_artifacts") or []:
+        aid = raw_ref.artifact_id if isinstance(raw_ref, ArtifactRef) else str(raw_ref.get("artifact_id") or "")
+        if aid and aid not in seen_prior_aids:
+            loaded = rt.load_artifact(aid)
+            if loaded is not None:
+                seen_prior_aids.add(aid)
+                prior_loaded_arts.append(loaded)
+
+    is_shortcut_run = action in ("SHORTCUT_JOINT_5STEP", "SHORTCUT_RL1_MICRO")
+
+    for idx_tc, tc in enumerate(pending_calls):
+        tok = get_active_cancel_token()
+        if tok is not None:
+            tok.check()
+
+        call_id = str(tc.get("call_id") or f"v70_call_{steps_taken + idx_tc + 1}")
+        tool_name = str(tc.get("name") or "").strip()
+        args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+
+        steps_taken += 1
+        bind_log_context(node_name="v70_tool_executor", step_no=steps_taken)
+
+        # 确定展示标签与参数预览
+        if tool_name == "run_sql":
+            op_label = "sql"
+            preview = str(args.get("sql") or "").strip()[:240]
+            ui_label = f"执行只读 SQL ({str(args.get('purpose') or '数据查询')[:24]})"
+        elif tool_name == "run_stat_tool":
+            op_label = str(args.get("op") or "").strip()
+            preview = safe_json_dumps(args.get("params") or {})[:240]
+            ui_label = f"执行统计原语 ({op_label or 'stat'})"
+        elif tool_name == "discover_workspace":
+            op_label = "discover"
+            preview = str(args.get("query") or args.get("column_pattern") or "workspace")[:200]
+            ui_label = "侦察工作区列与覆盖度"
+        elif tool_name == "load_skill":
+            op_label = str(args.get("skill_id") or "").strip()
+            preview = f"skill_id={op_label}"
+            ui_label = f"加载诊断技能 ({op_label})"
+        elif tool_name == "emit_chart":
+            op_label = str(args.get("chart_type") or "bar").strip()
+            preview = str(args.get("title") or args.get("inline_sql") or "")[:200]
+            ui_label = f"渲染图表 ({op_label})"
+        elif tool_name == "joint_ambr_analysis":
+            op_label = str(args.get("focus_mode") or "full")
+            preview = "explicit_shortcut=joint_5step"
+            ui_label = "执行 5 步跨层联合分析"
+        elif tool_name == "explain_result":
+            op_label = "explain_result"
+            preview = f"record_id={args.get('record_id')}"
+            ui_label = "执行原始行微观回查"
+        else:
+            op_label = ""
+            preview = safe_json_dumps(args)[:200]
+            ui_label = f"执行 {tool_name}"
+
+        emit_turn_event(
+            "sql_or_tool_step",
+            state,
+            node="v70_tool_executor",
+            step_no=steps_taken,
+            payload={
+                "step_no": steps_taken,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "op": op_label,
+                "phase": "started",
+                "sql_or_params_preview": preview,
+                "ui_step_label": ui_label,
+            },
+        )
+        emit_turn_event(
+            "tool_started",
+            state,
+            node="v70_tool_executor",
+            step_no=steps_taken,
+            payload={
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "op": op_label,
+                "dataset_ids": list(target_ds_ids),
+                "ui_step_label": ui_label,
+            },
+        )
+
+        # 允许工具入参显式覆盖 dataset_ids 子集（受 enabled_ids 限制）
+        raw_call_ds = args.get("dataset_ids")
+        if isinstance(raw_call_ds, list) and raw_call_ds:
+            enabled_set = set(enabled_ids)
+            call_ds_ids = [str(d) for d in raw_call_ds if str(d) in enabled_set] or list(target_ds_ids)
+        else:
+            call_ds_ids = list(target_ds_ids)
+
+        t_call = time.perf_counter()
+        produced_arts: list[ToolArtifact] = []
+        error_payload: dict[str, Any] | None = None
+
+        try:
+            if tool_name == "discover_workspace":
+                raw_st = args.get("source_types")
+                st_arg = tuple(str(x) for x in raw_st) if isinstance(raw_st, (list, tuple)) and raw_st else ("l1_srs", "l2_537")
+                art = run_discover_workspace(
+                    rt,
+                    dataset_ids=call_ds_ids,
+                    query=str(args.get("query") or ""),
+                    column_pattern=str(args.get("column_pattern") or ""),
+                    source_types=st_arg,
+                    top_k=int(args.get("top_k") or 15),
+                    mounts=mounts,
+                    scope=eff_scope,
+                )
+                produced_arts = [art]
+
+            elif tool_name == "load_skill":
+                art = run_load_skill(
+                    rt,
+                    skill_id=str(args.get("skill_id") or "").strip(),
+                    registry=registry,
+                )
+                produced_arts = [art]
+
+            elif tool_name == "run_sql":
+                sql_str = str(args.get("sql") or "").strip()
+                purpose_str = str(args.get("purpose") or "").strip()
+                art = run_safe_sql_tool(
+                    rt,
+                    dataset_ids=call_ds_ids,
+                    sql=sql_str,
+                    purpose=purpose_str,
+                    mounts=mounts,
+                    scope=eff_scope,
+                )
+                produced_arts = [art]
+                consecutive_sql_errors = record_sql_error_state(consecutive_sql_errors, error_signature=None)
+                sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
+                sql_rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
+                covered = _infer_covered_dataset_ids_for_query(
+                    call_ds_ids=call_ds_ids,
+                    has_ab_arms=has_ab_arms,
+                    ab_arm_dataset_ids=ab_arm_dataset_ids,
+                    sql_or_where_texts=[sql_str],
+                    rows=sql_rows if isinstance(sql_rows, list) else None,
+                )
+                for did in covered:
+                    if did not in queried_dataset_ids:
+                        queried_dataset_ids.append(did)
+                audit_row_count = max(audit_row_count, int(sd.get("audit_row_count") or 0))
+
+            elif tool_name == "run_stat_tool":
+                stat_op = str(args.get("op") or "").strip()
+                raw_params = args.get("params")
+                stat_params = dict(raw_params) if isinstance(raw_params, dict) else {}
+                if not stat_params:
+                    stat_params = {
+                        k: v for k, v in args.items() if k not in ("op", "params", "dataset_ids")
+                    }
+                art = run_stat_tool(
+                    rt,
+                    op=stat_op,
+                    dataset_ids=call_ds_ids,
+                    params=stat_params,
+                    mounts=mounts,
+                    scope=eff_scope,
+                )
+                produced_arts = [art]
+                sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
+                if stat_op == "audit_confounders" and isinstance(sd.get("audit_event"), dict):
+                    audit_events.append(sanitize_json_value(sd["audit_event"]))
+                where_texts = [
+                    str(stat_params.get(k) or "")
+                    for k in ("where_sql", "group_a_where", "group_b_where", "target_condition_sql")
+                    if stat_params.get(k)
+                ]
+                covered = _infer_covered_dataset_ids_for_query(
+                    call_ds_ids=call_ds_ids,
+                    has_ab_arms=has_ab_arms,
+                    ab_arm_dataset_ids=ab_arm_dataset_ids,
+                    sql_or_where_texts=where_texts,
+                    rows=None,
+                )
+                for did in covered:
+                    if did not in queried_dataset_ids:
+                        queried_dataset_ids.append(did)
+                audit_row_count = max(audit_row_count, int(sd.get("audit_row_count") or 0))
+
+            elif tool_name == "emit_chart":
+                raw_y = args.get("y_cols")
+                y_cols = (
+                    [str(c) for c in raw_y if str(c).strip()]
+                    if isinstance(raw_y, list)
+                    else ([str(raw_y)] if raw_y else [])
+                )
+                art = run_emit_chart(
+                    rt,
+                    dataset_ids=call_ds_ids,
+                    chart_type=str(args.get("chart_type") or "bar"),  # type: ignore[arg-type]
+                    title=str(args.get("title") or "Chart"),
+                    x_col=str(args.get("x_col") or ""),
+                    y_cols=y_cols,
+                    source_artifact_id=args.get("source_artifact_id"),
+                    inline_sql=args.get("inline_sql"),
+                    facet_col=args.get("facet_col"),
+                    subtitle=str(args.get("subtitle") or ""),
+                    mounts=mounts,
+                    scope=eff_scope,
+                    prior_artifacts=prior_loaded_arts,
+                )
+                produced_arts = [art]
+
+            elif tool_name == "joint_ambr_analysis":
+                focus_mode = str(args.get("focus_mode") or "full")
+                art, extras = run_joint_ambr_analysis(
+                    rt,
+                    dataset_ids=call_ds_ids,
+                    mounts=mounts,
+                    scope=eff_scope,
+                    focus_mode=focus_mode,
+                )
+                produced_arts = [art, *extras]
+                for did in call_ds_ids:
+                    if did not in queried_dataset_ids:
+                        queried_dataset_ids.append(did)
+                audit_events.append({"op": "joint_ambr_5step", "dataset_ids": list(call_ds_ids)})
+
+            elif tool_name == "explain_result":
+                art = run_explain_result(
+                    rt,
+                    dataset_ids=call_ds_ids,
+                    record_id=args.get("record_id"),
+                    slot_range=eff_scope.slot_range,
+                    rb_range=eff_scope.rb_range,
+                    mounts=mounts,
+                    scope=eff_scope,
+                )
+                produced_arts = [art]
+                for did in call_ds_ids:
+                    if did not in queried_dataset_ids:
+                        queried_dataset_ids.append(did)
+
+            else:
+                error_payload = {
+                    "error": "UnknownToolError",
+                    "tool_name": tool_name,
+                    "message": (
+                        f"未知工具 '{tool_name}'。可用原语：discover_workspace, load_skill, "
+                        "run_sql, run_stat_tool, emit_chart, propose_conclusion。"
+                    ),
+                }
+
+        except OperationCancelledError:
+            raise
+        except SqlColumnNotFoundError as exc:
+            consecutive_sql_errors = record_sql_error_state(
+                consecutive_sql_errors,
+                error_signature=f"col_not_found:{exc.missing_col}",
+            )
+            error_payload = {
+                "error": "SqlColumnNotFoundError",
+                "missing_col": exc.missing_col,
+                "suggestions": exc.suggestions,
+                "candidate_columns": exc.candidate_columns,
+                "message": str(exc),
+            }
+        except UnsafeSqlError as exc:
+            consecutive_sql_errors = record_sql_error_state(
+                consecutive_sql_errors,
+                error_signature=f"unsafe_sql:{str(exc)[:80]}",
+            )
+            error_payload = {
+                "error": "UnsafeSqlError",
+                "message": str(exc),
+                "fix_guidance": (
+                    "请遵守只读视图沙箱规范：仅查询预清洗视图、对 dBm 绝对功率列使用 rf_dbm_mean(col)/rf_p50(col)、"
+                    "禁止查 v_l1_srs_arrays（改用 run_stat_tool(op='array_channel_stats')）。"
+                ),
+            }
+        except KeyError as exc:
+            error_payload = {
+                "error": "KeyError",
+                "message": str(exc),
+                "available_skills": list(SKILL_IDS) if tool_name == "load_skill" else [],
+            }
+        except Exception as exc:
+            if tool_name == "run_sql":
+                consecutive_sql_errors = record_sql_error_state(
+                    consecutive_sql_errors,
+                    error_signature=f"{type(exc).__name__}:{str(exc)[:80]}",
+                )
+            error_payload = {
+                "error": type(exc).__name__,
+                "message": str(exc)[:400],
+            }
+
+        call_latency_ms = round((time.perf_counter() - t_call) * 1000.0, 2)
+
+        if error_payload is not None:
+            emit_turn_event(
+                "sql_or_tool_step",
+                state,
+                node="v70_tool_executor",
+                step_no=steps_taken,
+                payload={
+                    "step_no": steps_taken,
+                    "call_id": call_id,
+                    "tool_name": tool_name,
+                    "op": op_label,
+                    "phase": "error",
+                    "sql_or_params_preview": preview,
+                    "latency_ms": call_latency_ms,
+                    "registered_claims_cnt": 0,
+                    "error_hint": str(error_payload.get("message") or "")[:240],
+                    "ui_step_label": f"{tool_name} 执行报错（准备自修）",
+                },
+            )
+            if not is_shortcut_run:
+                investigator_messages = append_tool_result_message(
+                    investigator_messages,
+                    call_id=call_id,
+                    tool_name=tool_name,
+                    payload_dict=error_payload,
+                )
+            continue
+
+        # 成功分支：合并 ClaimableMetric、记录 ArtifactRef、更新先验列表、发射 SSE
+        primary_art = produced_arts[0]
+        total_added_claims = 0
+        merged_briefs: dict[str, dict[str, Any]] = {}
+        cur_scope_hash = compute_scope_hash(eff_scope, call_ds_ids, mount_hash)
+
+        for idx_a, prod_art in enumerate(produced_arts):
+            ref = ArtifactRef.model_validate(prod_art.model_dump())
+            new_refs.append(ref)
+            if prod_art.artifact_id not in seen_prior_aids:
+                seen_prior_aids.add(prod_art.artifact_id)
+                prior_loaded_arts.append(prod_art)
+
+            briefs, added = _merge_artifact_claims_into_registry(claim_registry, prod_art)
+            merged_briefs.update(briefs)
+            total_added_claims += added
+
+            emit_turn_event(
+                "artifact_ready",
+                state,
+                node="v70_tool_executor",
+                step_no=steps_taken,
+                payload={
+                    "artifact_id": prod_art.artifact_id,
+                    "tool_name": prod_art.tool_name,
+                    "evidence_type": prod_art.evidence_type.value,
+                    "grain": prod_art.grain.value,
+                    "coverage_status": prod_art.coverage_status,
+                    "cache_hit": False,
+                    "row_count": prod_art.row_count,
+                    "has_chart_spec": bool(prod_art.chart_spec_path),
+                    "brief_highlights": prod_art.brief_highlights,
+                    "tool_latency_ms": call_latency_ms if idx_a == 0 else 0.0,
+                },
+            )
+
+            if memory.active_plan is not None:
+                entry, ev_anchors, _ = artifact_to_index_entry(
+                    prod_art,
+                    turn_id=state["analysis_id"],
+                    scope_hash=cur_scope_hash,
+                    mount_config_hash=mount_hash,
+                    dataset_ids=call_ds_ids,
+                    focus=memory.active_plan.focus,
+                )
+                existing_idx = next(
+                    (i for i, x in enumerate(memory.active_plan.artifact_index) if x.artifact_id == entry.artifact_id),
+                    None,
+                )
+                if existing_idx is not None:
+                    memory.active_plan.artifact_index[existing_idx] = entry
+                else:
+                    memory.active_plan.artifact_index.append(entry)
+                for ev_a in ev_anchors:
+                    _upsert_known_event(memory.active_plan.focus, ev_a)
+
+        emit_turn_event(
+            "sql_or_tool_step",
+            state,
+            node="v70_tool_executor",
+            step_no=steps_taken,
+            payload={
+                "step_no": steps_taken,
+                "call_id": call_id,
+                "tool_name": tool_name,
+                "op": op_label,
+                "phase": "completed",
+                "sql_or_params_preview": preview,
+                "latency_ms": call_latency_ms,
+                "registered_claims_cnt": total_added_claims,
+                "ui_step_label": f"完成 {ui_label}",
+            },
+        )
+
+        if not is_shortcut_run:
+            compact_payload = _build_compact_v70_tool_payload(
+                tool_name=tool_name,
+                op_label=op_label,
+                artifact=primary_art,
+                registered_claims=merged_briefs,
+            )
+            investigator_messages = append_tool_result_message(
+                investigator_messages,
+                call_id=call_id,
+                tool_name=tool_name,
+                payload_dict=compact_payload,
+            )
+
+    assembled_ctx["claim_registry"] = claim_registry
+    assembled_ctx["audit_row_count"] = audit_row_count
+
+    updates: dict[str, Any] = {
+        "turn_artifacts": [r.model_dump(mode="json") for r in new_refs],
+        "steps_taken": steps_taken,
+        "cache_hits": rt.get_turn_cache_hits(),
+        "investigator_messages": investigator_messages,
+        "consecutive_sql_errors": consecutive_sql_errors,
+        "audit_events": audit_events,
+        "queried_dataset_ids": queried_dataset_ids,
+        "assembled_context": assembled_ctx,
+        "working_memory": memory.model_dump(mode="json"),
+    }
+
+    if is_shortcut_run:
+        # 快捷按钮（explicit_shortcut == "joint_5step" / RL-1）确定性直达合成节点，零额外回环
+        proposal = ConclusionProposal(
+            conclusion_kind=(
+                ConclusionKind.AB_EVALUATION
+                if (has_ab_arms and not state.get("user_restricted_single_arm"))
+                else ConclusionKind.DESCRIPTIVE_OBSERVATION
+            ),
+            summary_points=[
+                r.brief_highlights for r in new_refs[:4] if r.brief_highlights
+            ]
+            or ["已完成显式快捷确定性分析，请查看核验指标与图表。"],
+        )
+        updates["conclusion_proposal"] = proposal.model_dump(mode="json")
+        updates["planner_decision"] = {"action": "SHORTCUT_DONE", "pending_tool_calls": []}
+    else:
+        updates["planner_decision"] = {"action": "TOOLS_COMPLETED", "pending_tool_calls": []}
+
+    return updates
+
+
+def route_after_v70_tool_executor(
+    state: AgentGraphState,
+) -> Literal["v70_investigator", "v70_synthesizer"]:
+    dec = state.get("planner_decision") or {}
+    if dec.get("action") == "SHORTCUT_DONE":
+        return "v70_synthesizer"
+    return "v70_investigator"
+
+
+# ---------------- v7.0 Node 4: 2-Layer Anti-Bias Critic Gate ----------------
+
+
+def v70_critic_gate_node(
+    state: AgentGraphState,
+    rt: ToolRuntime,
+    llm_client: InternalLLMClient | None = None,
+) -> dict[str, Any]:
+    """v7.0-Lean Node 4：Layer A 0-LLM 科学不变量（INV-1~INV-6）+ Layer B DEEP_DIVE 独立审慎复核。"""
+    tok = get_active_cancel_token()
+    if tok is not None:
+        tok.check()
+
+    steps_taken = int(state.get("steps_taken") or 0)
+    bind_log_context(node_name="v70_critic_gate", step_no=steps_taken)
+
+    # 加载完整 ToolArtifact 供 INV-1~INV-6 审计（不写回 checkpoint State）
+    ordered_aids: list[str] = []
+    for aid in state.get("reused_artifact_ids") or []:
+        if aid and aid not in ordered_aids:
+            ordered_aids.append(aid)
+    for raw_ref in state.get("turn_artifacts") or []:
+        aid = raw_ref.artifact_id if isinstance(raw_ref, ArtifactRef) else str(raw_ref.get("artifact_id") or "")
+        if aid and aid not in ordered_aids:
+            ordered_aids.append(aid)
+
+    loaded_arts: list[dict[str, Any]] = []
+    for aid in ordered_aids:
+        loaded = rt.load_artifact(aid)
+        if loaded is not None:
+            loaded_arts.append(loaded.model_dump(mode="json"))
+
+    assembled_ctx = state.get("assembled_context") or {}
+    eval_state = dict(state)
+    eval_state["artifacts"] = loaded_arts
+    eval_state["claim_registry"] = dict(assembled_ctx.get("claim_registry") or {})
+    eval_state["audit_row_count"] = int(assembled_ctx.get("audit_row_count") or 0)
+
+    gate_res = evaluate_critic_gate(eval_state, llm_client=llm_client)
+    verdict = str(gate_res.get("verdict") or "PASS")
+    layer = str(gate_res.get("layer") or "A")
+    triggered_rules = list(gate_res.get("triggered_rules") or [])
+    loopback_round = int(gate_res.get("loopback_round") or 0)
+    feedback = str(gate_res.get("feedback") or "")
+
+    emit_turn_event(
+        "gate_evaluated",
+        state,
+        node="v70_critic_gate",
+        step_no=steps_taken,
+        payload={
+            "layer": layer,
+            "verdict": verdict,
+            "triggered_rules": triggered_rules,
+            "loopback_round": loopback_round,
+            "latency_ms": float(gate_res.get("latency_ms") or 0.0),
+            "ui_step_label": f"反偏差门禁 Layer {layer}: {verdict}",
+        },
+    )
+
+    rt.logger.emit(
+        "agent_trace",
+        "v70_critic_gate_evaluated",
+        {
+            "analysis_id": state["analysis_id"],
+            "layer": layer,
+            "verdict": verdict,
+            "triggered_rules": triggered_rules,
+            "loopback_round": loopback_round,
+            "latency_ms": gate_res.get("latency_ms"),
+        },
+    )
+
+    usage = get_turn_llm_usage()
+    gate_outcome_payload = {
+        **gate_res,
+        "stop_reason": (
+            "BUDGET_FREEZE"
+            if verdict == "BUDGET_FREEZE"
+            else ("LOOPBACK_TO_PLANNER" if verdict == "LOOPBACK_TO_PLANNER" else "GOALS_VERIFIED")
+        ),
+    }
+
+    updates: dict[str, Any] = {
+        "gate_outcome": gate_outcome_payload,
+        "llm_calls_count": max(int(usage.get("llm_calls") or 0), int(state.get("llm_calls_count") or 0)),
+        "llm_tokens_in": max(int(usage.get("llm_tokens_in") or 0), int(state.get("llm_tokens_in") or 0)),
+        "llm_tokens_out": max(int(usage.get("llm_tokens_out") or 0), int(state.get("llm_tokens_out") or 0)),
+        "prompt_cache_hit_tokens": max(
+            int(get_turn_prompt_cache_hit_tokens() or 0),
+            int(state.get("prompt_cache_hit_tokens") or 0),
+        ),
+    }
+
+    if verdict == "LOOPBACK_TO_PLANNER":
+        updates["critic_loopbacks"] = max(int(state.get("critic_loopbacks") or 0) + 1, loopback_round)
+        updates["gate_loopbacks"] = int(state.get("gate_loopbacks") or 0) + 1
+        updates["critic_feedback"] = feedback
+    elif verdict == "BUDGET_FREEZE":
+        updates["is_frozen"] = True
+        updates["critic_feedback"] = feedback or None
+        updates["turn_status"] = "PARTIAL_BUDGET"
+    else:
+        updates["critic_feedback"] = None
+
+    return updates
+
+
+def route_after_v70_critic_gate(
+    state: AgentGraphState,
+) -> Literal["v70_investigator", "v70_synthesizer"]:
+    verdict = str((state.get("gate_outcome") or {}).get("verdict") or "PASS")
+    if verdict == "LOOPBACK_TO_PLANNER":
+        return "v70_investigator"
+    return "v70_synthesizer"
+
+
+# ---------------- v7.0 Node 5: Verifier & Synthesizer ----------------
+
+
+def v70_synthesizer_node(
+    state: AgentGraphState,
+    rt: ToolRuntime,
+    llm_client: InternalLLMClient | None = None,
+) -> dict[str, Any]:
+    """v7.0-Lean Node 5：Provenance 2.0 报告合成、M1 事实回写、mining_leads_ready SSE 发射与终态收敛。"""
+    tok = get_active_cancel_token()
+    if tok is not None:
+        tok.check()
+
+    steps_taken = int(state.get("steps_taken") or 0)
+    bind_log_context(node_name="v70_synthesizer", step_no=steps_taken + 1)
+
+    analysis_id = state["analysis_id"]
+    intent = IntentParseResult.model_validate(state["parsed_intent"])
+    fast_mode = state.get("fast_terminal_mode") or "NONE"
+    assembled_ctx = state.get("assembled_context") or {}
+    fast_reason = str(assembled_ctx.get("fast_terminal_reason") or "NONE")
+
+    # 0-LLM 极速终态 1：SESSION_CONTROL
+    if fast_mode == "SESSION_CONTROL" or fast_reason == "SESSION_CONTROL":
+        act_briefs: list[str] = []
+        for act in intent.control_actions:
+            if act.get("action") == "exclude_value":
+                act_briefs.append(f"剔除 `{act.get('field')}`={act.get('value')}")
+            elif act.get("action") == "assign_role_arm":
+                act_briefs.append(f"`{act.get('dataset_id')}` 设为 {act.get('role_arm')}")
+            else:
+                act_briefs.append(str(act.get("action") or act))
+        ctrl_summary = (
+            f"已应用会话控制配置：{'；'.join(act_briefs)}，后续查询将自动生效。"
+            if act_briefs
+            else "已执行会话控制指令，后续查询将自动生效。"
+        )
+        report = FinalReport(
+            analysis_id=analysis_id,
+            output_mode="CONCLUSIVE",
+            stop_reason="SESSION_CONTROL_APPLIED",
+            direct_answer=f"已执行会话控制指令：{intent.control_actions}，后续查询将自动生效。",
+            chat_summary=sanitize_chat_summary_text(ctrl_summary),
+        )
+        report.rendered_markdown = render_final_report_markdown(report)
+        return {
+            "final_report": report.model_dump(mode="json"),
+            "next_mining_leads": [],
+            "turn_status": "COMPLETED",
+        }
+
+    # 0-LLM 极速终态 2：OOS_REFUSAL
+    if fast_mode == "OOS_REFUSAL" or fast_reason == "OOS_REFUSAL":
+        oos_summary = (
+            "当前问题超出已挂载 L1 SRS / L2 537 数据域，无法从现有 CSV 直接定界。\n"
+            "- 证据缺口：涉及 L3 信令、硬件告警或核心网等域外信息\n"
+            "- 排查建议：结合网管告警与 L3 RRC 信令跟踪进一步定位"
+        )
+        report = FinalReport(
+            analysis_id=analysis_id,
+            output_mode="FACT_ONLY_NEED_EXPERT",
+            stop_reason="OUT_OF_SCOPE_HONEST_REFUSAL",
+            direct_answer=(
+                "当前问题涉及超出 L1 SRS（及已挂载 L2 537）数据域的信息（如 L3 信令/硬件告警/核心网事件），"
+                "系统无法从当前 CSV 证据直接定界，请结合网管告警或信令跟踪进一步排查。"
+            ),
+            chat_summary=oos_summary,
+            boundary_and_gaps=["问题超出已接入数据源覆盖范围"],
+            suggested_expert_actions=["检查对应基站网管告警与 L3 RRC 信令跟踪"],
+        )
+        report.rendered_markdown = render_final_report_markdown(report)
+        return {
+            "final_report": report.model_dump(mode="json"),
+            "next_mining_leads": [],
+            "turn_status": "COMPLETED_FACT_ONLY",
+        }
+
+    # 0-LLM 极速终态 3：EMPTY_WORKSPACE / UNMAPPED_SOURCE
+    if fast_reason in ("EMPTY_WORKSPACE", "UNMAPPED_SOURCE"):
+        reason_txt = str(
+            assembled_ctx.get("block_reason")
+            or "当前会话未挂载可用数据源，请先入库或勾选数据集后再进行分析。"
+        )
+        report = FinalReport(
+            analysis_id=analysis_id,
+            output_mode="FACT_ONLY_NEED_EXPERT",
+            stop_reason=fast_reason,
+            direct_answer=reason_txt,
+            chat_summary=sanitize_chat_summary_text(reason_txt),
+            boundary_and_gaps=[reason_txt],
+        )
+        report.rendered_markdown = render_final_report_markdown(report)
+        return {
+            "final_report": report.model_dump(mode="json"),
+            "next_mining_leads": [],
+            "turn_status": "COMPLETED_FACT_ONLY",
+        }
+
+    # 0-LLM 极速终态 4：TIER0_GREETING（问候/能力元查询）
+    if fast_reason == "TIER0_GREETING":
+        reply_txt = str(
+            assembled_ctx.get("tier0_reply")
+            or "您好，我是 BesaMaster v7.0 5G NR 无线诊断助手，请提出您要分析的数据指标或对比问题。"
+        )
+        report = FinalReport(
+            analysis_id=analysis_id,
+            output_mode="CONCLUSIVE",
+            stop_reason="TIER0_META_RESPONSE",
+            direct_answer=reply_txt,
+            chat_summary=sanitize_chat_summary_text(reply_txt),
+        )
+        report.rendered_markdown = render_final_report_markdown(report)
+        return {
+            "final_report": report.model_dump(mode="json"),
+            "next_mining_leads": [],
+            "turn_status": "COMPLETED",
+        }
+
+    # 常规 v7.0 合成：加载完整产物 + 回写 proposal 中的 M1 记忆事实
+    memory = SessionWorkingMemory.model_validate(state["working_memory"])
+    known_cells = list(state.get("known_cells") or [])
+
+    proposal = state.get("conclusion_proposal")
+    if isinstance(proposal, dict):
+        raw_facts = proposal.get("memory_facts_to_upsert") or []
+        new_upserted: list[dict[str, Any]] = []
+        for item in raw_facts:
+            try:
+                if isinstance(item, DomainFact):
+                    fact_obj = item
+                elif isinstance(item, dict):
+                    fd = dict(item)
+                    et = str(fd.get("entity_type") or "session")
+                    eid = str(fd.get("entity_id") or "global")
+                    attr = str(fd.get("attribute") or "note")
+                    fd.setdefault("fact_key", f"{et}:{eid}:{attr}")
+                    fd.setdefault(
+                        "category",
+                        FactCategory.ENTITY_PROFILE.value if et == "cell" else FactCategory.RADIO_TOPO_ENV.value,
+                    )
+                    fact_obj = DomainFact.model_validate(fd)
+                else:
+                    continue
+                norm_f = normalize_incoming_fact(fact_obj, known_cells=known_cells, turn_id=analysis_id)
+                stored, action_status = memory.background.upsert_fact(norm_f)
+                if action_status in ("INSERTED", "SUPERSEDED"):
+                    new_upserted.append(stored.model_dump(mode="json"))
+            except Exception:
+                continue
+        if new_upserted:
+            active_now = memory.background.active_facts()
+            digest_tags = [f.display_text or f"{f.fact_key}={f.value}" for f in active_now[:8]]
+            emit_turn_event(
+                "memory_updated",
+                state,
+                node="v70_synthesizer",
+                step_no=steps_taken + 1,
+                payload={
+                    "upserted_facts": new_upserted,
+                    "superseded_fact_ids": [],
+                    "active_facts_digest": digest_tags,
+                    "ui_step_label": f"沉淀诊断记忆 ({len(new_upserted)} 项)",
+                },
+            )
+
+    ordered_aids: list[str] = []
+    for aid in state.get("reused_artifact_ids") or []:
+        if aid and aid not in ordered_aids:
+            ordered_aids.append(aid)
+    for raw_ref in state.get("turn_artifacts") or []:
+        aid = raw_ref.artifact_id if isinstance(raw_ref, ArtifactRef) else str(raw_ref.get("artifact_id") or "")
+        if aid and aid not in ordered_aids:
+            ordered_aids.append(aid)
+
+    loaded_artifacts: list[ToolArtifact] = []
+    for aid in ordered_aids:
+        art = rt.load_artifact(aid)
+        if art is not None:
+            loaded_artifacts.append(art)
+
+    claim_registry_models: dict[str, ClaimableMetric] = {}
+    for cid, raw_cm in (assembled_ctx.get("claim_registry") or {}).items():
+        try:
+            claim_registry_models[str(cid)] = (
+                raw_cm if isinstance(raw_cm, ClaimableMetric) else ClaimableMetric.model_validate(raw_cm)
+            )
+        except Exception:
+            continue
+
+    synth_state = dict(state)
+    synth_state["working_memory"] = memory.model_dump(mode="json")
+    extra_bounds: list[str] = []
+    if assembled_ctx.get("oos_boundary_note"):
+        extra_bounds.append(str(assembled_ctx["oos_boundary_note"]))
+    if extra_bounds:
+        synth_state["boundary_and_gaps"] = [
+            *list(synth_state.get("boundary_and_gaps") or []),
+            *extra_bounds,
+        ]
+
+    final_report = synthesize_v70_report(
+        synth_state,
+        llm_client=llm_client,
+        claim_registry=claim_registry_models,
+        artifacts=loaded_artifacts,
+        conclusion_proposal=proposal,
+    )
+
+    leads = list(final_report.next_mining_leads or [])
+    if leads:
+        emit_turn_event(
+            "mining_leads_ready",
+            state,
+            node="v70_synthesizer",
+            step_no=steps_taken + 1,
+            payload={
+                "leads": leads,
+                "ui_step_label": f"生成 {len(leads)} 条下一步深挖建议",
+            },
+        )
+
+    if final_report.output_mode == "PARTIAL_BUDGET":
+        final_status: Literal["COMPLETED", "COMPLETED_FACT_ONLY", "PARTIAL_BUDGET"] = "PARTIAL_BUDGET"
+    elif final_report.output_mode == "CONCLUSIVE":
+        final_status = "COMPLETED"
+    else:
+        final_status = "COMPLETED_FACT_ONLY"
+
+    usage = get_turn_llm_usage()
+    trimmed_inv_msgs = _trim_v70_checkpoint_messages(list(state.get("investigator_messages") or []))
+
+    return {
+        "final_report": final_report.model_dump(mode="json"),
+        "working_memory": memory.model_dump(mode="json"),
+        "next_mining_leads": leads,
+        "investigator_messages": trimmed_inv_msgs,
+        "turn_status": final_status,
+        "llm_calls_count": max(int(usage.get("llm_calls") or 0), int(state.get("llm_calls_count") or 0)),
+        "llm_tokens_in": max(int(usage.get("llm_tokens_in") or 0), int(state.get("llm_tokens_in") or 0)),
+        "llm_tokens_out": max(int(usage.get("llm_tokens_out") or 0), int(state.get("llm_tokens_out") or 0)),
+        "prompt_cache_hit_tokens": max(
+            int(get_turn_prompt_cache_hit_tokens() or 0),
+            int(state.get("prompt_cache_hit_tokens") or 0),
+        ),
+    }
+

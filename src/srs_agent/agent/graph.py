@@ -30,10 +30,12 @@ from langgraph.types import Command
 from ..cancel import CancellationToken, OperationCancelledError
 from ..knowledge.causal_graph import evaluate_causal_hypotheses
 from ..knowledge.playbook import PlaybookLibrary
+from ..knowledge.skills import SkillRegistry
 from ..llm.client import InternalLLMClient
 from ..logging_ctx import (
     bind_log_context,
     get_turn_llm_usage,
+    get_turn_prompt_cache_hit_tokens,
     mask_sensitive_text,
     start_turn_llm_usage_scope,
 )
@@ -58,11 +60,17 @@ from .harness_nodes import (
     EventCallback,
     bind_turn_event_callback,
     emit_turn_event,
+    is_v70_codeagent_enabled,
     reset_turn_event_callback,
     resolve_target_dataset_ids,
 )
 from .memory import finalize_plan_after_turn
-from .state import AgentGraphState, PlannerDecision, fold_and_append_messages
+from .state import (
+    AgentGraphState,
+    PlannerDecision,
+    default_v70_state_fields,
+    fold_and_append_messages,
+)
 
 _ALLOWED_MSGPACK_MODULES: list[tuple[str, str]] = [
     ("srs_agent.schemas", cls_name)
@@ -79,6 +87,12 @@ _ALLOWED_MSGPACK_MODULES: list[tuple[str, str]] = [
         "AnalyzeSeriesOp",
         "ChartType",
         "DataLevel",
+        "EffortTier",
+        "ConclusionKind",
+        "PremiseVerdict",
+        "ConclusionProposal",
+        "ClaimableMetric",
+        "VerifiedClaim",
     )
 ]
 
@@ -221,11 +235,33 @@ def build_srs_state_graph(
     planner_hook: Callable[[dict[str, Any]], PlannerDecision | None] | None = None,
     node_fns: Any = _nodes,
 ) -> tuple[Any, sqlite3.Connection | None]:
-    """构建编译期绑定的 v6.2 五节点有状态环图（含 3 条受控自环与 SqliteSaver 持久化检查点）。"""
+    """构建编译期绑定的双轨有状态环图（v7.0-Lean 统一单环 + v6.2 确定性旧轨，按能力门禁自动分流）。"""
     pbs = playbooks or PlaybookLibrary(rt.settings.knowledge_dir)
+    skill_registry = SkillRegistry(rt.settings.knowledge_dir)
     checkpointer, conn = _create_checkpointer(checkpoint_db_path)
 
+    v70_intake_fn = getattr(node_fns, "v70_intake_node", _nodes.v70_intake_node)
+    v70_investigator_fn = getattr(node_fns, "v70_investigator_node", _nodes.v70_investigator_node)
+    v70_executor_fn = getattr(node_fns, "v70_tool_executor_node", _nodes.v70_tool_executor_node)
+    v70_critic_fn = getattr(node_fns, "v70_critic_gate_node", _nodes.v70_critic_gate_node)
+    v70_synth_fn = getattr(node_fns, "v70_synthesizer_node", _nodes.v70_synthesizer_node)
+
+    route_v70_intake = getattr(node_fns, "route_after_v70_intake", _nodes.route_after_v70_intake)
+    route_v70_inv = getattr(node_fns, "route_after_v70_investigator", _nodes.route_after_v70_investigator)
+    route_v70_exec = getattr(node_fns, "route_after_v70_tool_executor", _nodes.route_after_v70_tool_executor)
+    route_v70_critic = getattr(node_fns, "route_after_v70_critic_gate", _nodes.route_after_v70_critic_gate)
+
+    def _route_entry(state: AgentGraphState) -> str:
+        explicit_track = state.get("execution_track")
+        if explicit_track == "v62_legacy":
+            return "interpret_and_update_plan"
+        if is_v70_codeagent_enabled(llm_client, rt.settings):
+            return "v70_intake"
+        return "interpret_and_update_plan"
+
     builder = StateGraph(AgentGraphState)
+
+    # 1. Legacy v6.2 five-node track (100% preserved for offline / playbook_only / chat_json-only mocks)
     builder.add_node(
         "interpret_and_update_plan",
         lambda s: node_fns.interpret_and_update_plan_node(s, rt, llm_client, pbs),
@@ -247,7 +283,39 @@ def build_srs_state_graph(
         lambda s: node_fns.synthesize_and_verify_node(s, rt, llm_client),
     )
 
-    builder.add_edge(START, "interpret_and_update_plan")
+    # 2. BesaMaster v7.0-Lean unified single-loop CodeAgent track
+    builder.add_node(
+        "v70_intake",
+        lambda s: v70_intake_fn(s, rt, llm_client, pbs),
+    )
+    builder.add_node(
+        "v70_investigator",
+        lambda s: v70_investigator_fn(s, rt, llm_client, skill_registry),
+    )
+    builder.add_node(
+        "v70_tool_executor",
+        lambda s: v70_executor_fn(s, rt, skill_registry),
+    )
+    builder.add_node(
+        "v70_critic_gate",
+        lambda s: v70_critic_fn(s, rt, llm_client),
+    )
+    builder.add_node(
+        "v70_synthesizer",
+        lambda s: v70_synth_fn(s, rt, llm_client),
+    )
+
+    # Entry capability gate
+    builder.add_conditional_edges(
+        START,
+        _route_entry,
+        {
+            "v70_intake": "v70_intake",
+            "interpret_and_update_plan": "interpret_and_update_plan",
+        },
+    )
+
+    # Legacy v6.2 edges
     builder.add_conditional_edges(
         "interpret_and_update_plan",
         node_fns.route_after_interpret,
@@ -281,6 +349,43 @@ def build_srs_state_graph(
             "end": END,
         },
     )
+
+    # v7.0-Lean single-loop edges
+    builder.add_conditional_edges(
+        "v70_intake",
+        route_v70_intake,
+        {
+            "v70_investigator": "v70_investigator",
+            "v70_tool_executor": "v70_tool_executor",
+            "v70_synthesizer": "v70_synthesizer",
+        },
+    )
+    builder.add_conditional_edges(
+        "v70_investigator",
+        route_v70_inv,
+        {
+            "v70_tool_executor": "v70_tool_executor",
+            "v70_critic_gate": "v70_critic_gate",
+        },
+    )
+    builder.add_conditional_edges(
+        "v70_tool_executor",
+        route_v70_exec,
+        {
+            "v70_investigator": "v70_investigator",
+            "v70_synthesizer": "v70_synthesizer",
+        },
+    )
+    builder.add_conditional_edges(
+        "v70_critic_gate",
+        route_v70_critic,
+        {
+            "v70_investigator": "v70_investigator",
+            "v70_synthesizer": "v70_synthesizer",
+        },
+    )
+    builder.add_edge("v70_synthesizer", END)
+
     return builder.compile(checkpointer=checkpointer), conn
 
 
@@ -438,6 +543,8 @@ class SRSOrchestrator:
         analysis_id: str | None = None,
         cancel_token: CancellationToken | None = None,
         event_callback: EventCallback | None = None,
+        effort_tier: str | None = None,
+        explicit_shortcut: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         sess = self.rt.db.get_session(session_id)
@@ -452,6 +559,17 @@ class SRSOrchestrator:
 
         pre_mem = self.rt.db.load_session_working_memory(session_id)
         eff_parent_id = parent_analysis_id or pre_mem.last_valid_turn_id
+
+        eff_effort_tier = str(
+            effort_tier or getattr(self.rt.settings, "default_effort_tier", "STANDARD") or "STANDARD"
+        ).strip().upper()
+        if eff_effort_tier not in ("STANDARD", "DEEP_DIVE"):
+            eff_effort_tier = "STANDARD"
+        exec_track = (
+            "v70_codeagent"
+            if is_v70_codeagent_enabled(self.llm, self.rt.settings)
+            else "v62_legacy"
+        )
 
         bind_log_context(
             trace_id=trace_id,
@@ -472,12 +590,18 @@ class SRSOrchestrator:
             status="RUNNING",
             mount_config_hash=mount_hash,
             plan_id=pre_mem.active_plan.plan_id if pre_mem.active_plan else None,
+            effort_tier=eff_effort_tier,
         )
 
         config: dict[str, Any] = {
             "configurable": {"thread_id": f"{session_id}:{eff_analysis_id}"},
             "recursion_limit": 64,
         }
+        v70_init = default_v70_state_fields(
+            effort_tier=eff_effort_tier,
+            explicit_shortcut=explicit_shortcut,
+            execution_track=exec_track,  # type: ignore[arg-type]
+        )
         initial_state: AgentGraphState = {
             "trace_id": trace_id,
             "session_id": session_id,
@@ -488,6 +612,7 @@ class SRSOrchestrator:
             "scope_override": scope_override.model_dump(mode="json", exclude_defaults=True) if scope_override else None,
             "budget": self.budget.model_dump(mode="json"),
             "hitl_resumed": False,
+            **v70_init,  # type: ignore[typeddict-item]
         }
 
         tok = cancel_token or CancellationToken()
@@ -666,6 +791,18 @@ class SRSOrchestrator:
             rep.rendered_markdown = render_final_report_markdown(rep)
             err_report = rep.model_dump(mode="json")
 
+        usage = get_turn_llm_usage()
+        eff_effort_tier = str(partial_vals.get("effort_tier") or "STANDARD").strip().upper()
+        if eff_effort_tier not in ("STANDARD", "DEEP_DIVE"):
+            eff_effort_tier = "STANDARD"
+        cache_hit_tokens = max(
+            int(get_turn_prompt_cache_hit_tokens() or 0),
+            int(partial_vals.get("prompt_cache_hit_tokens") or 0),
+        )
+        eff_llm_calls = max(int(usage.get("llm_calls") or 0), int(partial_vals.get("llm_calls_count") or 0))
+        eff_tokens_in = max(int(usage.get("llm_tokens_in") or 0), int(partial_vals.get("llm_tokens_in") or 0))
+        eff_tokens_out = max(int(usage.get("llm_tokens_out") or 0), int(partial_vals.get("llm_tokens_out") or 0))
+
         self.rt.db.save_turn(
             analysis_id=analysis_id,
             session_id=session_id,
@@ -680,8 +817,9 @@ class SRSOrchestrator:
             report=err_report,
             artifacts=partial_art_dicts,
             plan_action=str(partial_vals.get("plan_action") or ""),
+            effort_tier=eff_effort_tier,
+            prompt_cache_hit_tokens=cache_hit_tokens,
         )
-        usage = get_turn_llm_usage()
         latency_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
         self.rt.db.save_turn_metrics(
             analysis_id=analysis_id,
@@ -692,9 +830,11 @@ class SRSOrchestrator:
             gate_loopbacks=int(partial_vals.get("gate_loopbacks") or 0),
             verifier_repairs=int(partial_vals.get("repair_attempts") or 0),
             cache_hits=int(partial_vals.get("cache_hits") or self.rt.get_turn_cache_hits()),
-            llm_calls=usage["llm_calls"],
-            llm_tokens_in=usage["llm_tokens_in"],
-            llm_tokens_out=usage["llm_tokens_out"],
+            llm_calls=eff_llm_calls,
+            llm_tokens_in=eff_tokens_in,
+            llm_tokens_out=eff_tokens_out,
+            prompt_cache_hit_tokens=cache_hit_tokens,
+            effort_tier=eff_effort_tier,
             turn_status=status,
             output_mode="FACT_ONLY_NEED_EXPERT" if status == "FAILED" else "",
         )
@@ -707,6 +847,8 @@ class SRSOrchestrator:
                 "status": status,
                 "error_code": error_code,
                 "error_message": error_message,
+                "effort_tier": eff_effort_tier,
+                "prompt_cache_hit_tokens": cache_hit_tokens,
                 "latency_ms": round(latency_ms, 2),
             },
         )
@@ -726,6 +868,12 @@ class SRSOrchestrator:
         mount_hash = str(final_state.get("mount_config_hash") or "")
         plan_action = str(final_state.get("plan_action") or "")
         fast_mode = str(final_state.get("fast_terminal_mode") or "NONE")
+        assembled_ctx = final_state.get("assembled_context") or {}
+        v70_fast_reason = str(assembled_ctx.get("fast_terminal_reason") or "NONE") if isinstance(assembled_ctx, dict) else "NONE"
+        eff_effort_tier = str(final_state.get("effort_tier") or "STANDARD").strip().upper()
+        if eff_effort_tier not in ("STANDARD", "DEEP_DIVE"):
+            eff_effort_tier = "STANDARD"
+        exec_track = str(final_state.get("execution_track") or "v62_legacy")
 
         intent = IntentParseResult.model_validate(final_state["parsed_intent"])
         report = FinalReport.model_validate(final_state["final_report"])
@@ -770,7 +918,13 @@ class SRSOrchestrator:
         causal_ctx = dict(final_state.get("causal_context") or {})
 
         # 不变量 I5：原子定稿并提交 SessionWorkingMemory
-        if fast_mode in ("SESSION_CONTROL", "OOS_REFUSAL"):
+        if fast_mode in ("SESSION_CONTROL", "OOS_REFUSAL") or v70_fast_reason in (
+            "SESSION_CONTROL",
+            "OOS_REFUSAL",
+            "EMPTY_WORKSPACE",
+            "UNMAPPED_SOURCE",
+            "TIER0_GREETING",
+        ):
             memory.last_valid_turn_id = analysis_id
             memory.memory_version += 1
             self.rt.db.save_session_working_memory(memory, turn_status=turn_status)
@@ -792,6 +946,15 @@ class SRSOrchestrator:
         plan_id = memory.active_plan.plan_id if memory.active_plan is not None else ""
         art_dicts = [r.model_dump(mode="json") for r in effective_refs]
 
+        usage = get_turn_llm_usage()
+        eff_llm_calls = max(int(usage.get("llm_calls") or 0), int(final_state.get("llm_calls_count") or 0))
+        eff_tokens_in = max(int(usage.get("llm_tokens_in") or 0), int(final_state.get("llm_tokens_in") or 0))
+        eff_tokens_out = max(int(usage.get("llm_tokens_out") or 0), int(final_state.get("llm_tokens_out") or 0))
+        prompt_cache_hit_tokens = max(
+            int(get_turn_prompt_cache_hit_tokens() or 0),
+            int(final_state.get("prompt_cache_hit_tokens") or 0),
+        )
+
         self.rt.db.save_turn(
             analysis_id=analysis_id,
             session_id=session_id,
@@ -808,9 +971,10 @@ class SRSOrchestrator:
             memory_version_after=memory.memory_version,
             reused_artifact_ids=reused_ids,
             causal_context=causal_ctx,
+            effort_tier=eff_effort_tier,
+            prompt_cache_hit_tokens=prompt_cache_hit_tokens,
         )
 
-        usage = get_turn_llm_usage()
         steps_taken = int(final_state.get("steps_taken") or 0)
         gate_loopbacks = int(final_state.get("gate_loopbacks") or 0)
         verifier_repairs = int(final_state.get("repair_attempts") or 0)
@@ -831,9 +995,11 @@ class SRSOrchestrator:
             reused_artifact_cnt=len(reused_ids),
             gate_loopbacks=gate_loopbacks,
             verifier_repairs=verifier_repairs,
-            llm_calls=usage["llm_calls"],
-            llm_tokens_in=usage["llm_tokens_in"],
-            llm_tokens_out=usage["llm_tokens_out"],
+            llm_calls=eff_llm_calls,
+            llm_tokens_in=eff_tokens_in,
+            llm_tokens_out=eff_tokens_out,
+            prompt_cache_hit_tokens=prompt_cache_hit_tokens,
+            effort_tier=eff_effort_tier,
             turn_status=turn_status,
         )
 
@@ -843,16 +1009,19 @@ class SRSOrchestrator:
             "cache_hits": cache_hits,
             "gate_loopbacks": gate_loopbacks,
             "verifier_repairs": verifier_repairs,
-            "llm_calls": usage["llm_calls"],
-            "llm_tokens_in": usage["llm_tokens_in"],
-            "llm_tokens_out": usage["llm_tokens_out"],
+            "llm_calls": eff_llm_calls,
+            "llm_tokens_in": eff_tokens_in,
+            "llm_tokens_out": eff_tokens_out,
+            "prompt_cache_hit_tokens": prompt_cache_hit_tokens,
+            "effort_tier": eff_effort_tier,
+            "execution_track": exec_track,
             "latency_ms": round(latency_ms, 2),
         }
 
         emit_turn_event(
             "report_ready",
             final_state,
-            node="synthesize_and_verify",
+            node="v70_synthesizer" if exec_track == "v70_codeagent" else "synthesize_and_verify",
             step_no=steps_taken + 1,
             payload={
                 "status": turn_status,
@@ -873,12 +1042,15 @@ class SRSOrchestrator:
             "stop_reason": report.stop_reason,
             "plan_id": plan_id,
             "plan_action": plan_action,
+            "execution_track": exec_track,
+            "effort_tier": eff_effort_tier,
             "steps": steps_taken,
             "reused_artifact_cnt": len(reused_ids),
             "cache_hits": cache_hits,
             "gate_loopbacks": gate_loopbacks,
             "verifier_repairs": verifier_repairs,
-            "llm_calls": usage["llm_calls"],
+            "llm_calls": eff_llm_calls,
+            "prompt_cache_hit_tokens": prompt_cache_hit_tokens,
             "latency_ms": round(latency_ms, 2),
         }
         if causal_ctx:
@@ -913,6 +1085,9 @@ class SRSOrchestrator:
             "plan_action": plan_action,
             "memory_version": memory.memory_version,
             "reused_artifact_ids": reused_ids,
+            "effort_tier": eff_effort_tier,
+            "prompt_cache_hit_tokens": prompt_cache_hit_tokens,
+            "execution_track": exec_track,
         }
         if turn_meta:
             result_payload["metadata"] = turn_meta

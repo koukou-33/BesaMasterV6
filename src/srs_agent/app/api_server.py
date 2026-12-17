@@ -14,7 +14,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFi
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..agent.graph import SRSOrchestrator
 from ..cancel import CancellationToken, OperationCancelledError
@@ -25,6 +25,7 @@ from ..data.etl_srs import attach_l1_srs_to_dataset, ingest_dataset
 from ..knowledge.crystallizer import aggregate_probe_leaderboard, apply_field_catalog_patch
 from ..logging_ctx import mask_sensitive_text
 from ..schemas import (
+    EffortTier,
     FactCategory,
     InvestigationPlan,
     ScopeFilter,
@@ -35,7 +36,14 @@ from ..schemas import (
 from ..tools.drilldown_and_sql import run_explain_result
 from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
-from .turn_runner import SSEFrame, SessionTurnBusyError, TurnExecutionHub
+from .turn_runner import (
+    SSEFrame,
+    SessionTurnBusyError,
+    TurnExecutionHub,
+    normalize_effort_tier,
+    normalize_mining_leads,
+    normalize_report_v70_fields,
+)
 
 
 class DatasetIngestRequest(BaseModel):
@@ -105,6 +113,102 @@ class TurnCreateRequest(BaseModel):
     question: str
     parent_analysis_id: str | None = None
     scope: ScopeFilter | None = None
+    effort_tier: Literal["STANDARD", "DEEP_DIVE"] | None = None
+    explicit_shortcut: Literal["joint_5step"] | None = None
+
+    @field_validator("effort_tier", mode="before")
+    @classmethod
+    def _normalize_effort_tier(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, EffortTier):
+            return v.value
+        if isinstance(v, str):
+            s = v.strip().upper()
+            return s or None
+        return v
+
+    @field_validator("explicit_shortcut", mode="before")
+    @classmethod
+    def _normalize_explicit_shortcut(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            s = v.strip().lower()
+            return s or None
+        return v
+
+
+def _serialize_turn_view(
+    turn: dict[str, Any],
+    *,
+    turn_metrics: dict[str, Any] | None = None,
+    default_effort: str = "STANDARD",
+    include_metrics: bool = False,
+) -> dict[str, Any]:
+    """统一序列化轮次详情与列表项，显式暴露 v7.0 档位、缓存命中、深挖线索、前提裁决与 Provenance 2.0 字段。"""
+    out = dict(turn)
+    tm = turn_metrics if isinstance(turn_metrics, dict) else {}
+    raw_rep = out.get("report")
+    rep = normalize_report_v70_fields(raw_rep) if isinstance(raw_rep, dict) and raw_rep else {}
+    if rep:
+        out["report"] = rep
+    eff_effort = normalize_effort_tier(
+        out.get("effort_tier") or tm.get("effort_tier"),
+        default=default_effort,
+    )
+    cache_hit_tokens = max(
+        0,
+        int(out.get("prompt_cache_hit_tokens") or tm.get("prompt_cache_hit_tokens") or 0),
+    )
+    leads = normalize_mining_leads(
+        rep.get("next_mining_leads") if rep.get("next_mining_leads") else out.get("next_mining_leads")
+    )
+    verdicts = list(rep.get("premise_verdicts") or out.get("premise_verdicts") or [])
+    out["effort_tier"] = eff_effort
+    out["prompt_cache_hit_tokens"] = cache_hit_tokens
+    out["next_mining_leads"] = leads
+    out["premise_verdicts"] = verdicts
+    if include_metrics:
+        out["turn_metrics"] = tm
+    return out
+
+
+def _serialize_turn_report_view(
+    turn: dict[str, Any],
+    *,
+    turn_metrics: dict[str, Any] | None = None,
+    default_effort: str = "STANDARD",
+) -> dict[str, Any]:
+    """序列化单个轮次的报告端点载荷（含 Provenance 2.0 verified_claims、next_mining_leads 与 premise_verdicts）。"""
+    tm = turn_metrics if isinstance(turn_metrics, dict) else {}
+    rep = normalize_report_v70_fields(turn.get("report") if isinstance(turn.get("report"), dict) else {})
+    eff_effort = normalize_effort_tier(
+        turn.get("effort_tier") or tm.get("effort_tier"),
+        default=default_effort,
+    )
+    cache_hit_tokens = max(
+        0,
+        int(turn.get("prompt_cache_hit_tokens") or tm.get("prompt_cache_hit_tokens") or 0),
+    )
+    leads = normalize_mining_leads(rep.get("next_mining_leads"))
+    verdicts = list(rep.get("premise_verdicts") or [])
+    verified_claims = list(rep.get("verified_claims") or [])
+    payload: dict[str, Any] = dict(rep)
+    payload.update(
+        {
+            "analysis_id": str(turn.get("analysis_id") or rep.get("analysis_id") or ""),
+            "session_id": str(turn.get("session_id") or ""),
+            "status": str(turn.get("status") or ""),
+            "effort_tier": eff_effort,
+            "prompt_cache_hit_tokens": cache_hit_tokens,
+            "next_mining_leads": leads,
+            "premise_verdicts": verdicts,
+            "verified_claims": verified_claims,
+            "turn_metrics": tm,
+        }
+    )
+    return payload
 
 
 class TurnResumeRequest(BaseModel):
@@ -1243,7 +1347,40 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     # ---------------- Turns, SSE & HITL Resume ----------------
     @app.get("/api/sessions/{session_id}/turns")
     def get_session_turns(session_id: str) -> list[dict[str, Any]]:
-        return rt.db.list_turns(session_id)
+        turns = rt.db.list_turns(session_id)
+        return [
+            _serialize_turn_view(
+                t,
+                turn_metrics=rt.db.get_turn_metrics(str(t.get("analysis_id") or "")),
+                default_effort=cfg.default_effort_tier,
+            )
+            for t in turns
+        ]
+
+    @app.get("/api/turns/{analysis_id}")
+    def get_turn_detail(analysis_id: str) -> dict[str, Any]:
+        """获取单个诊断轮次的完整详情（含 effort_tier、prompt_cache_hit_tokens、next_mining_leads、premise_verdicts 与 Provenance 2.0）。"""
+        turn = rt.db.get_turn(analysis_id)
+        if turn is None:
+            raise HTTPException(status_code=404, detail="轮次不存在")
+        return _serialize_turn_view(
+            turn,
+            turn_metrics=rt.db.get_turn_metrics(analysis_id),
+            default_effort=cfg.default_effort_tier,
+            include_metrics=True,
+        )
+
+    @app.get("/api/turns/{analysis_id}/report")
+    def get_turn_report(analysis_id: str) -> dict[str, Any]:
+        """获取单个诊断轮次的报告详情（含 verified_claims Provenance 2.0、next_mining_leads、premise_verdicts 与缓存命中指标）。"""
+        turn = rt.db.get_turn(analysis_id)
+        if turn is None:
+            raise HTTPException(status_code=404, detail="轮次不存在")
+        return _serialize_turn_report_view(
+            turn,
+            turn_metrics=rt.db.get_turn_metrics(analysis_id),
+            default_effort=cfg.default_effort_tier,
+        )
 
     @app.post("/api/sessions/{session_id}/turns", response_model=None)
     def create_turn(
@@ -1252,6 +1389,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         mode: Literal["sync", "async"] = Query(default="sync"),
     ) -> dict[str, Any] | JSONResponse:
         turn_hub._orch = app.state.orchestrator
+        eff_effort = normalize_effort_tier(req.effort_tier, default=cfg.default_effort_tier)
         try:
             if mode == "async":
                 launch_payload = turn_hub.start_turn_async(
@@ -1259,13 +1397,27 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                     question=req.question,
                     scope_override=req.scope,
                     parent_analysis_id=req.parent_analysis_id,
+                    effort_tier=eff_effort,
+                    explicit_shortcut=req.explicit_shortcut,
                 )
                 return JSONResponse(status_code=202, content=launch_payload)
-            return turn_hub.run_turn_sync(
+            sync_res = turn_hub.run_turn_sync(
                 session_id=session_id,
                 question=req.question,
                 scope_override=req.scope,
                 parent_analysis_id=req.parent_analysis_id,
+                effort_tier=eff_effort,
+                explicit_shortcut=req.explicit_shortcut,
+            )
+            aid = str(sync_res.get("analysis_id") or "")
+            tm = rt.db.get_turn_metrics(aid) if aid else None
+            db_turn = rt.db.get_turn(aid) if aid else None
+            if isinstance(db_turn, dict):
+                sync_res.setdefault("prompt_cache_hit_tokens", db_turn.get("prompt_cache_hit_tokens", 0))
+            return _serialize_turn_view(
+                sync_res,
+                turn_metrics=tm,
+                default_effort=eff_effort,
             )
         except SessionTurnBusyError as exc:
             raise HTTPException(
@@ -1332,108 +1484,11 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         if turn is None:
             raise HTTPException(status_code=404, detail="轮次不存在")
 
-        def _build_cold_frames() -> list[SSEFrame]:
-            now_ts = dt.datetime.now(dt.timezone.utc).isoformat()
-            sid = str(turn.get("session_id") or "")
-            st = str(turn.get("status") or "COMPLETED")
-            pi = turn.get("parsed_intent") or {}
-            rep = turn.get("report") or {}
-            arts = turn.get("artifacts") or []
-            cp = turn.get("checkpoint") or {}
-            raw_events: list[tuple[str, dict[str, Any]]] = [
-                (
-                    "status",
-                    {
-                        "analysis_id": analysis_id,
-                        "session_id": sid,
-                        "status": st,
-                        "intent": pi,
-                    },
-                )
-            ]
-            if st in ("COMPLETED", "COMPLETED_FACT_ONLY", "PARTIAL_BUDGET"):
-                raw_events.append(
-                    (
-                        "report_ready",
-                        {
-                            "node": "synthesize_and_verify",
-                            "status": st,
-                            "output_mode": str(rep.get("output_mode") or ""),
-                            "stop_reason": str(turn.get("stop_reason") or rep.get("stop_reason") or ""),
-                            "intent": pi,
-                            "report": rep,
-                            "artifacts": arts,
-                            "turn_metrics": rt.db.get_turn_metrics(analysis_id) or {},
-                            "ui_step_label": "零幻觉核验通过",
-                        },
-                    )
-                )
-                raw_events.append(("report", dict(rep) if isinstance(rep, dict) else {}))
-            elif st == "WAITING_HITL":
-                raw_events.append(
-                    (
-                        "hitl_interrupt",
-                        {
-                            "node": "harness_planner",
-                            "status": "WAITING_HITL",
-                            "mount_config_hash": str(turn.get("mount_config_hash") or ""),
-                            "ambiguity_kind": str(pi.get("ambiguity_reason") or "HITL_CLARIFICATION"),
-                            "hitl_prompt": str(
-                                cp.get("hitl_prompt")
-                                or pi.get("ambiguity_reason")
-                                or "请确认诊断分析口径后继续"
-                            ),
-                            "options": list(cp.get("options") or []),
-                        },
-                    )
-                )
-            elif st in ("CANCELLED", "FAILED"):
-                raw_events.append(
-                    (
-                        "turn_error",
-                        {
-                            "node": "turn_runner",
-                            "status": st,
-                            "error_code": str(turn.get("error_code") or st),
-                            "message": str(turn.get("error_message") or turn.get("stop_reason") or st),
-                            "recoverable": True,
-                            "partial_artifact_ids": [
-                                str(a["artifact_id"])
-                                for a in arts
-                                if isinstance(a, dict) and a.get("artifact_id")
-                            ],
-                        },
-                    )
-                )
-
-            total_ev = len(raw_events) + 1
-            raw_events.append(
-                (
-                    "done",
-                    {
-                        "node": "turn_runner",
-                        "final_status": st,
-                        "total_events": total_ev,
-                    },
-                )
-            )
-            frames: list[SSEFrame] = []
-            for idx, (ev_name, payload) in enumerate(raw_events, start=1):
-                data = {
-                    "seq": idx,
-                    "timestamp": now_ts,
-                    "analysis_id": analysis_id,
-                    "session_id": sid,
-                    "node": str(payload.get("node") or ""),
-                    "step_no": 0,
-                    "elapsed_ms": 0.0,
-                    **payload,
-                }
-                data["seq"] = idx
-                frames.append(SSEFrame(seq=idx, event=ev_name, data=data))
-            return frames
-
-        cold_frames = [f for f in _build_cold_frames() if f.seq > start_after]
+        all_cold = turn_hub.build_cold_replay_frames(
+            turn,
+            turn_metrics=rt.db.get_turn_metrics(analysis_id),
+        )
+        cold_frames = [f for f in all_cold if f.seq > start_after]
 
         def _cold_gen():
             for f in cold_frames:

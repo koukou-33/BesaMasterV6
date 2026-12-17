@@ -789,6 +789,15 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         pb_id = active_focus.matched_playbook_id or spec.get("playbook_id")
         depth = spec.get("default_depth", "DIAGNOSE")
         card = spec.get("required_cardinality", "SINGLE")
+        has_prior_ab_focus_supp = bool(
+            (active_focus is not None and active_focus.primary_intent == PrimaryIntent.AB_COMPARISON)
+            or (
+                memory is not None
+                and memory.active_plan is not None
+                and any(len(e.dataset_ids or []) >= 2 for e in memory.active_plan.artifact_index)
+            )
+            or (eff_inh is not None and eff_inh.active_intent == PrimaryIntent.AB_COMPARISON)
+        )
         bindings = _resolve_dataset_bindings(
             q=q,
             primary=locked_primary,
@@ -796,6 +805,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
             enabled_ids=enabled_ids,
             ds_map=ds_map,
             is_ambr_feature_focus=False,
+            has_prior_ab_focus=has_prior_ab_focus_supp,
         )[0]
         return IntentParseResult(
             primary_intent=locked_primary,
@@ -1153,6 +1163,15 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
             oos_boundary_note=oos_boundary_note,
         )
 
+    has_prior_ab_focus = bool(
+        (active_focus is not None and active_focus.primary_intent == PrimaryIntent.AB_COMPARISON)
+        or (
+            memory is not None
+            and memory.active_plan is not None
+            and any(len(e.dataset_ids or []) >= 2 for e in memory.active_plan.artifact_index)
+        )
+        or (eff_inh is not None and eff_inh.active_intent == PrimaryIntent.AB_COMPARISON)
+    )
     bindings, ambiguity, multi_ds_scope_note = _resolve_dataset_bindings_with_notice(
         q=q,
         primary=primary,
@@ -1160,6 +1179,7 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         enabled_ids=enabled_ids,
         ds_map=ds_map,
         is_ambr_feature_focus=is_ambr_feature_focus,
+        has_prior_ab_focus=has_prior_ab_focus,
     )
     if multi_ds_scope_note:
         oos_boundary_note = (
@@ -1214,6 +1234,7 @@ def _resolve_dataset_bindings_with_notice(
     enabled_ids: list[str],
     ds_map: dict[str, DatasetAsset],
     is_ambr_feature_focus: bool,
+    has_prior_ab_focus: bool = False,
 ) -> tuple[dict[str, str], str | None, str | None]:
     bindings, ambiguity = _resolve_dataset_bindings(
         q=q,
@@ -1222,12 +1243,14 @@ def _resolve_dataset_bindings_with_notice(
         enabled_ids=enabled_ids,
         ds_map=ds_map,
         is_ambr_feature_focus=is_ambr_feature_focus,
+        has_prior_ab_focus=has_prior_ab_focus,
     )
     scope_note: str | None = None
 
     # IB-06 (A02)：挂载 2 份数据集 + 模糊指代（"这两个"/"二者"）且未显式指定数据集或小区号 -> 触发 WAITING_HITL 澄清
     if (
         ambiguity is None
+        and not has_prior_ab_focus
         and len(enabled_ids) == 2
         and _AMBIGUOUS_DUAL_PRONOUN_RE.search(q)
         and not CELL_MENTION_RE.search(q)
@@ -1292,6 +1315,7 @@ def _resolve_dataset_bindings(
     enabled_ids: list[str],
     ds_map: dict[str, DatasetAsset],
     is_ambr_feature_focus: bool,
+    has_prior_ab_focus: bool = False,
 ) -> tuple[dict[str, str], str | None]:
     bindings: dict[str, str] = {}
     ambiguity: str | None = None
@@ -1335,7 +1359,7 @@ def _resolve_dataset_bindings(
             matched = next((m.dataset_id for m in enabled_mounts if m.role_arm == "A"), None)
         if matched is not None:
             bindings = {"SINGLE": matched}
-        elif is_ambr_feature_focus and len(enabled_ids) >= 2:
+        elif (is_ambr_feature_focus or (has_prior_ab_focus and not is_intra_dataset_cell_comparison(q))) and len(enabled_ids) >= 2:
             arm_a = next((m.dataset_id for m in enabled_mounts if m.role_arm == "A"), None)
             arm_b = next((m.dataset_id for m in enabled_mounts if m.role_arm == "B"), None)
             if arm_a and arm_b:
@@ -1431,3 +1455,429 @@ def enforce_rl6_monotonic_focus_lock(
             intent = intent.model_copy(update=upd)
 
     return memory, intent, locks_applied
+
+
+# ============================================================================
+# BesaMaster v7.0-Lean: 0-LLM Intake Guard, RL-4 Hints & SOL-01 Arm Lock
+# ============================================================================
+
+_V70_RESTRICT_ARM_A_RE = re.compile(
+    r"(?:(?:只看|仅看|单看|只分析|仅分析|只查|仅查|只保留|仅保留|只统计|仅统计)\s*(?:A\s*组|Arm\s*A|基线(?:组|数据)?|对照组\s*A)"
+    r"|(?:不要|不看|别看|排除|剔除|去掉|忽略|无需|不用)\s*(?:B\s*组|Arm\s*B|测试组|实验组|新版本)"
+    r"|\bonly\s+(?:arm\s*a|group\s*a|baseline)\b"
+    r"|\b(?:arm\s*a|group\s*a)\s+only\b"
+    r"|\b(?:exclude|drop|ignore|without|skip)\s+(?:arm\s*b|group\s*b)\b)",
+    re.IGNORECASE,
+)
+
+_V70_RESTRICT_ARM_B_RE = re.compile(
+    r"(?:(?:只看|仅看|单看|只分析|仅分析|只查|仅查|只保留|仅保留|只统计|仅统计)\s*(?:B\s*组|Arm\s*B|实验组|对比组|测试组|新版本)"
+    r"|(?:不要|不看|别看|排除|剔除|去掉|忽略|无需|不用)\s*(?:A\s*组|Arm\s*A|基线(?:组|数据)?)"
+    r"|\bonly\s+(?:arm\s*b|group\s*b|treatment|test\s*group)\b"
+    r"|\b(?:arm\s*b|group\s*b)\s+only\b"
+    r"|\b(?:exclude|drop|ignore|without|skip)\s+(?:arm\s*a|group\s*a|baseline)\b)",
+    re.IGNORECASE,
+)
+
+_V70_CRNTI_RE = re.compile(r"(?:c-?rnti|rnti)\s*[=:：#]?\s*(\d{1,6})", re.IGNORECASE)
+_V70_AMBR_EXPLICIT_RE = re.compile(r"(?:ambr|ueAmbr|dlAmbr)\s*[=:：#]?\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_V70_AMBR_UNIT_RE = re.compile(
+    r"(?<!\d)(\d{2,5})\s*(?:M(?:bps)?)\s*(?:用户|UE|终端|套餐|档位|业务|AMBR)",
+    re.IGNORECASE,
+)
+_V70_SLOT_RE = re.compile(
+    r"(?:(?:slotId|radio_slot|slot|时隙)\s*[=:：#]?\s*(\d{1,4})|(?<![A-Za-z0-9])S(\d{1,2})\s*[·・.\-_]\s*sym)",
+    re.IGNORECASE,
+)
+_V70_SYM_RE = re.compile(r"(?:symIdx|sym|符号)\s*[=:：#]?\s*(\d{1,2})", re.IGNORECASE)
+_V70_CELL_TOKEN_RE = re.compile(
+    r"(?:(?<!\d)((?:\d+_)?\d{1,5})\s*号?小区|小区\s*((?:\d+_)?\d{1,5})|cell(?:_key|_id)?\s*[=:：#]?\s*((?:\d+_)?\d{1,5}))",
+    re.IGNORECASE,
+)
+_V70_METRIC_KW_RE = re.compile(
+    r"(?:usrRsrp|srsUeNiDb|preSinr|postSinrPerUe|postSinr|taValue|codeUsrSpfFlag|srsSpfSwitch"
+    r"|spfModelType|spfPreSinrThd|isRsrp|freqAntNi|portFreqRsrpUser|cheReliaRho|instBfSinrGain"
+    r"|bfgain|suRank|schRank|schedRank|cw0SuMcs|tb0SchMcs|tb0TbByteLength|tb1TbByteLength"
+    r"|allocRbNum|bler|dlBler|ulBler|harqNackFlag|tb0AckNack|freqUserRbNum|bwpId|bwpReConfigFlag"
+    r"|resourceDtxStatus|ktcIdx|kFactor|srsMaxTmDelay|rxAntNum|ueLayerNum|compFlag"
+    r"|(?<![A-Za-z0-9_])(?:RSRP|SINR|NI|TA|SPF|BLER|NACK|MCS|PMI|Rank|AMBR|BWP|DTX|CLI|Ktc|K因子)(?![A-Za-z0-9_])"
+    r"|底噪|干扰|吞吐|速率|谱效|误码|错包|权值|时间提前量|生效率|生效比例|时延扩展|莱斯)",
+    re.IGNORECASE,
+)
+_V70_EXPLICIT_RECORD_ID_RE = re.compile(r"record_id\s*=\s*(\d+)", re.IGNORECASE)
+_V70_TIER0_GREETING_RE = re.compile(
+    r"^\s*(?:你好|您好|哈喽|嗨|早上好|下午好|晚上好|hi|hello|hey|help|帮助"
+    r"|你是谁|你是什么|你能做什么|你会什么|支持哪些功能|有什么功能|功能介绍|怎么用|如何使用)[！!？?。.~～\s]*$",
+    re.IGNORECASE,
+)
+_V70_ANALYTICAL_VERB_RE = re.compile(
+    r"(分析|统计|对比|对照|排查|查询|计算|画出|画图|盘点|扫描|筛选|预估|估算|检验|SQL|SELECT|GROUP\s+BY)",
+    re.IGNORECASE,
+)
+
+
+def _v70_attr(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def detect_user_restricted_single_arm(
+    question: str,
+    ab_arm_dataset_ids: dict[str, str] | None = None,
+    *,
+    mounts: list[Any] | None = None,
+    datasets: list[Any] | None = None,
+) -> tuple[bool, str | None]:
+    """SOL-01 0-LLM 单臂限定检测：仅当用户明确要求单看 A 组或 B 组（或排除另一组）时返回 (True, 'A'|'B')。
+
+    默认返回 (False, None)，确保 A/B 双臂挂载会话在多轮追问下永不静默丢弃 B 组。
+    """
+    q = str(question or "").strip()
+    if not q:
+        return False, None
+
+    hit_a = bool(_V70_RESTRICT_ARM_A_RE.search(q))
+    hit_b = bool(_V70_RESTRICT_ARM_B_RE.search(q))
+
+    # 若显式使用“只看/仅看/只分析/only + 数据集别名/ID”精确点名单一臂，也视为显式单臂限定
+    ab_map = {str(k).upper(): str(v) for k, v in (ab_arm_dataset_ids or {}).items() if v}
+    if not hit_a and not hit_b and ab_map:
+        alias_by_arm: dict[str, list[str]] = {"A": [], "B": []}
+        ds_name_by_id: dict[str, str] = {}
+        for d in datasets or []:
+            did = str(_v70_attr(d, "dataset_id", "") or "")
+            dname = str(_v70_attr(d, "display_name", "") or "")
+            if did and dname:
+                ds_name_by_id[did] = dname
+        for arm_key in ("A", "B"):
+            did = ab_map.get(arm_key)
+            if not did:
+                continue
+            alias_by_arm[arm_key].append(did)
+            if did in ds_name_by_id:
+                alias_by_arm[arm_key].append(ds_name_by_id[did])
+            for m in mounts or []:
+                if str(_v70_attr(m, "dataset_id", "") or "") == did:
+                    al = str(_v70_attr(m, "alias_in_session", "") or "").strip()
+                    if al:
+                        alias_by_arm[arm_key].append(al)
+
+        def _matches_only_names(names: list[str]) -> bool:
+            for nm in names:
+                if len(nm) < 2:
+                    continue
+                pat = re.compile(
+                    rf"(?:(?:只看|仅看|单看|只分析|仅分析|只查|仅查|only)\s*[^，,。；;？?\n]{{0,4}}{re.escape(nm)})",
+                    re.IGNORECASE,
+                )
+                if pat.search(q):
+                    return True
+            return False
+
+        hit_a = _matches_only_names(alias_by_arm["A"])
+        hit_b = _matches_only_names(alias_by_arm["B"])
+
+    if hit_a and not hit_b:
+        return True, "A"
+    if hit_b and not hit_a:
+        return True, "B"
+    return False, None
+
+
+def extract_preparsed_hints(
+    question: str,
+    available_cells: list[str] | None = None,
+    *,
+    memory: SessionWorkingMemory | None = None,
+    inherited_context: InheritedSessionContext | None = None,
+) -> dict[str, Any]:
+    """v7.0 0-LLM RL-4 参考线索提取器（严格仅作 advisory hints 注入主脑上下文，绝不劫持工具路由）。"""
+    q = str(question or "").strip()
+    wall_tr, time_note, unparsed_warn = parse_wall_time_expression(q)
+    resolved_ev: dict[str, Any] | None = None
+    explicit_reset = bool(EXPLICIT_SCOPE_RESET_CMD_RE.search(q))
+
+    is_single_sec = bool(
+        wall_tr is not None and wall_tr[0] and wall_tr[1] and wall_tr[0] == wall_tr[1]
+    )
+    if (wall_tr is None or is_single_sec) and not FULL_RANGE_RESET_RE.search(q):
+        ev_anchor, ev_tr, ev_note = resolve_event_reference(
+            q, inherited_context=inherited_context, memory=memory
+        )
+        if ev_anchor is not None:
+            resolved_ev = dict(ev_anchor)
+            if ev_tr is not None:
+                wall_tr = ev_tr
+                time_note = ev_note
+                unparsed_warn = None
+
+    sfns: list[int] = []
+    for m in _EVENT_SFN_REF_RE.finditer(q):
+        val = int(m.group(1))
+        if val not in sfns:
+            sfns.append(val)
+
+    known_cells = [str(c) for c in (available_cells or []) if str(c).strip()]
+    cell_ids: list[str] = []
+    for m in _V70_CELL_TOKEN_RE.finditer(q):
+        raw_c = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        if not raw_c:
+            continue
+        aligned = raw_c
+        if known_cells and raw_c not in known_cells:
+            suffix_hits = [ck for ck in known_cells if ck.endswith(f"_{raw_c}") or ck.startswith(f"{raw_c}_")]
+            if len(suffix_hits) == 1:
+                aligned = suffix_hits[0]
+        if aligned not in cell_ids:
+            cell_ids.append(aligned)
+
+    crntis: list[int] = []
+    for m in _V70_CRNTI_RE.finditer(q):
+        v = int(m.group(1))
+        if v not in crntis:
+            crntis.append(v)
+
+    ambrs: list[int | float] = []
+    for pat in (_V70_AMBR_EXPLICIT_RE, _V70_AMBR_UNIT_RE):
+        for m in pat.finditer(q):
+            raw_v = float(m.group(1))
+            num_v: int | float = int(raw_v) if raw_v.is_integer() else raw_v
+            if num_v not in ambrs:
+                ambrs.append(num_v)
+
+    slot_ids: list[int] = []
+    for m in _V70_SLOT_RE.finditer(q):
+        raw_s = m.group(1) or m.group(2)
+        if raw_s is not None:
+            sv = int(raw_s)
+            if sv not in slot_ids:
+                slot_ids.append(sv)
+
+    sym_ids: list[int] = []
+    for m in _V70_SYM_RE.finditer(q):
+        sv = int(m.group(1))
+        if sv not in sym_ids:
+            sym_ids.append(sv)
+
+    metric_keywords: list[str] = []
+    seen_kw_low: set[str] = set()
+    for m in _V70_METRIC_KW_RE.finditer(q):
+        tok = m.group(0).strip()
+        if tok and tok.lower() not in seen_kw_low:
+            seen_kw_low.add(tok.lower())
+            metric_keywords.append(tok)
+
+    return {
+        "wall_time_range": [wall_tr[0], wall_tr[1]] if wall_tr is not None else None,
+        "time_parse_note": time_note,
+        "unparsed_time_warning": unparsed_warn,
+        "sfn": sfns,
+        "cell_ids": cell_ids,
+        "crnti": crntis,
+        "ambr": ambrs,
+        "slot_ids": slot_ids,
+        "sym_ids": sym_ids,
+        "metric_keywords": metric_keywords,
+        "resolved_event_anchor": resolved_ev,
+        "explicit_scope_reset": explicit_reset,
+        "detected_assertion": extract_subject_assertion(q),
+    }
+
+
+def check_v70_intake_redlines(
+    question: str,
+    *,
+    datasets: list[Any],
+    mounts: list[Any] | None = None,
+    explicit_shortcut: str | None = None,
+    scope: ScopeFilter | dict[str, Any] | None = None,
+    available_cells: list[str] | None = None,
+    memory: SessionWorkingMemory | None = None,
+    prior_has_ab_arms: bool = False,
+    prior_ab_arm_dataset_ids: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """BesaMaster v7.0-Lean Node 1 0-LLM 硬入口护栏：
+    - 强制执行 RL-1~3（空工作区 / 缺失未映射数据源 / 纯会话控制 / 纯域外拒答 / 框选回查）；
+    - 处理 Tier-0 轻量问候与能力咨询；
+    - 仅当 explicit_shortcut == 'joint_5step' 时触发 5 步跨层联合快捷流（严禁凭自然语言劫持 G2~G5 等开放挖掘问法）；
+    - 计算并持久化 SOL-01 has_ab_arms + ab_arm_dataset_ids + user_restricted_single_arm 与 RL-4 preparsed_hints。
+    """
+    q = str(question or "").strip()
+    norm_shortcut = str(explicit_shortcut or "").strip() or None
+
+    # 1. 解析启用挂载与数据集集合
+    enabled_mounts: list[Any] = []
+    if mounts is not None:
+        enabled_mounts = [m for m in mounts if bool(_v70_attr(m, "enabled", True))]
+        enabled_ids = [
+            str(_v70_attr(m, "dataset_id", ""))
+            for m in enabled_mounts
+            if str(_v70_attr(m, "dataset_id", ""))
+        ]
+    else:
+        enabled_ids = [
+            str(_v70_attr(d, "dataset_id", ""))
+            for d in (datasets or [])
+            if str(_v70_attr(d, "dataset_id", ""))
+        ]
+
+    ds_by_id: dict[str, Any] = {
+        str(_v70_attr(d, "dataset_id", "")): d
+        for d in (datasets or [])
+        if str(_v70_attr(d, "dataset_id", ""))
+    }
+
+    # 2. SOL-01 双臂检测与跨轮继承
+    ab_arm_dataset_ids: dict[str, str] = {}
+    arm_a: str | None = None
+    arm_b: str | None = None
+    for m in enabled_mounts:
+        arm = str(_v70_attr(m, "role_arm", "") or "").strip().upper()
+        did = str(_v70_attr(m, "dataset_id", "") or "")
+        if arm == "A" and did and arm_a is None:
+            arm_a = did
+        elif arm == "B" and did and arm_b is None:
+            arm_b = did
+
+    if arm_a and arm_b:
+        ab_arm_dataset_ids = {"A": arm_a, "B": arm_b}
+    elif len(enabled_ids) == 2:
+        ab_arm_dataset_ids = {"A": enabled_ids[0], "B": enabled_ids[1]}
+    elif prior_has_ab_arms and isinstance(prior_ab_arm_dataset_ids, dict):
+        pa = str(prior_ab_arm_dataset_ids.get("A") or "")
+        pb = str(prior_ab_arm_dataset_ids.get("B") or "")
+        if pa and pb and pa in enabled_ids and pb in enabled_ids:
+            ab_arm_dataset_ids = {"A": pa, "B": pb}
+
+    has_ab_arms = len(ab_arm_dataset_ids) >= 2
+    user_restricted, restricted_arm = (
+        detect_user_restricted_single_arm(
+            q, ab_arm_dataset_ids, mounts=enabled_mounts, datasets=datasets
+        )
+        if has_ab_arms
+        else (False, None)
+    )
+
+    if has_ab_arms and user_restricted and restricted_arm in ab_arm_dataset_ids:
+        target_dataset_ids = [ab_arm_dataset_ids[restricted_arm]]
+    elif has_ab_arms:
+        target_dataset_ids = [ab_arm_dataset_ids["A"], ab_arm_dataset_ids["B"]]
+        for did in enabled_ids:
+            if did not in target_dataset_ids:
+                target_dataset_ids.append(did)
+    else:
+        target_dataset_ids = list(enabled_ids)
+
+    # 3. 提取 0-LLM RL-4 参考线索（纯参考，绝不劫持路由）
+    preparsed_hints = extract_preparsed_hints(
+        q, available_cells=available_cells, memory=memory
+    )
+
+    # 4. 检查 RL-1 / RL-2 / RL-3 / Tier-0 / 显式快捷按钮
+    scope_slot = _v70_attr(scope, "slot_range", None) if scope is not None else None
+    scope_rb = _v70_attr(scope, "rb_range", None) if scope is not None else None
+    has_brush = bool(scope_slot is not None or scope_rb is not None)
+
+    m_rec = _V70_EXPLICIT_RECORD_ID_RE.search(q)
+    rec_id = int(m_rec.group(1)) if m_rec else None
+
+    control_actions = extract_rl2_control_actions(q, enabled_ids)
+    hit_rl2_pure_control = is_pure_session_control(q, control_actions)
+
+    oos_matches = [m.group(0) for m in OOS_RE.finditer(q)]
+    has_in_domain = (
+        has_brush
+        or rec_id is not None
+        or bool(L1_L2_IN_DOMAIN_ANCHOR_RE.search(q))
+        or bool(preparsed_hints["metric_keywords"])
+    )
+    hit_rl3_oos = bool(oos_matches) and not has_in_domain
+    oos_boundary_note: str | None = None
+    if oos_matches and has_in_domain:
+        oos_terms = "、".join(dict.fromkeys(oos_matches))
+        oos_boundary_note = (
+            f"域外边界说明：问题提及「{oos_terms}」，当前仅基于已挂载 L1 SRS / L2 537 数据进行分析，"
+            "无法直接解码 L3 信令/核心网/硬件告警，相关域外假设请结合网管与信令跟踪核验。"
+        )
+
+    is_tier0_greeting = bool(
+        norm_shortcut is None
+        and not has_brush
+        and rec_id is None
+        and not hit_rl2_pure_control
+        and not hit_rl3_oos
+        and not has_in_domain
+        and not preparsed_hints["cell_ids"]
+        and not preparsed_hints["sfn"]
+        and not preparsed_hints["ambr"]
+        and not _V70_ANALYTICAL_VERB_RE.search(q)
+        and _V70_TIER0_GREETING_RE.match(q)
+    )
+
+    route = "INVESTIGATOR"
+    fast_terminal_mode = "NONE"
+    blocked = False
+    block_reason: str | None = None
+    tier0_reply: str | None = None
+
+    if hit_rl2_pure_control:
+        route = "FAST_TERMINAL"
+        fast_terminal_mode = "SESSION_CONTROL"
+    elif hit_rl3_oos:
+        route = "FAST_TERMINAL"
+        fast_terminal_mode = "OOS_REFUSAL"
+        blocked = True
+        block_reason = "当前问题涉及超出 L1 SRS / L2 537 数据域的信息（如 L3 信令/核心网/硬件告警），无法直接从当前 CSV 定界。"
+    elif is_tier0_greeting:
+        route = "TIER0_META"
+        fast_terminal_mode = "TIER0_GREETING"
+        tier0_reply = (
+            "您好，我是 BesaMaster v7.0 5G NR L1 SRS 与 L2 537 无线智能诊断助手。"
+            "支持自由 DuckDB SQL 探索、参数化统计显著性与混杂审计、A/B 双臂对比、SPF 特性核验、时频干扰定位与 ECharts 5 交互图表。"
+            "请直接提出您想分析的指标、小区、时段或对比问题。"
+        )
+    elif not enabled_ids:
+        route = "FAST_TERMINAL"
+        fast_terminal_mode = "EMPTY_WORKSPACE"
+        blocked = True
+        block_reason = "当前工作区未挂载任何已启用数据集，请先入库或勾选 L1 SRS / L2 537 数据集后再发起分析。"
+    else:
+        # 检查是否全部启用数据集均未映射任何有效源类型（unmapped source）
+        enabled_ds_objs = [ds_by_id[did] for did in enabled_ids if did in ds_by_id]
+        if enabled_ds_objs and all(
+            isinstance(_v70_attr(d, "source_types", None), (list, tuple))
+            and len(_v70_attr(d, "source_types", [])) == 0
+            for d in enabled_ds_objs
+        ):
+            route = "FAST_TERMINAL"
+            fast_terminal_mode = "UNMAPPED_SOURCE"
+            blocked = True
+            block_reason = "当前已启用数据集尚未完成 L1 SRS / L2 537 数据源映射，无法执行分析，请重新入库或补充映射源。"
+        elif norm_shortcut == "joint_5step":
+            # 仅显式按钮参数触发 5 步联合分析，绝不劫持自然语言开放挖掘问法（G2~G5）
+            route = "EXPLICIT_SHORTCUT_JOINT_5STEP"
+        elif has_brush or (rec_id is not None and not _V70_ANALYTICAL_VERB_RE.search(q)):
+            route = "RL1_MICRO_DRILLDOWN"
+        else:
+            route = "INVESTIGATOR"
+
+    return {
+        "route": route,
+        "fast_terminal_mode": fast_terminal_mode,
+        "blocked": blocked,
+        "block_reason": block_reason,
+        "explicit_shortcut": norm_shortcut if norm_shortcut == "joint_5step" else None,
+        "has_ab_arms": has_ab_arms,
+        "ab_arm_dataset_ids": ab_arm_dataset_ids,
+        "user_restricted_single_arm": user_restricted,
+        "restricted_arm": restricted_arm,
+        "target_dataset_ids": target_dataset_ids,
+        "preparsed_hints": preparsed_hints,
+        "control_actions": control_actions,
+        "oos_boundary_note": oos_boundary_note,
+        "record_id": rec_id,
+        "has_brush": has_brush,
+        "tier0_reply": tier0_reply,
+    }
+

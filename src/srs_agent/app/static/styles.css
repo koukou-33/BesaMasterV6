@@ -2639,6 +2639,740 @@ button.danger-btn:hover:not(:disabled) {
   white-space: pre-wrap;
 }
 
+/* ---------------- v7.0-Lean Workbench: Effort Toggle, SQL/Tool SSE Cards, Provenance 2.0 & Mining Leads ---------------- */
+
+/* 1. Composer Effort Tier Toolbar */
+.composer-toolbar {
+  padding: 6px 16px;
+  border-top: 1px solid var(--divider);
+  background: var(--bg-canvas);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+}
+
+.composer-effort-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-toolbar-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.effort-tier-toggle {
+  padding: 2px;
+  border-color: var(--divider-strong);
+}
+
+.effort-tier-toggle .effort-tier-btn {
+  height: 22px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: 4px;
+  transition: background-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out);
+}
+
+.effort-tier-toggle.is-deep-dive {
+  border-color: color-mix(in srgb, var(--status-warn) 55%, transparent);
+}
+
+.effort-tier-toggle.is-deep-dive .effort-tier-btn[data-effort="DEEP_DIVE"].active-btn {
+  background: color-mix(in srgb, var(--status-warn) 18%, transparent);
+  color: var(--status-warn);
+}
+
+.composer-effort-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 2. Turn Metadata Badges (Effort Tier & KV Cache Hit Tokens) */
+.turn-effort-badge,
+.turn-cache-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.turn-effort-badge.is-standard {
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border: 1px solid var(--divider);
+}
+
+.turn-effort-badge.is-deep-dive {
+  color: var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn) 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 42%, transparent);
+}
+
+.turn-cache-badge {
+  color: var(--status-ok);
+  background: color-mix(in srgb, var(--status-ok) 11%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-ok) 36%, transparent);
+}
+
+/* 3. Collapsible SQL / Stat Tool SSE Step Cards */
+.turn-tool-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 64ch;
+}
+
+.tool-step-card {
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: var(--bg-recessed);
+  overflow: hidden;
+  font-size: 12px;
+  transition: border-color var(--t-fast) var(--ease-out), background-color var(--t-fast) var(--ease-out);
+}
+
+.tool-step-card:hover {
+  border-color: var(--divider-strong);
+}
+
+.tool-step-card.phase-started {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.tool-step-card.phase-error {
+  border-color: color-mix(in srgb, var(--status-err) 52%, transparent);
+}
+
+.tool-step-summary {
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+
+.tool-step-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool-step-summary:hover {
+  background: var(--bg-hover);
+}
+
+.tool-step-summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.tool-step-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+@keyframes toolDotPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
+}
+
+.tool-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.tool-step-dot.phase-started {
+  background: var(--accent);
+  animation: toolDotPulse 1.2s ease-in-out infinite;
+}
+
+.tool-step-dot.phase-completed {
+  background: var(--status-ok);
+}
+
+.tool-step-dot.phase-error {
+  background: var(--status-err);
+}
+
+.tool-step-no {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.tool-step-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+  letter-spacing: 0.015em;
+}
+
+.tool-step-pill.is-sql {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.tool-step-pill.is-stat {
+  color: var(--status-ok);
+  background: color-mix(in srgb, var(--status-ok) 14%, transparent);
+}
+
+.tool-step-pill.is-chart {
+  color: var(--status-warn);
+  background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+}
+
+.tool-step-pill.is-tool {
+  color: var(--text-secondary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--divider);
+}
+
+.tool-step-label {
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-step-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.tool-step-claims {
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--status-ok);
+  background: color-mix(in srgb, var(--status-ok) 12%, transparent);
+  font-weight: 600;
+}
+
+.tool-step-latency {
+  color: var(--text-muted);
+}
+
+.tool-step-phase {
+  font-family: var(--font-sans);
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.tool-step-phase.phase-started { color: var(--accent); }
+.tool-step-phase.phase-completed { color: var(--status-ok); }
+.tool-step-phase.phase-error { color: var(--status-err); }
+
+.tool-step-body {
+  border-top: 1px solid var(--divider);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-canvas);
+}
+
+.tool-step-code {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--divider);
+  background: var(--bg-recessed);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 190px;
+  overflow: auto;
+}
+
+.tool-step-error-hint {
+  padding: 6px 9px;
+  border-radius: 5px;
+  border-left: 2.5px solid var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 10%, transparent);
+  color: var(--status-err);
+  font-size: 12px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.tool-step-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* 4. Anti-Bias Gate Evaluation Badges */
+.turn-gate-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 64ch;
+}
+
+.gate-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  border: 1px solid var(--divider-strong);
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+}
+
+.gate-badge.is-pass {
+  color: var(--status-ok);
+  border-color: color-mix(in srgb, var(--status-ok) 45%, transparent);
+  background: color-mix(in srgb, var(--status-ok) 11%, transparent);
+}
+
+.gate-badge.is-loopback {
+  color: var(--status-warn);
+  border-color: color-mix(in srgb, var(--status-warn) 50%, transparent);
+  background: color-mix(in srgb, var(--status-warn) 13%, transparent);
+}
+
+.gate-badge.is-freeze {
+  color: var(--status-err);
+  border-color: color-mix(in srgb, var(--status-err) 45%, transparent);
+  background: color-mix(in srgb, var(--status-err) 11%, transparent);
+}
+
+.gate-badge.is-deep-dive {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  background: var(--accent-soft);
+}
+
+/* 5. Anti-Sycophancy REFUTED Callout Banner */
+.anti-sycophancy-callout {
+  margin: 0 0 16px;
+  padding: 12px 15px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--status-err) 48%, transparent);
+  border-left: 3.5px solid var(--status-err);
+  background: color-mix(in srgb, var(--status-err) 10%, var(--bg-subtle));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.anti-sycophancy-hd {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.anti-sycophancy-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--status-err);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.anti-sycophancy-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.anti-sycophancy-list {
+  margin: 0 !important;
+  padding-left: 18px !important;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.anti-sycophancy-item {
+  font-size: var(--text-sm) !important;
+  line-height: 1.5 !important;
+  color: var(--text-primary) !important;
+  max-width: none !important;
+}
+
+.anti-sycophancy-premise {
+  font-weight: 500;
+}
+
+.anti-sycophancy-detail {
+  margin-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.turn-refuted-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--status-err) 45%, transparent);
+  background: color-mix(in srgb, var(--status-err) 9%, var(--bg-subtle));
+  font-size: 12px;
+  color: var(--text-primary);
+  max-width: 64ch;
+}
+
+/* 6. Claim Provenance 2.0 Pills, Strip & Floating Hover Popover */
+.report-provenance-strip {
+  margin: 18px 0 6px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--divider);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.report-provenance-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.report-provenance-cnt {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.report-provenance-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.claim-prov-trigger {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  vertical-align: middle;
+}
+
+.claim-prov-chip {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--divider-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: border-color var(--t-fast) var(--ease-out), background-color var(--t-fast) var(--ease-out);
+}
+
+.claim-prov-chip:hover,
+.claim-prov-chip:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.claim-prov-inline {
+  margin-left: 4px;
+  padding: 1px 3px;
+  border-radius: 4px;
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+
+.claim-prov-inline:hover,
+.claim-prov-inline:focus-visible {
+  background: var(--accent-soft);
+  outline: 1px solid var(--accent);
+}
+
+.claim-prov-id {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.claim-prov-val {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.prov-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1;
+}
+
+.prov-pill.prov-sql {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.prov-pill.prov-stat {
+  color: var(--status-ok);
+  background: color-mix(in srgb, var(--status-ok) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-ok) 40%, transparent);
+}
+
+.prov-pill.prov-tool {
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--divider-strong);
+}
+
+.prov-n-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border: 1px solid var(--divider);
+}
+
+.claim-prov-popover {
+  position: fixed;
+  z-index: 1200;
+  width: min(390px, calc(100vw - 24px));
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--divider-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-modal);
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0;
+  transition: opacity 120ms var(--ease-out);
+}
+
+.claim-prov-popover.is-visible {
+  opacity: 1;
+}
+
+.claim-prov-pop-hd {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--divider);
+  margin-bottom: 8px;
+}
+
+.claim-prov-pop-kind {
+  font-weight: 600;
+  color: var(--text-primary);
+  flex: 1;
+}
+
+.claim-prov-pop-id {
+  font-family: var(--font-mono);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.claim-prov-pop-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+
+.claim-prov-pop-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.claim-prov-pop-kv.is-full {
+  grid-column: 1 / -1;
+}
+
+.claim-prov-pop-kv span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.claim-prov-pop-kv strong {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.claim-prov-pop-kv code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--accent);
+  background: var(--bg-recessed);
+  padding: 2px 5px;
+  border-radius: 4px;
+  word-break: break-all;
+}
+
+.claim-prov-pop-digest-wrap {
+  margin-bottom: 6px;
+}
+
+.claim-prov-pop-digest-lbl {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+
+.claim-prov-pop-digest {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--divider);
+  background: var(--bg-recessed);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 130px;
+  overflow: auto;
+}
+
+.claim-prov-pop-desc {
+  color: var(--text-secondary);
+  font-size: 12px;
+  border-top: 1px solid var(--divider);
+  padding-top: 6px;
+}
+
+/* 7. Clickable next_mining_leads Follow-up Chips */
+.mining-leads-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 64ch;
+}
+
+.mining-leads-bar.is-report {
+  max-width: none;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--divider);
+}
+
+.mining-leads-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.mining-leads-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.mining-lead-chip {
+  height: auto;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
+  transition: background-color var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out), color var(--t-fast) var(--ease-out), transform var(--t-fast) var(--ease-out);
+}
+
+.mining-lead-chip:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.mining-lead-chip-arrow {
+  flex-shrink: 0;
+  transition: transform var(--t-fast) var(--ease-out);
+}
+
+.mining-lead-chip:hover:not(:disabled) .mining-lead-chip-arrow {
+  transform: translateX(2px);
+}
+
 /* Responsive Breakpoints (Desktop -> Tablet -> 390x844 Mobile) */
 @media (max-width: 1120px) {
   .workspace-grid {
@@ -2700,6 +3434,8 @@ button.danger-btn:hover:not(:disabled) {
   .cps-fact-form { min-width: 0; width: 100%; }
   #cpsFactInput { min-width: 120px; max-width: none; }
   .plan-drawer-body { grid-template-columns: 1fr; }
+  .composer-toolbar { padding: 6px 12px; }
+  .composer-effort-hint { display: none; }
   .turn-entry { padding: 14px; }
   .turn-hitl-block { padding: 10px 12px; }
   .turn-meta { gap: 6px 10px; }

@@ -49,6 +49,84 @@ class SSEFrame:
         return f"id: {self.seq}\nevent: {self.event}\ndata: {safe_json_dumps(self.data)}\n\n"
 
 
+V70_ADDITIVE_SSE_EVENTS: frozenset[str] = frozenset(
+    {"sql_or_tool_step", "gate_evaluated", "mining_leads_ready", "turn_completed"}
+)
+
+
+def normalize_effort_tier(effort_tier: str | None, *, default: str = "STANDARD") -> str:
+    """将推理档位大小写无关地规整为 STANDARD 或 DEEP_DIVE。"""
+    def _clean(val: str | None) -> str:
+        raw = str(val or "").strip().upper()
+        return raw if raw in ("STANDARD", "DEEP_DIVE") else ""
+
+    cleaned = _clean(effort_tier)
+    if cleaned:
+        return cleaned
+    return _clean(default) or "STANDARD"
+
+
+def normalize_mining_leads(raw_leads: Any) -> list[dict[str, str]]:
+    """标准化 next_mining_leads 列表结构（[{label, question}, ...]）。"""
+    if not isinstance(raw_leads, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw_leads:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("title") or "").strip()
+        question = str(item.get("question") or item.get("prompt") or "").strip()
+        if label and question:
+            out.append({"label": label, "question": question})
+    return out
+
+
+def normalize_report_v70_fields(report: dict[str, Any] | None) -> dict[str, Any]:
+    """确保 FinalReport 序列化结果显式包含 v7.0 字段（next_mining_leads / premise_verdicts / Provenance 2.0）。"""
+    if not isinstance(report, dict) or not report:
+        return {}
+    rep = dict(report)
+    rep["next_mining_leads"] = normalize_mining_leads(rep.get("next_mining_leads"))
+    raw_verdicts = rep.get("premise_verdicts")
+    rep["premise_verdicts"] = list(raw_verdicts) if isinstance(raw_verdicts, list) else []
+    raw_claims = rep.get("verified_claims")
+    if isinstance(raw_claims, list):
+        norm_claims: list[Any] = []
+        for c in raw_claims:
+            if isinstance(c, dict):
+                cd = dict(c)
+                cd.setdefault("provenance_kind", "deterministic_tool")
+                cd.setdefault("sql_or_op_digest", None)
+                cd.setdefault("sample_size", None)
+                norm_claims.append(cd)
+            else:
+                norm_claims.append(c)
+        rep["verified_claims"] = norm_claims
+    return rep
+
+
+def normalize_sse_event_payload(event_name: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    """为 v7.0 增量 SSE 事件补齐标准契约键，保持既有字段零破坏。"""
+    raw = dict(payload or {})
+    if event_name == "sql_or_tool_step":
+        raw.setdefault("call_id", "")
+        raw.setdefault("tool_name", "")
+        raw.setdefault("op", "")
+        raw.setdefault("phase", "started")
+        raw.setdefault("sql_or_params_preview", "")
+        raw.setdefault("ui_step_label", str(raw.get("tool_name") or "执行工具"))
+    elif event_name == "gate_evaluated":
+        raw.setdefault("layer", "A")
+        raw.setdefault("verdict", "PASS")
+        raw.setdefault("triggered_rules", [])
+        raw.setdefault("loopback_round", 0)
+    elif event_name == "mining_leads_ready":
+        leads = normalize_mining_leads(raw.get("leads") if raw.get("leads") is not None else raw.get("next_mining_leads"))
+        raw["leads"] = leads
+        raw["next_mining_leads"] = leads
+    return raw
+
+
 class TurnStreamBuffer:
     """单轮次线程安全有界事件环形缓冲（默认容量 256 帧，支持多订阅者实时唤醒与 Last-Event-ID 重放）。"""
 
@@ -80,7 +158,7 @@ class TurnStreamBuffer:
 
     def publish(self, event: str, payload: dict[str, Any] | None = None) -> SSEFrame:
         """向环形缓冲写入一帧业务事件并唤醒所有阻塞等待的 SSE 订阅协程/线程。"""
-        raw = dict(payload or {})
+        raw = normalize_sse_event_payload(event, payload)
         with self._cond:
             seq = self._next_seq
             self._next_seq += 1
@@ -329,6 +407,11 @@ class TurnExecutionHub:
             return turn, cur_hash, drift_resp
         return turn, cur_hash, None
 
+    def _default_effort_tier(self) -> str:
+        rt = getattr(self._orch, "rt", None)
+        settings = getattr(rt, "settings", None)
+        return normalize_effort_tier(getattr(settings, "default_effort_tier", None), default="STANDARD")
+
     def _persist_running_turn(
         self,
         *,
@@ -338,10 +421,16 @@ class TurnExecutionHub:
         parent_analysis_id: str | None,
         mount_config_hash: str,
         existing_turn: dict[str, Any] | None = None,
+        effort_tier: str | None = None,
     ) -> None:
         if self._db is None:
             return
-        self._db.save_turn(
+        eff_effort = normalize_effort_tier(
+            effort_tier or (existing_turn.get("effort_tier") if existing_turn is not None else None),
+            default=self._default_effort_tier(),
+        )
+        _call_with_supported_kwargs(
+            self._db.save_turn,
             analysis_id=analysis_id,
             session_id=session_id,
             parent_analysis_id=(
@@ -368,6 +457,7 @@ class TurnExecutionHub:
                 list(existing_turn.get("reused_artifact_ids") or []) if existing_turn is not None else []
             ),
             causal_context=(existing_turn.get("causal_context") or {}) if existing_turn is not None else {},
+            effort_tier=eff_effort,
         )
 
     def _ensure_cancelled_persisted(
@@ -380,6 +470,7 @@ class TurnExecutionHub:
         mount_config_hash: str,
         reason: str,
         t0: float,
+        effort_tier: str | None = None,
     ) -> list[str]:
         safe_reason = mask_sensitive_text(str(reason or "用户已停止当前诊断分析"))
         partial_aids: list[str] = []
@@ -388,8 +479,13 @@ class TurnExecutionHub:
         cur = self._db.get_turn(analysis_id)
         arts = list((cur or {}).get("artifacts") or [])
         partial_aids = [str(a["artifact_id"]) for a in arts if isinstance(a, dict) and a.get("artifact_id")]
+        eff_effort = normalize_effort_tier(
+            effort_tier or (cur or {}).get("effort_tier"),
+            default=self._default_effort_tier(),
+        )
         if cur is None or cur.get("status") != "CANCELLED":
-            self._db.save_turn(
+            _call_with_supported_kwargs(
+                self._db.save_turn,
                 analysis_id=analysis_id,
                 session_id=session_id,
                 parent_analysis_id=(cur or {}).get("parent_analysis_id", parent_analysis_id),
@@ -408,14 +504,17 @@ class TurnExecutionHub:
                 memory_version_after=int((cur or {}).get("memory_version_after") or 0),
                 reused_artifact_ids=list((cur or {}).get("reused_artifact_ids") or []),
                 causal_context=(cur or {}).get("causal_context") or {},
+                effort_tier=eff_effort,
             )
         if self._db.get_turn_metrics(analysis_id) is None:
             pi = str(((cur or {}).get("parsed_intent") or {}).get("primary_intent") or "")
-            self._db.save_turn_metrics(
+            _call_with_supported_kwargs(
+                self._db.save_turn_metrics,
                 analysis_id=analysis_id,
                 session_id=session_id,
                 primary_intent=pi,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                effort_tier=eff_effort,
                 turn_status="CANCELLED",
             )
         return partial_aids
@@ -431,6 +530,7 @@ class TurnExecutionHub:
         error_code: str,
         error_message: str,
         t0: float,
+        effort_tier: str | None = None,
     ) -> list[str]:
         safe_msg = mask_sensitive_text(str(error_message or "未知执行异常"))
         safe_code = mask_sensitive_text(str(error_code or "RUNTIME_ERROR"))
@@ -440,6 +540,10 @@ class TurnExecutionHub:
         cur = self._db.get_turn(analysis_id)
         arts = list((cur or {}).get("artifacts") or [])
         partial_aids = [str(a["artifact_id"]) for a in arts if isinstance(a, dict) and a.get("artifact_id")]
+        eff_effort = normalize_effort_tier(
+            effort_tier or (cur or {}).get("effort_tier"),
+            default=self._default_effort_tier(),
+        )
         if cur is None or cur.get("status") not in ("FAILED", "CANCELLED"):
             fallback_report = (cur or {}).get("report") or {
                 "analysis_id": analysis_id,
@@ -451,8 +555,11 @@ class TurnExecutionHub:
                 "boundary_and_gaps": [safe_msg],
                 "suggested_expert_actions": ["可重试当前问题或检查数据源与上游配置"],
                 "rendered_markdown": f"## 诊断执行异常中止\n\n- 错误码：`{safe_code}`\n- 说明：{safe_msg}\n",
+                "next_mining_leads": [],
+                "premise_verdicts": [],
             }
-            self._db.save_turn(
+            _call_with_supported_kwargs(
+                self._db.save_turn,
                 analysis_id=analysis_id,
                 session_id=session_id,
                 parent_analysis_id=(cur or {}).get("parent_analysis_id", parent_analysis_id),
@@ -471,14 +578,17 @@ class TurnExecutionHub:
                 memory_version_after=int((cur or {}).get("memory_version_after") or 0),
                 reused_artifact_ids=list((cur or {}).get("reused_artifact_ids") or []),
                 causal_context=(cur or {}).get("causal_context") or {},
+                effort_tier=eff_effort,
             )
         if self._db.get_turn_metrics(analysis_id) is None:
             pi = str(((cur or {}).get("parsed_intent") or {}).get("primary_intent") or "")
-            self._db.save_turn_metrics(
+            _call_with_supported_kwargs(
+                self._db.save_turn_metrics,
                 analysis_id=analysis_id,
                 session_id=session_id,
                 primary_intent=pi,
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                effort_tier=eff_effort,
                 turn_status="FAILED",
             )
         return partial_aids
@@ -492,15 +602,22 @@ class TurnExecutionHub:
         parent_analysis_id: str | None,
         mount_config_hash: str,
         result: dict[str, Any],
+        effort_tier: str | None = None,
     ) -> dict[str, Any]:
         """当编排器未接受外部 `analysis_id`（如旧版门面或轻量测试桩）时，将结果平滑对齐至预分配 `expected_aid`。"""
+        eff_effort = normalize_effort_tier(
+            effort_tier or result.get("effort_tier"),
+            default=self._default_effort_tier(),
+        )
         got_aid = str(result.get("analysis_id") or "")
         if not got_aid or got_aid == expected_aid:
             result.setdefault("analysis_id", expected_aid)
+            result.setdefault("effort_tier", eff_effort)
             return result
 
         out = dict(result)
         out["analysis_id"] = expected_aid
+        out.setdefault("effort_tier", eff_effort)
         if isinstance(out.get("report"), dict):
             rep_copy = dict(out["report"])
             rep_copy["analysis_id"] = expected_aid
@@ -512,7 +629,8 @@ class TurnExecutionHub:
                 rep_obj = dict(inner_row.get("report") or out.get("report") or {})
                 if rep_obj:
                     rep_obj["analysis_id"] = expected_aid
-                self._db.save_turn(
+                _call_with_supported_kwargs(
+                    self._db.save_turn,
                     analysis_id=expected_aid,
                     session_id=session_id,
                     parent_analysis_id=inner_row.get("parent_analysis_id", parent_analysis_id),
@@ -531,9 +649,12 @@ class TurnExecutionHub:
                     memory_version_after=int(inner_row.get("memory_version_after") or 0),
                     reused_artifact_ids=list(inner_row.get("reused_artifact_ids") or []),
                     causal_context=inner_row.get("causal_context") or {},
+                    effort_tier=str(inner_row.get("effort_tier") or eff_effort),
+                    prompt_cache_hit_tokens=int(inner_row.get("prompt_cache_hit_tokens") or 0),
                 )
             else:
-                self._db.save_turn(
+                _call_with_supported_kwargs(
+                    self._db.save_turn,
                     analysis_id=expected_aid,
                     session_id=session_id,
                     parent_analysis_id=parent_analysis_id,
@@ -543,17 +664,58 @@ class TurnExecutionHub:
                     mount_config_hash=mount_config_hash,
                     report=out.get("report") if isinstance(out.get("report"), dict) else {},
                     artifacts=out.get("artifacts") if isinstance(out.get("artifacts"), list) else [],
+                    effort_tier=eff_effort,
+                    prompt_cache_hit_tokens=int(out.get("prompt_cache_hit_tokens") or 0),
                 )
         return out
 
-    def _emit_terminal_frames(self, buf: TurnStreamBuffer, analysis_id: str, result: dict[str, Any]) -> None:
+    def _emit_terminal_frames(
+        self,
+        buf: TurnStreamBuffer,
+        analysis_id: str,
+        result: dict[str, Any],
+        *,
+        effort_tier: str | None = None,
+    ) -> None:
         status = str(result.get("status") or "COMPLETED")
+        turn_row = self._db.get_turn(analysis_id) if self._db is not None else None
+        tm = (self._db.get_turn_metrics(analysis_id) if self._db is not None else None) or (
+            result.get("turn_metrics") or result.get("metrics") or {}
+        )
+        tm_dict = tm if isinstance(tm, dict) else {}
+        eff_effort = normalize_effort_tier(
+            effort_tier
+            or result.get("effort_tier")
+            or (turn_row.get("effort_tier") if isinstance(turn_row, dict) else None)
+            or tm_dict.get("effort_tier"),
+            default=self._default_effort_tier(),
+        )
+        cache_hit_tokens = max(
+            0,
+            int(
+                result.get("prompt_cache_hit_tokens")
+                or tm_dict.get("prompt_cache_hit_tokens")
+                or (turn_row.get("prompt_cache_hit_tokens") if isinstance(turn_row, dict) else 0)
+                or 0
+            ),
+        )
+
         if status in ("COMPLETED", "COMPLETED_FACT_ONLY", "PARTIAL_BUDGET"):
-            rep_obj = result.get("report") if isinstance(result.get("report"), dict) else {}
+            raw_rep = result.get("report") if isinstance(result.get("report"), dict) else (
+                turn_row.get("report") if isinstance(turn_row, dict) and isinstance(turn_row.get("report"), dict) else {}
+            )
+            rep_obj = normalize_report_v70_fields(raw_rep)
+            leads = normalize_mining_leads(
+                rep_obj.get("next_mining_leads")
+                if rep_obj.get("next_mining_leads")
+                else result.get("next_mining_leads")
+            )
+            verdicts = list(rep_obj.get("premise_verdicts") or result.get("premise_verdicts") or [])
+            if rep_obj:
+                rep_obj["next_mining_leads"] = leads
+                rep_obj["premise_verdicts"] = verdicts
+
             if not buf.has_event("report_ready"):
-                tm = (self._db.get_turn_metrics(analysis_id) if self._db is not None else None) or (
-                    result.get("turn_metrics") or {}
-                )
                 buf.publish(
                     "report_ready",
                     {
@@ -564,12 +726,42 @@ class TurnExecutionHub:
                         "intent": result.get("intent") or {},
                         "report": rep_obj,
                         "artifacts": result.get("artifacts") or [],
-                        "turn_metrics": tm,
+                        "turn_metrics": tm_dict,
+                        "effort_tier": eff_effort,
+                        "prompt_cache_hit_tokens": cache_hit_tokens,
+                        "next_mining_leads": leads,
+                        "premise_verdicts": verdicts,
                         "ui_step_label": "零幻觉核验通过",
                     },
                 )
             if not buf.has_event("report"):
                 buf.publish("report", dict(rep_obj))
+            if leads and not buf.has_event("mining_leads_ready"):
+                buf.publish(
+                    "mining_leads_ready",
+                    {
+                        "node": "synthesize_and_verify",
+                        "leads": leads,
+                        "next_mining_leads": leads,
+                    },
+                )
+            if not buf.has_event("turn_completed"):
+                buf.publish(
+                    "turn_completed",
+                    {
+                        "node": "turn_runner",
+                        "status": status,
+                        "output_mode": str(rep_obj.get("output_mode") or ""),
+                        "stop_reason": str(rep_obj.get("stop_reason") or result.get("stop_reason") or ""),
+                        "effort_tier": eff_effort,
+                        "prompt_cache_hit_tokens": cache_hit_tokens,
+                        "next_mining_leads": leads,
+                        "premise_verdicts": verdicts,
+                        "report": rep_obj,
+                        "artifacts": result.get("artifacts") or [],
+                        "turn_metrics": tm_dict,
+                    },
+                )
         elif status == "WAITING_HITL":
             if not buf.has_event("hitl_interrupt"):
                 intent_obj = result.get("intent") if isinstance(result.get("intent"), dict) else {}
@@ -613,8 +805,194 @@ class TurnExecutionHub:
                     "node": "turn_runner",
                     "final_status": status,
                     "total_events": buf.event_count + 1,
+                    "effort_tier": eff_effort,
+                    "prompt_cache_hit_tokens": cache_hit_tokens,
                 },
             )
+
+    def build_cold_replay_frames(
+        self,
+        turn: dict[str, Any],
+        *,
+        turn_metrics: dict[str, Any] | None = None,
+    ) -> list[SSEFrame]:
+        """基于 SQLite 持久化轮次与报告合成冷回放 SSE 帧（支持页面刷新后完整恢复 chips、徽章与溯源信息）。"""
+        now_ts = _utc_now_iso()
+        analysis_id = str(turn.get("analysis_id") or "")
+        sid = str(turn.get("session_id") or "")
+        st = str(turn.get("status") or "COMPLETED")
+        pi = turn.get("parsed_intent") or {}
+        raw_rep = turn.get("report") if isinstance(turn.get("report"), dict) else {}
+        rep = normalize_report_v70_fields(raw_rep)
+        arts = turn.get("artifacts") or []
+        cp = turn.get("checkpoint") or {}
+        causal_ctx = turn.get("causal_context") if isinstance(turn.get("causal_context"), dict) else {}
+        tm_dict = (
+            turn_metrics
+            if isinstance(turn_metrics, dict)
+            else ((self._db.get_turn_metrics(analysis_id) if self._db is not None and analysis_id else None) or {})
+        )
+
+        eff_effort = normalize_effort_tier(
+            turn.get("effort_tier") or tm_dict.get("effort_tier"),
+            default=self._default_effort_tier(),
+        )
+        cache_hit_tokens = max(
+            0,
+            int(turn.get("prompt_cache_hit_tokens") or tm_dict.get("prompt_cache_hit_tokens") or 0),
+        )
+        leads = normalize_mining_leads(
+            rep.get("next_mining_leads") if rep.get("next_mining_leads") else causal_ctx.get("next_mining_leads")
+        )
+        verdicts = list(rep.get("premise_verdicts") or causal_ctx.get("premise_verdicts") or [])
+        if rep:
+            rep["next_mining_leads"] = leads
+            rep["premise_verdicts"] = verdicts
+
+        raw_events: list[tuple[str, dict[str, Any]]] = [
+            (
+                "status",
+                {
+                    "analysis_id": analysis_id,
+                    "session_id": sid,
+                    "status": st,
+                    "intent": pi,
+                    "effort_tier": eff_effort,
+                    "prompt_cache_hit_tokens": cache_hit_tokens,
+                },
+            )
+        ]
+
+        if st in ("COMPLETED", "COMPLETED_FACT_ONLY", "PARTIAL_BUDGET"):
+            # 若轮次持久化了 v7.0 SQL/工具执行轨迹或反偏差门禁记录，按序冷回放
+            persisted_steps = causal_ctx.get("sql_or_tool_steps") or cp.get("sql_or_tool_steps")
+            if isinstance(persisted_steps, list):
+                for step_ev in persisted_steps:
+                    if isinstance(step_ev, dict):
+                        raw_events.append(("sql_or_tool_step", normalize_sse_event_payload("sql_or_tool_step", step_ev)))
+            persisted_gates = causal_ctx.get("gate_evaluations") or cp.get("gate_evaluations")
+            if isinstance(persisted_gates, list):
+                for gate_ev in persisted_gates:
+                    if isinstance(gate_ev, dict):
+                        raw_events.append(("gate_evaluated", normalize_sse_event_payload("gate_evaluated", gate_ev)))
+
+            raw_events.append(
+                (
+                    "report_ready",
+                    {
+                        "node": "synthesize_and_verify",
+                        "status": st,
+                        "output_mode": str(rep.get("output_mode") or ""),
+                        "stop_reason": str(turn.get("stop_reason") or rep.get("stop_reason") or ""),
+                        "intent": pi,
+                        "report": rep,
+                        "artifacts": arts,
+                        "turn_metrics": tm_dict,
+                        "effort_tier": eff_effort,
+                        "prompt_cache_hit_tokens": cache_hit_tokens,
+                        "next_mining_leads": leads,
+                        "premise_verdicts": verdicts,
+                        "ui_step_label": "零幻觉核验通过",
+                    },
+                )
+            )
+            raw_events.append(("report", dict(rep)))
+            if leads:
+                raw_events.append(
+                    (
+                        "mining_leads_ready",
+                        {
+                            "node": "synthesize_and_verify",
+                            "leads": leads,
+                            "next_mining_leads": leads,
+                        },
+                    )
+                )
+            raw_events.append(
+                (
+                    "turn_completed",
+                    {
+                        "node": "turn_runner",
+                        "status": st,
+                        "output_mode": str(rep.get("output_mode") or ""),
+                        "stop_reason": str(turn.get("stop_reason") or rep.get("stop_reason") or ""),
+                        "effort_tier": eff_effort,
+                        "prompt_cache_hit_tokens": cache_hit_tokens,
+                        "next_mining_leads": leads,
+                        "premise_verdicts": verdicts,
+                        "report": rep,
+                        "artifacts": arts,
+                        "turn_metrics": tm_dict,
+                    },
+                )
+            )
+        elif st == "WAITING_HITL":
+            raw_events.append(
+                (
+                    "hitl_interrupt",
+                    {
+                        "node": "harness_planner",
+                        "status": "WAITING_HITL",
+                        "mount_config_hash": str(turn.get("mount_config_hash") or ""),
+                        "ambiguity_kind": str(pi.get("ambiguity_reason") or "HITL_CLARIFICATION"),
+                        "hitl_prompt": str(
+                            cp.get("hitl_prompt")
+                            or pi.get("ambiguity_reason")
+                            or "请确认诊断分析口径后继续"
+                        ),
+                        "options": list(cp.get("options") or []),
+                    },
+                )
+            )
+        elif st in ("CANCELLED", "FAILED"):
+            raw_events.append(
+                (
+                    "turn_error",
+                    {
+                        "node": "turn_runner",
+                        "status": st,
+                        "error_code": str(turn.get("error_code") or st),
+                        "message": str(turn.get("error_message") or turn.get("stop_reason") or st),
+                        "recoverable": True,
+                        "partial_artifact_ids": [
+                            str(a["artifact_id"])
+                            for a in arts
+                            if isinstance(a, dict) and a.get("artifact_id")
+                        ],
+                    },
+                )
+            )
+
+        total_ev = len(raw_events) + 1
+        raw_events.append(
+            (
+                "done",
+                {
+                    "node": "turn_runner",
+                    "final_status": st,
+                    "total_events": total_ev,
+                    "effort_tier": eff_effort,
+                    "prompt_cache_hit_tokens": cache_hit_tokens,
+                },
+            )
+        )
+
+        frames: list[SSEFrame] = []
+        for idx, (ev_name, payload) in enumerate(raw_events, start=1):
+            norm_payload = normalize_sse_event_payload(ev_name, payload)
+            data = {
+                "seq": idx,
+                "timestamp": now_ts,
+                "analysis_id": analysis_id,
+                "session_id": sid,
+                "node": str(norm_payload.get("node") or ""),
+                "step_no": int(norm_payload.get("step_no") or 0),
+                "elapsed_ms": float(norm_payload.get("elapsed_ms") or 0.0),
+                **norm_payload,
+            }
+            data["seq"] = idx
+            frames.append(SSEFrame(seq=idx, event=ev_name, data=data))
+        return frames
 
     def _run_managed_execution(
         self,
@@ -629,13 +1007,15 @@ class TurnExecutionHub:
         buf: TurnStreamBuffer,
         invoke_fn: Callable[[Callable[[str, dict[str, Any]], None]], dict[str, Any]],
         suppress_unexpected_error: bool,
+        effort_tier: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
+        eff_effort = normalize_effort_tier(effort_tier, default=self._default_effort_tier())
 
         def _emit(event_name: str, payload: dict[str, Any] | None = None) -> None:
             buf.publish(event_name, payload or {})
 
-        buf.publish("status", {"node": "turn_runner", "status": "RUNNING"})
+        buf.publish("status", {"node": "turn_runner", "status": "RUNNING", "effort_tier": eff_effort})
 
         try:
             with tok.activate():
@@ -648,6 +1028,7 @@ class TurnExecutionHub:
                 parent_analysis_id=parent_analysis_id,
                 mount_config_hash=mount_config_hash,
                 result=raw_res if isinstance(raw_res, dict) else {"status": "COMPLETED"},
+                effort_tier=eff_effort,
             )
             if str(res.get("status") or "") == "CANCELLED":
                 self._ensure_cancelled_persisted(
@@ -658,8 +1039,9 @@ class TurnExecutionHub:
                     mount_config_hash=mount_config_hash,
                     reason=str(res.get("message") or tok.reason),
                     t0=t0,
+                    effort_tier=eff_effort,
                 )
-            self._emit_terminal_frames(buf, analysis_id, res)
+            self._emit_terminal_frames(buf, analysis_id, res, effort_tier=eff_effort)
             return res
         except Exception as exc:
             if isinstance(exc, OperationCancelledError) or tok.is_cancelled() or tok.is_interrupt_exception(exc):
@@ -673,6 +1055,7 @@ class TurnExecutionHub:
                     mount_config_hash=mount_config_hash,
                     reason=safe_reason,
                     t0=t0,
+                    effort_tier=eff_effort,
                 )
                 cancel_res: dict[str, Any] = {
                     "status": "CANCELLED",
@@ -681,8 +1064,9 @@ class TurnExecutionHub:
                     "error_code": "USER_CANCELLED",
                     "message": safe_reason,
                     "partial_artifact_ids": partial_aids,
+                    "effort_tier": eff_effort,
                 }
-                self._emit_terminal_frames(buf, analysis_id, cancel_res)
+                self._emit_terminal_frames(buf, analysis_id, cancel_res, effort_tier=eff_effort)
                 return cancel_res
 
             # 非取消类异常：若为不存在的会话/轮次 ValueError 且未启动异步，直接透传供上层返回 404
@@ -700,6 +1084,7 @@ class TurnExecutionHub:
                 error_code=err_code,
                 error_message=safe_msg,
                 t0=t0,
+                effort_tier=eff_effort,
             )
             fail_res: dict[str, Any] = {
                 "status": "FAILED",
@@ -708,8 +1093,9 @@ class TurnExecutionHub:
                 "error_code": err_code,
                 "message": safe_msg,
                 "partial_artifact_ids": partial_aids,
+                "effort_tier": eff_effort,
             }
-            self._emit_terminal_frames(buf, analysis_id, fail_res)
+            self._emit_terminal_frames(buf, analysis_id, fail_res, effort_tier=eff_effort)
             if self._logger is not None:
                 try:
                     self._logger.emit(
@@ -735,10 +1121,13 @@ class TurnExecutionHub:
         parent_analysis_id: str | None = None,
         analysis_id: str | None = None,
         cancel_token: CancellationToken | None = None,
+        effort_tier: str | None = None,
+        explicit_shortcut: str | None = None,
     ) -> dict[str, Any]:
-        """同步执行诊断轮次（100% 兼容既有 REST /turns 默认模式，补齐 RUNNING/CANCELLED/FAILED 全状态落库与缓冲）。"""
+        """同步执行诊断轮次（100% 兼容既有 REST /turns 默认模式，支持 v7.0 effort_tier / explicit_shortcut 透传）。"""
         mount_hash = self._validate_session_and_mount_hash(session_id)
         aid = analysis_id or f"ana_{uuid.uuid4().hex[:10]}"
+        eff_effort = normalize_effort_tier(effort_tier, default=self._default_effort_tier())
         tok, buf = self.register_turn(session_id=session_id, analysis_id=aid, external_token=cancel_token)
         self._persist_running_turn(
             analysis_id=aid,
@@ -746,6 +1135,7 @@ class TurnExecutionHub:
             question=question,
             parent_analysis_id=parent_analysis_id,
             mount_config_hash=mount_hash,
+            effort_tier=eff_effort,
         )
         return self._run_managed_execution(
             mode_kind="sync",
@@ -765,8 +1155,11 @@ class TurnExecutionHub:
                 analysis_id=aid,
                 cancel_token=tok,
                 event_callback=emit,
+                effort_tier=eff_effort,
+                explicit_shortcut=explicit_shortcut,
             ),
             suppress_unexpected_error=False,
+            effort_tier=eff_effort,
         )
 
     def start_turn_async(
@@ -777,10 +1170,13 @@ class TurnExecutionHub:
         scope_override: ScopeFilter | None = None,
         parent_analysis_id: str | None = None,
         analysis_id: str | None = None,
+        effort_tier: str | None = None,
+        explicit_shortcut: str | None = None,
     ) -> dict[str, Any]:
         """异步非阻塞启动诊断轮次：同步前置写库 `RUNNING` 并注册 `TurnStreamBuffer`，`<15ms` 返回 `HTTP 202` 契约。"""
         mount_hash = self._validate_session_and_mount_hash(session_id)
         aid = analysis_id or f"ana_{uuid.uuid4().hex[:10]}"
+        eff_effort = normalize_effort_tier(effort_tier, default=self._default_effort_tier())
         tok, buf = self.register_turn(session_id=session_id, analysis_id=aid)
         try:
             self._persist_running_turn(
@@ -789,6 +1185,7 @@ class TurnExecutionHub:
                 question=question,
                 parent_analysis_id=parent_analysis_id,
                 mount_config_hash=mount_hash,
+                effort_tier=eff_effort,
             )
             fut = self._executor.submit(
                 self._run_managed_execution,
@@ -809,8 +1206,11 @@ class TurnExecutionHub:
                     analysis_id=aid,
                     cancel_token=tok,
                     event_callback=emit,
+                    effort_tier=eff_effort,
+                    explicit_shortcut=explicit_shortcut,
                 ),
                 suppress_unexpected_error=True,
+                effort_tier=eff_effort,
             )
             with self._lock:
                 self._futures[aid] = fut
@@ -822,9 +1222,33 @@ class TurnExecutionHub:
             "status": "RUNNING",
             "analysis_id": aid,
             "session_id": session_id,
+            "effort_tier": eff_effort,
+            "explicit_shortcut": explicit_shortcut,
             "events_url": f"/api/turns/{aid}/events",
             "cancel_url": f"/api/turns/{aid}/cancel",
         }
+
+    def start_turn(
+        self,
+        *,
+        session_id: str,
+        question: str,
+        scope_override: ScopeFilter | None = None,
+        parent_analysis_id: str | None = None,
+        analysis_id: str | None = None,
+        effort_tier: str | None = None,
+        explicit_shortcut: str | None = None,
+    ) -> dict[str, Any]:
+        """异步启动轮次的统一别名（透传至 `start_turn_async`）。"""
+        return self.start_turn_async(
+            session_id=session_id,
+            question=question,
+            scope_override=scope_override,
+            parent_analysis_id=parent_analysis_id,
+            analysis_id=analysis_id,
+            effort_tier=effort_tier,
+            explicit_shortcut=explicit_shortcut,
+        )
 
     def resume_turn_sync(
         self,
@@ -841,6 +1265,7 @@ class TurnExecutionHub:
             return drift_resp
 
         session_id = str(turn["session_id"])
+        eff_effort = normalize_effort_tier(turn.get("effort_tier"), default=self._default_effort_tier())
         tok, buf = self.register_turn(session_id=session_id, analysis_id=analysis_id, external_token=cancel_token)
         if user_choice != "cancel":
             self._persist_running_turn(
@@ -850,6 +1275,7 @@ class TurnExecutionHub:
                 parent_analysis_id=turn.get("parent_analysis_id"),
                 mount_config_hash=cur_hash,
                 existing_turn=turn,
+                effort_tier=eff_effort,
             )
         return self._run_managed_execution(
             mode_kind="sync",
@@ -870,6 +1296,7 @@ class TurnExecutionHub:
                 event_callback=emit,
             ),
             suppress_unexpected_error=False,
+            effort_tier=eff_effort,
         )
 
     def start_resume_async(
@@ -896,6 +1323,7 @@ class TurnExecutionHub:
             return res, 200
 
         session_id = str(turn["session_id"])
+        eff_effort = normalize_effort_tier(turn.get("effort_tier"), default=self._default_effort_tier())
         tok, buf = self.register_turn(session_id=session_id, analysis_id=analysis_id)
         try:
             self._persist_running_turn(
@@ -905,6 +1333,7 @@ class TurnExecutionHub:
                 parent_analysis_id=turn.get("parent_analysis_id"),
                 mount_config_hash=cur_hash,
                 existing_turn=turn,
+                effort_tier=eff_effort,
             )
             fut = self._executor.submit(
                 self._run_managed_execution,
@@ -926,6 +1355,7 @@ class TurnExecutionHub:
                     event_callback=emit,
                 ),
                 suppress_unexpected_error=True,
+                effort_tier=eff_effort,
             )
             with self._lock:
                 self._futures[analysis_id] = fut
@@ -938,6 +1368,7 @@ class TurnExecutionHub:
                 "status": "RUNNING",
                 "analysis_id": analysis_id,
                 "session_id": session_id,
+                "effort_tier": eff_effort,
                 "events_url": f"/api/turns/{analysis_id}/events",
                 "cancel_url": f"/api/turns/{analysis_id}/cancel",
             },

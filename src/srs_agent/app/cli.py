@@ -18,10 +18,19 @@ from ..tools.drilldown_and_sql import run_explain_result
 from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
 from ..tools.render_chart import run_render_chart
+from .turn_runner import _call_with_supported_kwargs
+
+
+def _norm_upper(val: str) -> str:
+    return str(val or "").strip().upper()
+
+
+def _norm_lower(val: str) -> str:
+    return str(val or "").strip().lower()
 
 
 def main(argv: Iterable[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="srs-agent", description="5G NR SRS 基带智能诊断 Agent CLI (v6.2)")
+    parser = argparse.ArgumentParser(prog="srs-agent", description="5G NR SRS 基带智能诊断 Agent CLI (v7.0)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_ing = sub.add_parser("ingest", help="极速无损入库 L1 SRS CSV 数据集")
@@ -62,6 +71,25 @@ def main(argv: Iterable[str] | None = None) -> None:
     p_dg.add_argument("--dataset", required=True, nargs="+")
     p_dg.add_argument("-q", "--question", required=True)
     p_dg.add_argument("--session-name", default="CLI 诊断会话")
+    p_dg.add_argument(
+        "--effort",
+        type=_norm_upper,
+        choices=["STANDARD", "DEEP_DIVE"],
+        default="STANDARD",
+        help="推理与审计档位（STANDARD 标准 / DEEP_DIVE 深度审计）",
+    )
+    p_dg.add_argument(
+        "--shortcut",
+        type=_norm_lower,
+        choices=["joint_5step"],
+        default=None,
+        help="可选：显式快捷工作流（如 joint_5step，不触发自然语言劫持）",
+    )
+    p_dg.add_argument(
+        "--playbook-only",
+        action="store_true",
+        help="仅运行 v6.2 Playbook 确定性轨迹（强制关闭 v7.0 CodeAgent 单环模式）",
+    )
 
     p_sv = sub.add_parser("serve", help="启动 FastAPI + 轻量 SPA 工作台")
     p_sv.add_argument("--host", default=None)
@@ -73,8 +101,26 @@ def main(argv: Iterable[str] | None = None) -> None:
     p_mt.add_argument("--golden", default=None, help="可选：自定义 multi_turn_golden.jsonl 路径")
     p_mt.add_argument("--details", action="store_true", help="输出逐场景详细断言明细")
 
+    p_ho = sub.add_parser("eval-holdout", help="运行 v7.0-Lean 30 题 Holdout 盲测基准与独立 DuckDB 真值评测")
+    p_ho.add_argument("--mode", choices=["mock", "offline", "live"], default="mock", help="运行模式：mock / offline / live")
+    p_ho.add_argument("--max-cost-rmb", type=float, default=5.0, help="live 模式人民币成本硬熔断上限（默认 5.0）")
+    p_ho.add_argument("--cases", default=None, help="可选：逗号分隔题号或分组别名（如 OM-01,BT-01 / OM / BT / G2-G5 / ALL）")
+    p_ho.add_argument(
+        "--effort",
+        type=_norm_upper,
+        choices=["STANDARD", "DEEP_DIVE"],
+        default="STANDARD",
+        help="推理与审计档位（STANDARD / DEEP_DIVE）",
+    )
+    p_ho.add_argument("--output-json", default=None, help="可选：保存完整 JSON 评测报告的目标路径")
+    p_ho.add_argument("--force-rebuild", action="store_true", help="强制重建合成 Holdout CSV 与入库工作区缓存")
+    p_ho.add_argument("--cache-dir", default=None, help="可选：自定义 Holdout 合成数据缓存目录")
+
     args = parser.parse_args(list(argv) if argv is not None else None)
-    settings = load_settings()
+    overrides: dict[str, object] = {}
+    if args.cmd == "diagnose" and getattr(args, "playbook_only", False):
+        overrides["playbook_only"] = True
+    settings = load_settings(**overrides)
 
     if args.cmd == "validate":
         errs = validate_knowledge_assets(settings.knowledge_dir)
@@ -109,6 +155,45 @@ def main(argv: Iterable[str] | None = None) -> None:
                 if not sc.get("passed"):
                     print(f"FAILED [{sc.get('id')}]: {sc.get('failures')}", file=sys.stderr)
             sys.exit(1)
+        return
+
+    if args.cmd == "eval-holdout":
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parents[3]
+        holdout_script = repo_root / "evals" / "run_v70_holdout.py"
+        if not holdout_script.exists():
+            print(f"未找到 v7.0 Holdout 评测脚本: {holdout_script}", file=sys.stderr)
+            sys.exit(1)
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        spec = importlib.util.spec_from_file_location("srs_run_v70_holdout", holdout_script)
+        if spec is None or spec.loader is None:
+            print(f"无法加载 v7.0 Holdout 评测模块: {holdout_script}", file=sys.stderr)
+            sys.exit(1)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        holdout_argv: list[str] = [
+            "--mode",
+            str(args.mode),
+            "--max-cost-rmb",
+            str(args.max_cost_rmb),
+            "--effort",
+            str(args.effort),
+        ]
+        if args.cases:
+            holdout_argv.extend(["--cases", str(args.cases)])
+        if args.output_json:
+            holdout_argv.extend(["--output-json", str(args.output_json)])
+        if args.cache_dir:
+            holdout_argv.extend(["--cache-dir", str(args.cache_dir)])
+        if args.force_rebuild:
+            holdout_argv.append("--force-rebuild")
+
+        rc = int(mod.main(holdout_argv) or 0)
+        if rc != 0:
+            sys.exit(rc)
         return
 
     rt = ToolRuntime(settings)
@@ -207,7 +292,13 @@ def main(argv: Iterable[str] | None = None) -> None:
                 SessionDatasetMount(session_id=sess.session_id, dataset_id=did, role_arm=arm, enabled=True, mount_order=idx)  # type: ignore[arg-type]
             )
         orch = SRSOrchestrator(rt)
-        res = orch.run_turn(session_id=sess.session_id, question=args.question)
+        res = _call_with_supported_kwargs(
+            orch.run_turn,
+            session_id=sess.session_id,
+            question=args.question,
+            effort_tier=args.effort,
+            explicit_shortcut=args.shortcut,
+        )
         if res.get("report") and res["report"].get("rendered_markdown"):
             print(res["report"]["rendered_markdown"])
         else:
