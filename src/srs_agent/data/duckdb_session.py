@@ -160,10 +160,50 @@ def open_session_duckdb(
             "file_map": file_map,
         }
 
+        # 若同时挂载 L1 SRS 与 L2 537 且 537 含 ambr + crnti，则预先构建去重 1:1 映射表并投影 ambr 至 L1 视图（V-53）
+        has_ambr_join = False
+        l2_cols_pre: list[str] = []
+        if l2_main_paths:
+            l2_cols_pre = _get_unified_columns(con, l2_main_paths)
+        if l1_main_paths and l2_main_paths:
+            l1_cols_pre = _get_unified_columns(con, l1_main_paths)
+            l1_low = {c.lower() for c in l1_cols_pre}
+            l2_ci = {c.lower(): c for c in l2_cols_pre}
+            ambr_l2_col = l2_ci.get("ambr") or l2_ci.get("ueambr") or l2_ci.get("dlambr")
+            if ambr_l2_col and "crnti" in l2_ci and "crnti" in l1_low and "ambr" not in l1_low:
+                aq = sql_ident(ambr_l2_col)
+                cq_l2 = sql_ident(l2_ci["crnti"])
+                l2_plist_pre = _parquet_list_sql(l2_main_paths)
+                try:
+                    con.execute(
+                        f"""
+                        CREATE TEMP TABLE __l2_crnti_ambr_map AS
+                        SELECT ds_key, crnti_key, ambr_val FROM (
+                            SELECT
+                                dataset_id AS ds_key,
+                                TRY_CAST({cq_l2} AS BIGINT) AS crnti_key,
+                                TRIM(CAST({aq} AS VARCHAR)) AS ambr_val,
+                                COUNT(*) AS _cnt,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY dataset_id, TRY_CAST({cq_l2} AS BIGINT)
+                                    ORDER BY COUNT(*) DESC, TRIM(CAST({aq} AS VARCHAR)) ASC
+                                ) AS _rn
+                            FROM read_parquet({l2_plist_pre}, union_by_name=true)
+                            WHERE TRY_CAST({cq_l2} AS BIGINT) IS NOT NULL
+                              AND {aq} IS NOT NULL
+                              AND TRIM(CAST({aq} AS VARCHAR)) != ''
+                            GROUP BY dataset_id, TRY_CAST({cq_l2} AS BIGINT), TRIM(CAST({aq} AS VARCHAR))
+                        ) WHERE _rn = 1;
+                        """
+                    )
+                    has_ambr_join = True
+                except Exception:
+                    has_ambr_join = False
+
         if l1_main_paths:
             cols = _get_unified_columns(con, l1_main_paths)
             cols_set = set(cols)
-            meta["l1_columns"] = cols
+            meta["l1_columns"] = list(cols) + (["ambr"] if has_ambr_join else [])
             plist = _parquet_list_sql(l1_main_paths)
             scope_where = _build_scope_where(scope, cols_set)
 
@@ -178,6 +218,8 @@ def open_session_duckdb(
                         merged_sentinels[col] = list(set(merged_sentinels.get(col, [])) | set(vals))
 
             valid_selects = ["m.role_arm", "m.alias_label"]
+            if has_ambr_join:
+                valid_selects.append("am.ambr_val AS ambr")
             for c in cols:
                 q = sql_ident(c)
                 if c in merged_sentinels:
@@ -191,13 +233,21 @@ def open_session_duckdb(
                     valid_selects.append(f"src.{q}")
 
             ue_layer_cond = "AND (src.ueLayerNum IN (1, 2, 4, 8) OR src.ueLayerNum IS NULL)" if "ueLayerNum" in cols_set else ""
+            l1_crnti_col = next((c for c in cols if c.lower() == "crnti"), "crnti")
+            ambr_join_sql = (
+                f"LEFT JOIN __l2_crnti_ambr_map am ON src.dataset_id = am.ds_key AND TRY_CAST(src.{sql_ident(l1_crnti_col)} AS BIGINT) = am.crnti_key"
+                if has_ambr_join
+                else ""
+            )
+            raw_ambr_sel = "am.ambr_val AS ambr, " if has_ambr_join else ""
 
             con.execute(
                 f"""
                 CREATE TEMP VIEW v_l1_srs_raw AS
-                SELECT m.role_arm, m.alias_label, src.*
+                SELECT m.role_arm, m.alias_label, {raw_ambr_sel}src.*
                 FROM read_parquet({plist}, union_by_name=true) AS src
                 LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                {ambr_join_sql}
                 WHERE {scope_where};
                 """
             )
@@ -208,6 +258,7 @@ def open_session_duckdb(
                 SELECT {", ".join(valid_selects)}
                 FROM read_parquet({plist}, union_by_name=true) AS src
                 LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+                {ambr_join_sql}
                 WHERE src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where});
                 """
             )

@@ -440,6 +440,120 @@ def run_compute_stats(
                 else:
                     highlights = f"按 {grp_col} 未检出显著子群差异"
 
+                # V-53: 按 AMBR 分组时补充每个 AMBR 的分布（P10/P50/P95/均值/min~max/std）与前半→后半时序变化趋势
+                if grp_col == "ambr":
+                    from ..data.joint_l1_l2 import _natural_ambr_sort_key
+
+                    crnti_cnt_sql = "COUNT(DISTINCT crnti)" if "crnti" in avail else "0"
+                    has_rslot = "radio_slot" in avail
+                    ambr_rows = con.execute(
+                        f"""
+                        WITH base AS (
+                            SELECT
+                                TRIM(CAST(ambr AS VARCHAR)) AS ak,
+                                CAST({sql_ident(m)} AS DOUBLE) AS val,
+                                {('radio_slot' if has_rslot else '0')} AS rslot
+                                {(', crnti' if 'crnti' in avail else '')}
+                            FROM v_l1_srs_valid
+                            WHERE ambr IS NOT NULL AND TRIM(CAST(ambr AS VARCHAR)) != ''
+                              AND {sql_ident(m)} IS NOT NULL
+                        ),
+                        bounds AS (
+                            SELECT ak, (MIN(rslot) + MAX(rslot)) / 2.0 AS mid_slot
+                            FROM base
+                            GROUP BY ak
+                        )
+                        SELECT
+                            b.ak,
+                            COUNT(b.val) AS n,
+                            {crnti_cnt_sql} AS crnti_cnt,
+                            QUANTILE_CONT(b.val, 0.10) AS p10,
+                            QUANTILE_CONT(b.val, 0.50) AS p50,
+                            QUANTILE_CONT(b.val, 0.95) AS p95,
+                            AVG(b.val) AS mean_v,
+                            COALESCE(STDDEV_SAMP(b.val), 0.0) AS std_v,
+                            MIN(b.val) AS min_v,
+                            MAX(b.val) AS max_v,
+                            QUANTILE_CONT(b.val, 0.50) FILTER (WHERE b.rslot <= bd.mid_slot) AS first_p50,
+                            QUANTILE_CONT(b.val, 0.50) FILTER (WHERE b.rslot > bd.mid_slot) AS second_p50
+                        FROM base b
+                        JOIN bounds bd ON b.ak = bd.ak
+                        GROUP BY b.ak
+                        """
+                    ).fetchall()
+                    ambr_profiles: list[dict[str, Any]] = []
+                    for r in sorted(ambr_rows, key=lambda x: _natural_ambr_sort_key(str(x[0]))):
+                        ak_s = str(r[0])
+                        min_v = round(float(r[8]), 3) if r[8] is not None else None
+                        max_v = round(float(r[9]), 3) if r[9] is not None else None
+                        fp50 = round(float(r[10]), 3) if r[10] is not None else None
+                        sp50 = round(float(r[11]), 3) if r[11] is not None else None
+                        tdelta = round(sp50 - fp50, 3) if (fp50 is not None and sp50 is not None) else None
+                        span_v = round(max_v - min_v, 3) if (min_v is not None and max_v is not None) else None
+                        ambr_profiles.append(
+                            {
+                                "ambr": ak_s,
+                                "n": int(r[1] or 0),
+                                "crnti_count": int(r[2] or 0),
+                                "p10": round(float(r[3]), 3) if r[3] is not None else None,
+                                "p50": round(float(r[4]), 3) if r[4] is not None else None,
+                                "p95": round(float(r[5]), 3) if r[5] is not None else None,
+                                "mean": round(float(r[6]), 3) if r[6] is not None else None,
+                                "std": round(float(r[7]), 3) if r[7] is not None else None,
+                                "min_val": min_v,
+                                "max_val": max_v,
+                                "span": span_v,
+                                "first_half_p50": fp50,
+                                "second_half_p50": sp50,
+                                "trend_delta": tdelta,
+                            }
+                        )
+                    if ambr_profiles:
+                        summary_dict["ambr_profiles"] = ambr_profiles
+                        summary_dict["ambr_count"] = len(ambr_profiles)
+                        claims["$.ambr_count"] = ClaimableMetric(
+                            metric_path="$.ambr_count",
+                            value=len(ambr_profiles),
+                            unit="个",
+                            label="已识别 AMBR 总数",
+                        )
+                        d_unit = "dB" if "dB" in unit_sg else unit_sg
+                        for a_idx, ap in enumerate(ambr_profiles[:8]):
+                            ak_s = ap["ambr"]
+                            for fld, u_val, lbl_sfx in (
+                                ("p50", unit_sg, "P50"),
+                                ("p95", unit_sg, "P95"),
+                                ("mean", unit_sg, "均值"),
+                                ("std", d_unit, "标准差"),
+                                ("min_val", unit_sg, "最小值"),
+                                ("max_val", unit_sg, "最大值"),
+                                ("trend_delta", d_unit, "前后半段P50变化量"),
+                            ):
+                                if ap.get(fld) is not None:
+                                    claims[f"$.ambr_profiles[{a_idx}].{fld}"] = ClaimableMetric(
+                                        metric_path=f"$.ambr_profiles[{a_idx}].{fld}",
+                                        value=ap[fld],
+                                        unit=u_val,
+                                        label=f"AMBR={ak_s} {m} {lbl_sfx}",
+                                    )
+                            claims[f"$.ambr_profiles[{a_idx}].n"] = ClaimableMetric(
+                                metric_path=f"$.ambr_profiles[{a_idx}].n",
+                                value=int(ap["n"]),
+                                unit="条",
+                                label=f"AMBR={ak_s} 有效样本数",
+                            )
+                            if ap.get("crnti_count"):
+                                claims[f"$.ambr_profiles[{a_idx}].crnti_count"] = ClaimableMetric(
+                                    metric_path=f"$.ambr_profiles[{a_idx}].crnti_count",
+                                    value=int(ap["crnti_count"]),
+                                    unit="个",
+                                    label=f"AMBR={ak_s} 关联 C-RNTI 数",
+                                )
+                        highlights = (
+                            f"已按 AMBR 拆解 {m} 的变化趋势与分布，共覆盖 {len(ambr_profiles)} 个 AMBR"
+                            f"（{', '.join(p['ambr'] for p in ambr_profiles[:5])}）"
+                        )
+
                 # V-52 (UAT-02): 多小区隔离防稀释——当按非 cell_key 维度分组且存在 >1 小区时，同步计算分小区子群与极差并置顶最高极差异常小区
                 distinct_cells: list[str] = []
                 if "cell_key" in avail:
@@ -452,7 +566,7 @@ def run_compute_stats(
                 gq_sg = sql_ident(grp_col)
                 delta_unit_sg = "dB" if "dB" in unit_sg else unit_sg
 
-                if grp_col != "cell_key" and len(distinct_cells) > 1:
+                if grp_col not in ("cell_key", "ambr") and len(distinct_cells) > 1:
                     cell_base_rows = con.execute(
                         f"""
                         SELECT CAST(cell_key AS VARCHAR) AS ck, AVG({mq_sg}), STDDEV_SAMP({mq_sg})

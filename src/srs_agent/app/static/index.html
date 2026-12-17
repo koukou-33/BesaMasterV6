@@ -3632,6 +3632,7 @@ function renderChartFromSpec(spec) {
         };
       });
 
+      const fLbl = cbSpec.facet_label || "小区";
       const vMin = cellVals.length ? Math.min(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125);
       const vMax = cellVals.length ? Math.max(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90);
       opt.tooltip = {
@@ -3643,7 +3644,7 @@ function renderChartFromSpec(spec) {
           const d = Array.isArray(p.value) ? p.value : [];
           const [, , val, cnt, slot, sym, ktc, rbStart, ck] = d;
           const lines = [
-            `<b>小区 ${escapeHtml(ck ?? "")}</b>`,
+            `<b>${escapeHtml(fLbl)} ${escapeHtml(ck ?? "")}</b>`,
             `帧内 Slot: <b>Slot ${escapeHtml(slot ?? "—")}</b>`
           ];
           if (cbSpec.has_sym) lines.push(`symIdx: <b>sym ${escapeHtml(sym ?? "—")}</b>`);
@@ -3675,17 +3676,20 @@ function renderChartFromSpec(spec) {
           hideOverlap: true
         }
       }));
-      opt.yAxis = cells.map((ck, i) => ({
-        type: "category",
-        gridIndex: i,
-        data: yLabels,
-        name: multiKtcAll
-          ? `RB×Ktc (${ck})`
-          : (hasKtc && activeHeatmapKtcFilter !== "all" ? `RB · ${ktcCol}=${activeHeatmapKtcFilter} (${ck})` : `RB (${ck})`),
-        nameGap: 8,
-        nameTextStyle: { color: axisAccent, fontWeight: 600, fontSize: 11, align: "left" },
-        axisLabel: { color: subColor, fontSize: 10 }
-      }));
+      opt.yAxis = cells.map((ck, i) => {
+        const ckTag = fLbl === "AMBR" ? `AMBR ${ck}` : ck;
+        return {
+          type: "category",
+          gridIndex: i,
+          data: yLabels,
+          name: multiKtcAll
+            ? `RB×Ktc (${ckTag})`
+            : (hasKtc && activeHeatmapKtcFilter !== "all" ? `RB · ${ktcCol}=${activeHeatmapKtcFilter} (${ckTag})` : `RB (${ckTag})`),
+          nameGap: 8,
+          nameTextStyle: { color: axisAccent, fontWeight: 600, fontSize: 11, align: "left" },
+          axisLabel: { color: subColor, fontSize: 10 }
+        };
+      });
       opt.visualMap = {
         dimension: 2,
         min: vMin,

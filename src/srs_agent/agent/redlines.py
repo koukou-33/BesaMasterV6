@@ -1070,15 +1070,33 @@ def enforce_rl5_post_intent_and_cardinality_guardrails(
         for did in enabled_ids
         if did in ds_map
     )
-    is_joint_l1_l2_query = bool(
+    has_explicit_l2_or_5step_signal = bool(
         re.search(
-            r"(537|ambr|联合分析|跨层|谱效|吞吐|速率|权值|SRS权|PMI权|开环权|SU占比|MU占比|SU和MU"
+            r"(537|联合分析|跨层|5步|五步|谱效|吞吐|速率|权值|SRS权|PMI权|开环权|SU占比|MU占比|SU和MU"
             r"|suRank|schRank|schedRank|cw0SuMcs|tb0SchMcs|dlMcs|ulMcs|cheReliaRho|instBfSinrGain|portFreqRsrpUser|bwpReConfigFlag|拉齐"
             r"|(?<![A-Za-z0-9_])(?:rank|MCS)(?![A-Za-z0-9_]))",
             q,
             re.IGNORECASE,
         )
     )
+    has_ambr_mention = bool(re.search(r"ambr", q, re.IGNORECASE))
+    _l2_only_metric_names = {
+        "schRank", "schedRank", "suRank", "bler", "tb0Bler", "tb1Bler", "dlBler", "ulBler", "iBler",
+        "tb0SchMcs", "tb1SchMcs", "cw0SuMcs", "cw1SuMcs", "dlMcs", "ulMcs", "harqNackFlag", "tb0AckNack",
+        "allocRbNum", "rbNum", "tb0TbByteLength", "tb1TbByteLength", "ambr", "ueAmbr", "dlAmbr",
+    }
+    has_l1_specific_metric = any(m not in _l2_only_metric_names for m in explicit_metrics)
+    # V-53：当问句仅以 AMBR 作为用户分组维度查询具体 L1 物理指标（如“每个ambr干扰的变化情况怎么样，分布如何”）
+    # 且未询问 L2 调度 KPI / 5 步联合分析 / 按 AMBR 的 SPF 特性生效审计时，保持原生 L1 观测/诊断链路而非劫持为 5 步联合分析！
+    is_per_ambr_l1_metric_query = (
+        has_l1_mounted
+        and has_l2_mounted
+        and has_ambr_mention
+        and has_l1_specific_metric
+        and not has_explicit_l2_or_5step_signal
+        and not is_ambr_feature_focus
+    )
+    is_joint_l1_l2_query = (has_explicit_l2_or_5step_signal or has_ambr_mention) and not is_per_ambr_l1_metric_query
     # IB-08：纯 L2 537（无 L1 SRS）且询问 BLER/误码/NACK 条件交叉或指标相关性时，走原生 L2 通用统计/耦合/SQL 而非固化 5 步 L1+L2 联合分析
     is_pure_l2_specific_analytics = (
         has_l2_mounted

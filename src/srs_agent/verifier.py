@@ -91,6 +91,10 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
         re.IGNORECASE,
     ),
     re.compile(
+        rf"(?<![A-Za-z0-9_])AMBR\s*[=:：#`]*\s*\d+(?:\.\d+)?\s*[KMG]?(?![A-Za-z0-9_.])`?(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
+        re.IGNORECASE,
+    ),
+    re.compile(
         r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|sym|符号|ktcIdx|ktcType|combIdx|combOffset|ktc|bwpId|crnti|AMBR|record_id|slotId|subFrmNum|frmNum|slot|时隙|SFN|TTI|RB段|RB|流|层|条件|步|份|art_|ds_|ana_)"
         rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-/、]\s*\d+)*(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?"
         r"|(?:突变|变点|独立事件|同帧分歧)\s*#\s*\d+(?![0-9.])",

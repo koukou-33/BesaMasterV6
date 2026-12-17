@@ -496,6 +496,7 @@ def _build_llm_synthesis_input(
         subgroup_payload: dict[str, Any] = {
             "group_col": sd_sub.get("group_col") or sd_sub.get("group_by"),
             "metric": sd_sub.get("metric"),
+            "ambr_profiles": sd_sub.get("ambr_profiles"),
             "subgroups": (sd_sub.get("subgroups") or sd_sub.get("ranking") or [])[:8],
             "subgroup_spread": sd_sub.get("subgroup_spread"),
             "per_cell_subgroups": sd_sub.get("per_cell_subgroups"),

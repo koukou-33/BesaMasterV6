@@ -1240,7 +1240,55 @@ def _build_subgroup_ni_sections(
                 body_c = ("、".join(row_tags) if row_tags else "已完成分组统计") + sp_seg
                 rep_lines.append(f"- **小区 `{ck}`{role_tag}**：{body_c}。")
 
-    if ranking:
+    ambr_profiles = sd.get("ambr_profiles") or []
+    if grp == "ambr" and isinstance(ambr_profiles, list) and ambr_profiles:
+        c_acnt = _sc("$.ambr_count")
+        acnt_sfx = f"（共 {c_acnt} AMBR）" if c_acnt else ""
+        rep_lines.append(f"**分 AMBR `{metric}` 变化趋势与分布拆解{acnt_sfx}**")
+        for ai, ap in enumerate(ambr_profiles[:8]):
+            ak_s = str(ap.get("ambr") or "")
+            c_p50 = _sc(f"$.ambr_profiles[{ai}].p50")
+            c_p95 = _sc(f"$.ambr_profiles[{ai}].p95")
+            c_mean = _sc(f"$.ambr_profiles[{ai}].mean")
+            c_std = _sc(f"$.ambr_profiles[{ai}].std")
+            c_min = _sc(f"$.ambr_profiles[{ai}].min_val")
+            c_max = _sc(f"$.ambr_profiles[{ai}].max_val")
+            c_td = _sc(f"$.ambr_profiles[{ai}].trend_delta")
+            c_n = _sc(f"$.ambr_profiles[{ai}].n")
+            c_cr = _sc(f"$.ambr_profiles[{ai}].crnti_count")
+            parts: list[str] = []
+            if c_p50:
+                parts.append(f"P50={c_p50}")
+            if c_p95:
+                parts.append(f"P95={c_p95}")
+            if c_mean:
+                parts.append(f"均值={c_mean}")
+            if c_min and c_max:
+                parts.append(f"波动范围 {c_min}~{c_max}")
+            if c_std:
+                parts.append(f"标准差={c_std}")
+            if c_td:
+                parts.append(f"前半→后半P50变化 {c_td}")
+            if c_n:
+                parts.append(f"样本={c_n}")
+            if c_cr:
+                parts.append(f"关联 C-RNTI={c_cr}")
+            if parts:
+                rep_lines.append(f"- **AMBR `{ak_s}`**：" + "，".join(parts) + "。")
+            if ai < 3 and c_p50:
+                bit = f"AMBR `{ak_s}` P50={c_p50}"
+                if c_p95:
+                    bit += f"/P95={c_p95}"
+                if c_td:
+                    bit += f"（前后变化 {c_td}）"
+                chat_bits.append(bit)
+        c_sp = _sc("$.subgroup_spread.delta")
+        if c_sp and spread.get("high_group") is not None and spread.get("low_group") is not None:
+            rep_lines.append(
+                f"- **AMBR 间极差**：最高 AMBR `{spread['high_group']}` 相对最低 AMBR `{spread['low_group']}` P50 差值 {c_sp}。"
+            )
+            chat_bits.append(f"AMBR 间 P50 极差 {c_sp}")
+    elif ranking:
         hdr_prefix = "全量汇总参考" if (isinstance(per_cell_sub, dict) and per_cell_sub) else "时域/分组分布排行"
         rep_lines.append(f"**{hdr_prefix}（按 `{grp}` 聚合 `{metric}`）**")
         for i, row in enumerate(ranking[:6]):

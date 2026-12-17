@@ -149,6 +149,7 @@ def run_render_chart(
     series_bundle: dict[str, Any] | None = None,
     title: str | None = None,
     subtitle: str | None = None,
+    facet_col: str | None = None,
 ) -> ToolArtifact:
     if isinstance(chart_type, str) and chart_type.strip().lower() == "causal_coupling":
         if not isinstance(series_bundle, dict):
@@ -177,6 +178,7 @@ def run_render_chart(
             "cat": category_field,
             "excl": mutually_exclusive,
             "cp_cnt": len(changepoint_markers or []),
+            "facet_col": facet_col,
             "scope": scope.model_dump() if scope else {},
         }
     )
@@ -208,6 +210,8 @@ def run_render_chart(
         eff_metric = metric if metric in avail else next(
             (m for m in default_order if m in avail), metric
         )
+        eff_facet_col = facet_col if (facet_col and facet_col in avail) else None
+        facet_lbl = "AMBR" if eff_facet_col == "ambr" else "小区"
 
         limitations: list[str] = []
         if active_src == "none":
@@ -243,10 +247,16 @@ def run_render_chart(
             limitations.append(lim_msg)
         elif req_ct == ChartType.CDF:
             spec = build_cdf_chart_spec(
-                con, artifact_id="pending", metric=eff_metric, dataset_labels=labels, available_cols=avail, drill_level=drill_level
+                con,
+                artifact_id="pending",
+                metric=eff_metric,
+                dataset_labels=labels,
+                available_cols=avail,
+                drill_level=drill_level,
+                facet_col=eff_facet_col,
             )
             pts_cnt = sum(len(s.data) for s in spec.series)
-            hl = f"已生成 {eff_metric} 分小区 CDF 分布图（{len(spec.facet_cells)} 小区 / {len(spec.series)} 条曲线）"
+            hl = f"已生成 {eff_metric} 分{facet_lbl} CDF 分布图（{len(spec.facet_cells)} {facet_lbl} / {len(spec.series)} 条曲线）"
 
         elif req_ct == ChartType.SCATTER:
             spec = build_scatter_chart_spec(
@@ -259,10 +269,11 @@ def run_render_chart(
                 extreme_bounds=ext_bounds,
                 drill_level=drill_level,
                 changepoint_markers=changepoint_markers,
+                facet_col=eff_facet_col,
             )
             pts_cnt = sum(len(s.data) for s in spec.series)
             hl = (
-                f"已生成 {eff_metric} 分小区散点图（共 {pts_cnt} 点，"
+                f"已生成 {eff_metric} 分{facet_lbl}散点图（共 {pts_cnt} 点，"
                 f"含 {len(spec.mark_lines)} 条配置/突变参考线）"
             )
 
@@ -277,14 +288,15 @@ def run_render_chart(
                 drill_level=drill_level,
                 agg_func=agg_func,
                 metric_unit=metric_unit,
+                facet_col=eff_facet_col,
             )
             pts_cnt = sum(len(s.data) for s in spec.series)
             cb_hm = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
             if cb_hm.get("mode") == "slot_sym_ktc_heatmap":
                 dim_tag = "Slot×Sym×Ktc×RB" if cb_hm.get("has_ktc") else "Slot×Sym×RB"
-                hl = f"已生成 {eff_metric} {dim_tag} 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
+                hl = f"已生成 {eff_metric} 分{facet_lbl} {dim_tag} 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
             else:
-                hl = f"已生成 {eff_metric} 2D 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
+                hl = f"已生成 {eff_metric} 分{facet_lbl} 2D 热力图（{pts_cnt} 个非空网格，聚合={agg_func}）"
 
         else:
             # PIE 或 BAR：按 category_field 统计构成，若非互斥或 >=3 数据集自动降级为 BAR_CHART

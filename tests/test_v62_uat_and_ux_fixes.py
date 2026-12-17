@@ -688,3 +688,112 @@ def test_ux07_attach_l1_api_and_frontend_ux01_to_ux07_contracts(tmp_path: Path) 
     assert "✓ SRS" in html and "+ SRS" in html
     assert "✓ 537" in html and "+ 537" in html
     assert "attach-l1-jobs" in html and "attach-l1-upload" in html
+
+
+def test_v53_per_ambr_l1_interference_query_not_hijacked_to_joint_analysis(tmp_path: Path) -> None:
+    """V-53: 双源(L1+L2)下询问“每个ambr干扰的变化情况怎么样，分布如何”走分 AMBR 的 L1 干扰分析与热力图，而非劫持为 5 步 L1+L2 联合分析。"""
+    import json
+
+    settings = _make_settings(tmp_path)
+    db = MetadataDB(settings.sqlite_path)
+
+    l2_csv = tmp_path / "Dest_T537_v53.csv"
+    l1_csv = tmp_path / "NR_SRS_v53.csv"
+    _write_l2_537_noisy_csv(l2_csv, n_rows=90)
+
+    # 构造带清晰 AMBR 差异的 L1 SRS：crnti=1001(1000M) 后半段底噪抬升 +12 dB，crnti=1002(500M) 和 1003(200M) 平稳
+    headers = [
+        "uwDate", "uwTime", "uwTtiCnt1", "frmNum", "subFrmNum", "slotId", "symIdx",
+        "logicCellId", "l2PhyCellInst", "crnti", "resourceId", "bwpId",
+        "freqUserRbStart", "freqUserRbNum", "ktcIdx", "ktcType",
+        "taValue", "usrRsrp", "preSinr", "srsUeNiDb", "codeUsrSpfFlag",
+    ]
+    with l1_csv.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(headers)
+        for i in range(90):
+            frm = 100 + i
+            sec, ms = 10 + i // 10, (i % 10) * 100
+            for crnti, base_ni in ((1001, -116.0), (1002, -118.0), (1003, -119.5)):
+                sym = 10 + (i % 4)
+                ni = base_ni + (12.0 if (crnti == 1001 and i >= 45) else 0.0)
+                w.writerow([
+                    "2026/12/15", f"01:30:{sec:02d}.{ms:03d}", frm * 20 + 3, frm, 1, 1, sym,
+                    101, 1, crnti, 0, 1, (i % 4) * 32, 32, i % 2, 2,
+                    20, -86.0, 14.0, ni, 1,
+                ])
+
+    ds, _ = ingest_dataset([str(l2_csv)], settings=settings, db=db, display_name="dual_v53")
+    attach_l1_srs_to_dataset([str(l1_csv)], settings=settings, db=db, dataset_id=ds.dataset_id)
+
+    sess = db.create_session("V53 AMBR Interference")
+    db.mount_dataset(SessionDatasetMount(session_id=sess.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE", enabled=True))
+
+    rt = ToolRuntime(settings)
+    orch = SRSOrchestrator(rt)
+    try:
+        res = orch.run_turn(
+            session_id=sess.session_id,
+            question="这份数据下每个ambr干扰的变化情况怎么样，分布如何",
+        )
+        # 负向回归：显式按 AMBR 查 SPF 特性生效 / 5 步联合分析仍走 cross_layer_l1_l2_v1
+        sess_j = db.create_session("V53 Joint Guard")
+        db.mount_dataset(SessionDatasetMount(session_id=sess_j.session_id, dataset_id=ds.dataset_id, role_arm="SINGLE", enabled=True))
+        res_feat = orch.run_turn(session_id=sess_j.session_id, question="按每个AMBR看SPF特性生效比例")
+    finally:
+        orch.close()
+
+    # 1) 路由与产物校验：绝不进入 5 步 L1+L2 联合分析，必须产出分 AMBR 子群统计、散点图与热力图
+    parsed = res.get("intent") or res.get("parsed_intent") or {}
+    pb_id = parsed.matched_playbook_id if hasattr(parsed, "matched_playbook_id") else parsed.get("matched_playbook_id")
+    assert pb_id != "cross_layer_l1_l2_v1", f"Per-AMBR L1 interference query hijacked to {pb_id}!"
+
+    raw_arts = res.get("artifacts") or []
+    ev_types = {
+        a.evidence_type.value if hasattr(a, "evidence_type") else str(a.get("evidence_type") or "")
+        for a in raw_arts
+    }
+    assert EvidenceType.JOINT_L1_L2_ANALYSIS.value not in ev_types
+    assert EvidenceType.SUBGROUP_RANK.value in ev_types
+    assert EvidenceType.SCATTER_CHART.value in ev_types
+    assert EvidenceType.HEATMAP_CHART.value in ev_types
+
+    # 2) 验证分 AMBR 子群统计含全部 3 个 AMBR 且 1000M 前后半段变化量 ≈ +12 dB
+    sg_ref = next(
+        a for a in raw_arts
+        if (a.evidence_type.value if hasattr(a, "evidence_type") else a.get("evidence_type")) == EvidenceType.SUBGROUP_RANK.value
+    )
+    sg_path = sg_ref.summary_json_path if hasattr(sg_ref, "summary_json_path") else sg_ref["summary_json_path"]
+    sg_raw = json.loads(Path(sg_path).read_text(encoding="utf-8"))
+    sg_sd = sg_raw.get("summary_dict") if isinstance(sg_raw.get("summary_dict"), dict) else sg_raw
+    assert sg_sd.get("group_col") == "ambr"
+    profs = {p["ambr"]: p for p in (sg_sd.get("ambr_profiles") or [])}
+    assert set(profs.keys()) == {"200M", "500M", "1000M"}
+    assert float(profs["1000M"]["trend_delta"]) >= 10.0
+
+    # 3) 验证散点图与热力图均按 AMBR 分面
+    for c_ev in (EvidenceType.SCATTER_CHART.value, EvidenceType.HEATMAP_CHART.value):
+        c_ref = next(
+            a for a in raw_arts
+            if (a.evidence_type.value if hasattr(a, "evidence_type") else a.get("evidence_type")) == c_ev
+        )
+        c_spec_path = c_ref.chart_spec_path if hasattr(c_ref, "chart_spec_path") else c_ref["chart_spec_path"]
+        c_spec = json.loads(Path(c_spec_path).read_text(encoding="utf-8"))
+        assert c_spec.get("facet_cells") == ["200M", "500M", "1000M"], f"{c_ev} not faceted by AMBR: {c_spec.get('facet_cells')}"
+        assert "AMBR" in (c_spec.get("title") or "")
+
+    # 4) 验证报告正文聚焦各 AMBR 干扰变化与分布，无无关 L2 谱效/权值联合报告
+    rep_obj = res.get("report")
+    direct_ans = rep_obj.direct_answer if hasattr(rep_obj, "direct_answer") else (rep_obj or {}).get("direct_answer", "")
+    out_mode = rep_obj.output_mode if hasattr(rep_obj, "output_mode") else (rep_obj or {}).get("output_mode", "")
+    assert out_mode == "CONCLUSIVE"
+    assert "1000M" in direct_ans and "500M" in direct_ans and "200M" in direct_ans
+    assert "5 步联合对照" not in direct_ans and "谱效" not in direct_ans
+
+    # 5) 验证负向回归：按 AMBR 查 SPF 特性生效仍走 cross_layer_l1_l2_v1（产出 JOINT_L1_L2_ANALYSIS）
+    feat_evs = {
+        a.evidence_type.value if hasattr(a, "evidence_type") else str(a.get("evidence_type") or "")
+        for a in (res_feat.get("artifacts") or [])
+    }
+    assert EvidenceType.JOINT_L1_L2_ANALYSIS.value in feat_evs
+

@@ -726,6 +726,7 @@ function buildEChartsOption(spec, containerEl) {{
           emphasis: {{ itemStyle: {{ borderColor: "#e2e8f0", borderWidth: 1 }} }}
         }};
       }});
+      const fLbl = cb.facet_label || "小区";
       const vMin = cellVals.length ? Math.min(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125);
       const vMax = cellVals.length ? Math.max(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90);
       option.legend = {{ show: false }};
@@ -738,7 +739,7 @@ function buildEChartsOption(spec, containerEl) {{
           const d = Array.isArray(p.value) ? p.value : [];
           const [, , val, cnt, slot, sym, ktc, rbStart, ck] = d;
           const lines = [
-            `<b>小区 ${{ck ?? ""}}</b>`,
+            `<b>${{fLbl}} ${{ck ?? ""}}</b>`,
             `帧内 Slot: <b>Slot ${{slot ?? "—"}}</b>`
           ];
           if (cb.has_sym) lines.push(`symIdx: <b>sym ${{sym ?? "—"}}</b>`);
@@ -769,7 +770,9 @@ function buildEChartsOption(spec, containerEl) {{
         type: "category",
         gridIndex: i,
         data: yLabels,
-        name: multiKtcAll ? `RB×Ktc (${{ck}})` : (hasKtc && ACTIVE_HM_KTC !== "all" ? `RB · Ktc=${{ACTIVE_HM_KTC}} (${{ck}})` : `RB (${{ck}})`),
+        name: multiKtcAll
+          ? `RB×Ktc (${{fLbl === "AMBR" ? "AMBR " + ck : ck}})`
+          : (hasKtc && ACTIVE_HM_KTC !== "all" ? `RB · Ktc=${{ACTIVE_HM_KTC}} (${{fLbl === "AMBR" ? "AMBR " + ck : ck}})` : `RB (${{fLbl === "AMBR" ? "AMBR " + ck : ck}})`),
         nameTextStyle: {{ fontSize: 11, color: "#38bdf8", align: "left" }},
         axisLabel: {{ color: "#94a3b8", fontSize: 10 }}
       }}));

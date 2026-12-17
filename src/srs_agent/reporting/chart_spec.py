@@ -63,6 +63,30 @@ def _format_utc_hms_ms(epoch_ms: int) -> str:
     return d.strftime("%H:%M:%S.") + f"{d.microsecond // 1000:03d}"
 
 
+def _sort_facet_keys(keys: list[str], is_ambr: bool) -> list[str]:
+    if not is_ambr:
+        return sorted(keys)
+    from ..data.joint_l1_l2 import _natural_ambr_sort_key
+
+    def _k(v: str) -> tuple[int, Any]:
+        if v == "未匹配AMBR":
+            return (1, (9, 0.0, v))
+        return (0, _natural_ambr_sort_key(v))
+
+    return sorted(keys, key=_k)
+
+
+def _resolve_facet_dim(
+    facet_col: str | None, available_cols: set[str] | None
+) -> tuple[str, bool, str]:
+    """返回 (facet_sql_expr, is_ambr_facet, facet_unit_label)。"""
+    cols_ok = available_cols is None or ("ambr" in available_cols)
+    if facet_col == "ambr" and cols_ok and available_cols is not None and "ambr" in available_cols:
+        return "COALESCE(NULLIF(TRIM(CAST(ambr AS VARCHAR)), ''), '未匹配AMBR')", True, "AMBR"
+    has_cell = available_cols is None or ("cell_key" in available_cols)
+    return ("COALESCE(cell_key, 'unknown_cell')" if has_cell else "'default_cell'"), False, "小区"
+
+
 def build_cdf_chart_spec(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -71,10 +95,11 @@ def build_cdf_chart_spec(
     dataset_labels: dict[str, str],
     available_cols: set[str] | None = None,
     drill_level: DrillLevel = DrillLevel.CELL,
+    facet_col: str | None = None,
 ) -> ChartSpec:
     mq = sql_ident(metric)
-    has_cell = available_cols is None or ("cell_key" in available_cols)
-    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if has_cell else "'default_cell'"
+    cell_expr, is_ambr_facet, facet_lbl = _resolve_facet_dim(facet_col, available_cols)
+    has_facet_filter = is_ambr_facet or available_cols is None or ("cell_key" in available_cols)
 
     raw_cells = [
         str(r[0])
@@ -82,18 +107,19 @@ def build_cdf_chart_spec(
             f"SELECT DISTINCT {cell_expr} AS ck FROM v_l1_srs_valid WHERE {mq} IS NOT NULL ORDER BY ck"
         ).fetchall()
     ]
-    cells_ordered = raw_cells or ["default_cell"]
+    cells_ordered = _sort_facet_keys(raw_cells, is_ambr_facet) or ["default_cell"]
     cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
 
     series: list[ChartSeriesSpec] = []
     y_axes: list[dict[str, Any]] = []
     for ck in cells_ordered:
         g_idx = cell_to_grid[ck]
-        y_axes.append({"name": f"CDF ({ck})", "min": 0.0, "max": 1.0, "grid_index": g_idx, "cell_key": ck})
+        ax_tag = f"AMBR {ck}" if is_ambr_facet else ck
+        y_axes.append({"name": f"CDF ({ax_tag})", "min": 0.0, "max": 1.0, "grid_index": g_idx, "cell_key": ck})
         ck_lit = ck.replace("'", "''")
         for idx, (did, label) in enumerate(dataset_labels.items()):
             dlit = did.replace("'", "''")
-            where_cell = f"AND {cell_expr} = '{ck_lit}'" if has_cell else ""
+            where_cell = f"AND {cell_expr} = '{ck_lit}'" if has_facet_filter else ""
             vals = [
                 float(r[0])
                 for r in con.execute(
@@ -110,7 +136,7 @@ def build_cdf_chart_spec(
             series.append(
                 ChartSeriesSpec(
                     series_id=f"cdf_{ck}_{idx}_{did}",
-                    name=f"{ck} · {label}" if len(cells_ordered) > 1 else label,
+                    name=f"{ax_tag} · {label}" if len(cells_ordered) > 1 else label,
                     grid_index=g_idx,
                     channel_role="cdf_curve",
                     symbol="none",
@@ -122,7 +148,7 @@ def build_cdf_chart_spec(
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.CDF,
-        title=f"{metric} 分小区累积分布对比 (CDF)" if len(cells_ordered) > 1 else f"{metric} 累积分布对比 (CDF)",
+        title=f"{metric} 分 {facet_lbl} 累积分布对比 (CDF)" if len(cells_ordered) > 1 else f"{metric} 累积分布对比 (CDF)",
         drill_level=drill_level,
         dataset_labels=dataset_labels,
         facet_cells=cells_ordered,
@@ -145,19 +171,20 @@ def build_scatter_chart_spec(
     scs_khz: int = 30,
     max_points: int = 100_000,
     changepoint_markers: list[dict[str, Any]] | None = None,
+    facet_col: str | None = None,
 ) -> ChartSpec:
     """严格遵循 ECharts 5 large:true 工程护栏：
-    1. 多小区场景下按 cell_key 拆分为独立子图（独立 grid_index），避免不同小区基线叠加遮挡；
-    2. 所有小区子图锁定统一帧级对齐横轴 shared_x_frame_bounds（按每帧 slot 数取整，如 30kHz 为 20 slot/帧），
+    1. 多小区（或按 AMBR 分面）场景下拆分为独立子图（独立 grid_index），避免基线叠加遮挡；
+    2. 所有子图锁定统一帧级对齐横轴 shared_x_frame_bounds（按每帧 slot 数取整，如 30kHz 为 20 slot/帧），
        同时附带墙钟时间锚点 (time_anchor_slot, time_anchor_epoch_ms)，前端横轴渲染为人类可读时间 (HH:MM:SS.mmm)；
-    3. 每小区内拆分为 normal / extreme / sentinel_top 独立序列。
+    3. 每子图内拆分为 normal / extreme / sentinel_top 独立序列。
     """
     mq = sql_ident(metric)
     sym_expr = "COALESCE(symIdx, 0)" if "symIdx" in available_cols else "0"
     bwp_expr = "bwpId" if "bwpId" in available_cols else "NULL"
     rb_expr = "freqUserRbNum" if "freqUserRbNum" in available_cols else "NULL"
     res_expr = "COALESCE(resourceId, 0)" if "resourceId" in available_cols else "0"
-    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if "cell_key" in available_cols else "'default_cell'"
+    cell_expr, is_ambr_facet, facet_lbl = _resolve_facet_dim(facet_col, available_cols)
     date_expr = "uwDate" if "uwDate" in available_cols else "NULL"
     time_expr = "uwTime" if "uwTime" in available_cols else "NULL"
 
@@ -194,7 +221,7 @@ def build_scatter_chart_spec(
         ).fetchall()
 
     sent_set = set(float(v) for v in (sentinels or []))
-    cells_ordered = sorted({str(r[9]) for r in rows}) or ["default_cell"]
+    cells_ordered = _sort_facet_keys(list({str(r[9]) for r in rows}), is_ambr_facet) or ["default_cell"]
     cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
 
     normal_buckets: dict[tuple[str, int], list[list[float]]] = {}
@@ -296,7 +323,7 @@ def build_scatter_chart_spec(
     for ck in cells_ordered:
         g_idx = cell_to_grid[ck]
         ya_entry: dict[str, Any] = {
-            "name": f"{metric} (小区 {ck})",
+            "name": f"{metric} ({facet_lbl} {ck})",
             "metric": metric,
             "grid_index": g_idx,
             "cell_key": ck,
@@ -309,7 +336,7 @@ def build_scatter_chart_spec(
             series.append(
                 ChartSeriesSpec(
                     series_id=f"normal_{ck}_res_{rk}",
-                    name=f"小区 {ck} · resourceId={rk}",
+                    name=f"{facet_lbl} {ck} · resourceId={rk}",
                     grid_index=g_idx,
                     channel_role="normal",
                     symbol="circle",
@@ -322,7 +349,7 @@ def build_scatter_chart_spec(
             series.append(
                 ChartSeriesSpec(
                     series_id=f"extreme_{ck}",
-                    name=f"小区 {ck} · 物理极端值 (◇)",
+                    name=f"{facet_lbl} {ck} · 物理极端值 (◇)",
                     grid_index=g_idx,
                     channel_role="extreme",
                     symbol="diamond",
@@ -335,7 +362,7 @@ def build_scatter_chart_spec(
             series.append(
                 ChartSeriesSpec(
                     series_id=f"sentinel_{ck}",
-                    name=f"小区 {ck} · 列级哨兵通道 (✕)",
+                    name=f"{facet_lbl} {ck} · 列级哨兵通道 (✕)",
                     grid_index=g_idx,
                     channel_role="sentinel_top",
                     symbol="path_cross",
@@ -360,7 +387,7 @@ def build_scatter_chart_spec(
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.SCATTER,
-        title=f"{metric} 分小区独立散点图（时间轴帧级对齐）",
+        title=f"{metric} 分{facet_lbl}独立散点图（时间轴帧级对齐）",
         subtitle=subtitle,
         drill_level=drill_level,
         scs_khz=scs_khz,
@@ -370,7 +397,7 @@ def build_scatter_chart_spec(
         shared_x_frame_bounds=shared_frame_bounds,
         time_anchor_slot=time_anchor_slot,
         time_anchor_epoch_ms=time_anchor_epoch_ms,
-        x_axis_name="时间 (HH:MM:SS.mmm · 多小区帧级对齐)" if time_anchor_epoch_ms is not None else "相对时间 (+s · 多小区帧级对齐)",
+        x_axis_name=f"时间 (HH:MM:SS.mmm · 多{facet_lbl}帧级对齐)" if time_anchor_epoch_ms is not None else f"相对时间 (+s · 多{facet_lbl}帧级对齐)",
         y_axes=y_axes,
         mark_lines=mark_lines[:30],
         series=series,
@@ -388,8 +415,9 @@ def build_heatmap_chart_spec(
     agg_func: str = "p50",
     scs_khz: int = 30,
     metric_unit: str = "",
+    facet_col: str | None = None,
 ) -> ChartSpec:
-    """构建 2D 时频热力图或 Slot×Sym×Ktc×RB 符号级指纹热力图（按小区独立子图，不同时隙与梳齿绝不混叠，无数据严格留空不补 0）。"""
+    """构建 2D 时频热力图或 Slot×Sym×Ktc×RB 符号级指纹热力图（按小区或 AMBR 独立子图，不同时隙与梳齿绝不混叠，无数据严格留空不补 0）。"""
     mq = sql_ident(metric)
     mqd = f"CAST({mq} AS DOUBLE)"
     lin_valid = f"isfinite({mqd}) AND {mqd} BETWEEN -200.0 AND 100.0"
@@ -421,7 +449,7 @@ def build_heatmap_chart_spec(
     ktc_col = next((c for c in ("ktcIdx", "combIdx", "combOffset", "ktcType") if c in available_cols), None)
     ktc_type_col = "ktcType" if ("ktcType" in available_cols and ktc_col != "ktcType") else None
     y_col = "CAST(FLOOR(freqUserRbStart / 16) * 16 AS BIGINT)" if "freqUserRbStart" in available_cols else "CAST(0 AS BIGINT)"
-    cell_expr = "COALESCE(cell_key, 'unknown_cell')" if "cell_key" in available_cols else "'default_cell'"
+    cell_expr, is_ambr_facet, facet_lbl = _resolve_facet_dim(facet_col, available_cols)
     clean_unit = str(metric_unit or "").strip()
     unit_suffix = f" ({clean_unit})" if clean_unit else ""
 
@@ -454,7 +482,7 @@ def build_heatmap_chart_spec(
             kt_norm = _normalize_ktc_val(kt)
             valid_rows.append((str(ck), sl_i, sy_i, kt_norm, yb_i, round(raw_fv, 3), int(cnt)))
 
-        cells_ordered = sorted({r[0] for r in valid_rows}) or ["default_cell"]
+        cells_ordered = _sort_facet_keys(list({r[0] for r in valid_rows}), is_ambr_facet) or ["default_cell"]
         cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
 
         distinct_x_pairs = sorted({(r[1], r[2]) for r in valid_rows})
@@ -492,9 +520,10 @@ def build_heatmap_chart_spec(
         y_axes: list[dict[str, Any]] = []
         for ck in cells_ordered:
             g_idx = cell_to_grid[ck]
+            ax_tag = f"AMBR {ck}" if is_ambr_facet else ck
             y_axes.append(
                 {
-                    "name": f"RB×Ktc ({ck})" if (has_ktc and len(distinct_ktcs) > 1) else f"RB ({ck})",
+                    "name": f"RB×Ktc ({ax_tag})" if (has_ktc and len(distinct_ktcs) > 1) else f"RB ({ax_tag})",
                     "grid_index": g_idx,
                     "cell_key": ck,
                 }
@@ -502,7 +531,7 @@ def build_heatmap_chart_spec(
             series.append(
                 ChartSeriesSpec(
                     series_id=f"heatmap_{ck}",
-                    name=f"小区 {ck} · {metric} ({agg_func})",
+                    name=f"{facet_lbl} {ck} · {metric} ({agg_func})",
                     grid_index=g_idx,
                     channel_role="heatmap_grid",
                     symbol="rect",
@@ -519,7 +548,7 @@ def build_heatmap_chart_spec(
         return ChartSpec(
             artifact_id=artifact_id,
             chart_type=ChartType.HEATMAP,
-            title=f"{metric}{unit_suffix} 分小区 2D 热力图 ({dim_label} · {agg_func})",
+            title=f"{metric}{unit_suffix} 分{facet_lbl} 2D 热力图 ({dim_label} · {agg_func})",
             drill_level=drill_level,
             scs_khz=scs_khz,
             dataset_labels=dataset_labels,
@@ -533,6 +562,7 @@ def build_heatmap_chart_spec(
                 "metric": metric,
                 "metric_unit": clean_unit,
                 "agg_func": agg_func,
+                "facet_label": facet_lbl,
                 "has_slot": True,
                 "has_sym": has_sym,
                 "has_ktc": has_ktc,
@@ -557,7 +587,7 @@ def build_heatmap_chart_spec(
         """
     ).fetchall()
 
-    cells_ordered = sorted({str(r[0]) for r in rows}) or ["default_cell"]
+    cells_ordered = _sort_facet_keys(list({str(r[0]) for r in rows}), is_ambr_facet) or ["default_cell"]
     cell_to_grid = {ck: idx for idx, ck in enumerate(cells_ordered)}
     pts_by_cell = {ck: [] for ck in cells_ordered}
     all_zs = []
@@ -589,11 +619,12 @@ def build_heatmap_chart_spec(
     y_axes = []
     for ck in cells_ordered:
         g_idx = cell_to_grid[ck]
-        y_axes.append({"name": f"RB ({ck})", "grid_index": g_idx, "cell_key": ck})
+        ax_tag = f"AMBR {ck}" if is_ambr_facet else ck
+        y_axes.append({"name": f"RB ({ax_tag})", "grid_index": g_idx, "cell_key": ck})
         series.append(
             ChartSeriesSpec(
                 series_id=f"heatmap_{ck}",
-                name=f"小区 {ck} · {metric} ({agg_func})",
+                name=f"{facet_lbl} {ck} · {metric} ({agg_func})",
                 grid_index=g_idx,
                 channel_role="heatmap_grid",
                 symbol="rect",
@@ -605,7 +636,7 @@ def build_heatmap_chart_spec(
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.HEATMAP,
-        title=f"{metric}{unit_suffix} 分小区 2D 热力图 (时间窗 × RB · {agg_func})",
+        title=f"{metric}{unit_suffix} 分{facet_lbl} 2D 热力图 (时间窗 × RB · {agg_func})",
         drill_level=drill_level,
         scs_khz=scs_khz,
         dataset_labels=dataset_labels,

@@ -826,6 +826,26 @@
   - 全量门禁：`srs-agent validate` 100% PASS、`pytest -q` **120/120 PASS**、`evals/run_eval.py` **30/30 PASS**、`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` **7/7 PASS（`STDERR_BYTES=0`）**；
   - 本地 `1280×712` 浏览器实景验收全部通过（左侧双源勾选、纯 537 无联合横幅、收起侧栏 `453px + 827px = 1280px`、着色 `Slot×Sym×Ktc×RB` 热力图与 `Slot 3 / sym 10 / ktcIdx=0 / -102.5 dBm` 悬停提示、紧凑回查表、连续章节编号与路径脱敏）。
 
+---
+
+### V-53：双源下“按 AMBR 查 L1 指标变化与分布”防误劫持为 5 步 L1+L2 联合分析
+- **复现场景**：
+  - 双源（L1 SRS + L2 537）数据集下提问 `"这份数据下每个ambr干扰的变化情况怎么样，分布如何"`，系统因关键词 `ambr` 直接劫持进入固化 5 步 `cross_layer_l1_l2_v1` 联合分析（输出无关的谱效、权值占比、SU/MU、rank、MCS 联合对照结果）。
+- **根因定位**：
+  1. `agent/redlines.py` 的 `is_joint_l1_l2_query` 只要命中 `ambr` 即强制路由 `cross_layer_l1_l2_v1`，未区分“真正的 5 步跨层联合分析/AMBR SPF 特性审计”与“仅以 `ambr` 作为用户分组维度查看具体 L1 物理指标（干扰/RSRP/SINR/TA）变化与分布”；
+  2. `data/duckdb_session.py` 中 `v_l1_srs_valid` / `v_l1_srs_raw` 未投影 537 的 `crnti → ambr` 映射列，导致原生 L1 统计、时序散点图与热力图无法直接按 `ambr` 分组与分面。
+- **修复方案**：
+  1. **精准路由隔离（`agent/redlines.py`）**：新增 `is_per_ambr_l1_metric_query` 判定——当同时挂载 L1+L2、问句含 `ambr` 且明确指定 L1 物理指标（如 `srsUeNiDb`/`usrRsrp`/`preSinr`/`taValue`）、且不含 L2 调度 KPI / 5 步联合词 / SPF 特性审计信号时，保持原生 L1 Playbook，不再误劫持至 `cross_layer_l1_l2_v1`（保留按 AMBR 查 SPF 生效比例与 5 步联合分析 100% 不变）。
+  2. **DuckDB L1 视图零膨胀自动投影 `ambr`（`data/duckdb_session.py`）**：双源挂载且 537 含 `ambr`/`crnti` 时，预构建 1:1 去重临时映射表 `__l2_crnti_ambr_map` 并 `LEFT JOIN` 投影 `ambr` 列至 `v_l1_srs_valid` 与 `v_l1_srs_raw`。
+  3. **分 AMBR 统计、趋势与散点/热力图分面（`agent/harness_nodes.py`、`tools/{compute_stats,render_chart}.py`、`reporting/{chart_spec,chart_html,templates_by_intent}.py`、`agent/synthesizer.py`、`verifier.py`、`app/static/index.html`）**：
+     - 自动追加 `SUBGROUP_RANK(group_by="ambr")`（输出自然排序的 `ambr_profiles`：各 AMBR 的 P10/P50/P95/均值/范围/标准差/前半→后半 P50 变化量 `trend_delta`/样本数/关联 C-RNTI 数与 AMBR 间极差，全量注册 `ClaimableMetric` 含 `$.ambr_count`）；
+     - 干扰分布问句自动追加 `HEATMAP_CHART(SYM_RB, facet_col="ambr")`，并与 `SCATTER_CHART(facet_col="ambr")` 一同按 AMBR 独立分面展示，Tooltip 与坐标轴精确显示 `AMBR {val}`；
+     - `verifier.py` 补全 `AMBR` 带宽后缀标签（如 `AMBR 1000M` / `AMBR=500M`）安全豁免（严格守护统计量纲红线）。
+- **回归与 4 道门禁**：
+  - 在 `tests/test_v62_uat_and_ux_fixes.py` 新增 `test_v53_per_ambr_l1_interference_query_not_hijacked_to_joint_analysis`（含正向分 AMBR 干扰变化+分布+双图分面验证与负向 AMBR SPF 特性审计保活验证）；
+  - 全量门禁：`srs-agent validate` 100% PASS、`pytest -q` **121/121 PASS**、`evals/run_eval.py` **30/30 PASS**、`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` **7/7 PASS（`STDERR_BYTES=0`）**。
+
+
 
 
 

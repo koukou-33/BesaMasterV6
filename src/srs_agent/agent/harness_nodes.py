@@ -486,6 +486,11 @@ def _evidence_to_planned_call(
         is_tf_ni = bool(
             re.search(r"时频域|时频|符号级|symIdx|干扰分布", question, re.IGNORECASE)
         )
+        is_per_ambr_l1 = (
+            intent.matched_playbook_id != "cross_layer_l1_l2_v1"
+            and bool(re.search(r"ambr", question, re.IGNORECASE))
+            and (has_l1 and has_l2)
+        )
         eff_grain = (
             DrillLevel.SOUNDING_ROUND
             if ev == EvidenceType.ACTIVATION_RATIO
@@ -494,14 +499,17 @@ def _evidence_to_planned_call(
                 if ev in (EvidenceType.CONFOUNDER_CHECK, EvidenceType.STRATIFIED_COMPARISON)
                 else (
                     DrillLevel.SYM_RB
-                    if (ev == EvidenceType.SUBGROUP_RANK and is_tf_ni)
+                    if (ev == EvidenceType.SUBGROUP_RANK and is_tf_ni and not is_per_ambr_l1)
                     else grain
                 )
             )
         )
         extra_p: dict[str, Any] = {}
-        if ev == EvidenceType.SUBGROUP_RANK and is_tf_ni:
-            extra_p["group_by"] = "symIdx"
+        if ev == EvidenceType.SUBGROUP_RANK:
+            if is_per_ambr_l1:
+                extra_p["group_by"] = "ambr"
+            elif is_tf_ni:
+                extra_p["group_by"] = "symIdx"
         return PlannedToolCall(
             call_id=call_id,
             tool_name="compute_stats",
@@ -558,11 +566,27 @@ def _evidence_to_planned_call(
             cat_field = "spf_off_reasons"
         elif ct == ChartType.PIE.value and is_feat:
             cat_field = "codeUsrSpfFlag"
+        is_per_ambr_chart = (
+            intent.matched_playbook_id != "cross_layer_l1_l2_v1"
+            and bool(re.search(r"ambr", question, re.IGNORECASE))
+            and (has_l1 and has_l2)
+            and ct in (ChartType.SCATTER.value, ChartType.HEATMAP.value, ChartType.CDF.value)
+        )
         hm_grain = (
             DrillLevel.SYM_RB
             if (
                 ct == ChartType.HEATMAP.value
-                and re.search(r"时频域|时频|符号级|symIdx|干扰分布", question, re.IGNORECASE)
+                and (
+                    re.search(r"时频域|时频|符号级|symIdx|干扰分布", question, re.IGNORECASE)
+                    or (
+                        is_per_ambr_chart
+                        and bool(re.search(r"分布", question))
+                        and (
+                            bool(re.search(r"干扰|底噪|ni\b", question, re.IGNORECASE))
+                            or (metrics and "ni" in str(metrics[0]).lower())
+                        )
+                    )
+                )
             )
             else grain
         )
@@ -577,6 +601,7 @@ def _evidence_to_planned_call(
             extra_params={
                 "category_field": cat_field,
                 "changepoint_markers": changepoint_markers if ct == ChartType.SCATTER.value else None,
+                "facet_col": "ambr" if is_per_ambr_chart else None,
             },
             expected_evidence=ev,
             rationale=rationale or f"渲染证据图表 ({ct})",
@@ -804,6 +829,23 @@ def interpret_and_update_plan_node(
     enabled_ds_objs = [d for d in datasets if d.dataset_id in set(enabled_ids)]
     has_l1_enabled = any("l1_srs" in (d.source_types or []) for d in enabled_ds_objs)
     has_l2_enabled = any("l2_537" in (d.source_types or []) for d in enabled_ds_objs)
+    # V-53：L1+L2 双源下按 AMBR 拆维观测具体 L1 指标（如“每个ambr干扰的变化情况怎么样，分布如何”）
+    if (
+        has_l1_enabled
+        and has_l2_enabled
+        and intent.matched_playbook_id != "cross_layer_l1_l2_v1"
+        and intent.primary_intent
+        in (PrimaryIntent.METRIC_OBSERVE, PrimaryIntent.ANOMALY_DIAGNOSE, PrimaryIntent.METRIC_COUPLING)
+        and re.search(r"ambr", question, re.IGNORECASE)
+    ):
+        if EvidenceType.SUBGROUP_RANK not in extra_ev:
+            extra_ev.append(EvidenceType.SUBGROUP_RANK)
+        is_ni_dist = bool(re.search(r"分布|时频|频域|符号|子带|热力", question, re.IGNORECASE)) and (
+            bool(re.search(r"干扰|底噪|ni\b", question, re.IGNORECASE))
+            or any("ni" in m.lower() for m in (intent.target_metrics or []))
+        )
+        if is_ni_dist and EvidenceType.HEATMAP_CHART not in extra_ev:
+            extra_ev.append(EvidenceType.HEATMAP_CHART)
     if (
         has_l2_enabled
         and not has_l1_enabled
@@ -1952,6 +1994,7 @@ def _execute_single_planned_call(
             mounts=mounts,
             scope=eff_scope,
             changepoint_markers=call.extra_params.get("changepoint_markers"),
+            facet_col=call.extra_params.get("facet_col"),
         )
         return art, [], {}
 
