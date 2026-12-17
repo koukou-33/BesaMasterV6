@@ -31,7 +31,7 @@ from ..schemas import (
     sanitize_json_value,
 )
 
-DEFAULT_MAX_TOOL_RESULT_CHARS: int = 3500
+DEFAULT_MAX_TOOL_RESULT_CHARS: int = 1800
 DEFAULT_SQL_ERROR_CIRCUIT_BREAKER: int = 3
 
 _DEFAULT_SKILL_INDEX: tuple[dict[str, str], ...] = (
@@ -369,6 +369,8 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "## Compact Diagnostic Skill Index\n"
         f"{skill_table}\n\n"
         "## Mandatory RF Physics & Anti-Bias Redlines\n"
+        "- **Schema Lookup Rule**: ALWAYS use the real column names listed in `Workspace Brief` below (or call `discover_workspace` for wide-table search). NEVER query `information_schema.columns`, `duckdb_columns()`, or `PRAGMA` (blocked by sandbox).\n"
+        "- **Ratio & Count Naming (`P1-1`)**: Columns named `*_pct` MUST be scaled to `0~100` (multiply by `100.0`); `0~1` proportions MUST be named `*_ratio`. Always include `COUNT(*) AS n` in `GROUP BY` aggregations so the engine records accurate sample sizes `N`.\n"
         "- **dBm Linear Power Rule (`BIAS-01`)**: For absolute power/noise fields in dBm (`usrRsrp`, `srsUeNiDb`, "
         "`isRsrp`, `portFreqRsrpUser`, etc.), ALWAYS use `rf_dbm_mean(col)` or quantile macros `rf_p50(col)`, "
         "`rf_p95(col)`, `rf_iqr(col)`. NEVER call bare `AVG(col)` on dBm columns.\n"
@@ -392,7 +394,61 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
         "(`v_audit_rows > 0`), never claim 100% or exact global totals without disclosing flow-control loss.\n"
         "- **Zero Mental Math**: Never invent or mentally subtract/divide numbers; derive every reported metric, "
-        "delta, or ratio directly from `run_sql` or `run_stat_tool` outputs."
+        "delta, or ratio directly from `run_sql` or `run_stat_tool` outputs.\n\n"
+        "## Mandatory Visualization Discipline\n"
+        "- Whenever the question involves time-series trends/changepoints (`taValue`/`usrRsrp`/`preSinr`/`srsUeNiDb` over time), "
+        "multi-cell / A-B / AMBR / Rank comparisons, or time-frequency interference distributions (`symIdx`/`slotIdx`/`ktcIdx`/RB), "
+        "you MUST invoke `emit_chart(...)` (or `run_stat_tool(op='domain_workflow', ...)`) to emit at least 1 interactive ECharts chart "
+        "BEFORE calling `propose_conclusion` (you may call `emit_chart(inline_sql=...)` in parallel with `run_sql` to save rounds)."
+    )
+
+
+_WIDE_VIEW_CORE_PRIORITY: tuple[str, ...] = (
+    "role_arm", "alias_label", "dataset_id", "cell_key", "logicCellId", "cellId",
+    "crnti", "ambr", "uwTime", "wall_time_ms", "frmNum", "slotIdx", "slotId", "symIdx",
+    "ktcIdx", "radio_slot", "domain_id", "bwpId", "bwpReConfigFlag", "resourceId",
+    "taValue", "usrRsrp", "preSinr", "preSinrUeCurr", "srsUeNiDb", "userLevelRsrp",
+    "userLevelNi", "freqUserRbStart", "freqUserRbNum", "rxAntNum", "txAntNum",
+    "ueLayerNum", "userNum", "compFlag", "resourceDtxStatus", "codeUsrSpfFlag",
+    "srsSpfSwitch", "isAiranActInd", "codeUsrSpfSw", "spfPreSinrThd",
+    "spfPreSinr3D4DThd", "spfModelType", "kFactor", "srsMaxTmDelay",
+    "postSinrPerUe[0]", "cheReliaRho[0]", "instBfSinrGain[0]", "portFreqRsrpUser[0]",
+    "isRsrp[0]", "schErrCode", "schType", "suRank", "schRank", "schedRank",
+    "cw0SuMcs", "tb0SchMcs", "dlMcs", "ulMcs", "bler", "tb0Bler", "dlBler",
+    "tb0AckNack", "harqNackFlag", "allocRbNum", "tb0TbByteLength", "taCmd",
+)
+
+
+def _format_view_columns_line(view_name: str, cols: list[str], *, max_full: int = 80, max_wide_preview: int = 64) -> str:
+    clean_cols = [str(c).strip() for c in cols if str(c).strip()]
+    total = len(clean_cols)
+    if total == 0:
+        return f"  - `{view_name}`: (schema unavailable; call `discover_workspace`)"
+    if total <= max_full:
+        fmt = ", ".join(f'"{c}"' if ("[" in c or " " in c) else c for c in clean_cols)
+        return f"  - `{view_name}` ({total} cols, FULL): {fmt}"
+
+    col_by_low = {c.lower(): c for c in clean_cols}
+    picked: list[str] = []
+    seen_low: set[str] = set()
+    for pref in _WIDE_VIEW_CORE_PRIORITY:
+        real = col_by_low.get(pref.lower())
+        if real and real.lower() not in seen_low:
+            picked.append(real)
+            seen_low.add(real.lower())
+    for c in clean_cols:
+        if len(picked) >= max_wide_preview:
+            break
+        if "[" in c:
+            continue
+        if c.lower() not in seen_low:
+            picked.append(c)
+            seen_low.add(c.lower())
+    fmt = ", ".join(f'"{c}"' if ("[" in c or " " in c) else c for c in picked)
+    rem = max(0, total - len(picked))
+    return (
+        f"  - `{view_name}` ({total} cols, core {len(picked)} shown; +{rem} more -> use `discover_workspace` to search): "
+        f"{fmt}"
     )
 
 
@@ -446,6 +502,30 @@ def _format_workspace_brief(state: dict[str, Any]) -> str:
 
     views = _extract_active_views(datasets)
     lines.append(f"Active SQL views: {', '.join(views)}")
+
+    # P0-1: Inject exact real columns of active views so LLM never blindly guesses columns!
+    active_view_cols = state.get("active_view_columns")
+    if not isinstance(active_view_cols, dict) or not active_view_cols:
+        assembled = state.get("assembled_context")
+        if isinstance(assembled, dict) and isinstance(assembled.get("active_view_columns"), dict):
+            active_view_cols = assembled["active_view_columns"]
+    if isinstance(active_view_cols, dict) and active_view_cols:
+        lines.append("Exact Available Columns per View (ONLY query columns listed here or found via `discover_workspace`):")
+        l1_valid_cols = active_view_cols.get("v_l1_srs_valid")
+        for vname in views:
+            vcols = active_view_cols.get(vname)
+            if not isinstance(vcols, list) or not vcols:
+                continue
+            if (
+                vname in ("v_l1_srs_raw", "v_audit_rows")
+                and isinstance(l1_valid_cols, list)
+                and l1_valid_cols
+                and len(vcols) == len(l1_valid_cols)
+            ):
+                lines.append(f"  - `{vname}`: same schema as `v_l1_srs_valid`")
+            else:
+                lines.append(_format_view_columns_line(vname, vcols))
+
     if not datasets or any("l1_srs" in (d.get("source_types") or []) for d in datasets):
         lines.append("Long arrays view: `v_l1_srs_arrays` (ONLY via `run_stat_tool(op='array_channel_stats')`)")
 
@@ -602,11 +682,11 @@ def build_turn_user_context(state: dict[str, Any]) -> str:
         effort_tier = "STANDARD"
 
     budget_hint = (
-        "Effort Tier: `DEEP_DIVE` (up to 16 steps; thorough multi-angle verification, "
-        "mandatory confounder & residual audits, plus independent Skeptic Critic review)."
+        "Effort Tier: `DEEP_DIVE` (up to 12 rounds; thorough multi-angle verification, "
+        "mandatory confounder & residual audits, visualization chart, plus independent Skeptic Critic review)."
         if effort_tier == "DEEP_DIVE"
-        else "Effort Tier: `STANDARD` (up to 8 steps; prefer 1-3 crisp parallel SQL/stat steps "
-        "and converge rapidly with engine-verified claims)."
+        else "Effort Tier: `STANDARD` (up to 4 investigation rounds; converge in 1-2 crisp parallel SQL/stat+chart rounds "
+        "and immediately call `propose_conclusion` once core evidence is ready)."
     )
 
     question = str(state.get("question") or state.get("user_query") or "").strip()
@@ -637,9 +717,9 @@ def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
         # Step 1: Trim bulky row lists first while preserving headers & hints.
         for list_key in ("rows", "sample_rows", "matched_columns", "top_rules"):
             val = compact.get(list_key)
-            if isinstance(val, list) and len(val) > 8:
+            if isinstance(val, list) and len(val) > 6:
                 total_len = len(val)
-                compact[list_key] = val[:8]
+                compact[list_key] = val[:6]
                 compact[f"{list_key}_truncated_from"] = total_len
         candidate = safe_json_dumps(compact)
         if len(candidate) <= max_chars:
@@ -650,11 +730,12 @@ def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
             val = compact.get(list_key)
             if isinstance(val, list) and len(val) > 3:
                 compact[list_key] = val[:3]
-        claims = compact.get("claimable_metrics")
-        if isinstance(claims, dict) and len(claims) > 12:
-            keys = list(claims.keys())[:12]
-            compact["claimable_metrics"] = {k: claims[k] for k in keys}
-            compact["claimable_metrics_truncated_from"] = len(claims)
+        for claims_key in ("claimable_metrics", "registered_claims"):
+            claims = compact.get(claims_key)
+            if isinstance(claims, dict) and len(claims) > 8:
+                keys = list(claims.keys())[:8]
+                compact[claims_key] = {k: claims[k] for k in keys}
+                compact[f"{claims_key}_truncated_from"] = len(claims)
         candidate = safe_json_dumps(compact)
         if len(candidate) <= max_chars:
             return candidate
@@ -672,10 +753,21 @@ def append_tool_result_message(
     tool_name: str,
     payload_dict: dict[str, Any] | Any,
     max_chars: int = DEFAULT_MAX_TOOL_RESULT_CHARS,
+    budget_footer: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Append a bounded `role='tool'` message without mutating input messages or `messages[0]`."""
+    """Append a bounded, valid-JSON `role='tool'` message without mutating input messages or `messages[0]`."""
     out = list(messages or [])
-    content = _compact_tool_payload(payload_dict, max_chars=max(64, int(max_chars)))
+    hint_text = budget_footer.strip() if isinstance(budget_footer, str) and budget_footer.strip() else ""
+    if hint_text and isinstance(payload_dict, dict):
+        enriched = dict(payload_dict)
+        enriched["budget_hint"] = hint_text
+        content = _compact_tool_payload(enriched, max_chars=max(64, int(max_chars)))
+    elif hint_text:
+        footer = f"\n{hint_text}"
+        body_budget = max(64, int(max_chars) - len(footer))
+        content = _compact_tool_payload(payload_dict, max_chars=body_budget) + footer
+    else:
+        content = _compact_tool_payload(payload_dict, max_chars=max(64, int(max_chars)))
     out.append(
         {
             "role": "tool",
@@ -702,6 +794,28 @@ def record_sql_error_state(
     return updated
 
 
+def record_sql_batch_round(
+    consecutive_sql_errors: dict[str, int] | None,
+    *,
+    sql_succeeded_in_round: int,
+    sql_errors_in_round: list[str],
+) -> dict[str, int]:
+    """P0-2: 按“整批全败的 LLM 推理轮次”更新连续 SQL 报错计数。
+    - 同批次中只要有 >= 1 条 SQL 成功，立即清零连续失败轮次；
+    - 同批次多条并行 SQL 全败仅记 +1 轮，保证模型至少获得 2 次完整的读提示自修机会。
+    """
+    if int(sql_succeeded_in_round or 0) > 0:
+        return {}
+    clean_errs = [str(e).strip()[:160] for e in (sql_errors_in_round or []) if str(e).strip()]
+    if not clean_errs:
+        return dict(consecutive_sql_errors or {})
+    updated = {str(k): int(v) for k, v in (consecutive_sql_errors or {}).items()}
+    updated["__consecutive__"] = updated.get("__consecutive__", 0) + 1
+    for sig in dict.fromkeys(clean_errs):
+        updated[sig] = updated.get(sig, 0) + 1
+    return updated
+
+
 def _is_sql_circuit_breaker_tripped(
     consecutive_sql_errors: dict[str, int] | None,
     *,
@@ -718,15 +832,22 @@ def _is_sql_circuit_breaker_tripped(
     return False
 
 
-def _resolve_budgets(effort_tier: str, settings: Any) -> tuple[int, int]:
+def _resolve_budgets(
+    effort_tier: str,
+    settings: Any,
+    *,
+    critic_loopbacks: int = 0,
+) -> tuple[int, int]:
     is_deep = effort_tier == "DEEP_DIVE"
     if is_deep:
-        max_steps = int(getattr(settings, "v70_max_steps_deep_dive", 16) or 16)
+        max_steps = int(getattr(settings, "v70_max_steps_deep_dive", 12) or 12)
         max_llm_calls = int(getattr(settings, "v70_max_llm_calls_deep_dive", 16) or 16)
     else:
-        max_steps = int(getattr(settings, "v70_max_steps_standard", 8) or 8)
-        max_llm_calls = int(getattr(settings, "v70_max_llm_calls_standard", 8) or 8)
-    return max(1, max_steps), max(1, max_llm_calls)
+        max_steps = int(getattr(settings, "v70_max_steps_standard", 4) or 4)
+        max_llm_calls = int(getattr(settings, "v70_max_llm_calls_standard", 6) or 6)
+    # P0-4: 门禁触发有效回环时，预留 +1 轮修复额度避免 39ms 弹回
+    loopback_bonus = min(max(0, int(critic_loopbacks or 0)), 2 if is_deep else 1)
+    return max(1, max_steps + loopback_bonus), max(1, max_llm_calls + loopback_bonus)
 
 
 def _normalize_raw_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
@@ -916,7 +1037,12 @@ def run_investigator_step(
     effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
     if effort_tier not in ("STANDARD", "DEEP_DIVE"):
         effort_tier = "STANDARD"
-    max_steps, max_llm_calls = _resolve_budgets(effort_tier, settings)
+    critic_loopbacks = max(0, int(state.get("critic_loopbacks") or 0))
+    max_steps, max_llm_calls = _resolve_budgets(
+        effort_tier,
+        settings,
+        critic_loopbacks=critic_loopbacks,
+    )
 
     # Copy list shallowly so caller's state is never mutated in place; messages[0] stays byte-locked.
     msgs: list[dict[str, Any]] = list(state.get("investigator_messages") or [])
@@ -974,6 +1100,8 @@ def run_investigator_step(
             "next_mining_leads": proposal_dict.get("next_mining_leads", []),
             "investigator_action": "PROPOSE_CONCLUSION",
             "circuit_breaker_reason": stop_reason,
+            "investigator_budget_exhausted": True,
+            "v70_effective_max_steps": max_steps,
         }
 
     if llm_client is None or not callable(getattr(llm_client, "chat_messages", None)):
@@ -991,6 +1119,8 @@ def run_investigator_step(
             "next_mining_leads": proposal_dict.get("next_mining_leads", []),
             "investigator_action": "PROPOSE_CONCLUSION",
             "circuit_breaker_reason": "llm_client_unavailable",
+            "investigator_budget_exhausted": True,
+            "v70_effective_max_steps": max_steps,
         }
 
     response = llm_client.chat_messages(
@@ -1015,6 +1145,8 @@ def run_investigator_step(
             "next_mining_leads": proposal_dict.get("next_mining_leads", []),
             "investigator_action": "PROPOSE_CONCLUSION",
             "circuit_breaker_reason": "llm_returned_none",
+            "investigator_budget_exhausted": True,
+            "v70_effective_max_steps": max_steps,
         }
 
     if isinstance(response, LLMMessageResponse):
@@ -1095,6 +1227,8 @@ def run_investigator_step(
             "conclusion_proposal": proposal_dict,
             "next_mining_leads": proposal_dict.get("next_mining_leads", []),
             "investigator_action": "PROPOSE_CONCLUSION",
+            "investigator_budget_exhausted": False,
+            "v70_effective_max_steps": max_steps,
         }
 
     # Regular tool calls -> route to Node 3 deterministic executor.
@@ -1110,6 +1244,8 @@ def run_investigator_step(
             "pending_tool_calls": normalized_calls,
             "conclusion_proposal": None,
             "investigator_action": "EXECUTE_TOOLS",
+            "investigator_budget_exhausted": False,
+            "v70_effective_max_steps": max_steps,
         }
 
     # Plain text response with no tool calls -> synthesize ConclusionProposal and route to Node 4.
@@ -1130,6 +1266,8 @@ def run_investigator_step(
         "conclusion_proposal": proposal_dict,
         "next_mining_leads": proposal_dict.get("next_mining_leads", []),
         "investigator_action": "PROPOSE_CONCLUSION",
+        "investigator_budget_exhausted": False,
+        "v70_effective_max_steps": max_steps,
     }
 
 
@@ -1140,6 +1278,7 @@ __all__ = [
     "append_tool_result_message",
     "build_static_system_prompt",
     "build_turn_user_context",
+    "record_sql_batch_round",
     "record_sql_error_state",
     "run_investigator_step",
 ]

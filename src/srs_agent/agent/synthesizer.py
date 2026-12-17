@@ -1008,6 +1008,64 @@ def _format_claim_value_for_display(
     return f"{val_s}{sep}{u}"
 
 
+_BANNER_COL_ZH_MAP: dict[str, str] = {
+    "cnt": "命中记录数",
+    "count": "记录数",
+    "n": "样本量",
+    "rows_cnt": "记录数",
+    "hit_cnt": "命中样本数",
+    "pre_sinr": "前置 SINR",
+    "presinr": "前置 SINR",
+    "sinr_p50": "SINR 中位数",
+    "ni_p50": "底噪 NI 中位数",
+    "ni_lin_mean": "底噪 NI 线性均值",
+    "rsrp_p50": "RSRP 中位数",
+    "rsrp_lin_mean": "RSRP 线性均值",
+    "ta_p50": "TA 中位数",
+    "ta_delta": "TA 变化量",
+    "bler": "BLER 误码率",
+    "avg_bler": "平均 BLER",
+    "nack_ratio": "NACK 比例",
+    "nack_pct": "NACK 占比",
+    "avg_rank": "平均调度 Rank",
+    "avg_mcs": "平均 MCS",
+    "byte_per_rb": "单 RB 谱效",
+    "tpt_delta_pct": "吞吐变化率",
+    "on_ratio_pct": "生效率",
+}
+
+
+def _format_clean_banner_label(claim: VerifiedClaim | None, fallback_id: str) -> str:
+    """将可能混入英文 SQL purpose 的 Claim 标签净化为简洁中文指标名，避免英文长句污染中文横幅。"""
+    if claim is None:
+        return fallback_id
+    raw_lbl = str(claim.claim_text or "").strip()
+    mpath = str(claim.metric_path or "").strip()
+    col_tok = mpath.rsplit("::", 1)[-1].rsplit(".", 1)[-1].strip() if mpath else ""
+
+    # 若 raw_lbl 含中文且不含过长英文句子，直接保留
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", raw_lbl))
+    ascii_words = re.findall(r"[A-Za-z]{3,}", raw_lbl)
+    if has_cjk and len(ascii_words) <= 4 and len(raw_lbl) <= 48:
+        return raw_lbl
+
+    # 提取可选分组前缀（如 [101_0] / [Arm B]）
+    grp_prefix = ""
+    m_grp = re.search(r"(\[[^\]]{1,24}\])", raw_lbl)
+    if m_grp:
+        grp_prefix = m_grp.group(1) + " "
+
+    if col_tok:
+        col_low = col_tok.lower()
+        if col_low in _BANNER_COL_ZH_MAP:
+            return f"{grp_prefix}{_BANNER_COL_ZH_MAP[col_low]}({col_tok})".strip()
+        return f"{grp_prefix}{col_tok}".strip()
+
+    if raw_lbl and len(raw_lbl) <= 36 and not (len(ascii_words) >= 5 and not has_cjk):
+        return raw_lbl
+    return fallback_id
+
+
 def build_anti_sycophancy_banners(
     premise_verdicts: Sequence[PremiseVerdict],
     claim_map: dict[str, VerifiedClaim],
@@ -1024,7 +1082,7 @@ def build_anti_sycophancy_banners(
     for pv in refuted:
         claim = claim_map.get(pv.verified_claim_id) or by_path.get(pv.verified_claim_id)
         cid = claim.claim_id if claim is not None else pv.verified_claim_id
-        claim_label = (claim.claim_text if claim is not None else pv.verified_claim_id) or cid
+        claim_label = _format_clean_banner_label(claim, cid)
         raw_val = claim.value if (claim is not None and claim.value is not None) else pv.actual_numeric_value
         unit = claim.unit if claim is not None else ""
         force_plus = pv.expected_direction in ("DOWN", "LOWER") and isinstance(raw_val, (int, float)) and float(raw_val) > 0
@@ -1394,21 +1452,54 @@ def run_synthesis_superstep(
 # ============================================================================
 
 
+_METADATA_CLAIM_PATH_RE = re.compile(
+    r"(?:^|\.|::)(?:valid_rows|total_rows|audit_row_count|audit_row_cnt|cell_count|"
+    r"dataset_count|columns_indexed|matched_count|view_count)$",
+    re.IGNORECASE,
+)
+_METADATA_CLAIM_LABEL_RE = re.compile(
+    r"(?:有效行|总行数|小区数|列数|字段数|流控审计行|数据集数)",
+    re.IGNORECASE,
+)
+
+
+def _is_workspace_metadata_claim(claim: VerifiedClaim) -> bool:
+    """识别 discover_workspace 产生的元信息指标（如有效行数/小区数），避免在保底表中淹没业务指标。"""
+    mp = str(claim.metric_path or "")
+    lbl = str(claim.claim_text or "")
+    if _METADATA_CLAIM_PATH_RE.search(mp):
+        return True
+    if claim.provenance_kind == "deterministic_tool" and _METADATA_CLAIM_LABEL_RE.search(lbl):
+        return True
+    return False
+
+
+def _prioritize_claims_for_display(claims: Sequence[VerifiedClaim]) -> list[VerifiedClaim]:
+    """将业务分析指标（sandbox_sql / stat_tool / KPI）排在工作区元数据指标之前。"""
+    def _sort_key(item: tuple[int, VerifiedClaim]) -> tuple[int, int, int]:
+        idx, c = item
+        is_meta = 1 if _is_workspace_metadata_claim(c) else 0
+        prov_rank = 0 if c.provenance_kind in ("sandbox_sql", "stat_tool") else 1
+        return (is_meta, prov_rank, idx)
+
+    return [c for _, c in sorted(enumerate(claims), key=_sort_key)]
+
+
 def _collect_v70_claims_and_registry(
     *,
     claim_registry: dict[str, ClaimableMetric | dict[str, Any]] | None,
     artifacts: Sequence[ToolArtifact] | None,
 ) -> tuple[list[VerifiedClaim], dict[str, ClaimableMetric], list[str], list[ArtifactRef]]:
-    """统一汇聚 artifacts 与 claim_registry 中的 Provenance 2.0 指标、边界提示与产物指针（含图表），避免双份重复。"""
+    """统一汇聚 artifacts 与 claim_registry 中的 Provenance 2.0 指标、边界提示与产物指针（含图表），按 (artifact_id, metric_path) 隔离严防跨产物覆写。"""
     claims: list[VerifiedClaim] = []
     registry: dict[str, ClaimableMetric] = {}
     boundaries: list[str] = []
     art_refs: list[ArtifactRef] = []
     seen_claim_ids: set[str] = set()
-    seen_metric_paths: set[str] = set()
+    seen_scoped_paths: set[tuple[str, str]] = set()
     seen_art_ids: set[str] = set()
 
-    # 预先从 artifacts 建立 metric_path -> artifact_id 映射与 ArtifactRef（含图表）
+    # 预先从 artifacts 建立 (artifact_id, metric_path) 与 scoped_path 映射及 ArtifactRef（含图表）
     art_claims: list[VerifiedClaim] = []
     mp_to_art_id: dict[str, str] = {}
     if artifacts:
@@ -1420,6 +1511,7 @@ def _collect_v70_claims_and_registry(
                 seen_art_ids.add(a.artifact_id)
                 art_refs.append(ArtifactRef.model_validate(a.model_dump()))
             for mp in a.claimable_metrics:
+                mp_to_art_id.setdefault(f"{a.artifact_id}::{mp}", a.artifact_id)
                 mp_to_art_id.setdefault(mp, a.artifact_id)
 
     # 优先登记显式 claim_registry（保留调用方规范 claim_id，同时绑定真实 artifact_id）
@@ -1428,6 +1520,7 @@ def _collect_v70_claims_and_registry(
             cid = str(raw_cid).strip()
             if not cid:
                 continue
+            explicit_aid = str(raw_cm.get("artifact_id") or "").strip() if isinstance(raw_cm, dict) else ""
             cm = (
                 raw_cm.model_copy(deep=True)
                 if isinstance(raw_cm, ClaimableMetric)
@@ -1447,19 +1540,32 @@ def _collect_v70_claims_and_registry(
                 continue
             if cid in seen_claim_ids:
                 continue
-            if cm.metric_path and cm.metric_path in seen_metric_paths:
+
+            raw_mp = str(cm.metric_path or "")
+            if "::" in raw_mp:
+                pref_aid, inner_mp = raw_mp.split("::", 1)
+                resolved_aid = explicit_aid or pref_aid or mp_to_art_id.get(raw_mp, "v70_registry")
+                norm_mp = inner_mp
+            else:
+                resolved_aid = explicit_aid or mp_to_art_id.get(raw_mp, "v70_registry")
+                norm_mp = raw_mp
+
+            scoped_key = (resolved_aid, norm_mp)
+            if norm_mp and scoped_key in seen_scoped_paths:
                 continue
-            resolved_aid = mp_to_art_id.get(cm.metric_path, "v70_registry")
             vc = claimable_metric_to_verified_claim(cid, cm, artifact_id=resolved_aid)
             claims.append(vc)
             seen_claim_ids.add(cid)
-            if cm.metric_path:
-                seen_metric_paths.add(cm.metric_path)
+            if norm_mp:
+                seen_scoped_paths.add(scoped_key)
 
-    # 补充仅存在于 artifacts 中而未在 claim_registry 出现的核验指标
+    # 补充仅存在于 artifacts 中而未在 claim_registry 出现的核验指标（按 artifact_id 严格隔离）
     for vc in art_claims:
         norm_vc = clone_or_normalize_verified_claim(vc)
-        if norm_vc.metric_path and norm_vc.metric_path in seen_metric_paths:
+        raw_mp = str(norm_vc.metric_path or "")
+        inner_mp = raw_mp.split("::", 1)[1] if "::" in raw_mp else raw_mp
+        scoped_key = (norm_vc.artifact_id, inner_mp)
+        if inner_mp and scoped_key in seen_scoped_paths:
             continue
         cid = norm_vc.claim_id
         if cid in seen_claim_ids:
@@ -1469,8 +1575,8 @@ def _collect_v70_claims_and_registry(
             norm_vc.claim_id = f"{cid}_{suffix}"
         claims.append(norm_vc)
         seen_claim_ids.add(norm_vc.claim_id)
-        if norm_vc.metric_path:
-            seen_metric_paths.add(norm_vc.metric_path)
+        if inner_mp:
+            seen_scoped_paths.add(scoped_key)
         cm_equiv = ClaimableMetric(
             metric_path=norm_vc.metric_path,
             value=norm_vc.value,
@@ -1482,6 +1588,7 @@ def _collect_v70_claims_and_registry(
         )
         registry.setdefault(norm_vc.claim_id, cm_equiv)
         if norm_vc.metric_path:
+            registry.setdefault(f"{norm_vc.artifact_id}::{inner_mp}", cm_equiv)
             registry.setdefault(norm_vc.metric_path, cm_equiv)
 
     # INV-5 小样本风险边界自动注入（N < 10）
@@ -1564,10 +1671,11 @@ def _build_deterministic_compact_chat_summary(
 ) -> str:
     """构建面向左侧对话栏的紧凑零幻觉摘要（<= 420 字，无破折号，首句必含 REFUTED 纠偏横幅）。"""
     lines: list[str] = []
-    if claims:
+    ordered_claims = _prioritize_claims_for_display(claims)
+    if ordered_claims:
         if not chat_banner:
             lines.append("**核心核验指标摘要**：")
-        for c in list(claims)[:max_bullets]:
+        for c in ordered_claims[:max_bullets]:
             val_disp = _format_claim_value_for_display(c.value, c.unit)
             n_tag = f"（N={c.sample_size}）" if isinstance(c.sample_size, int) and c.sample_size > 0 else ""
             lines.append(f"- {_escape_md_cell(c.claim_text)}：{val_disp}{n_tag}")
@@ -1605,7 +1713,7 @@ def build_universal_deterministic_fallback_report(
 ) -> FinalReport:
     """v7.0 通用确定性表格保底报告生成器（0% 幻觉 / 100% 引擎真值锚定）：
     1. 若存在任何 REFUTED PremiseVerdict，在 chat_summary 与 direct_answer/rendered_markdown 首句强制置顶粗体反迎合纠偏横幅；
-    2. 100% 由 claim_registry / verified_claims 构建 Markdown 核验汇总表（Metric | Value | Unit | Provenance | Sample N）；
+    2. 100% 由 claim_registry / verified_claims 构建 Markdown 核验汇总表（业务指标优先，严防工作区行数元数据淹没核心结果）；
     3. 显式披露覆盖率 / partial 比率禁报 / 小样本 N<10 / Critic 门禁边界；
     4. 生成紧凑 chat_summary 与详尽 rendered_markdown（遵循 V-52 路径脱敏与 H3 标题规范，完整保留图表 ArtifactRef）。
     """
@@ -1633,6 +1741,8 @@ def build_universal_deterministic_fallback_report(
                     sql_or_op_digest=vc.sql_or_op_digest,
                     sample_size=vc.sample_size,
                 )
+
+    final_claims = _prioritize_claims_for_display(final_claims)
 
     seen_aids = {r.artifact_id for r in art_refs}
     for ref in extra_refs:
@@ -1904,15 +2014,19 @@ def synthesize_v70_report(
     artifacts: list[ToolArtifact] | None = None,
     conclusion_proposal: dict[str, Any] | ConclusionProposal | None = None,
     max_repairs: int = MAX_VERIFIER_REPAIRS,
+    telemetry_out: dict[str, Any] | None = None,
 ) -> FinalReport:
     """BesaMaster v7.0-Lean Node 5 统一合成与零幻觉 Verify-Repair 入口（可直接由 Wave 3 harness_nodes 调用）：
     - 完整透传 Provenance 2.0（provenance_kind / sql_or_op_digest / sample_size）；
     - 校验 PremiseVerdict 并在任意 REFUTED 时于 chat_summary 与 markdown_report 首句强制置顶粗体反迎合纠偏横幅；
     - 清洗并透传 next_mining_leads（<= 4 条非空推荐深挖芯片）；
-    - 在线模式下执行严格 {{claim_id}} 合成 + 最多 2 轮 Verify-Repair 自修复；
+    - 在线模式下执行严格 {{claim_id}} 合成 + 最多 2 轮 Verify-Repair 自修复，并准确上报 verifier_repairs 遥测；
     - 离线、LLM 异常或 2 轮 Verify-Repair 耗尽后，自动触发 build_universal_deterministic_fallback_report 通用表格保底（0% 幻觉）；
     - 保留 emit_chart / render_chart 图表 ArtifactRef 与 V-52 路径脱敏/标题规范。
     """
+    if telemetry_out is not None:
+        telemetry_out["repair_attempts"] = 0
+
     analysis_id = str(state.get("analysis_id") or "v70_analysis")
     question = str(state.get("question") or "")
     gate_out = state.get("gate_outcome") or {}
@@ -1984,8 +2098,13 @@ def synthesize_v70_report(
     prev_draft_chat: str | None = None
     prev_diagnostics: list[dict[str, Any]] = []
     fallback_reason: str | None = None
+    repair_attempts_used = 0
 
     for attempt in range(max_repairs + 1):
+        if attempt > 0:
+            repair_attempts_used = attempt
+            if telemetry_out is not None:
+                telemetry_out["repair_attempts"] = repair_attempts_used
         repair_report = best_report_tpl is None
         repair_chat = True
         if attempt > 0 and prev_diagnostics:
@@ -1997,7 +2116,7 @@ def synthesize_v70_report(
         if attempt == 0:
             sys_prompt, payload = _build_v70_synth_prompts(
                 question=question,
-                claims=claims,
+                claims=_prioritize_claims_for_display(claims),
                 premise_verdicts=validated_verdicts,
                 summary_points=summary_points,
                 conclusion_kind=conclusion_kind,
@@ -2008,7 +2127,7 @@ def synthesize_v70_report(
         else:
             sys_prompt, payload = _build_v70_repair_prompts(
                 question=question,
-                claims=claims,
+                claims=_prioritize_claims_for_display(claims),
                 repair_attempt=attempt,
                 max_repairs=max_repairs,
                 prev_draft_report=prev_draft_report,

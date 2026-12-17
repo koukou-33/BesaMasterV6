@@ -208,16 +208,42 @@ def _resolve_sql_memory_limit(configured: str | None, cap_mb: int = 512) -> str:
     return f"{cap_mb}MB"
 
 
-def _extract_row_sample_size(row: dict[str, Any], default_n: int) -> int:
-    """若 SQL 结果行包含样本计数列（如 cnt/n/sample_cnt），提取该分组样本量 N，否则回退为总行数。"""
+_SQL_AGGREGATION_RE = re.compile(
+    r"\b(?:group\s+by|count|sum|avg|mean|min|max|median|quantile_cont|quantile_disc|"
+    r"stddev|variance|rf_dbm_mean|rf_p50|rf_p95|rf_iqr)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_aggregated_sql(sql_text: str) -> bool:
+    """判断 SQL 是否为聚合/汇总查询（GROUP BY 或聚合函数）。"""
+    return bool(_SQL_AGGREGATION_RE.search(str(sql_text or "")))
+
+
+def _extract_row_sample_size(
+    row: dict[str, Any],
+    default_n: int,
+    *,
+    is_aggregated: bool = False,
+) -> int | None:
+    """若 SQL 结果行包含样本计数列（如 cnt/n/sample_cnt），提取该分组样本量 N；
+    若为聚合查询且未显式返回计数列，则返回 None（严禁拿分组行数 len(rows) 冒充样本量 N）。
+    """
     for k, v in row.items():
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             continue
         k_low = str(k).lower()
-        if k_low in _SAMPLE_SIZE_COL_NAMES or k_low.endswith("_cnt"):
+        if (
+            k_low in _SAMPLE_SIZE_COL_NAMES
+            or k_low.endswith("_cnt")
+            or k_low.endswith("_count")
+            or k_low.startswith("n_")
+        ):
             iv = int(v)
             if iv >= 0:
                 return iv
+    if is_aggregated:
+        return None
     return int(default_n)
 
 
@@ -597,6 +623,7 @@ def run_safe_sql_tool(
     claims: dict[str, ClaimableMetric] = {}
     sql_rows_for_summary = rows[:_AUTO_CLAIM_MAX_ROWS]
     sql_digest = plan.clean_sql[:220]
+    sql_is_aggregated = _is_aggregated_sql(plan.clean_sql)
     cm_fields = set(getattr(ClaimableMetric, "model_fields", {}).keys())
     has_prov_fields = {"provenance_kind", "sql_or_op_digest", "sample_size"}.issubset(cm_fields)
 
@@ -608,19 +635,24 @@ def run_safe_sql_tool(
             if gk in row and row[gk] is not None:
                 grp_lbl = f"[{row[gk]}] "
                 break
-        row_sample_n = _extract_row_sample_size(row, len(rows))
+        row_sample_n = _extract_row_sample_size(row, len(rows), is_aggregated=sql_is_aggregated)
         for col_k, val in row.items():
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
             col_low = str(col_k).lower()
             if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER:
                 continue
-            unit_s = (
-                "%"
-                if col_low.endswith("_pct") or "pct" in col_low
-                else ("条" if col_low.endswith("_cnt") or col_low in _SAMPLE_SIZE_COL_NAMES else "")
-            )
-            rval = round(float(val), 4) if isinstance(val, float) else int(val)
+            fval = float(val)
+            if col_low.endswith("_pct") or "pct" in col_low:
+                # P1-1: 0 < |val| <= 1.0 的 *_pct 实为 0~1 比率，严禁盲贴 '%' 造成 100 倍误差！
+                unit_s = "ratio" if (isinstance(val, float) and 0.0 < abs(fval) <= 1.0) else "%"
+            elif col_low.endswith("_ratio") or "ratio" in col_low or col_low.endswith("_rate"):
+                unit_s = "ratio"
+            elif col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES:
+                unit_s = "条"
+            else:
+                unit_s = ""
+            rval = round(fval, 4) if isinstance(val, float) else int(val)
             is_partial_ratio = bool(audit_row_cnt > 0 and _RATIO_COL_RE.search(col_k))
             cm_kwargs: dict[str, Any] = {
                 "metric_path": f"$.sql_rows[{i}].{col_k}",
@@ -658,6 +690,7 @@ def run_safe_sql_tool(
         "row_count": len(rows),
         "sql": plan.clean_sql,
         "sql_rows": sql_rows_for_summary,
+        "audit_row_count": audit_row_cnt,
         "audit_row_cnt": audit_row_cnt,
         "referenced_views": sorted(plan.referenced_views),
         "materialized_columns": materialized_cols_map,

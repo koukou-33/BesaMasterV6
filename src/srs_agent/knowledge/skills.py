@@ -937,16 +937,131 @@ class SkillRegistry:
         }
 
 
-def format_skill_sop_text(skill: dict[str, Any]) -> str:
+_SOP_COL_CANDIDATE_RE = re.compile(r"\b([a-z][a-zA-Z0-9_]{2,40})\b")
+_SOP_SQL_KEYWORDS_LOWER: frozenset[str] = frozenset(
+    {
+        "select", "from", "where", "group", "order", "by", "having", "limit", "as",
+        "and", "or", "not", "in", "is", "null", "case", "when", "then", "else", "end",
+        "join", "left", "right", "inner", "outer", "on", "using", "with", "distinct",
+        "desc", "asc", "between", "over", "partition", "rows", "unbounded", "preceding",
+        "following", "count", "sum", "avg", "min", "max", "round", "coalesce", "nullif",
+        "try_cast", "cast", "double", "varchar", "upper", "lower", "floor", "last_value",
+        "rf_dbm_mean", "rf_p50", "rf_p95", "rf_iqr", "v_l1_srs_valid", "v_l1_srs_raw",
+        "v_audit_rows", "v_l2_537_valid", "v_segment_window", "v_l1_srs_arrays",
+        "role_arm", "alias_label", "dataset_id", "cell_key", "domain_id", "radio_slot",
+        "record_id", "file_id", "file_row_id", "rounds", "agg", "win", "split", "pre",
+        "post", "per_sym", "phase", "half", "true", "false", "drb", "spf", "srs", "l1",
+        "l2", "raw", "scale", "sentinels", "arrays_list", "len", "run_stat_tool",
+        "run_sql", "emit_chart", "discover_workspace", "load_skill", "audit_confounders",
+        "compare_groups", "decision_stump_scan", "co_moving_causal_scan",
+        "array_channel_stats", "domain_workflow", "spf_audit", "tdd_cli_scan",
+        "ta_causal_graph", "joint_ambr_5step", "scatter", "bar", "cdf", "heatmap", "pie",
+        "view", "workflow_id", "group_col", "metric", "group_a_where", "group_b_where",
+        "target_condition_sql", "anchor_metric", "array_col", "chart_type", "x_col",
+        "y_cols", "facet_col", "query", "source_types", "l1_srs", "l2_537",
+        "rounds_cnt", "on_rounds_cnt", "on_ratio_pct", "round_spf_on", "consistent_cnt",
+        "rsrp_lin_mean", "rsrp_p50", "ni_lin_mean", "ni_p50", "ni_spike", "rsrp_p50_a",
+        "rsrp_p50_b", "rsrp_p50_delta", "ni_p50_a", "ni_p50_b", "ni_p50_delta",
+        "sinr_p50", "user_num_p50", "delta_vs_last_sym", "ni_p95", "ta_p50", "ta_p95",
+        "bwp_states", "rb_states", "ta_delta", "rsrp_delta", "sinr_delta", "ni_delta",
+        "sched_cnt", "crnti_cnt", "byte_per_rb", "avg_rank", "avg_mcs", "srs_cnt",
+        "pre_sinr_p50", "rho0_p50", "win_idx", "start_time", "end_time", "bwp_cnt",
+        "rb_cnt", "n_pre", "n_post", "cnt", "check", "arrays", "flags", "expected",
+        "actual", "note", "condition", "title", "params", "why", "name", "sql",
+        "expected_state", "actual_flag", "ab_eligible_cohort", "screening_fields",
+        "residual_off_ratio", "dtx_ratio", "sounding_round", "segment", "record",
+        "unexpected_on_anomaly", "unfilled_context_on", "common_drift_threshold_gap",
+        "cell_exclusive_jump", "tbd", "dbm", "db", "raw", "null", "false", "unknown",
+    }
+)
+
+
+def _detect_missing_skill_columns(
+    skill: dict[str, Any],
+    active_columns: set[str] | list[str] | tuple[str, ...] | None,
+    *,
+    catalog_fields: set[str] | None = None,
+) -> list[str]:
+    """Identify field-catalog columns referenced by a skill that do not exist in active dataset views."""
+    if not active_columns:
+        return []
+    active_low = {str(c).strip().lower() for c in active_columns if str(c).strip()}
+    if not active_low:
+        return []
+    known_catalog_low = (
+        {str(f).strip().lower() for f in catalog_fields if str(f).strip()}
+        if catalog_fields
+        else None
+    )
+
+    chunks: list[str] = []
+    for item in skill.get("anti_bias_checklist") or []:
+        chunks.append(str(item))
+    for item in skill.get("domain_rules") or []:
+        chunks.append(str(item))
+    for pat in skill.get("sql_patterns") or []:
+        if isinstance(pat, dict):
+            chunks.append(str(pat.get("sql") or ""))
+    for op in skill.get("recommended_ops") or []:
+        if isinstance(op, dict):
+            chunks.append(json.dumps(op.get("params") or {}, ensure_ascii=False))
+
+    blob = "\n".join(chunks)
+    missing: list[str] = []
+    seen_low: set[str] = set()
+    for m in _SOP_COL_CANDIDATE_RE.finditer(blob):
+        tok = m.group(1)
+        tok_low = tok.lower()
+        if tok_low in seen_low or tok_low in _SOP_SQL_KEYWORDS_LOWER:
+            continue
+        # Only flag camelCase field names or explicit catalog field names (never English prose words)
+        is_camel = any(ch.isupper() for ch in tok[1:])
+        in_cat = known_catalog_low is not None and tok_low in known_catalog_low
+        if not (is_camel or in_cat):
+            continue
+        if tok_low not in active_low and f"{tok_low}[0]" not in active_low:
+            seen_low.add(tok_low)
+            missing.append(tok)
+    return missing
+
+
+def _annotate_missing_columns_in_text(text: str, missing_cols: list[str]) -> str:
+    if not missing_cols or not text:
+        return text
+    out = text
+    for col in missing_cols:
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(col)}(?![A-Za-z0-9_])")
+        out = pat.sub(f"{col}(当前数据集无此列，切勿查询)", out, count=1)
+    return out
+
+
+def format_skill_sop_text(
+    skill: dict[str, Any],
+    *,
+    active_columns: set[str] | list[str] | tuple[str, ...] | None = None,
+    missing_columns: list[str] | None = None,
+) -> str:
     """Format a loaded SOP skill dict into compact structured text for LLM tool replies."""
+    miss = (
+        list(missing_columns)
+        if missing_columns is not None
+        else _detect_missing_skill_columns(skill, active_columns)
+    )
     lines: list[str] = [
         f"## Skill [{skill['skill_id']}]: {skill['title']}",
         f"源资产: {', '.join(skill.get('source_assets') or [])}",
-        "",
-        "### 反偏差必查清单",
     ]
+    if miss:
+        miss_fmt = "、".join(f"`{c}`(当前数据集无此列，切勿查询)" for c in miss[:12])
+        lines.append("")
+        lines.append(f"### ⚠️ 当前数据集缺列提醒（切勿在 SQL 中引用以下列）")
+        lines.append(f"- 缺失列：{miss_fmt}")
+        lines.append("- 请仅使用 Workspace Brief 中列出的真实存在列名编写 SQL。")
+
+    lines.append("")
+    lines.append("### 反偏差必查清单")
     for item in skill.get("anti_bias_checklist") or []:
-        lines.append(f"- {item}")
+        lines.append(f"- {_annotate_missing_columns_in_text(str(item), miss)}")
 
     lines.append("")
     lines.append("### 推荐执行算子")
@@ -963,14 +1078,18 @@ def format_skill_sop_text(skill: dict[str, Any]) -> str:
     for pat in skill.get("sql_patterns") or []:
         if isinstance(pat, dict):
             lines.append(f"- {pat.get('name')}: {pat.get('note')}")
-            lines.append(f"  SQL: {pat.get('sql')}")
+            sql_s = str(pat.get("sql") or "")
+            pat_miss = [c for c in miss if re.search(rf"(?<![A-Za-z0-9_]){re.escape(c)}(?![A-Za-z0-9_])", sql_s)]
+            if pat_miss:
+                lines.append(f"  ⚠️ 注意：下方范式含当前数据集缺失列 {pat_miss}，执行前请删除或替换为真实列名！")
+            lines.append(f"  SQL: {sql_s}")
 
     domain_rules = skill.get("domain_rules") or []
     if domain_rules:
         lines.append("")
         lines.append("### 领域规则与字段锚点")
-        for r in domain_rules[:14]:
-            lines.append(f"- {r}")
+        for r in domain_rules[:10]:
+            lines.append(f"- {_annotate_missing_columns_in_text(str(r), miss)}")
 
     return "\n".join(lines)
 
@@ -980,31 +1099,56 @@ def run_load_skill(
     *,
     skill_id: str,
     registry: SkillRegistry | None = None,
+    active_columns: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> ToolArtifact:
     """Tool-callable wrapper for Node 3 to execute ``load_skill(skill_id)``."""
     from ..tools.registry import compute_query_fingerprint, compute_semantic_fingerprint
 
     t0 = time.perf_counter()
     sid = str(skill_id or "").strip()
-    qfp = compute_query_fingerprint({"tool": "load_skill", "skill_id": sid})
-    if (cached := rt.get_cached(qfp)) is not None:
-        return cached
 
     assets_root = getattr(getattr(rt, "catalog", None), "assets_root", None) or rt.settings.knowledge_dir
     reg = registry or SkillRegistry(assets_root)
     skill = reg.load_skill(sid)
-    sop_text = format_skill_sop_text(skill)
+
+    catalog_fields: set[str] = set()
+    cat = getattr(rt, "catalog", None)
+    if cat is not None:
+        for st in ("l1_srs", "l2_537"):
+            fdict = getattr(cat, "fields", None)
+            if isinstance(fdict, dict) and isinstance(fdict.get(st), dict):
+                catalog_fields.update(str(k) for k in fdict[st].keys())
+            elif callable(getattr(cat, "get_fields", None)):
+                try:
+                    catalog_fields.update(str(k) for k in (cat.get_fields(st) or {}).keys())
+                except Exception:
+                    pass
+
+    missing_cols = _detect_missing_skill_columns(
+        skill,
+        active_columns,
+        catalog_fields=catalog_fields or None,
+    )
+    qfp = compute_query_fingerprint(
+        {"tool": "load_skill", "skill_id": sid, "missing_cols": sorted(missing_cols)}
+    )
+    if (cached := rt.get_cached(qfp)) is not None:
+        return cached
+
+    sop_text = format_skill_sop_text(skill, missing_columns=missing_cols)
 
     summary_dict = {
         **skill,
+        "missing_columns_in_dataset": missing_cols,
         "sop_text": sop_text,
     }
+    miss_note = f"；缺列提醒 {len(missing_cols)} 项" if missing_cols else ""
     highlights = (
         f"已加载 SOP Skill [{sid}] ({skill['title']})："
         f"反偏差项 {len(skill['anti_bias_checklist'])} 条，"
         f"推荐算子 {len(skill['recommended_ops'])} 个，"
         f"SQL 范式 {len(skill['sql_patterns'])} 条，"
-        f"领域规则 {len(skill['domain_rules'])} 条。"
+        f"领域规则 {len(skill['domain_rules'])} 条{miss_note}。"
     )
     return rt.register_artifact(
         tool_name="load_skill",

@@ -85,6 +85,13 @@ _ID_OR_COUNT_COL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_COUNT_SEMANTIC_RE = re.compile(
+    r"(?:^(?:n|num|cnt|count|weak|low|high|bad|good|valid|invalid|drop|dropped|"
+    r"miss|hit|over|under|gt|lt|ge|le|above|below|exceed|total|poor|strong)_|"
+    r"_(?:num|cnt|count|rows|samples|hits|events|times|records|pts|points)$)",
+    re.IGNORECASE,
+)
+
 _DBM_FIELD_RE = re.compile(
     r"(?:usrRsrp|srsUeNiDb|isRsrp|portFreqRsrp|freqAntNi|rsrp|rssi|niDb|rxPower|txPower|pwrDbm)",
     re.IGNORECASE,
@@ -139,14 +146,14 @@ _PARTIAL_CAVEAT_RE = re.compile(
 )
 
 _DIRECTIONAL_PREMISE_RE = re.compile(
-    r"(?:下降了|明显下降|大幅下降|显著下降|下降|变差|恶化|劣化|退化|"
-    r"升高了|明显升高|大幅升高|显著升高|升高|变高了|变高|"
-    r"提升了|明显提升|大幅提升|提升|"
-    r"明显降低|降低了|降低|"
+    r"(?:下降了|明显下降|大幅下降|显著下降|变差|恶化|劣化|退化|"
+    r"升高了|明显升高|大幅升高|显著升高|变高了|变高|"
+    r"提升了|明显提升|大幅提升|"
+    r"明显降低|降低了|"
     r"翻倍|暴涨|暴跌|骤降|骤升|"
     r"都是|全是|全部都是|"
-    r"严重异常|明显异常|异常偏高|异常偏低|异常|"
-    r"比[^，。？！?\n]{1,16}(?:高|低|好|差|快|慢|大|小)|"
+    r"严重异常|明显异常|异常偏高|异常偏低|"
+    r"(?<!对)(?<!相)(?<!占)(?<!同)(?<!环)(?<!配)比[^，。？！?\n]{1,12}(?:高|低|好|差|快|慢|大|小)(?!区|时|样本|组|结|节|幅)|"
     r"优于|劣于|"
     r"\b(?:dropped|decreased|degraded|worse|worsened|increased|higher\s+than|"
     r"lower\s+than|doubled|all\s+are|always|clearly\s+better|clearly\s+worse|regressed)\b)",
@@ -264,17 +271,32 @@ def _is_near_sentinel(val: float) -> bool:
     return False
 
 
+def _extract_bare_metric_token(name: str) -> str:
+    s = str(name or "").strip()
+    if "::" in s:
+        s = s.rsplit("::", 1)[-1]
+    if "." in s:
+        s = s.rsplit(".", 1)[-1]
+    return s.strip()
+
+
 def _is_id_or_count_metric(name: str) -> bool:
-    return bool(_ID_OR_COUNT_COL_RE.search(str(name or "")))
+    tok = _extract_bare_metric_token(name)
+    return bool(_ID_OR_COUNT_COL_RE.search(tok) or _COUNT_SEMANTIC_RE.search(tok))
 
 
 def _is_dbm_metric(name: str, unit: str = "") -> bool:
     u = str(unit or "").strip().lower()
     if u == "dbm":
         return True
-    if _RELATIVE_DIFF_RE.search(str(name or "")):
+    if u in ("条", "%", "ratio", "pp", "db", "mbps", "kbps", "ms", "s", "x"):
         return False
-    return bool(_DBM_FIELD_RE.search(str(name or "")))
+    tok = _extract_bare_metric_token(name)
+    if _COUNT_SEMANTIC_RE.search(tok) or _ID_OR_COUNT_COL_RE.search(tok):
+        return False
+    if _RELATIVE_DIFF_RE.search(tok):
+        return False
+    return bool(_DBM_FIELD_RE.search(tok))
 
 
 def _has_bare_dbm_avg_in_sql(sql_text: str) -> str | None:
@@ -545,7 +567,10 @@ def _check_inv4_partial_coverage(
                 has_partial = True
                 break
             summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
-            if int(summary.get("audit_row_count") or 0) > 0:
+            aud_n = summary.get("audit_row_count")
+            if aud_n is None:
+                aud_n = summary.get("audit_row_cnt")
+            if int(aud_n or 0) > 0:
                 has_partial = True
                 break
 
@@ -779,20 +804,36 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
 
     warnings = _collect_small_sample_warnings(claim_registry)
 
+    budget_exhausted = bool(state.get("investigator_budget_exhausted"))
+    if not budget_exhausted:
+        inv_steps = int(state.get("investigator_steps") or 0)
+        eff_max_steps = state.get("v70_effective_max_steps")
+        if eff_max_steps is not None:
+            try:
+                if inv_steps >= int(eff_max_steps) + 1:
+                    budget_exhausted = True
+            except (TypeError, ValueError):
+                pass
+        cb_reason = str(state.get("circuit_breaker_reason") or "").strip()
+        if cb_reason == "sql_error_circuit_breaker_tripped":
+            budget_exhausted = True
+
     if not triggered_rules:
         verdict = "PASS"
         feedback = ""
         loopback_round = critic_loopbacks
-    elif critic_loopbacks < max_loopbacks:
+    elif critic_loopbacks < max_loopbacks and not budget_exhausted:
         verdict = "LOOPBACK_TO_PLANNER"
         feedback = "\n".join(feedback_items)
         loopback_round = critic_loopbacks + 1
     else:
         verdict = "BUDGET_FREEZE"
-        feedback = (
-            "已达到反偏差门禁最大回环预算，冻结进入报告合成并保留以下风险披露：\n"
-            + "\n".join(feedback_items)
+        reason_prefix = (
+            "调查轮次预算已耗尽，禁止无效回环，冻结进入报告合成并保留以下风险披露：\n"
+            if budget_exhausted and critic_loopbacks < max_loopbacks
+            else "已达到反偏差门禁最大回环预算，冻结进入报告合成并保留以下风险披露：\n"
         )
+        feedback = reason_prefix + "\n".join(feedback_items)
         loopback_round = critic_loopbacks
 
     latency_ms = round(max(0.0, (time.perf_counter() - t0) * 1000.0), 3)
@@ -896,6 +937,7 @@ def evaluate_layer_b_skeptic(
         or llm_client is None
         or not bool(getattr(llm_client, "is_live", False))
         or critic_loopbacks >= max_loopbacks
+        or bool(state.get("investigator_budget_exhausted"))
     ):
         return {
             "verdict": "PASS",

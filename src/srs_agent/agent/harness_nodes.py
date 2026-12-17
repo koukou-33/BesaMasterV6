@@ -100,7 +100,9 @@ from .gate import (
 )
 from .input_interpreter import interpret_input_online_or_offline
 from .investigator import (
+    _resolve_budgets,
     append_tool_result_message,
+    record_sql_batch_round,
     record_sql_error_state,
     run_investigator_step,
 )
@@ -2740,15 +2742,23 @@ def _merge_artifact_claims_into_registry(
     claim_registry: dict[str, dict[str, Any]],
     artifact: ToolArtifact,
 ) -> tuple[dict[str, dict[str, Any]], int]:
-    """将工具产物中的 ClaimableMetric 合入纯 JSON claim_registry，返回本步新增紧凑摘要与数量。"""
+    """将工具产物中的 ClaimableMetric 合入纯 JSON claim_registry，强制按 artifact_id 隔离去重键严防跨 SQL 覆写（P0-3）。"""
     mp_to_cid: dict[str, str] = {}
     for cid, entry in claim_registry.items():
         if isinstance(entry, dict) and entry.get("metric_path"):
-            mp_to_cid[str(entry["metric_path"])] = str(cid)
+            raw_existing_mp = str(entry["metric_path"])
+            existing_aid = str(entry.get("artifact_id") or "").strip()
+            if "::" in raw_existing_mp:
+                mp_to_cid[raw_existing_mp] = str(cid)
+            elif existing_aid:
+                mp_to_cid[f"{existing_aid}::{raw_existing_mp}"] = str(cid)
+            else:
+                mp_to_cid[raw_existing_mp] = str(cid)
 
     next_idx = len(claim_registry) + 1
     new_briefs: dict[str, dict[str, Any]] = {}
     added_cnt = 0
+    art_id = str(artifact.artifact_id or "art")
 
     for raw_mp, raw_cm in (artifact.claimable_metrics or {}).items():
         cm = (
@@ -2756,21 +2766,24 @@ def _merge_artifact_claims_into_registry(
             if isinstance(raw_cm, ClaimableMetric)
             else ClaimableMetric.model_validate(raw_cm)
         )
-        mp = str(cm.metric_path or raw_mp)
-        if mp in mp_to_cid:
-            cid = mp_to_cid[mp]
+        base_mp = str(cm.metric_path or raw_mp)
+        scoped_mp = base_mp if "::" in base_mp else f"{art_id}::{base_mp}"
+        if scoped_mp in mp_to_cid:
+            cid = mp_to_cid[scoped_mp]
         else:
             while f"c{next_idx}" in claim_registry:
                 next_idx += 1
             cid = f"c{next_idx}"
             next_idx += 1
-            mp_to_cid[mp] = cid
+            mp_to_cid[scoped_mp] = cid
             added_cnt += 1
 
         dumped = cm.model_dump(mode="json")
+        dumped["metric_path"] = scoped_mp
+        dumped["artifact_id"] = art_id
         claim_registry[cid] = dumped
         new_briefs[cid] = {
-            "metric_path": mp,
+            "metric_path": base_mp,
             "label": cm.label,
             "value": cm.value,
             "unit": cm.unit,
@@ -2787,7 +2800,7 @@ def _build_compact_v70_tool_payload(
     artifact: ToolArtifact,
     registered_claims: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 3500 chars 由 append_tool_result_message 兜底）。"""
+    """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 1800 chars，削减冗余字段控制单轮 Token）。"""
     sd = artifact.summary_dict if isinstance(artifact.summary_dict, dict) else {}
     payload: dict[str, Any] = {
         "artifact_id": artifact.artifact_id,
@@ -2795,17 +2808,16 @@ def _build_compact_v70_tool_payload(
         "op": op_label,
         "row_count": artifact.row_count,
         "coverage_status": artifact.coverage_status,
-        "brief_highlights": artifact.brief_highlights,
+        "brief_highlights": str(artifact.brief_highlights or "")[:240],
     }
     if registered_claims:
         payload["registered_claims"] = registered_claims
     if artifact.limitations:
-        payload["limitations"] = list(artifact.limitations[:4])
+        payload["limitations"] = list(artifact.limitations[:3])
 
     if tool_name == "discover_workspace":
         for k in (
             "views_available",
-            "datasets_summary",
             "matched_columns",
             "matched_count",
             "total_columns_indexed",
@@ -2813,18 +2825,22 @@ def _build_compact_v70_tool_payload(
             if k in sd:
                 payload[k] = sd[k]
     elif tool_name == "load_skill":
-        for k in ("skill_id", "title", "anti_bias_checklist", "recommended_ops", "sql_patterns", "sop_text"):
+        # P0-4: 仅回传紧凑 sop_text 与缺列提醒，剔除与 sop_text 高度重复的原始大列表
+        for k in ("skill_id", "title", "missing_columns_in_dataset", "sop_text"):
             if k in sd:
                 payload[k] = sd[k]
     elif tool_name == "run_sql":
         rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
         if isinstance(rows, list):
-            payload["rows"] = rows[:15]
+            payload["rows"] = rows[:10]
             payload["total_rows"] = len(rows)
         if sd.get("truncation_hint"):
             payload["truncation_hint"] = sd["truncation_hint"]
-        if "audit_row_count" in sd:
-            payload["audit_row_count"] = sd["audit_row_count"]
+        aud_n = sd.get("audit_row_count")
+        if aud_n is None:
+            aud_n = sd.get("audit_row_cnt")
+        if aud_n is not None:
+            payload["audit_row_count"] = int(aud_n or 0)
     elif tool_name == "run_stat_tool":
         compact_sd = {
             k: v
@@ -2845,6 +2861,50 @@ def _build_compact_v70_tool_payload(
         if sd:
             payload["summary"] = sd
     return sanitize_json_value(payload)
+
+
+def _snapshot_active_view_columns(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount],
+    scope: ScopeFilter | None,
+) -> dict[str, list[str]]:
+    """P0-1: 极速只读元数据快照（defer_views=True，零全表扫描），获取当前会话各活跃视图真实列名清单。"""
+    if not dataset_ids:
+        return {}
+    try:
+        sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+        with open_session_duckdb(
+            rt.db,
+            dataset_ids=dataset_ids,
+            mounts=mounts,
+            scope=scope,
+            catalog_sentinels=sentinels_map,
+            threads=1,
+            memory_limit="256MB",
+            defer_views=True,
+        ) as (_con, meta):
+            out: dict[str, list[str]] = {}
+            recipes = meta.get("_view_recipes") or {}
+            for vname in ("v_l1_srs_valid", "v_l1_srs_raw", "v_audit_rows", "v_l2_537_valid"):
+                rec = recipes.get(vname)
+                if isinstance(rec, dict) and rec.get("columns"):
+                    out[vname] = [str(c) for c in rec["columns"]]
+            if not out.get("v_l1_srs_valid") and meta.get("l1_columns"):
+                out["v_l1_srs_valid"] = [str(c) for c in meta["l1_columns"]]
+            if not out.get("v_l2_537_valid") and meta.get("l2_columns"):
+                out["v_l2_537_valid"] = [str(c) for c in meta["l2_columns"]]
+            return out
+    except Exception:
+        return {}
+
+
+_V70_SUPPLEMENT_INTERROGATIVE_RE = re.compile(
+    r"(?:为什么|为何|怎么|怎样|如何|是否|有没有|是不是|对比|比较|差异|差距|排名|top|多少|变化|"
+    r"分布|趋势|突变|异常|画|图|查一下|看看|分析一下|重算|重新查|验证一下|请查|\?|？)",
+    re.IGNORECASE,
+)
 
 
 def _trim_v70_checkpoint_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2980,7 +3040,7 @@ def v70_intake_node(
 
     # 0-LLM 背景事实抽取与 M1 记忆更新
     pre_active_ids = {f.fact_id for f in memory.background.active_facts()}
-    extracted_facts, _ = parse_fact_from_raw_text(
+    extracted_facts, fact_residual = parse_fact_from_raw_text(
         question,
         known_cells=known_cells,
         source="USER_DIALOG",
@@ -3031,6 +3091,68 @@ def v70_intake_node(
     target_ds_ids = list(intake["target_dataset_ids"])
     intake_route = str(intake["route"])
     fast_reason = str(intake["fast_terminal_mode"])
+
+    # P1-3: Tier-0 纯背景事实补充直通复用（如 "补充背景：101是4.9G小区，302是2.6G小区"）
+    reused_artifact_ids: list[str] = []
+    tier0_reused_claim_registry: dict[str, dict[str, Any]] = {}
+    tier0_supplement_proposal: dict[str, Any] | None = None
+    is_pure_fact_supplement = bool(
+        intake_route == "INVESTIGATOR"
+        and extracted_facts
+        and memory.active_plan is not None
+        and len(memory.active_plan.artifact_index) > 0
+        and not hints.get("wall_time_range")
+        and not hints.get("metric_keywords")
+        and not _V70_SUPPLEMENT_INTERROGATIVE_RE.search(fact_residual or "")
+    )
+    if is_pure_fact_supplement and memory.active_plan is not None:
+        reusable_entries = [
+            e
+            for e in memory.active_plan.artifact_index
+            if getattr(e, "reusable", True)
+            and e.tool_name not in ("load_skill", "search_knowledge")
+        ]
+        # 优先复用最近一轮（或最近 6 个）同计划产物，保留数据与图表
+        cand_aids: list[str] = []
+        if reusable_entries:
+            latest_tid = reusable_entries[-1].turn_id
+            latest_turn_entries = [e for e in reusable_entries if e.turn_id == latest_tid]
+            pick_entries = latest_turn_entries if latest_turn_entries else reusable_entries[-6:]
+            for e in pick_entries[-6:]:
+                if e.artifact_id and e.artifact_id not in cand_aids:
+                    loaded = rt.load_artifact(e.artifact_id)
+                    if loaded is not None:
+                        cand_aids.append(e.artifact_id)
+                        _merge_artifact_claims_into_registry(tier0_reused_claim_registry, loaded)
+        if cand_aids and tier0_reused_claim_registry:
+            reused_artifact_ids = cand_aids
+            intake_route = "TIER0_SUPPLEMENT_FACTS"
+            fact_desc = "、".join(
+                str(f.get("display_text") or f.get("raw_statement") or "")
+                for f in upserted_facts[:4]
+                if f.get("display_text") or f.get("raw_statement")
+            ) or question[:80]
+            prior_concs = list(memory.active_plan.key_conclusions or [])[-2:]
+            summary_pts = [
+                f"已录入补充背景事实：{fact_desc}，并直接复用当前调查计划中已核验的引擎数据与图表产物（零重复查询），结合新背景事实复核并更新诊断解释。"
+            ]
+            for pc in prior_concs:
+                if str(pc).strip():
+                    summary_pts.append(f"前序已核验结论参考：{str(pc).strip()[:200]}")
+            tier0_supplement_proposal = ConclusionProposal(
+                conclusion_kind=ConclusionKind.DESCRIPTIVE_OBSERVATION,
+                summary_points=summary_pts,
+            ).model_dump(mode="json")
+
+    # P0-1: 仅需走 SQL/调查器时采集当前会话各活跃视图真实列名快照（<5ms 元数据只读，零扫描）
+    active_view_columns: dict[str, list[str]] = {}
+    if intake_route == "INVESTIGATOR" and target_ds_ids:
+        active_view_columns = _snapshot_active_view_columns(
+            rt,
+            dataset_ids=target_ds_ids,
+            mounts=mounts,
+            scope=eff_scope,
+        )
 
     # 更新 M2 active_plan 元数据（0-LLM，持久化 SOL-01 双臂上下文）
     if intake_route not in ("FAST_TERMINAL", "TIER0_META"):
@@ -3165,7 +3287,8 @@ def v70_intake_node(
         "record_id": intake.get("record_id"),
         "has_brush": bool(intake.get("has_brush")),
         "oos_boundary_note": intake.get("oos_boundary_note"),
-        "claim_registry": {},
+        "active_view_columns": active_view_columns,
+        "claim_registry": tier0_reused_claim_registry,
         "audit_row_count": 0,
     }
 
@@ -3180,6 +3303,8 @@ def v70_intake_node(
             "user_restricted_single_arm": user_restricted,
             "explicit_shortcut": intake.get("explicit_shortcut"),
             "effort_tier": v70_defaults["effort_tier"],
+            "active_view_cols_views": sorted(active_view_columns.keys()),
+            "tier0_reused_artifacts": len(reused_artifact_ids),
             "llm_calls_in_intake": 0,
         },
     )
@@ -3198,9 +3323,15 @@ def v70_intake_node(
         "scope": eff_scope.model_dump(mode="json"),
         "working_memory": memory.model_dump(mode="json"),
         "linked_plans": [],
-        "plan_action": PlanAction.DEEPEN_INVESTIGATION.value,
+        "plan_action": (
+            PlanAction.SUPPLEMENT_FACTS.value
+            if intake_route == "TIER0_SUPPLEMENT_FACTS"
+            else PlanAction.DEEPEN_INVESTIGATION.value
+        ),
         "parsed_intent": parsed_intent_obj.model_dump(mode="json"),
         "goals": [],
+        "reused_artifact_ids": reused_artifact_ids,
+        "conclusion_proposal": tier0_supplement_proposal,
         "fast_terminal_mode": state_fast_mode,
         "upserted_facts_in_turn": upserted_facts,
         "superseded_fact_ids_in_turn": superseded_ids,
@@ -3226,7 +3357,7 @@ def route_after_v70_intake(
 ) -> Literal["v70_investigator", "v70_tool_executor", "v70_synthesizer"]:
     ctx = state.get("assembled_context") or {}
     route = str(ctx.get("intake_route") or "INVESTIGATOR")
-    if route in ("FAST_TERMINAL", "TIER0_META") or state.get("fast_terminal_mode") in (
+    if route in ("FAST_TERMINAL", "TIER0_META", "TIER0_SUPPLEMENT_FACTS") or state.get("fast_terminal_mode") in (
         "SESSION_CONTROL",
         "OOS_REFUSAL",
     ):
@@ -3271,6 +3402,8 @@ def v70_investigator_node(
     action = str(step_out.get("investigator_action") or "PROPOSE_CONCLUSION")
     pending = list(step_out.get("pending_tool_calls") or [])
     cb_reason = step_out.get("circuit_breaker_reason")
+    budget_exhausted = bool(step_out.get("investigator_budget_exhausted"))
+    eff_max_steps = step_out.get("v70_effective_max_steps")
 
     emit_turn_event(
         "planner_decision",
@@ -3305,10 +3438,13 @@ def v70_investigator_node(
             "action": action,
             "pending_tool_calls": pending,
             "circuit_breaker_reason": cb_reason,
+            "investigator_budget_exhausted": budget_exhausted,
+            "v70_effective_max_steps": eff_max_steps,
         },
         "planner_rounds": int(state.get("planner_rounds") or 0) + 1,
     }
-    if cb_reason:
+    # P0-4: 仅硬熔断/LLM不可用置 is_frozen=True；常规步数收口交由 Node 4 Critic Gate 依据证据完备性判定 PASS vs BUDGET_FREEZE
+    if cb_reason in ("sql_error_circuit_breaker_tripped", "llm_client_unavailable", "llm_returned_none"):
         updates["is_frozen"] = True
     return updates
 
@@ -3376,6 +3512,37 @@ def v70_tool_executor_node(
                 prior_loaded_arts.append(loaded)
 
     is_shortcut_run = action in ("SHORTCUT_JOINT_5STEP", "SHORTCUT_RL1_MICRO")
+
+    # P0-1: 汇总当前活跃视图真实列名供 load_skill 标注缺失列
+    active_view_cols_map = assembled_ctx.get("active_view_columns")
+    flat_active_cols: set[str] = set()
+    if isinstance(active_view_cols_map, dict):
+        for col_list in active_view_cols_map.values():
+            if isinstance(col_list, list):
+                flat_active_cols.update(str(c) for c in col_list if str(c).strip())
+
+    # P0-2: 按“整批全败的 LLM 推理轮次”累计 SQL 错误，而非按单批次内并行条数直接掐死
+    batch_sql_ok = 0
+    batch_sql_errs: list[str] = []
+
+    # P0-4: 计算剩余调查轮次用于回执末尾提示，促使模型及时收口
+    inv_steps_now = int(state.get("investigator_steps") or 0)
+    eff_tier_now = str(state.get("effort_tier") or "STANDARD").strip().upper()
+    eff_max_steps_now, _ = _resolve_budgets(
+        eff_tier_now,
+        rt.settings,
+        critic_loopbacks=int(state.get("critic_loopbacks") or 0),
+    )
+    remaining_inv_rounds = max(0, eff_max_steps_now - inv_steps_now)
+    if remaining_inv_rounds <= 1:
+        round_budget_footer = (
+            "[剩余调查轮次: 最后 1 轮；请立即调用 propose_conclusion 收口，严禁继续发散查表！]"
+        )
+    else:
+        round_budget_footer = (
+            f"[剩余调查轮次: {remaining_inv_rounds} 轮；核心证据已齐时请直接调用 propose_conclusion 收口]"
+        )
+    last_tc_idx = len(pending_calls) - 1
 
     for idx_tc, tc in enumerate(pending_calls):
         tok = get_active_cancel_token()
@@ -3485,6 +3652,7 @@ def v70_tool_executor_node(
                     rt,
                     skill_id=str(args.get("skill_id") or "").strip(),
                     registry=registry,
+                    active_columns=flat_active_cols or None,
                 )
                 produced_arts = [art]
 
@@ -3500,7 +3668,7 @@ def v70_tool_executor_node(
                     scope=eff_scope,
                 )
                 produced_arts = [art]
-                consecutive_sql_errors = record_sql_error_state(consecutive_sql_errors, error_signature=None)
+                batch_sql_ok += 1
                 sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
                 sql_rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
                 covered = _infer_covered_dataset_ids_for_query(
@@ -3513,7 +3681,10 @@ def v70_tool_executor_node(
                 for did in covered:
                     if did not in queried_dataset_ids:
                         queried_dataset_ids.append(did)
-                audit_row_count = max(audit_row_count, int(sd.get("audit_row_count") or 0))
+                aud_val = sd.get("audit_row_count")
+                if aud_val is None:
+                    aud_val = sd.get("audit_row_cnt")
+                audit_row_count = max(audit_row_count, int(aud_val or 0))
 
             elif tool_name == "run_stat_tool":
                 stat_op = str(args.get("op") or "").strip()
@@ -3550,7 +3721,10 @@ def v70_tool_executor_node(
                 for did in covered:
                     if did not in queried_dataset_ids:
                         queried_dataset_ids.append(did)
-                audit_row_count = max(audit_row_count, int(sd.get("audit_row_count") or 0))
+                aud_val = sd.get("audit_row_count")
+                if aud_val is None:
+                    aud_val = sd.get("audit_row_cnt")
+                audit_row_count = max(audit_row_count, int(aud_val or 0))
 
             elif tool_name == "emit_chart":
                 raw_y = args.get("y_cols")
@@ -3619,10 +3793,7 @@ def v70_tool_executor_node(
         except OperationCancelledError:
             raise
         except SqlColumnNotFoundError as exc:
-            consecutive_sql_errors = record_sql_error_state(
-                consecutive_sql_errors,
-                error_signature=f"col_not_found:{exc.missing_col}",
-            )
+            batch_sql_errs.append(f"col_not_found:{exc.missing_col}")
             error_payload = {
                 "error": "SqlColumnNotFoundError",
                 "missing_col": exc.missing_col,
@@ -3631,10 +3802,7 @@ def v70_tool_executor_node(
                 "message": str(exc),
             }
         except UnsafeSqlError as exc:
-            consecutive_sql_errors = record_sql_error_state(
-                consecutive_sql_errors,
-                error_signature=f"unsafe_sql:{str(exc)[:80]}",
-            )
+            batch_sql_errs.append(f"unsafe_sql:{str(exc)[:80]}")
             error_payload = {
                 "error": "UnsafeSqlError",
                 "message": str(exc),
@@ -3651,16 +3819,14 @@ def v70_tool_executor_node(
             }
         except Exception as exc:
             if tool_name == "run_sql":
-                consecutive_sql_errors = record_sql_error_state(
-                    consecutive_sql_errors,
-                    error_signature=f"{type(exc).__name__}:{str(exc)[:80]}",
-                )
+                batch_sql_errs.append(f"{type(exc).__name__}:{str(exc)[:80]}")
             error_payload = {
                 "error": type(exc).__name__,
                 "message": str(exc)[:400],
             }
 
         call_latency_ms = round((time.perf_counter() - t_call) * 1000.0, 2)
+        footer_for_msg = round_budget_footer if idx_tc == last_tc_idx else None
 
         if error_payload is not None:
             emit_turn_event(
@@ -3687,6 +3853,7 @@ def v70_tool_executor_node(
                     call_id=call_id,
                     tool_name=tool_name,
                     payload_dict=error_payload,
+                    budget_footer=footer_for_msg,
                 )
             continue
 
@@ -3776,7 +3943,15 @@ def v70_tool_executor_node(
                 call_id=call_id,
                 tool_name=tool_name,
                 payload_dict=compact_payload,
+                budget_footer=footer_for_msg,
             )
+
+    if batch_sql_ok > 0 or batch_sql_errs:
+        consecutive_sql_errors = record_sql_batch_round(
+            consecutive_sql_errors,
+            sql_succeeded_in_round=batch_sql_ok,
+            sql_errors_in_round=batch_sql_errs,
+        )
 
     assembled_ctx["claim_registry"] = claim_registry
     assembled_ctx["audit_row_count"] = audit_row_count
@@ -3856,10 +4031,18 @@ def v70_critic_gate_node(
             loaded_arts.append(loaded.model_dump(mode="json"))
 
     assembled_ctx = state.get("assembled_context") or {}
+    planner_dec = state.get("planner_decision") or {}
+    cb_reason = str(planner_dec.get("circuit_breaker_reason") or "").strip()
+    inv_budget_exhausted = bool(planner_dec.get("investigator_budget_exhausted"))
+    eff_max_steps = planner_dec.get("v70_effective_max_steps")
+
     eval_state = dict(state)
     eval_state["artifacts"] = loaded_arts
     eval_state["claim_registry"] = dict(assembled_ctx.get("claim_registry") or {})
     eval_state["audit_row_count"] = int(assembled_ctx.get("audit_row_count") or 0)
+    eval_state["investigator_budget_exhausted"] = inv_budget_exhausted
+    eval_state["v70_effective_max_steps"] = eff_max_steps
+    eval_state["circuit_breaker_reason"] = cb_reason
 
     gate_res = evaluate_critic_gate(eval_state, llm_client=llm_client)
     verdict = str(gate_res.get("verdict") or "PASS")
@@ -3926,6 +4109,9 @@ def v70_critic_gate_node(
         updates["critic_feedback"] = feedback or None
         updates["turn_status"] = "PARTIAL_BUDGET"
     else:
+        # P0-4: 门禁 PASS（全部不变量满足）时，若非 SQL 熔断或 LLM 失败，不误标 PARTIAL_BUDGET
+        if cb_reason not in ("sql_error_circuit_breaker_tripped", "llm_client_unavailable", "llm_returned_none"):
+            updates["is_frozen"] = False
         updates["critic_feedback"] = None
 
     return updates
@@ -4140,13 +4326,24 @@ def v70_synthesizer_node(
             *extra_bounds,
         ]
 
+    synth_telemetry: dict[str, Any] = {}
     final_report = synthesize_v70_report(
         synth_state,
         llm_client=llm_client,
         claim_registry=claim_registry_models,
         artifacts=loaded_artifacts,
         conclusion_proposal=proposal,
+        telemetry_out=synth_telemetry,
     )
+    repair_attempts_used = int(synth_telemetry.get("repair_attempts") or 0)
+
+    # 将本轮简明结论沉淀至 active_plan.key_conclusions，供后续 TIER0_SUPPLEMENT_FACTS 与跨轮记忆复用
+    if memory.active_plan is not None and final_report.chat_summary:
+        conc_line = final_report.chat_summary.replace("\n", " ").strip()[:220]
+        if conc_line and (not memory.active_plan.key_conclusions or memory.active_plan.key_conclusions[-1] != conc_line):
+            memory.active_plan.key_conclusions.append(conc_line)
+            if len(memory.active_plan.key_conclusions) > 12:
+                memory.active_plan.key_conclusions = memory.active_plan.key_conclusions[-12:]
 
     leads = list(final_report.next_mining_leads or [])
     if leads:
@@ -4176,6 +4373,7 @@ def v70_synthesizer_node(
         "working_memory": memory.model_dump(mode="json"),
         "next_mining_leads": leads,
         "investigator_messages": trimmed_inv_msgs,
+        "repair_attempts": repair_attempts_used,
         "turn_status": final_status,
         "llm_calls_count": max(int(usage.get("llm_calls") or 0), int(state.get("llm_calls_count") or 0)),
         "llm_tokens_in": max(int(usage.get("llm_tokens_in") or 0), int(state.get("llm_tokens_in") or 0)),
