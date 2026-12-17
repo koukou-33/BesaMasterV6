@@ -957,3 +957,41 @@
   - **Phase 3 保持按规程延后**：依据 `docs/09` 准入门禁，`run_python` 子进程沙箱与 `crystallizer 2.0` 继续延后，仅当 Phase 2 实网 Holdout 暴露出无法由 `run_sql + run_stat_tool` 覆盖且可带来 `≥ +5pp` 收益的缺口时再立项启动。
   - **Gate 5 Live DeepSeek 实网盲测就绪待跑**：本次验证环境未配置完整实网 DeepSeek 端点与凭据（`DEEPSEEK_API_KEY` / `SRS_LLM_BASE_URL` / `SRS_LLM_MODEL`），`evals/run_v70_holdout.py --mode live --max-cost-rmb 5.0`（及 `srs-agent eval-holdout --mode live --max-cost-rmb 5.0`）已完全就绪，补齐实网凭据后即可直接执行验收。
 
+---
+
+### V-56：`v7.0-Lean` 真实 DeepSeek 实网退化 7 大根因全面修复（`P0-1~P0-4`、`P1-1~P1-3` 及 `INV-6` 误匹配加固）
+
+- **问题来源**：接入真实 `deepseek-chat` 复测 `9a1a10e`（4 大外场 Case 9 轮 + `G1~G5` 5 轮）暴露出 `COMPLETED` 率骤降、并行 SQL 缺列误熔断、跨 SQL Claim 覆写、Token 膨胀与 `PARTIAL_BUDGET` 误标、`*_pct` 单位百倍误差、弱覆盖计数被 `INV-2` 误杀、图表缺失与 `Tier-0` 复用断链等 7 项实现缺陷。
+- **核心修复闭环**：
+  1. **【P0-1】动态视图真实列名注入 + `load_skill` 缺列标注**（`harness_nodes.py`、`investigator.py`、`knowledge/skills.py`）：
+     - `v70_intake_node` 通过 `defer_views=True` 元数据只读快照采集当前活跃视图真实列名并注入 `messages[1]` `Workspace Brief`（`≤80` 列全量列出，宽表列出核心非数组与关键方括号列），System Prompt 显式禁用 `information_schema.columns` / `duckdb_columns()`；
+     - `run_load_skill` / `format_skill_sop_text` 联动活跃视图列集，对当前数据集中缺失列（如 `ueLayerNum`）自动追加 `(当前数据集无此列，切勿查询)` 提醒。
+  2. **【P0-2】并行 SQL 报错改按推理轮次计熔断**（`investigator.py`、`harness_nodes.py`）：
+     - 新增 `record_sql_batch_round(...)`，同一轮并行多条 SQL 全败仅记 `+1` 轮（保障至少 2 次读 Top-5 提示自修机会），同批次任意 1 条 SQL 成功即清零计数，根治 `G1`/`Case 1 T2`/`Case 3 T2` 首轮误熔断。
+  3. **【P0-3】`claim_registry` 强制按 `artifact_id` 隔离去重键**（`harness_nodes.py`、`synthesizer.py`）：
+     - `_merge_artifact_claims_into_registry` 强制写入 `f"{artifact_id}::{base_mp}"` 并绑定 `artifact_id`；`synthesizer._collect_v70_claims_and_registry` 同步按 `(artifact_id, metric_path)` 隔离去重，杜绝多条 SQL 同名别名（如 `n`/`avg_bler`）静默覆写前置真值。
+  4. **【P0-4】预算收敛、剩余轮次提示与消除无效回环 / `PARTIAL_BUDGET` 膨胀**（`config.py`、`investigator.py`、`critic_gate.py`、`harness_nodes.py`）：
+     - `STANDARD` 默认预算收敛为 `v70_max_steps_standard = 4`（门禁有效回环自动预留 `+1` 轮）、`DEFAULT_MAX_TOOL_RESULT_CHARS = 1800`、`load_skill` 回执去重；
+     - 在每轮最后一条工具 JSON 回执内嵌入 `"budget_hint"` 提示剩余轮次；
+     - `critic_gate` 在 `investigator_budget_exhausted=True` 时禁止下发无效 `LOOPBACK_TO_PLANNER`；门禁 `PASS` 时清除常规步数收口的 `is_frozen`，消除误标 `PARTIAL_BUDGET`。
+  5. **【P1-1】`*_pct` 比率单位护栏与聚合表 `sample_size` 去伪**（`tools/drilldown_and_sql.py`、`investigator.py`）：
+     - 对 `0 < |val| <= 1.0` 的 `*_pct` 浮点列不再盲贴 `%`（改标 `ratio`），并在 System Prompt 约束 `*_pct` 须乘 `100.0`、`0~1` 比率命名 `*_ratio` 且聚合带 `COUNT(*) AS n`；
+     - 聚合 SQL 未显式返回计数列时 `sample_size` 置 `None`，严禁拿分组行数 `len(rows)` 冒充小样本 `N=1/2`。
+  6. **【P1-2】`INV-2` 计数列防误杀 + `audit_row_count` 统一 + `INV-6` 误匹配加固**（`critic_gate.py`、`drilldown_and_sql.py`、`harness_nodes.py`）：
+     - `_is_dbm_metric` 排除 `weak_*`/`low_*`/`high_*`/`n_*`/`*_num`/`*_samples` 等计数语义列，避免 `weak_rsrp_101=285` 误判 dBm 哨兵；
+     - 统一写入 `"audit_row_count"`（向下兼容 `"audit_row_cnt"`），恢复 SQL 路径流控丢包 `INV-4_PARTIAL_COVERAGE`；
+     - 加固 `INV-6` `_DIRECTIONAL_PREMISE_RE` 排除 `"对比...小区"`（`比...小`）与中性 `"异常"` 误触发。
+  7. **【P1-3】可视化纪律、`TIER0_SUPPLEMENT_FACTS` 零重算复用、`verifier_repairs` 上报、保底表业务优先与中文横幅净化**（`investigator.py`、`harness_nodes.py`、`synthesizer.py`）：
+     - System Prompt 增加 `Mandatory Visualization Discipline`，要求趋势/对比/干扰分布类问题收口前调用 `emit_chart` 或 `domain_workflow` 产出图表；
+     - `v70_intake_node` + `route_after_v70_intake` 接线 `TIER0_SUPPLEMENT_FACTS`，命中纯背景事实补充（如 `"补充背景：101是4.9G小区，302是2.6G小区"`）直接复用同计划产物与图表直达 `v70_synthesizer`（0 次调查器重查）；
+     - `synthesize_v70_report` 通过 `telemetry_out["repair_attempts"]` 准确上报 `verifier_repairs`；保底表与对话摘要将业务 SQL/Stat 指标排在工作区行数元数据之前；反迎合横幅过滤原始英文 SQL `purpose` 为简洁中文指标名。
+- **回归验证**：
+  - 新增 `tests/test_v70_live_regression_fixes.py`（7 项专项端到端与单元回归测试）；
+  - `srs-agent validate`：**PASS**（100%）；
+  - `pytest -q tests/test_v70_*.py`：**121 passed, 0 failed**（含新增 7 项）；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**。
+  - 现已就绪，请按报告红线使用真实 DeepSeek 环境执行二次实网回归验收（4 大外场 Case + `G1~G5` 及 `evals/run_v70_holdout.py --mode live --max-cost-rmb 5.0`）。
+
+
