@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import datetime as dt
+import decimal
+import hashlib
 import math
 import re
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
 
 from ..data.header_norm import sql_ident
-from ..schemas import ChartMarkLine, ChartSeriesSpec, ChartSpec, ChartType, DrillLevel
+from ..schemas import (
+    ChartMarkLine,
+    ChartSeriesSpec,
+    ChartSpec,
+    ChartType,
+    DrillLevel,
+    sanitize_json_value,
+)
 
 _INTEGER_AXIS_RE = re.compile(
     r"\b(schRank|schedRank|suRank|ueLayerNum|selLayerNum|bwpId|symIdx|ktcIdx|combIdx)\b",
@@ -1835,4 +1844,1256 @@ def build_causal_coupling_chart_spec(
             "series_meta": series_meta,
         },
     )
+
+
+# ============================================================================
+# BesaMaster v7.0-Lean: Dynamic Custom ECharts 5 ChartSpec Builder
+# ============================================================================
+
+_CUSTOM_CHART_TYPES: frozenset[str] = frozenset({"scatter", "bar", "cdf", "heatmap", "pie"})
+
+_CUSTOM_EDITORIAL_PALETTE: list[str] = [
+    "#1ac5e8",  # Signal Cyan (primary accent)
+    "#a78bfa",  # Editorial Violet
+    "#34d399",  # Signal Emerald
+    "#f59e0b",  # Warm Amber
+    "#fb7185",  # Alert Rose
+    "#60a5fa",  # Mineral Blue
+    "#2dd4bf",  # Deep Teal
+    "#fb923c",  # Copper Orange
+    "#e879f9",  # Soft Magenta
+    "#94a3b8",  # Neutral Slate
+]
+
+_CUSTOM_HEATMAP_COLORS: list[str] = [
+    "#1e3a8a",
+    "#0284c7",
+    "#10b981",
+    "#eab308",
+    "#f97316",
+    "#ef4444",
+]
+
+_NON_FINITE_STRINGS: frozenset[str] = frozenset(
+    {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
+)
+
+
+def _resolve_row_col(row: dict[str, Any], col: str) -> Any:
+    """精确匹配列名，若缺失则回退到大小写不敏感匹配。"""
+    if not col:
+        return None
+    if col in row:
+        return row[col]
+    col_low = col.lower()
+    for k, v in row.items():
+        if str(k).lower() == col_low:
+            return v
+    return None
+
+
+def _parse_finite_number(val: Any) -> tuple[float | None, bool]:
+    """解析有限浮点数，返回 `(finite_float_or_none, was_non_finite)`。"""
+    if val is None or isinstance(val, bool):
+        return None, False
+    if isinstance(val, int):
+        return float(val), False
+    if isinstance(val, float):
+        if math.isfinite(val):
+            return val, False
+        return None, True
+    if isinstance(val, decimal.Decimal):
+        try:
+            fv = float(val)
+        except (TypeError, ValueError, OverflowError):
+            return None, True
+        return (fv, False) if math.isfinite(fv) else (None, True)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or "_" in s:
+            return None, False
+        if s.lower() in _NON_FINITE_STRINGS:
+            return None, True
+        try:
+            fv = float(s)
+        except (TypeError, ValueError):
+            return None, False
+        return (fv, False) if math.isfinite(fv) else (None, True)
+    # 兼容 NumPy/Pandas 标量
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None, False
+    return (fv, False) if math.isfinite(fv) else (None, True)
+
+
+def _clean_category_value(val: Any) -> tuple[str | None, bool]:
+    """将任意标量规范化为可读分类标签，拦截 NaN/Inf 字符串或非有限浮点。"""
+    if val is None:
+        return None, False
+    if isinstance(val, bool):
+        return ("true" if val else "false"), False
+    if isinstance(val, int):
+        return str(val), False
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return None, True
+        if abs(val - round(val)) < 1e-9:
+            return str(int(round(val))), False
+        return f"{val:.6g}", False
+    if isinstance(val, decimal.Decimal):
+        fv, bad = _parse_finite_number(val)
+        if bad or fv is None:
+            return None, bad
+        if abs(fv - round(fv)) < 1e-9:
+            return str(int(round(fv))), False
+        return f"{fv:.6g}", False
+    s = str(val).strip()
+    if not s:
+        return None, False
+    if s.lower() in _NON_FINITE_STRINGS:
+        return None, True
+    return s, False
+
+
+def _sort_axis_categories(keys: list[str], *, numeric_sort: bool = True, is_ambr: bool = False) -> list[str]:
+    """对分类键做确定性排序：AMBR 走自然速率序，全数值键走数值序，否则保持文本稳定序。"""
+    if not keys:
+        return []
+    if is_ambr:
+        return _sort_facet_keys(keys, is_ambr=True)
+    if numeric_sort:
+        parsed: list[tuple[float, str]] = []
+        all_num = True
+        for k in keys:
+            fv, _ = _parse_finite_number(k)
+            if fv is None:
+                all_num = False
+                break
+            parsed.append((fv, k))
+        if all_num:
+            parsed.sort(key=lambda t: (t[0], t[1]))
+            return [k for _, k in parsed]
+    return sorted(keys)
+
+
+def _downsample_xy_minmax(
+    points: list[list[Any]],
+    max_points: int,
+    *,
+    y_idx: int = 1,
+) -> tuple[list[list[Any]], bool]:
+    """确定性保极值分桶降采样（stride + min/max preserving），严格保证输出长度 <= max_points。"""
+    n = len(points)
+    if n <= max_points:
+        return points, False
+    if max_points <= 2:
+        picked = [points[0]] if max_points == 1 else [points[0], points[-1]]
+        return picked, True
+
+    budget = max_points - 2
+    n_buckets = max(1, budget // 2)
+    span = n - 2
+    selected_indices: list[int] = [0]
+    seen: set[int] = {0, n - 1}
+
+    for b in range(n_buckets):
+        lo = 1 + (b * span) // n_buckets
+        hi = 1 + ((b + 1) * span) // n_buckets
+        if lo >= hi:
+            continue
+        min_i = lo
+        max_i = lo
+        min_v: float | None = None
+        max_v: float | None = None
+        for idx in range(lo, hi):
+            pt = points[idx]
+            yv = pt[y_idx] if len(pt) > y_idx else None
+            if isinstance(yv, (int, float)) and not isinstance(yv, bool) and math.isfinite(yv):
+                fv = float(yv)
+                if min_v is None or fv < min_v:
+                    min_v = fv
+                    min_i = idx
+                if max_v is None or fv > max_v:
+                    max_v = fv
+                    max_i = idx
+        for cand in (min_i, max_i) if min_i <= max_i else (max_i, min_i):
+            if cand not in seen:
+                seen.add(cand)
+                selected_indices.append(cand)
+
+    selected_indices.append(n - 1)
+    if len(selected_indices) > max_points:
+        # 理论上 2 + 2 * (budget // 2) <= max_points，此处为防御性裁剪
+        selected_indices = selected_indices[: max_points - 1] + [n - 1]
+    return [points[i] for i in selected_indices], True
+
+
+def _downsample_cdf_points(
+    points: list[list[float]],
+    max_points: int,
+) -> tuple[list[list[float]], bool]:
+    """单调 CDF 曲线确定性步长降采样，始终保留最小/最大端点（含 100% 尾点）。"""
+    n = len(points)
+    if n <= max_points:
+        return points, False
+    if max_points <= 2:
+        return ([points[0]] if max_points == 1 else [points[0], points[-1]]), True
+
+    out: list[list[float]] = [points[0]]
+    inner_slots = max_points - 2
+    step_span = (n - 2) / float(inner_slots + 1)
+    prev_idx = 0
+    for k in range(1, inner_slots + 1):
+        idx = int(round(k * step_span))
+        idx = max(prev_idx + 1, min(n - 2, idx))
+        if idx >= n - 1:
+            break
+        out.append(points[idx])
+        prev_idx = idx
+    out.append(points[-1])
+    return out[:max_points], True
+
+
+def _downsample_category_indices(
+    n_cats: int,
+    max_points: int,
+    series_values: list[list[float | None]],
+) -> tuple[list[int], bool]:
+    """当条形图分类数超过上限时，确定性保极值+等步长筛选分类索引。"""
+    if n_cats <= max_points:
+        return list(range(n_cats)), False
+    # 构造复合代表值（每类跨序列最大绝对值），复用保极值降采样逻辑
+    proxy_pts: list[list[Any]] = []
+    for i in range(n_cats):
+        vals = [
+            float(sv[i])
+            for sv in series_values
+            if i < len(sv) and sv[i] is not None and math.isfinite(float(sv[i]))
+        ]
+        rep = max(vals) if vals else 0.0
+        proxy_pts.append([i, rep])
+    sampled, did = _downsample_xy_minmax(proxy_pts, max_points, y_idx=1)
+    return [int(p[0]) for p in sampled], did
+
+
+def _detect_col_is_numeric(rows: list[dict[str, Any]], col: str) -> bool:
+    """判断指定列在 rows 中的有效非空值是否全部为有限数值。"""
+    saw_any = False
+    for r in rows:
+        raw = _resolve_row_col(r, col)
+        if raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        fv, bad = _parse_finite_number(raw)
+        if bad:
+            continue
+        if fv is None:
+            return False
+        saw_any = True
+    return saw_any
+
+
+def _column_has_any_value(rows: list[dict[str, Any]], col: str) -> bool:
+    """检查列在 rows 中是否存在至少一个非空有效值。"""
+    if not col:
+        return False
+    for r in rows:
+        raw = _resolve_row_col(r, col)
+        if raw is None:
+            continue
+        if isinstance(raw, str) and not raw.strip():
+            continue
+        _, bad = _parse_finite_number(raw)
+        if bad:
+            continue
+        return True
+    return False
+
+
+def _base_custom_option(
+    *,
+    title: str,
+    subtitle: str,
+    show_legend: bool,
+    legend_names: list[str] | None = None,
+) -> tuple[dict[str, Any], int]:
+    """构建 BesaMaster 编辑级暗色海洋墨水主题 ECharts 5 基础配置，并返回防重叠的 grid_top。"""
+    has_sub = bool(str(subtitle or "").strip())
+    legend_top = 56 if has_sub else 40
+    if show_legend:
+        grid_top = 96 if has_sub else 78
+    else:
+        grid_top = 68 if has_sub else 56
+
+    option: dict[str, Any] = {
+        "backgroundColor": "#0b1120",
+        "color": list(_CUSTOM_EDITORIAL_PALETTE),
+        "title": {
+            "text": str(title or ""),
+            "subtext": str(subtitle or ""),
+            "left": 16,
+            "top": 10,
+            "itemGap": 6,
+            "textStyle": {"fontSize": 14, "fontWeight": 600, "color": "#e2e8f0"},
+            "subtextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
+        },
+        "tooltip": {
+            "trigger": "item",
+            "backgroundColor": "rgba(15,23,42,0.95)",
+            "borderColor": "#334155",
+            "textStyle": {"color": "#e2e8f0", "fontSize": 12},
+        },
+    }
+    if show_legend:
+        leg: dict[str, Any] = {
+            "show": True,
+            "type": "scroll",
+            "top": legend_top,
+            "left": 16,
+            "right": 24,
+            "itemWidth": 14,
+            "itemHeight": 10,
+            "textStyle": {"fontSize": 11.5, "color": "#cbd5e1"},
+            "pageTextStyle": {"color": "#94a3b8"},
+        }
+        if legend_names is not None:
+            leg["data"] = list(legend_names)
+        option["legend"] = leg
+    else:
+        option["legend"] = {"show": False}
+    return option, grid_top
+
+
+def build_custom_chart_spec(
+    rows: list[dict[str, Any]],
+    *,
+    chart_type: Literal["scatter", "bar", "cdf", "heatmap", "pie"],
+    title: str,
+    x_col: str,
+    y_cols: list[str],
+    facet_col: str | None = None,
+    subtitle: str = "",
+    max_points_per_series: int = 3000,
+) -> dict[str, Any]:
+    """BesaMaster v7.0-Lean 通用动态 ECharts 5 图表规约构建器。
+
+    支持 5 类图表（`scatter` / `bar` / `cdf` / `heatmap` / `pie`）及可选 `facet_col` 分面/分组：
+    - 严格清洗 `NaN` / `Inf` / `None`，绝不向 JSON-bound ECharts option 泄漏非有限数；
+    - 单序列超过 `max_points_per_series`（默认 3,000）时执行确定性保极值（stride + min/max）降采样；
+    - 热力图强制写入 `visualMap.dimension = 2`，彻底杜绝额外 tooltip 元数据污染色阶映射；
+    - 应用 BesaMaster 编辑级暗色调色板与防重叠 title/legend/grid 布局；
+    - 返回同时兼容 `chart_html.py`、`ChartSpec` 与 Web Workbench 的字典（含 `chart_id`, `title`,
+      `subtitle`, `chart_type`, `echarts_option`, `meta` 以及标准 `ChartSpec` 字段）。
+    """
+    ct_norm = str(chart_type or "").strip().lower()
+    if ct_norm not in _CUSTOM_CHART_TYPES:
+        raise ValueError(f"Unsupported chart_type={chart_type!r}; expected one of {sorted(_CUSTOM_CHART_TYPES)}")
+
+    cap = max(2, int(max_points_per_series or 3000))
+    clean_rows = [r for r in (rows or []) if isinstance(r, dict)]
+    y_cols_clean = [str(c).strip() for c in (y_cols or []) if str(c or "").strip()]
+    x_col_clean = str(x_col or "").strip()
+    facet_clean = str(facet_col).strip() if facet_col and str(facet_col).strip() else None
+    title_str = str(title or f"{ct_norm.upper()} Chart").strip()
+    subtitle_str = str(subtitle or "").strip()
+
+    id_seed = f"{ct_norm}|{title_str}|{x_col_clean}|{','.join(y_cols_clean)}|{facet_clean or ''}|{len(clean_rows)}"
+    chart_id = f"custom_{hashlib.sha256(id_seed.encode('utf-8')).hexdigest()[:10]}"
+
+    non_finite_cnt = 0
+    points_before = 0
+    points_after = 0
+    any_downsampled = False
+    facet_values: list[str] = []
+    visual_map_bounds: tuple[float, float] | None = None
+    spec_series: list[dict[str, Any]] = []
+    spec_y_axes: list[dict[str, Any]] = []
+    spec_facet_cells: list[str] = []
+    x_axis_name = x_col_clean
+
+    # ------------------------------------------------------------------
+    # 1. SCATTER
+    # ------------------------------------------------------------------
+    if ct_norm == "scatter":
+        eff_y_cols = list(y_cols_clean)
+        x_is_numeric = _detect_col_is_numeric(clean_rows, x_col_clean) if clean_rows else True
+
+        use_facet = bool(facet_clean and _column_has_any_value(clean_rows, facet_clean))
+        groups: dict[str, list[dict[str, Any]]] = {}
+        if use_facet and facet_clean:
+            raw_fkeys: list[str] = []
+            seen_f: set[str] = set()
+            for r in clean_rows:
+                fk, bad_f = _clean_category_value(_resolve_row_col(r, facet_clean))
+                if bad_f:
+                    non_finite_cnt += 1
+                fk_use = fk if fk is not None else "未分组"
+                if fk_use not in seen_f:
+                    seen_f.add(fk_use)
+                    raw_fkeys.append(fk_use)
+                groups.setdefault(fk_use, []).append(r)
+            facet_values = _sort_axis_categories(
+                raw_fkeys,
+                numeric_sort=False,
+                is_ambr=(facet_clean.lower() == "ambr"),
+            )
+        else:
+            groups["__all__"] = clean_rows
+
+        x_categories: list[str] = []
+        x_cat_index: dict[str, int] = {}
+        if not x_is_numeric:
+            for r in clean_rows:
+                xc, bad_x = _clean_category_value(_resolve_row_col(r, x_col_clean))
+                if bad_x:
+                    non_finite_cnt += 1
+                    continue
+                if xc is not None and xc not in x_cat_index:
+                    x_cat_index[xc] = len(x_categories)
+                    x_categories.append(xc)
+
+        ec_series: list[dict[str, Any]] = []
+        legend_names: list[str] = []
+        group_order = facet_values if use_facet else ["__all__"]
+
+        for g_key in group_order:
+            g_rows = groups.get(g_key, [])
+            for yc in eff_y_cols:
+                pts: list[list[Any]] = []
+                spec_pts: list[list[Any]] = []
+                for r in g_rows:
+                    yv, bad_y = _parse_finite_number(_resolve_row_col(r, yc))
+                    if bad_y:
+                        non_finite_cnt += 1
+                    if yv is None:
+                        continue
+                    y_round = round(yv, 6)
+                    if x_is_numeric:
+                        xv, bad_x = _parse_finite_number(_resolve_row_col(r, x_col_clean))
+                        if bad_x:
+                            non_finite_cnt += 1
+                        if xv is None:
+                            continue
+                        x_round = round(xv, 6)
+                        pts.append([x_round, y_round])
+                        spec_pts.append([x_round, y_round])
+                    else:
+                        xc, bad_x = _clean_category_value(_resolve_row_col(r, x_col_clean))
+                        if bad_x:
+                            non_finite_cnt += 1
+                        if xc is None:
+                            continue
+                        pts.append([xc, y_round])
+                        spec_pts.append([x_cat_index.get(xc, 0), y_round])
+
+                if not pts:
+                    continue
+                points_before += len(pts)
+                ds_pts, did_ds = _downsample_xy_minmax(pts, cap, y_idx=1)
+                if did_ds:
+                    any_downsampled = True
+                    ds_spec_pts, _ = _downsample_xy_minmax(spec_pts, cap, y_idx=1)
+                else:
+                    ds_spec_pts = spec_pts
+                points_after += len(ds_pts)
+
+                if use_facet:
+                    s_name = f"{g_key} · {yc}" if len(eff_y_cols) > 1 else str(g_key)
+                else:
+                    s_name = yc
+                legend_names.append(s_name)
+                is_large = len(ds_pts) > 500
+                ec_series.append(
+                    {
+                        "name": s_name,
+                        "type": "scatter",
+                        "large": is_large,
+                        "symbolSize": 5 if is_large else 7,
+                        "data": ds_pts,
+                    }
+                )
+                spec_series.append(
+                    ChartSeriesSpec(
+                        series_id=f"custom_sc_{len(spec_series)}_{yc}",
+                        name=s_name,
+                        grid_index=0,
+                        channel_role="normal",
+                        symbol="circle",
+                        large=is_large,
+                        data=ds_spec_pts,
+                    ).model_dump()
+                )
+
+        show_legend = len(legend_names) > 1
+        option, grid_top = _base_custom_option(
+            title=title_str,
+            subtitle=subtitle_str,
+            show_legend=show_legend,
+            legend_names=legend_names if show_legend else None,
+        )
+        y_name = eff_y_cols[0] if len(eff_y_cols) == 1 else "数值"
+        use_zoom = bool(x_is_numeric and points_after > 200)
+        grid_bottom = 66 if use_zoom else 48
+        option["grid"] = {"left": 74, "right": 28, "top": grid_top, "bottom": grid_bottom}
+
+        if x_is_numeric:
+            x_axis_opt: dict[str, Any] = {
+                "type": "value",
+                "scale": True,
+                "name": x_col_clean,
+                "nameLocation": "middle",
+                "nameGap": 28,
+                "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
+                "axisLine": {"lineStyle": {"color": "#334155"}},
+                "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+                "axisLabel": {"color": "#94a3b8", "fontSize": 10.5, "hideOverlap": True},
+            }
+            if _is_integer_axis_metric(x_col_clean):
+                x_axis_opt["minInterval"] = 1
+        else:
+            x_axis_opt = {
+                "type": "category",
+                "data": x_categories,
+                "name": x_col_clean,
+                "nameLocation": "middle",
+                "nameGap": 34 if len(x_categories) > 8 else 26,
+                "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
+                "axisLine": {"lineStyle": {"color": "#334155"}},
+                "splitLine": {"show": False},
+                "axisLabel": {
+                    "color": "#94a3b8",
+                    "fontSize": 10.5,
+                    "rotate": 25 if len(x_categories) > 8 else 0,
+                    "hideOverlap": True,
+                },
+            }
+
+        y_axis_opt: dict[str, Any] = {
+            "type": "value",
+            "scale": True,
+            "name": y_name,
+            "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
+            "axisLine": {"lineStyle": {"color": "#334155"}},
+            "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5},
+        }
+        if _is_integer_axis_metric(y_name):
+            y_axis_opt["minInterval"] = 1
+
+        option["xAxis"] = x_axis_opt
+        option["yAxis"] = y_axis_opt
+        if use_zoom:
+            option["dataZoom"] = [
+                {"type": "inside", "xAxisIndex": 0},
+                {
+                    "type": "slider",
+                    "xAxisIndex": 0,
+                    "bottom": 10,
+                    "height": 18,
+                    "borderColor": "#334155",
+                    "backgroundColor": "#111827",
+                    "fillerColor": "rgba(26,197,232,0.18)",
+                    "textStyle": {"color": "#94a3b8", "fontSize": 10},
+                },
+            ]
+        option["series"] = ec_series
+        spec_y_axes = [{"name": y_name, "metric": y_name, "grid_index": 0, "integer_axis": _is_integer_axis_metric(y_name)}]
+        spec_facet_cells = [y_name]
+
+    # ------------------------------------------------------------------
+    # 2. BAR
+    # ------------------------------------------------------------------
+    elif ct_norm == "bar":
+        eff_y_cols = list(y_cols_clean)
+        use_facet = bool(facet_clean and _column_has_any_value(clean_rows, facet_clean))
+        x_order: list[str] = []
+        seen_x: set[str] = set()
+        raw_fkeys_b: list[str] = []
+        seen_fb: set[str] = set()
+
+        # (facet_key, y_col, x_cat) -> list of finite values (mean on duplicates)
+        accum: dict[tuple[str, str, str], list[float]] = {}
+        for r in clean_rows:
+            xc, bad_x = _clean_category_value(_resolve_row_col(r, x_col_clean))
+            if bad_x:
+                non_finite_cnt += 1
+            if xc is None:
+                continue
+            if xc not in seen_x:
+                seen_x.add(xc)
+                x_order.append(xc)
+
+            if use_facet and facet_clean:
+                fk, bad_f = _clean_category_value(_resolve_row_col(r, facet_clean))
+                if bad_f:
+                    non_finite_cnt += 1
+                fk_use = fk if fk is not None else "未分组"
+                if fk_use not in seen_fb:
+                    seen_fb.add(fk_use)
+                    raw_fkeys_b.append(fk_use)
+            else:
+                fk_use = "__all__"
+
+            for yc in eff_y_cols:
+                yv, bad_y = _parse_finite_number(_resolve_row_col(r, yc))
+                if bad_y:
+                    non_finite_cnt += 1
+                if yv is None:
+                    continue
+                accum.setdefault((fk_use, yc, xc), []).append(yv)
+
+        # 分面且横轴全数值时按数值序排列（例如 OM-19 symIdx 0..13），否则保留 SQL ORDER BY 序
+        if use_facet and x_order and _detect_col_is_numeric(clean_rows, x_col_clean):
+            x_categories = _sort_axis_categories(x_order, numeric_sort=True, is_ambr=False)
+        else:
+            x_categories = x_order
+
+        if use_facet and facet_clean:
+            facet_values = _sort_axis_categories(
+                raw_fkeys_b,
+                numeric_sort=(facet_clean.lower() != "ambr"),
+                is_ambr=(facet_clean.lower() == "ambr"),
+            )
+            group_order_b = facet_values
+        else:
+            group_order_b = ["__all__"]
+
+        series_specs_raw: list[tuple[str, list[float | None]]] = []
+        for g_key in group_order_b:
+            for yc in eff_y_cols:
+                vals_row: list[float | None] = []
+                has_any_val = False
+                for xc in x_categories:
+                    bucket = accum.get((g_key, yc, xc))
+                    if bucket:
+                        mean_v = round(sum(bucket) / len(bucket), 6)
+                        vals_row.append(mean_v)
+                        has_any_val = True
+                    else:
+                        vals_row.append(None)
+                if not has_any_val:
+                    continue
+                if use_facet:
+                    s_name = f"{g_key} · {yc}" if len(eff_y_cols) > 1 else f"{facet_clean}={g_key}"
+                else:
+                    s_name = yc
+                series_specs_raw.append((s_name, vals_row))
+
+        n_cats_raw = len(x_categories)
+        if series_specs_raw:
+            points_before = n_cats_raw * len(series_specs_raw)
+            keep_idxs, did_ds = _downsample_category_indices(
+                n_cats_raw,
+                cap,
+                [vals for _, vals in series_specs_raw],
+            )
+            if did_ds:
+                any_downsampled = True
+                x_categories = [x_categories[i] for i in keep_idxs]
+                series_specs_raw = [
+                    (sname, [vals[i] for i in keep_idxs]) for sname, vals in series_specs_raw
+                ]
+            points_after = len(x_categories) * len(series_specs_raw)
+
+        legend_names = [s[0] for s in series_specs_raw]
+        show_legend = len(legend_names) > 1
+        option, grid_top = _base_custom_option(
+            title=title_str,
+            subtitle=subtitle_str,
+            show_legend=show_legend,
+            legend_names=legend_names if show_legend else None,
+        )
+        option["tooltip"] = {
+            "trigger": "axis",
+            "axisPointer": {"type": "shadow"},
+            "backgroundColor": "rgba(15,23,42,0.95)",
+            "borderColor": "#334155",
+            "textStyle": {"color": "#e2e8f0", "fontSize": 12},
+        }
+        rotate_x = 28 if len(x_categories) > 8 else 0
+        option["grid"] = {
+            "left": 68,
+            "right": 26,
+            "top": grid_top,
+            "bottom": 64 if rotate_x else 46,
+        }
+        option["xAxis"] = {
+            "type": "category",
+            "data": x_categories,
+            "name": x_col_clean,
+            "nameLocation": "middle",
+            "nameGap": 42 if rotate_x else 28,
+            "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
+            "axisLine": {"lineStyle": {"color": "#334155"}},
+            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5, "rotate": rotate_x, "hideOverlap": True},
+        }
+        y_name = eff_y_cols[0] if len(eff_y_cols) == 1 else "数值"
+        y_axis_opt = {
+            "type": "value",
+            "name": y_name,
+            "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
+            "axisLine": {"lineStyle": {"color": "#334155"}},
+            "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5},
+        }
+        if _is_integer_axis_metric(y_name):
+            y_axis_opt["minInterval"] = 1
+        option["yAxis"] = y_axis_opt
+
+        ec_series = []
+        for idx_s, (s_name, vals_row) in enumerate(series_specs_raw):
+            ec_series.append(
+                {
+                    "name": s_name,
+                    "type": "bar",
+                    "barMaxWidth": 28 if len(series_specs_raw) <= 2 else 20,
+                    "itemStyle": {"borderRadius": [3, 3, 0, 0]},
+                    "emphasis": {"focus": "series"},
+                    "data": vals_row,
+                }
+            )
+            if idx_s == 0:
+                spec_series.append(
+                    ChartSeriesSpec(
+                        series_id="custom_bar_primary",
+                        name=s_name,
+                        grid_index=0,
+                        channel_role="bar_rank",
+                        symbol="none",
+                        large=False,
+                        data=[
+                            {"name": cat, "value": v}
+                            for cat, v in zip(x_categories, vals_row)
+                            if v is not None
+                        ],
+                    ).model_dump()
+                )
+        option["series"] = ec_series
+        spec_y_axes = [{"name": y_name, "metric": y_name, "grid_index": 0}]
+        spec_facet_cells = [y_name]
+
+    # ------------------------------------------------------------------
+    # 3. CDF (Empirical Cumulative Distribution, y-axis 0~100%)
+    # ------------------------------------------------------------------
+    elif ct_norm == "cdf":
+        # 解析 CDF 度量列与分组列：兼容 x_col 为度量列、y_cols 为度量列、或 x_col 为分类分组列
+        numeric_y_cols = [c for c in y_cols_clean if _column_has_any_value(clean_rows, c) and _detect_col_is_numeric(clean_rows, c)]
+        x_has_val = _column_has_any_value(clean_rows, x_col_clean)
+        x_is_num = _detect_col_is_numeric(clean_rows, x_col_clean) if x_has_val else False
+
+        eff_facet = facet_clean if (facet_clean and _column_has_any_value(clean_rows, facet_clean)) else None
+        if numeric_y_cols:
+            metric_cols = list(numeric_y_cols)
+            if x_has_val and not x_is_num and eff_facet is None:
+                eff_facet = x_col_clean
+        elif x_has_val and x_is_num:
+            metric_cols = [x_col_clean]
+        else:
+            metric_cols = list(y_cols_clean) or ([x_col_clean] if x_col_clean else [])
+
+        # 去重保持顺序
+        dedup_metrics: list[str] = []
+        seen_m: set[str] = set()
+        for mc in metric_cols:
+            if mc.lower() not in seen_m:
+                seen_m.add(mc.lower())
+                dedup_metrics.append(mc)
+        metric_cols = dedup_metrics
+
+        groups_c: dict[str, list[dict[str, Any]]] = {}
+        if eff_facet:
+            raw_fkeys_c: list[str] = []
+            seen_fc: set[str] = set()
+            for r in clean_rows:
+                fk, bad_f = _clean_category_value(_resolve_row_col(r, eff_facet))
+                if bad_f:
+                    non_finite_cnt += 1
+                fk_use = fk if fk is not None else "未分组"
+                if fk_use not in seen_fc:
+                    seen_fc.add(fk_use)
+                    raw_fkeys_c.append(fk_use)
+                groups_c.setdefault(fk_use, []).append(r)
+            facet_values = _sort_axis_categories(
+                raw_fkeys_c,
+                numeric_sort=(eff_facet.lower() != "ambr"),
+                is_ambr=(eff_facet.lower() == "ambr"),
+            )
+            group_order_c = facet_values
+        else:
+            groups_c["__all__"] = clean_rows
+            group_order_c = ["__all__"]
+
+        ec_series = []
+        legend_names = []
+        for g_key in group_order_c:
+            g_rows = groups_c.get(g_key, [])
+            for mc in metric_cols:
+                vals_sorted: list[float] = []
+                for r in g_rows:
+                    fv, bad_v = _parse_finite_number(_resolve_row_col(r, mc))
+                    if bad_v:
+                        non_finite_cnt += 1
+                    if fv is not None:
+                        vals_sorted.append(fv)
+                if not vals_sorted:
+                    continue
+                vals_sorted.sort()
+                n_v = len(vals_sorted)
+                raw_pts = [[round(v, 4), round(((i + 1) / n_v) * 100.0, 2)] for i, v in enumerate(vals_sorted)]
+                points_before += len(raw_pts)
+                ds_pts, did_ds = _downsample_cdf_points(raw_pts, cap)
+                if did_ds:
+                    any_downsampled = True
+                points_after += len(ds_pts)
+
+                if eff_facet:
+                    s_name = f"{g_key} · {mc}" if len(metric_cols) > 1 else str(g_key)
+                else:
+                    s_name = mc
+                legend_names.append(s_name)
+                ec_series.append(
+                    {
+                        "name": s_name,
+                        "type": "line",
+                        "showSymbol": False,
+                        "smooth": False,
+                        "lineStyle": {"width": 2},
+                        "data": ds_pts,
+                    }
+                )
+                # 兼容 chart_html.py 的 [0, 1] CDF 纵轴规约
+                spec_series.append(
+                    ChartSeriesSpec(
+                        series_id=f"custom_cdf_{len(spec_series)}_{mc}",
+                        name=s_name,
+                        grid_index=0,
+                        channel_role="cdf_curve",
+                        symbol="none",
+                        large=False,
+                        data=[[p[0], round(p[1] / 100.0, 4)] for p in ds_pts],
+                    ).model_dump()
+                )
+
+        show_legend = len(legend_names) > 1
+        option, grid_top = _base_custom_option(
+            title=title_str,
+            subtitle=subtitle_str,
+            show_legend=show_legend,
+            legend_names=legend_names if show_legend else None,
+        )
+        option["tooltip"] = {
+            "trigger": "axis",
+            "backgroundColor": "rgba(15,23,42,0.95)",
+            "borderColor": "#334155",
+            "textStyle": {"color": "#e2e8f0", "fontSize": 12},
+        }
+        x_axis_name = metric_cols[0] if len(metric_cols) == 1 else (x_col_clean or "Metric Value")
+        option["grid"] = {"left": 68, "right": 28, "top": grid_top, "bottom": 48}
+        option["xAxis"] = {
+            "type": "value",
+            "scale": True,
+            "name": x_axis_name,
+            "nameLocation": "middle",
+            "nameGap": 28,
+            "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
+            "axisLine": {"lineStyle": {"color": "#334155"}},
+            "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5, "hideOverlap": True},
+        }
+        option["yAxis"] = {
+            "type": "value",
+            "min": 0,
+            "max": 100,
+            "name": "CDF (%)",
+            "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
+            "axisLine": {"lineStyle": {"color": "#334155"}},
+            "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5, "formatter": "{value}%"},
+        }
+        option["series"] = ec_series
+        spec_y_axes = [{"name": "CDF (0~100%)", "min": 0.0, "max": 1.0, "grid_index": 0}]
+        spec_facet_cells = [x_axis_name]
+
+    # ------------------------------------------------------------------
+    # 4. HEATMAP (MUST set visualMap.dimension = 2)
+    # ------------------------------------------------------------------
+    elif ct_norm == "heatmap":
+        y_cat_col = y_cols_clean[0] if len(y_cols_clean) >= 1 else ""
+        val_col: str | None = None
+        group_facet_col: str | None = None
+        if len(y_cols_clean) >= 2:
+            val_col = y_cols_clean[1]
+            if facet_clean and facet_clean.lower() not in {x_col_clean.lower(), y_cat_col.lower(), val_col.lower()}:
+                if _column_has_any_value(clean_rows, facet_clean):
+                    group_facet_col = facet_clean
+        elif len(y_cols_clean) == 1 and facet_clean:
+            if _column_has_any_value(clean_rows, facet_clean) and _detect_col_is_numeric(clean_rows, facet_clean):
+                val_col = facet_clean
+            elif _column_has_any_value(clean_rows, y_cat_col) and _detect_col_is_numeric(clean_rows, y_cat_col):
+                # 兜底：若 facet_col 为分类、y_cols[0] 为数值，则互换为 Y=facet_col, Z=y_cols[0]
+                val_col = y_cat_col
+                y_cat_col = facet_clean
+            else:
+                val_col = facet_clean
+
+        raw_xs: list[str] = []
+        raw_ys: list[str] = []
+        raw_facets_h: list[str] = []
+        seen_xh: set[str] = set()
+        seen_yh: set[str] = set()
+        seen_fh: set[str] = set()
+        # (facet_key, x_cat, y_cat) -> list of z values
+        cell_buckets: dict[tuple[str, str, str], list[float]] = {}
+
+        for r in clean_rows:
+            xc, bad_x = _clean_category_value(_resolve_row_col(r, x_col_clean))
+            yc, bad_y = _clean_category_value(_resolve_row_col(r, y_cat_col)) if y_cat_col else ("0", False)
+            if bad_x:
+                non_finite_cnt += 1
+            if bad_y:
+                non_finite_cnt += 1
+            if xc is None or yc is None:
+                continue
+
+            if val_col is not None:
+                zv, bad_z = _parse_finite_number(_resolve_row_col(r, val_col))
+                if bad_z:
+                    non_finite_cnt += 1
+                if zv is None:
+                    continue
+            else:
+                zv = 1.0
+
+            if group_facet_col:
+                fk, bad_f = _clean_category_value(_resolve_row_col(r, group_facet_col))
+                if bad_f:
+                    non_finite_cnt += 1
+                fk_use = fk if fk is not None else "default"
+                if fk_use not in seen_fh:
+                    seen_fh.add(fk_use)
+                    raw_facets_h.append(fk_use)
+            else:
+                fk_use = "__all__"
+
+            if xc not in seen_xh:
+                seen_xh.add(xc)
+                raw_xs.append(xc)
+            if yc not in seen_yh:
+                seen_yh.add(yc)
+                raw_ys.append(yc)
+            cell_buckets.setdefault((fk_use, xc, yc), []).append(zv)
+
+        x_categories = _sort_axis_categories(raw_xs, numeric_sort=True, is_ambr=(x_col_clean.lower() == "ambr"))
+        y_categories = _sort_axis_categories(raw_ys, numeric_sort=True, is_ambr=(y_cat_col.lower() == "ambr"))
+        x_to_i = {x: i for i, x in enumerate(x_categories)}
+        y_to_i = {y: i for i, y in enumerate(y_categories)}
+
+        if group_facet_col:
+            facet_values = _sort_axis_categories(
+                raw_facets_h,
+                numeric_sort=(group_facet_col.lower() != "ambr"),
+                is_ambr=(group_facet_col.lower() == "ambr"),
+            )
+            panel_keys = facet_values or ["default"]
+        else:
+            panel_keys = ["__all__"]
+
+        n_panels = max(1, len(panel_keys))
+        option, grid_top = _base_custom_option(
+            title=title_str,
+            subtitle=subtitle_str,
+            show_legend=False,
+        )
+        option["tooltip"] = {
+            "trigger": "item",
+            "backgroundColor": "rgba(15,23,42,0.95)",
+            "borderColor": "#334155",
+            "textStyle": {"color": "#e2e8f0", "fontSize": 12},
+        }
+
+        all_z_vals: list[float] = []
+        ec_series = []
+        grids_opt: list[dict[str, Any]] = []
+        x_axes_opt: list[dict[str, Any]] = []
+        y_axes_opt: list[dict[str, Any]] = []
+
+        usable_pct = 74.0 if n_panels > 1 else 72.0
+        gap_pct = 7.0 if n_panels > 1 else 0.0
+        each_pct = max(16.0, (usable_pct - gap_pct * (n_panels - 1)) / n_panels)
+        top_pct_base = 17.0 if subtitle_str else 14.0
+
+        for pi, pkey in enumerate(panel_keys):
+            raw_cells: list[list[Any]] = []
+            for xi, xc in enumerate(x_categories):
+                for yi, yc in enumerate(y_categories):
+                    vals = cell_buckets.get((pkey, xc, yc))
+                    if not vals:
+                        continue
+                    z_agg = float(len(vals)) if val_col is None else round(sum(vals) / len(vals), 4)
+                    # [x_idx, y_idx, z_val, sample_cnt] -> visualMap.dimension=2 精确锁定 index 2!
+                    raw_cells.append([xi, yi, z_agg, len(vals)])
+
+            points_before += len(raw_cells)
+            ds_cells, did_ds = _downsample_xy_minmax(raw_cells, cap, y_idx=2)
+            if did_ds:
+                any_downsampled = True
+            points_after += len(ds_cells)
+            for cell in ds_cells:
+                all_z_vals.append(float(cell[2]))
+
+            p_label = (val_col or "count") if pkey == "__all__" else f"{pkey} · {val_col or 'count'}"
+            if n_panels == 1:
+                grids_opt.append({"left": 78, "right": 94, "top": grid_top, "bottom": 54})
+            else:
+                grids_opt.append(
+                    {
+                        "left": 78,
+                        "right": 94,
+                        "top": f"{round(top_pct_base + pi * (each_pct + gap_pct), 2)}%",
+                        "height": f"{round(each_pct, 2)}%",
+                    }
+                )
+            x_axes_opt.append(
+                {
+                    "type": "category",
+                    "gridIndex": pi,
+                    "data": x_categories,
+                    "name": x_col_clean if pi == n_panels - 1 else "",
+                    "nameLocation": "middle",
+                    "nameGap": 34 if len(x_categories) > 10 else 26,
+                    "nameTextStyle": {"fontSize": 11, "color": "#94a3b8"},
+                    "axisLabel": {
+                        "color": "#94a3b8",
+                        "fontSize": 10,
+                        "rotate": 30 if len(x_categories) > 10 else 0,
+                        "hideOverlap": True,
+                    },
+                }
+            )
+            y_axes_opt.append(
+                {
+                    "type": "category",
+                    "gridIndex": pi,
+                    "data": y_categories,
+                    "name": y_cat_col if pkey == "__all__" else f"{y_cat_col} ({pkey})",
+                    "nameTextStyle": {"fontSize": 11, "color": "#38bdf8", "align": "left"},
+                    "axisLabel": {"color": "#94a3b8", "fontSize": 10},
+                }
+            )
+            ec_series.append(
+                {
+                    "name": p_label,
+                    "type": "heatmap",
+                    "xAxisIndex": pi,
+                    "yAxisIndex": pi,
+                    "data": ds_cells,
+                    "emphasis": {"itemStyle": {"borderColor": "#e2e8f0", "borderWidth": 1}},
+                }
+            )
+            spec_series.append(
+                ChartSeriesSpec(
+                    series_id=f"custom_hm_{pi}",
+                    name=p_label,
+                    grid_index=pi,
+                    channel_role="heatmap_grid",
+                    symbol="rect",
+                    large=False,
+                    data=ds_cells,
+                ).model_dump()
+            )
+            spec_y_axes.append({"name": y_cat_col if pkey == "__all__" else f"{y_cat_col} ({pkey})", "grid_index": pi})
+            spec_facet_cells.append(y_cat_col if pkey == "__all__" else pkey)
+
+        v_min = min(all_z_vals) if all_z_vals else 0.0
+        v_max = max(all_z_vals) if all_z_vals else 1.0
+        if v_max <= v_min:
+            v_max = v_min + 1.0
+        visual_map_bounds = (round(v_min, 4), round(v_max, 4))
+
+        option["grid"] = grids_opt[0] if n_panels == 1 else grids_opt
+        option["xAxis"] = x_axes_opt[0] if n_panels == 1 else x_axes_opt
+        option["yAxis"] = y_axes_opt[0] if n_panels == 1 else y_axes_opt
+        option["visualMap"] = {
+            "dimension": 2,
+            "min": visual_map_bounds[0],
+            "max": visual_map_bounds[1],
+            "calculable": True,
+            "orient": "vertical",
+            "right": 12,
+            "top": "center",
+            "itemHeight": 180,
+            "inRange": {"color": list(_CUSTOM_HEATMAP_COLORS)},
+            "textStyle": {"color": "#94a3b8", "fontSize": 10.5},
+        }
+        option["series"] = ec_series
+
+    # ------------------------------------------------------------------
+    # 5. PIE (Clean Donut Styling)
+    # ------------------------------------------------------------------
+    else:
+        val_col_p = y_cols_clean[0] if y_cols_clean else None
+        use_facet_p = bool(facet_clean and _column_has_any_value(clean_rows, facet_clean))
+        totals: dict[str, float] = {}
+        raw_order_p: list[str] = []
+
+        for r in clean_rows:
+            name_s, bad_n = _clean_category_value(_resolve_row_col(r, x_col_clean))
+            if bad_n:
+                non_finite_cnt += 1
+            if name_s is None:
+                continue
+            if use_facet_p and facet_clean:
+                fk, bad_f = _clean_category_value(_resolve_row_col(r, facet_clean))
+                if bad_f:
+                    non_finite_cnt += 1
+                if fk is not None:
+                    name_s = f"{fk} · {name_s}"
+
+            if val_col_p is not None:
+                yv, bad_y = _parse_finite_number(_resolve_row_col(r, val_col_p))
+                if bad_y:
+                    non_finite_cnt += 1
+                if yv is None or yv < 0:
+                    continue
+                add_v = yv
+            else:
+                add_v = 1.0
+
+            if name_s not in totals:
+                raw_order_p.append(name_s)
+                totals[name_s] = 0.0
+            totals[name_s] += add_v
+
+        slices_raw = [
+            {"name": k, "value": round(totals[k], 4)}
+            for k in raw_order_p
+            if totals[k] > 0
+        ]
+        slices_raw.sort(key=lambda d: (-float(d["value"]), str(d["name"])))
+        points_before = len(slices_raw)
+        if len(slices_raw) > cap:
+            any_downsampled = True
+            slices = slices_raw[:cap]
+        else:
+            slices = slices_raw
+        points_after = len(slices)
+
+        total_sum = sum(float(d["value"]) for d in slices)
+        for d in slices:
+            d["pct"] = round((float(d["value"]) / total_sum) * 100.0, 2) if total_sum > 0 else 0.0
+
+        legend_names = [str(d["name"]) for d in slices]
+        option, _ = _base_custom_option(
+            title=title_str,
+            subtitle=subtitle_str,
+            show_legend=bool(legend_names),
+            legend_names=legend_names,
+        )
+        option["tooltip"] = {
+            "trigger": "item",
+            "formatter": "{b}: {c} ({d}%)",
+            "backgroundColor": "rgba(15,23,42,0.95)",
+            "borderColor": "#334155",
+            "textStyle": {"color": "#e2e8f0", "fontSize": 12},
+        }
+        center_y = "59%" if subtitle_str else "56%"
+        option["series"] = [
+            {
+                "name": val_col_p or x_col_clean or title_str,
+                "type": "pie",
+                "radius": ["42%", "68%"],
+                "center": ["50%", center_y],
+                "avoidLabelOverlap": True,
+                "itemStyle": {
+                    "borderRadius": 5,
+                    "borderColor": "#0b1120",
+                    "borderWidth": 2,
+                },
+                "label": {
+                    "show": True,
+                    "color": "#e2e8f0",
+                    "fontSize": 11.5,
+                    "formatter": "{b}: {d}%",
+                },
+                "labelLine": {"length": 12, "length2": 10},
+                "data": slices,
+            }
+        ]
+        spec_series = [
+            ChartSeriesSpec(
+                series_id="custom_pie_ring",
+                name=title_str,
+                grid_index=0,
+                channel_role="pie_ring",
+                symbol="none",
+                large=False,
+                data=slices,
+            ).model_dump()
+        ]
+        spec_facet_cells = [title_str]
+
+    # 空数据优雅占位提示（永不崩溃、零 NaN）
+    is_empty = points_after == 0
+    if is_empty:
+        option["graphic"] = [
+            {
+                "type": "text",
+                "left": "center",
+                "top": "middle",
+                "style": {
+                    "text": "暂无可绘制有效数据",
+                    "fill": "#94a3b8",
+                    "fontSize": 14,
+                    "fontWeight": 500,
+                },
+            }
+        ]
+
+    meta: dict[str, Any] = {
+        "x_col": x_col_clean,
+        "y_cols": y_cols_clean,
+        "facet_col": facet_clean,
+        "facet_values": facet_values,
+        "row_count": len(clean_rows),
+        "series_count": len(option.get("series") or []),
+        "max_points_per_series": cap,
+        "downsampled": any_downsampled,
+        "points_before": points_before,
+        "points_after": points_after,
+        "sanitized_non_finite_count": non_finite_cnt,
+        "empty": is_empty,
+    }
+
+    clean_option = sanitize_json_value(option)
+    clean_meta = sanitize_json_value(meta)
+    clean_spec_series = sanitize_json_value(spec_series)
+
+    result: dict[str, Any] = {
+        "chart_id": chart_id,
+        "artifact_id": chart_id,
+        "schema_version": "chart_spec.v1",
+        "title": title_str,
+        "subtitle": subtitle_str,
+        "chart_type": ct_norm,
+        "drill_level": DrillLevel.RECORD.value,
+        "coverage_status": "partial" if is_empty else "complete",
+        "x_axis_name": x_axis_name,
+        "y_axes": sanitize_json_value(spec_y_axes),
+        "facet_cells": spec_facet_cells or [title_str],
+        "visual_map_bounds": list(visual_map_bounds) if visual_map_bounds is not None else None,
+        "mark_lines": [],
+        "series": clean_spec_series,
+        "echarts_option": clean_option,
+        "meta": clean_meta,
+        "children_breakdown": {
+            "mode": "custom_echarts",
+            "chart_id": chart_id,
+            "echarts_option": clean_option,
+            "meta": clean_meta,
+        },
+    }
+    return sanitize_json_value(result)
+
 

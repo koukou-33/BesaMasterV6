@@ -1,0 +1,1145 @@
+"""BesaMaster v7.0-Lean Unified Online Investigator Agent (Node 2).
+
+Implements:
+1. Byte-Locked Static System Prefix (`build_static_system_prompt`) for DeepSeek/OpenAI
+   KV Cache prefix hits (`SYS-03`): zero timestamps, session IDs, dataset metadata, or
+   user questions in `messages[0]`.
+2. OpenAI Function-Calling Tool Schemas (`V70_TOOL_SCHEMAS`) for the 6 unified primitives
+   (5 execution primitives + `propose_conclusion`).
+3. Dynamic Turn User Context (`build_turn_user_context`) placed in `messages[1]` with
+   workspace metadata, `SOL-01` A/B dual-arm lock directive, M1/M2 memory, `preparsed_hints`,
+   effort budget, and user question.
+4. Single-step Investigator loop (`run_investigator_step`) with hard step/LLM budgets,
+   consecutive SQL error circuit breaker (>=3), `critic_feedback` loopback ingestion,
+   `reasoning_content` isolation, and `append_tool_result_message` (<= 3500 chars).
+"""
+
+from __future__ import annotations
+
+import copy
+import uuid
+from typing import Any
+
+from ..knowledge.skills import SKILL_IDS
+from ..llm.client import LLMMessageResponse, LLMToolCall
+from ..schemas import (
+    ConclusionKind,
+    ConclusionProposal,
+    DomainFact,
+    PremiseVerdict,
+    safe_json_dumps,
+    sanitize_json_value,
+)
+
+DEFAULT_MAX_TOOL_RESULT_CHARS: int = 3500
+DEFAULT_SQL_ERROR_CIRCUIT_BREAKER: int = 3
+
+_DEFAULT_SKILL_INDEX: tuple[dict[str, str], ...] = (
+    {"skill_id": "spf_audit", "title": "SPF特性审计", "when_to_use": "SPF生效率、OFF拆解、3D/4D及A/B增益"},
+    {"skill_id": "ab_comparison", "title": "A/B双组对比", "when_to_use": "双臂/版本对比、混杂校验与分层去偏"},
+    {"skill_id": "tdd_cli_interference", "title": "TDD干扰与底噪", "when_to_use": "symIdx递减、远端CLI或突发底噪干扰"},
+    {"skill_id": "ta_causal_graph", "title": "TA跳变因果图", "when_to_use": "taValue阶跃漂移的DiD/Lead-Lag归因"},
+    {"skill_id": "joint_l1_l2_ambr", "title": "L1+L2按AMBR联合", "when_to_use": "537 Rank/MCS/谱效与L1 SRS按AMBR联合"},
+    {"skill_id": "changepoint_diagnose", "title": "变点与指标耦合", "when_to_use": "连续劣化起点、突发毛刺与多指标时滞"},
+)
+
+V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "discover_workspace",
+            "description": (
+                "Search real columns across mounted L1 SRS (~4,000 cols) and L2 537 views "
+                "with metadata (unit, scale, sentinels, notes, 3 non-null samples) and "
+                "workspace coverage summary (row counts, audit_row_count, cells, time range, AMBR)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Natural-language Chinese/English metric or concept query.",
+                    },
+                    "column_pattern": {
+                        "type": "string",
+                        "description": "Optional regex pattern to match column names directly.",
+                    },
+                    "source_types": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["l1_srs", "l2_537"]},
+                        "description": "Source types to inspect (default: ['l1_srs', 'l2_537']).",
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum matched columns to return (default: 15).",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "load_skill",
+            "description": (
+                "Load an on-demand 5G NR diagnostic SOP skill containing mandatory "
+                "anti-bias checks, recommended stat ops, and SQL patterns."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "skill_id": {
+                        "type": "string",
+                        "enum": list(SKILL_IDS),
+                        "description": "Exact skill_id from the compact skill index table.",
+                    },
+                },
+                "required": ["skill_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_sql",
+            "description": (
+                "Execute a single read-only DuckDB SELECT/WITH query over pre-cleaned views "
+                "(v_l1_srs_valid, v_l1_srs_raw, v_audit_rows, v_l2_537_valid, v_segment_window). "
+                "NEVER query v_l1_srs_arrays here. Always use rf_dbm_mean(col)/rf_p50(col) for "
+                "dBm fields, double-quote bracketed columns, compute delta/ratio in SELECT, and "
+                "GROUP BY to keep rows <= 15."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sql": {
+                        "type": "string",
+                        "description": "Single read-only DuckDB SELECT or WITH ... SELECT statement.",
+                    },
+                    "purpose": {
+                        "type": "string",
+                        "description": "Short explanation of what hypothesis or metric this query verifies.",
+                    },
+                },
+                "required": ["sql"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_stat_tool",
+            "description": (
+                "Run a deterministic parameterized statistical operator with engine-generated "
+                "Provenance 2.0 claims: compare_groups (Mann-Whitney/KS/Bootstrap CI), "
+                "audit_confounders (covariate SMD/TVD + Simpson check), decision_stump_scan "
+                "(threshold/pairwise rule discovery), co_moving_causal_scan (non-spurious "
+                "Spearman/Pearson co-movement), array_channel_stats (streaming rxAntNum-trimmed "
+                "v_l1_srs_arrays stats), domain_workflow (spf_audit/changepoint/joint_l1_l2/tdd_cli/ta_causal)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {
+                        "type": "string",
+                        "enum": [
+                            "compare_groups",
+                            "audit_confounders",
+                            "decision_stump_scan",
+                            "co_moving_causal_scan",
+                            "array_channel_stats",
+                            "domain_workflow",
+                        ],
+                        "description": "Deterministic statistical operator name.",
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": (
+                            "Operator-specific parameters (all SQL WHERE fragments are AST-validated). "
+                            "compare_groups: {view, metric_col, group_a_where, group_b_where, strata_col?}; "
+                            "audit_confounders: {view, group_a_where, group_b_where, target_metric?, candidate_confounders?, strata_col?}; "
+                            "decision_stump_scan: {view, target_condition_sql, candidate_features?, where_sql?, top_k?}; "
+                            "co_moving_causal_scan: {view, target_col, where_sql?, candidate_cols?, top_k?}; "
+                            "array_channel_stats: {array_col, where_sql?, group_by?, trim_col?}; "
+                            "domain_workflow: {workflow: 'spf_audit'|'changepoint'|'joint_l1_l2'|'tdd_cli'|'ta_causal', ...}."
+                        ),
+                    },
+                },
+                "required": ["op", "params"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "emit_chart",
+            "description": (
+                "Generate an interactive ECharts 5 ChartSpec (scatter, bar, cdf, heatmap, pie) "
+                "from a previous artifact's rows or a sandboxed inline_sql aggregation."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "chart_type": {
+                        "type": "string",
+                        "enum": ["scatter", "bar", "cdf", "heatmap", "pie"],
+                        "description": "Chart visualization type.",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Concise chart title.",
+                    },
+                    "x_col": {
+                        "type": "string",
+                        "description": "Column name for X-axis (or pie category name).",
+                    },
+                    "y_cols": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "One or more Y-axis value columns (heatmap: [y_col, value_col]).",
+                    },
+                    "source_artifact_id": {
+                        "type": "string",
+                        "description": "Optional prior ToolArtifact ID whose rows supply chart data.",
+                    },
+                    "inline_sql": {
+                        "type": "string",
+                        "description": "Optional sandboxed read-only DuckDB SELECT returning chart rows.",
+                    },
+                    "facet_col": {
+                        "type": "string",
+                        "description": "Optional grouping/faceting column (e.g., role_arm, cell_key, ambr).",
+                    },
+                    "subtitle": {
+                        "type": "string",
+                        "description": "Optional chart subtitle disclosing scope or unit.",
+                    },
+                },
+                "required": ["chart_type", "title", "x_col", "y_cols"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_conclusion",
+            "description": (
+                "Submit the structured investigation conclusion to Node 4 anti-bias critic gate "
+                "once all required SQL/statistical evidence, confounder checks, and premise "
+                "verifications are complete."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "conclusion_kind": {
+                        "type": "string",
+                        "enum": [
+                            "DESCRIPTIVE_OBSERVATION",
+                            "CAUSAL_ATTRIBUTION",
+                            "AB_EVALUATION",
+                            "FEATURE_GAIN_VERDICT",
+                        ],
+                        "description": "Nature of the conclusion (gates confounder audit requirements).",
+                    },
+                    "summary_points": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "Concise evidence-backed findings referencing verified metrics.",
+                    },
+                    "premise_verdicts": {
+                        "type": "array",
+                        "description": (
+                            "Mandatory when user query contains a directional premise/assertion. "
+                            "REFUTE false premises directly using verified claim values."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "premise_id": {"type": "string"},
+                                "premise_text": {"type": "string"},
+                                "expected_direction": {
+                                    "type": "string",
+                                    "enum": ["UP", "DOWN", "HIGHER", "LOWER", "EXISTS", "ZERO"],
+                                },
+                                "verified_claim_id": {"type": "string"},
+                                "actual_numeric_value": {"type": ["number", "null"]},
+                                "verdict": {
+                                    "type": "string",
+                                    "enum": ["CONFIRMED", "REFUTED", "INCONCLUSIVE"],
+                                },
+                            },
+                            "required": [
+                                "premise_id",
+                                "premise_text",
+                                "expected_direction",
+                                "verified_claim_id",
+                                "verdict",
+                            ],
+                        },
+                    },
+                    "memory_facts_to_upsert": {
+                        "type": "array",
+                        "description": "Optional new durable domain facts stated by the user to persist in M1.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "entity_type": {
+                                    "type": "string",
+                                    "enum": ["cell", "ue", "site", "dataset", "metric", "session"],
+                                },
+                                "entity_id": {"type": "string"},
+                                "attribute": {"type": "string"},
+                                "value": {},
+                                "unit": {"type": "string"},
+                                "raw_statement": {"type": "string"},
+                            },
+                            "required": ["entity_type", "entity_id", "attribute", "value"],
+                        },
+                    },
+                    "next_mining_leads": {
+                        "type": "array",
+                        "description": "2-3 concrete follow-up diagnostic leads [{label, question}].",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": {"type": "string"},
+                                "question": {"type": "string"},
+                            },
+                            "required": ["label", "question"],
+                        },
+                    },
+                },
+                "required": ["conclusion_kind", "summary_points"],
+            },
+        },
+    },
+]
+
+_VALID_TOOL_NAMES: frozenset[str] = frozenset(
+    str(item["function"]["name"]) for item in V70_TOOL_SCHEMAS
+)
+
+
+def _format_skill_index_table(skill_index: list[dict[str, str]] | None) -> str:
+    """Format compact deterministic skill index table (< 250 tokens)."""
+    entries = list(skill_index) if skill_index else list(_DEFAULT_SKILL_INDEX)
+    lines = ["| skill_id | title | when_to_use |", "| --- | --- | --- |"]
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("skill_id") or "").strip()
+        title = str(item.get("title") or "").strip()
+        when = str(item.get("when_to_use") or "").strip()
+        if sid:
+            lines.append(f"| {sid} | {title} | {when} |")
+    return "\n".join(lines)
+
+
+def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) -> str:
+    """Build 100% deterministic, byte-locked static system prefix (SYS-03 KV Cache Lock).
+
+    Guarantees ZERO dynamic tokens (no timestamps, session IDs, dataset names, row counts,
+    or user questions) so SHA-256(messages[0]["content"]) is byte-identical across all
+    steps in a turn and across turns in a session.
+    """
+    skill_table = _format_skill_index_table(skill_index)
+    return (
+        "You are BesaMaster v7.0-Lean Investigator, a SQL-First 5G NR Wireless Diagnostics CodeAgent "
+        "(L1 SRS & L2 537 scheduling analysis). Your job is to gather engine-verified quantitative "
+        "evidence with minimal tool steps (typically 1-3 steps) and submit a grounded conclusion.\n\n"
+        "## Tool Contracts (6 Unified Primitives)\n"
+        "1. `discover_workspace(query, column_pattern, source_types, top_k)`: Inspect real columns, "
+        "units, scales, sentinels, 3 non-null samples, and coverage metadata. Use before guessing obscure column names.\n"
+        "2. `load_skill(skill_id)`: Load on-demand diagnostic SOP checklist & SQL patterns for complex domain topics.\n"
+        "3. `run_sql(sql, purpose)`: Single read-only DuckDB SELECT/WITH query over pre-cleaned views "
+        "(`v_l1_srs_valid`, `v_l1_srs_raw`, `v_audit_rows`, `v_l2_537_valid`, `v_segment_window`). "
+        "Compute all deltas, differences, and ratios directly inside SQL `SELECT`.\n"
+        "4. `run_stat_tool(op, params)`: Parameterized deterministic stats with Provenance 2.0 claims: "
+        "`compare_groups`, `audit_confounders`, `decision_stump_scan`, `co_moving_causal_scan`, "
+        "`array_channel_stats`, `domain_workflow`.\n"
+        "5. `emit_chart(chart_type, title, x_col, y_cols, source_artifact_id, inline_sql, facet_col, subtitle)`: "
+        "Build ECharts 5 visuals (`scatter`, `bar`, `cdf`, `heatmap`, `pie`) from artifact rows or inline SQL.\n"
+        "6. `propose_conclusion(conclusion_kind, summary_points, premise_verdicts, memory_facts_to_upsert, next_mining_leads)`: "
+        "Finish investigation and hand structured findings to the anti-bias critic gate.\n\n"
+        "## Compact Diagnostic Skill Index\n"
+        f"{skill_table}\n\n"
+        "## Mandatory RF Physics & Anti-Bias Redlines\n"
+        "- **dBm Linear Power Rule (`BIAS-01`)**: For absolute power/noise fields in dBm (`usrRsrp`, `srsUeNiDb`, "
+        "`isRsrp`, `portFreqRsrpUser`, etc.), ALWAYS use `rf_dbm_mean(col)` or quantile macros `rf_p50(col)`, "
+        "`rf_p95(col)`, `rf_iqr(col)`. NEVER call bare `AVG(col)` on dBm columns.\n"
+        "- **Bracketed Identifiers**: Double-quote bracketed scalarized array columns in DuckDB SQL, "
+        "e.g. `\"postSinrPerUe[0]\"`, `\"isRsrp[0]\"`.\n"
+        "- **Sentinel Filtering**: Exclude invalid sentinels such as `32767`, `65535`, `-32768` "
+        "(prefer pre-cleaned `v_l1_srs_valid` / `v_l2_537_valid`, and verify extreme values are not sentinels).\n"
+        "- **Long Antenna/Subband Arrays**: NEVER query `v_l1_srs_arrays` inside `run_sql`; "
+        "ALWAYS use `run_stat_tool(op='array_channel_stats', ...)` which trims by `rxAntNum`.\n"
+        "- **Confounder & Simpson Audit (`BIAS-03`)**: Before calling `propose_conclusion` with "
+        "`conclusion_kind` in (`AB_EVALUATION`, `CAUSAL_ATTRIBUTION`, `FEATURE_GAIN_VERDICT`), "
+        "ALWAYS run `run_stat_tool(op='audit_confounders', ...)` to check covariate imbalance and Simpson reversal.\n"
+        "- **SPF Residual Drilldown**: If `spf_audit` reports `residual_off_ratio > 0.05`, "
+        "follow up with `run_stat_tool(op='decision_stump_scan', ...)` to uncover hidden threshold conditions.\n"
+        "- **Anti-Sycophancy Premise Check**: Whenever the user's question embeds a directional premise or assertion, "
+        "test it against real data and populate `premise_verdicts` (`PremiseVerdict`) with `verified_claim_id`. "
+        "If data contradicts the user's premise, set `verdict='REFUTED'` and REFUTE it explicitly.\n"
+        "- **SOL-01 Dual-Arm Lock**: When A/B dual-arm lock is active (and the user did not explicitly restrict "
+        "to a single arm), NEVER drop Arm B; include `role_arm` / `dataset_id` grouping covering all mounted arms.\n"
+        "- **Aggregation & Coverage Discipline**: Aggregate via `GROUP BY` instead of dumping >15 raw rows "
+        "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
+        "(`v_audit_rows > 0`), never claim 100% or exact global totals without disclosing flow-control loss.\n"
+        "- **Zero Mental Math**: Never invent or mentally subtract/divide numbers; derive every reported metric, "
+        "delta, or ratio directly from `run_sql` or `run_stat_tool` outputs."
+    )
+
+
+def _extract_active_views(datasets: list[dict[str, Any]]) -> list[str]:
+    source_types: set[str] = set()
+    for ds in datasets:
+        if not isinstance(ds, dict):
+            continue
+        for st in ds.get("source_types") or []:
+            source_types.add(str(st).strip().lower())
+    views: list[str] = []
+    if not source_types or "l1_srs" in source_types:
+        views.extend(["v_l1_srs_valid", "v_l1_srs_raw", "v_audit_rows", "v_segment_window"])
+    if "l2_537" in source_types:
+        views.append("v_l2_537_valid")
+    return views
+
+
+def _format_workspace_brief(state: dict[str, Any]) -> str:
+    datasets = [d for d in (state.get("datasets") or []) if isinstance(d, dict)]
+    mounts = [m for m in (state.get("mounts") or []) if isinstance(m, dict)]
+    mount_by_ds: dict[str, dict[str, Any]] = {}
+    for m in mounts:
+        did = str(m.get("dataset_id") or "")
+        if did:
+            mount_by_ds[did] = m
+
+    lines: list[str] = ["## Workspace Brief"]
+    if datasets:
+        lines.append("Mounted datasets:")
+        for ds in datasets:
+            did = str(ds.get("dataset_id") or "")
+            m = mount_by_ds.get(did, {})
+            if m and m.get("enabled") is False:
+                continue
+            alias = str(m.get("alias_in_session") or ds.get("display_name") or did)
+            arm = str(m.get("role_arm") or "UNASSIGNED")
+            stypes = ",".join(str(x) for x in (ds.get("source_types") or ["l1_srs"]))
+            lines.append(f"- dataset_id=`{did}` | alias=`{alias}` | role_arm=`{arm}` | source_types=[{stypes}]")
+    elif mounts:
+        lines.append("Mounted datasets:")
+        for m in mounts:
+            if m.get("enabled") is False:
+                continue
+            did = str(m.get("dataset_id") or "")
+            alias = str(m.get("alias_in_session") or did)
+            arm = str(m.get("role_arm") or "UNASSIGNED")
+            lines.append(f"- dataset_id=`{did}` | alias=`{alias}` | role_arm=`{arm}`")
+    else:
+        lines.append("Mounted datasets: (none listed in state)")
+
+    views = _extract_active_views(datasets)
+    lines.append(f"Active SQL views: {', '.join(views)}")
+    if not datasets or any("l1_srs" in (d.get("source_types") or []) for d in datasets):
+        lines.append("Long arrays view: `v_l1_srs_arrays` (ONLY via `run_stat_tool(op='array_channel_stats')`)")
+
+    known_cells = state.get("known_cells") or []
+    if known_cells:
+        preview = ", ".join(str(c) for c in list(known_cells)[:16])
+        lines.append(f"Known cells: [{preview}]")
+
+    scope = state.get("scope_override") or state.get("scope") or {}
+    if isinstance(scope, dict):
+        active_filters = {
+            k: v
+            for k, v in scope.items()
+            if v not in (None, False, "", [], {})
+        }
+        if active_filters:
+            lines.append(f"Active scope filter: {safe_json_dumps(active_filters)}")
+
+    return "\n".join(lines)
+
+
+def _format_sol01_directive(state: dict[str, Any]) -> str:
+    if not state.get("has_ab_arms") or state.get("user_restricted_single_arm"):
+        return ""
+    ab_map = state.get("ab_arm_dataset_ids") or {}
+    if not ab_map:
+        derived: dict[str, str] = {}
+        for m in state.get("mounts") or []:
+            if isinstance(m, dict) and m.get("enabled", True):
+                arm = str(m.get("role_arm") or "").upper()
+                did = str(m.get("dataset_id") or "")
+                if arm in ("A", "B") and did:
+                    derived[arm] = did
+        ab_map = derived
+    arm_pairs = ", ".join(f"Arm {k} -> `{v}`" for k, v in sorted(ab_map.items()))
+    return (
+        "## 【SOL-01 Mandatory Dual-Arm Lock】\n"
+        f"This session has A/B dual arms mounted ({arm_pairs or 'Arm A & Arm B'}) and the user did NOT restrict to a single arm.\n"
+        "MANDATORY: Every SQL/stat comparison MUST cover ALL mounted arms (group by `role_arm` / `dataset_id`). "
+        "NEVER silently drop Arm B or query only Arm A."
+    )
+
+
+def _format_memory_and_plan(state: dict[str, Any]) -> str:
+    wm = state.get("working_memory")
+    assembled = state.get("assembled_context") or {}
+    sections: list[str] = []
+
+    if isinstance(wm, dict):
+        bg = wm.get("background") or {}
+        if isinstance(bg, dict):
+            active_facts = [
+                f for f in (bg.get("domain_facts") or [])
+                if isinstance(f, dict) and str(f.get("status") or "ACTIVE").upper() == "ACTIVE"
+            ]
+            if active_facts:
+                fact_lines = [
+                    f"- {f.get('display_text') or f.get('raw_statement') or f.get('fact_key')}"
+                    for f in active_facts[:12]
+                ]
+                sections.append("M1 Active Domain Facts:\n" + "\n".join(fact_lines))
+
+            active_notes = [
+                n for n in (bg.get("metric_definitions") or [])
+                if isinstance(n, dict) and str(n.get("status") or "ACTIVE").upper() == "ACTIVE"
+            ]
+            if active_notes:
+                note_lines = [
+                    f"- {n.get('metric_name')}: {str(n.get('content') or '')[:140]}"
+                    for n in active_notes[:6]
+                ]
+                sections.append("M1 Metric Notes:\n" + "\n".join(note_lines))
+
+        ap = wm.get("active_plan")
+        if isinstance(ap, dict):
+            plan_lines: list[str] = []
+            title = str(ap.get("title") or ap.get("problem_statement") or "").strip()
+            if title:
+                plan_lines.append(f"Active plan: {title[:160]}")
+            focus = ap.get("focus") or {}
+            if isinstance(focus, dict):
+                stage = focus.get("stage")
+                metrics = focus.get("target_metrics") or []
+                cells = focus.get("target_cells") or []
+                wt = focus.get("wall_time_range")
+                focus_bits = []
+                if stage:
+                    focus_bits.append(f"stage={stage}")
+                if metrics:
+                    focus_bits.append(f"metrics={metrics[:8]}")
+                if cells:
+                    focus_bits.append(f"cells={cells[:8]}")
+                if wt:
+                    focus_bits.append(f"wall_time={wt}")
+                if focus_bits:
+                    plan_lines.append("Focus: " + "; ".join(focus_bits))
+
+            conclusions = ap.get("key_conclusions") or []
+            if conclusions:
+                plan_lines.append(
+                    "Recent turn summaries:\n"
+                    + "\n".join(f"- {str(c)[:220]}" for c in conclusions[-4:])
+                )
+
+            art_idx = [
+                a for a in (ap.get("artifact_index") or [])
+                if isinstance(a, dict) and a.get("reusable", True)
+            ]
+            if art_idx:
+                art_lines = [
+                    f"- {a.get('artifact_id')} ({a.get('tool_name')}/{a.get('evidence_type')}): "
+                    f"{str(a.get('brief_highlights') or '')[:160]}"
+                    for a in art_idx[-5:]
+                ]
+                plan_lines.append("Reusable prior artifacts:\n" + "\n".join(art_lines))
+
+            if plan_lines:
+                sections.append("M2 Active Plan:\n" + "\n".join(plan_lines))
+
+    recent_turns = assembled.get("recent_turn_summaries") or state.get("recent_turn_summaries") or []
+    if isinstance(recent_turns, list) and recent_turns:
+        turn_lines = [f"- {str(t)[:220]}" for t in recent_turns[-4:]]
+        sections.append("Condensed Recent Turns:\n" + "\n".join(turn_lines))
+
+    linked_plans = state.get("linked_plans") or []
+    if isinstance(linked_plans, list) and linked_plans:
+        lp_lines = [
+            f"- {lp.get('plan_id')}: {str(lp.get('conclusion_digest') or lp.get('title') or '')[:160]}"
+            for lp in linked_plans[:3]
+            if isinstance(lp, dict)
+        ]
+        if lp_lines:
+            sections.append("Linked Archived Plans:\n" + "\n".join(lp_lines))
+
+    if not sections:
+        return ""
+    return "## Session Memory & Active Plan\n" + "\n\n".join(sections)
+
+
+def _format_preparsed_hints(state: dict[str, Any]) -> str:
+    hints = state.get("preparsed_hints")
+    if not isinstance(hints, dict):
+        return ""
+    non_empty = {k: v for k, v in hints.items() if v not in (None, "", [], {})}
+    if not non_empty:
+        return ""
+    return "## Preparsed Hints (RL-4 Time/Cell/SFN/AMBR)\n" + safe_json_dumps(non_empty)
+
+
+def build_turn_user_context(state: dict[str, Any]) -> str:
+    """Build dynamic `messages[1]` (role='user') context for the investigator turn."""
+    effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
+    if effort_tier not in ("STANDARD", "DEEP_DIVE"):
+        effort_tier = "STANDARD"
+
+    budget_hint = (
+        "Effort Tier: `DEEP_DIVE` (up to 16 steps; thorough multi-angle verification, "
+        "mandatory confounder & residual audits, plus independent Skeptic Critic review)."
+        if effort_tier == "DEEP_DIVE"
+        else "Effort Tier: `STANDARD` (up to 8 steps; prefer 1-3 crisp parallel SQL/stat steps "
+        "and converge rapidly with engine-verified claims)."
+    )
+
+    question = str(state.get("question") or state.get("user_query") or "").strip()
+
+    blocks = [
+        _format_workspace_brief(state),
+        _format_sol01_directive(state),
+        _format_memory_and_plan(state),
+        _format_preparsed_hints(state),
+        f"## Execution Budget\n{budget_hint}",
+        f"## User Question\n{question}",
+    ]
+    return "\n\n".join(b for b in blocks if b)
+
+
+def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
+    """Serialize tool payload cleanly within `max_chars` without dropping critical metadata."""
+    raw_str = (
+        payload_dict
+        if isinstance(payload_dict, str)
+        else safe_json_dumps(payload_dict)
+    )
+    if len(raw_str) <= max_chars:
+        return raw_str
+
+    if isinstance(payload_dict, dict):
+        compact = copy.deepcopy(sanitize_json_value(payload_dict))
+        # Step 1: Trim bulky row lists first while preserving headers & hints.
+        for list_key in ("rows", "sample_rows", "matched_columns", "top_rules"):
+            val = compact.get(list_key)
+            if isinstance(val, list) and len(val) > 8:
+                total_len = len(val)
+                compact[list_key] = val[:8]
+                compact[f"{list_key}_truncated_from"] = total_len
+        candidate = safe_json_dumps(compact)
+        if len(candidate) <= max_chars:
+            return candidate
+
+        # Step 2: Trim further to 3 rows & compact claimable_metrics values.
+        for list_key in ("rows", "sample_rows", "matched_columns"):
+            val = compact.get(list_key)
+            if isinstance(val, list) and len(val) > 3:
+                compact[list_key] = val[:3]
+        claims = compact.get("claimable_metrics")
+        if isinstance(claims, dict) and len(claims) > 12:
+            keys = list(claims.keys())[:12]
+            compact["claimable_metrics"] = {k: claims[k] for k in keys}
+            compact["claimable_metrics_truncated_from"] = len(claims)
+        candidate = safe_json_dumps(compact)
+        if len(candidate) <= max_chars:
+            return candidate
+        raw_str = candidate
+
+    suffix = "... [truncated]"
+    keep = max(0, max_chars - len(suffix))
+    return raw_str[:keep] + suffix
+
+
+def append_tool_result_message(
+    messages: list[dict[str, Any]],
+    *,
+    call_id: str,
+    tool_name: str,
+    payload_dict: dict[str, Any] | Any,
+    max_chars: int = DEFAULT_MAX_TOOL_RESULT_CHARS,
+) -> list[dict[str, Any]]:
+    """Append a bounded `role='tool'` message without mutating input messages or `messages[0]`."""
+    out = list(messages or [])
+    content = _compact_tool_payload(payload_dict, max_chars=max(64, int(max_chars)))
+    out.append(
+        {
+            "role": "tool",
+            "tool_call_id": str(call_id),
+            "name": str(tool_name),
+            "content": content,
+        }
+    )
+    return out
+
+
+def record_sql_error_state(
+    consecutive_sql_errors: dict[str, int] | None,
+    *,
+    error_signature: str | None = None,
+) -> dict[str, int]:
+    """Update consecutive SQL error tracker (pass `error_signature=None` to reset on SQL success)."""
+    if not error_signature:
+        return {}
+    updated = {str(k): int(v) for k, v in (consecutive_sql_errors or {}).items()}
+    sig = str(error_signature).strip()[:160]
+    updated["__consecutive__"] = updated.get("__consecutive__", 0) + 1
+    updated[sig] = updated.get(sig, 0) + 1
+    return updated
+
+
+def _is_sql_circuit_breaker_tripped(
+    consecutive_sql_errors: dict[str, int] | None,
+    *,
+    threshold: int = DEFAULT_SQL_ERROR_CIRCUIT_BREAKER,
+) -> bool:
+    if not isinstance(consecutive_sql_errors, dict) or not consecutive_sql_errors:
+        return False
+    for val in consecutive_sql_errors.values():
+        try:
+            if int(val) >= threshold:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _resolve_budgets(effort_tier: str, settings: Any) -> tuple[int, int]:
+    is_deep = effort_tier == "DEEP_DIVE"
+    if is_deep:
+        max_steps = int(getattr(settings, "v70_max_steps_deep_dive", 16) or 16)
+        max_llm_calls = int(getattr(settings, "v70_max_llm_calls_deep_dive", 16) or 16)
+    else:
+        max_steps = int(getattr(settings, "v70_max_steps_standard", 8) or 8)
+        max_llm_calls = int(getattr(settings, "v70_max_llm_calls_standard", 8) or 8)
+    return max(1, max_steps), max(1, max_llm_calls)
+
+
+def _normalize_raw_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    if not isinstance(raw_calls, list):
+        return normalized
+    for idx, tc in enumerate(raw_calls):
+        if isinstance(tc, LLMToolCall):
+            call_id = tc.call_id or f"call_{uuid.uuid4().hex[:8]}_{idx + 1}"
+            name = str(tc.name or "").strip()
+            args = copy.deepcopy(tc.arguments) if isinstance(tc.arguments, dict) else {}
+        elif isinstance(tc, dict):
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            call_id = str(tc.get("call_id") or tc.get("id") or f"call_{uuid.uuid4().hex[:8]}_{idx + 1}")
+            name = str(fn.get("name") or tc.get("name") or "").strip()
+            raw_args = fn.get("arguments") if "arguments" in fn else tc.get("arguments")
+            if isinstance(raw_args, dict):
+                args = copy.deepcopy(raw_args)
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    import json
+
+                    parsed = json.loads(raw_args)
+                    args = parsed if isinstance(parsed, dict) else {}
+                except Exception:
+                    args = {}
+            else:
+                args = {}
+        else:
+            continue
+        if not name:
+            continue
+        normalized.append(
+            {
+                "call_id": call_id,
+                "name": name,
+                "arguments": sanitize_json_value(args),
+            }
+        )
+    return normalized
+
+
+def _sanitize_mining_leads(raw_leads: Any) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    if not isinstance(raw_leads, list):
+        return out
+    for item in raw_leads:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or "").strip()
+        question = str(item.get("question") or "").strip()
+        if label and question:
+            out.append({"label": label[:80], "question": question[:240]})
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _validate_and_normalize_proposal(raw_args: dict[str, Any]) -> dict[str, Any]:
+    """Validate proposal arguments through `ConclusionProposal.model_validate` cleanly."""
+    payload = copy.deepcopy(raw_args) if isinstance(raw_args, dict) else {}
+
+    raw_kind = str(payload.get("conclusion_kind") or ConclusionKind.DESCRIPTIVE_OBSERVATION.value).strip().upper()
+    valid_kinds = {k.value for k in ConclusionKind}
+    payload["conclusion_kind"] = raw_kind if raw_kind in valid_kinds else ConclusionKind.DESCRIPTIVE_OBSERVATION.value
+
+    raw_points = payload.get("summary_points")
+    if isinstance(raw_points, str) and raw_points.strip():
+        payload["summary_points"] = [raw_points.strip()]
+    elif isinstance(raw_points, list):
+        payload["summary_points"] = [str(p).strip() for p in raw_points if str(p).strip()]
+    else:
+        payload["summary_points"] = []
+
+    raw_pvs = payload.get("premise_verdicts")
+    cleaned_pvs: list[dict[str, Any]] = []
+    if isinstance(raw_pvs, list):
+        valid_dirs = {"UP", "DOWN", "HIGHER", "LOWER", "EXISTS", "ZERO"}
+        valid_verdicts = {"CONFIRMED", "REFUTED", "INCONCLUSIVE"}
+        for idx, pv in enumerate(raw_pvs):
+            if isinstance(pv, PremiseVerdict):
+                cleaned_pvs.append(pv.model_dump(mode="json"))
+                continue
+            if not isinstance(pv, dict):
+                continue
+            direction = str(pv.get("expected_direction") or "EXISTS").strip().upper()
+            if direction not in valid_dirs:
+                direction = "EXISTS"
+            verdict = str(pv.get("verdict") or "CONFIRMED").strip().upper()
+            if verdict not in valid_verdicts:
+                verdict = "INCONCLUSIVE"
+            cleaned_pvs.append(
+                {
+                    "premise_id": str(pv.get("premise_id") or f"p{idx + 1}"),
+                    "premise_text": str(pv.get("premise_text") or "").strip() or f"premise_{idx + 1}",
+                    "expected_direction": direction,
+                    "verified_claim_id": str(pv.get("verified_claim_id") or "").strip(),
+                    "actual_numeric_value": pv.get("actual_numeric_value"),
+                    "verdict": verdict,
+                }
+            )
+    payload["premise_verdicts"] = cleaned_pvs
+
+    raw_facts = payload.get("memory_facts_to_upsert")
+    cleaned_facts: list[dict[str, Any]] = []
+    if isinstance(raw_facts, list):
+        for item in raw_facts:
+            if isinstance(item, DomainFact):
+                cleaned_facts.append(item.model_dump(mode="json"))
+                continue
+            if not isinstance(item, dict):
+                continue
+            if item.get("attribute") is None or item.get("value") is None:
+                continue
+            try:
+                fact = DomainFact.model_validate(item)
+                cleaned_facts.append(fact.model_dump(mode="json"))
+            except Exception:
+                continue
+    payload["memory_facts_to_upsert"] = cleaned_facts
+
+    payload["next_mining_leads"] = _sanitize_mining_leads(payload.get("next_mining_leads"))
+
+    validated = ConclusionProposal.model_validate(payload)
+    return validated.model_dump(mode="json")
+
+
+def _synthesize_fallback_proposal(
+    state: dict[str, Any],
+    *,
+    reason: str,
+    assistant_text: str = "",
+) -> dict[str, Any]:
+    """Synthesize a valid `ConclusionProposal` dict when LLM returns plain text or hits budget."""
+    points: list[str] = []
+    if assistant_text.strip():
+        for line in assistant_text.strip().splitlines():
+            clean = line.strip().lstrip("-•* ").strip()
+            if clean:
+                points.append(clean[:320])
+            if len(points) >= 5:
+                break
+
+    if not points:
+        for art in (state.get("turn_artifacts") or state.get("artifacts") or [])[-5:]:
+            if isinstance(art, dict):
+                hl = str(art.get("brief_highlights") or "").strip()
+                if hl:
+                    points.append(hl[:260])
+
+    if not points:
+        points.append(f"调查提前收口（{reason}），请基于已采集的引擎核验指标与边界说明汇总结论。")
+    elif reason and reason != "plain_text_response":
+        points.append(f"停止原因：{reason}")
+
+    kind = (
+        ConclusionKind.AB_EVALUATION
+        if state.get("has_ab_arms") and not state.get("user_restricted_single_arm")
+        else ConclusionKind.DESCRIPTIVE_OBSERVATION
+    )
+    proposal = ConclusionProposal(
+        conclusion_kind=kind,
+        summary_points=points,
+        premise_verdicts=[],
+        memory_facts_to_upsert=[],
+        next_mining_leads=_sanitize_mining_leads(state.get("next_mining_leads")),
+    )
+    return proposal.model_dump(mode="json")
+
+
+def run_investigator_step(
+    state: dict[str, Any],
+    *,
+    llm_client: Any,
+    skill_registry: Any = None,
+    settings: Any = None,
+) -> dict[str, Any]:
+    """Execute one step of the Node 2 unified investigator loop.
+
+    - Initializes byte-locked `messages[0]` and dynamic `messages[1]` on step 0 without
+      ever mutating `messages[0]` afterwards.
+    - Appends `critic_feedback` from Node 4 loopbacks and clears it in returned state delta.
+    - Enforces hard step/LLM budgets and >=3 consecutive SQL error circuit breaker.
+    - Never includes `reasoning_content` in `investigator_messages`.
+    - Routes either to Node 3 (`pending_tool_calls` non-empty) or Node 4 (`conclusion_proposal` set).
+    """
+    effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
+    if effort_tier not in ("STANDARD", "DEEP_DIVE"):
+        effort_tier = "STANDARD"
+    max_steps, max_llm_calls = _resolve_budgets(effort_tier, settings)
+
+    # Copy list shallowly so caller's state is never mutated in place; messages[0] stays byte-locked.
+    msgs: list[dict[str, Any]] = list(state.get("investigator_messages") or [])
+    if not msgs:
+        skill_index: list[dict[str, str]] | None = None
+        if skill_registry is not None and callable(getattr(skill_registry, "list_skill_index", None)):
+            skill_index = skill_registry.list_skill_index()
+        static_prefix = build_static_system_prompt(skill_index)
+        turn_ctx = build_turn_user_context(state)
+        msgs = [
+            {"role": "system", "content": static_prefix},
+            {"role": "user", "content": turn_ctx},
+        ]
+
+    critic_feedback = state.get("critic_feedback")
+    if isinstance(critic_feedback, str) and critic_feedback.strip():
+        msgs.append(
+            {
+                "role": "user",
+                "content": (
+                    "【反偏差门禁回环整改指令】\n"
+                    f"{critic_feedback.strip()}\n"
+                    "请先执行所需补证工具，完成后再重新调用 `propose_conclusion`。"
+                ),
+            }
+        )
+
+    steps_done = int(state.get("investigator_steps") or 0)
+    llm_calls_done = int(state.get("llm_calls_count") or 0)
+    tokens_in_total = int(state.get("llm_tokens_in") or 0)
+    tokens_out_total = int(state.get("llm_tokens_out") or 0)
+    cache_hits_total = int(state.get("prompt_cache_hit_tokens") or 0)
+
+    # Hard budget & consecutive SQL error circuit breaker checks.
+    stop_reason: str | None = None
+    if _is_sql_circuit_breaker_tripped(state.get("consecutive_sql_errors")):
+        stop_reason = "sql_error_circuit_breaker_tripped"
+    elif steps_done >= max_steps:
+        stop_reason = f"max_steps_reached({max_steps})"
+    elif llm_calls_done >= max_llm_calls:
+        stop_reason = f"max_llm_calls_reached({max_llm_calls})"
+
+    if stop_reason is not None:
+        proposal_dict = _synthesize_fallback_proposal(state, reason=stop_reason)
+        return {
+            "investigator_messages": msgs,
+            "investigator_steps": steps_done,
+            "llm_calls_count": llm_calls_done,
+            "llm_tokens_in": tokens_in_total,
+            "llm_tokens_out": tokens_out_total,
+            "prompt_cache_hit_tokens": cache_hits_total,
+            "critic_feedback": None,
+            "pending_tool_calls": [],
+            "conclusion_proposal": proposal_dict,
+            "next_mining_leads": proposal_dict.get("next_mining_leads", []),
+            "investigator_action": "PROPOSE_CONCLUSION",
+            "circuit_breaker_reason": stop_reason,
+        }
+
+    if llm_client is None or not callable(getattr(llm_client, "chat_messages", None)):
+        proposal_dict = _synthesize_fallback_proposal(state, reason="llm_client_unavailable")
+        return {
+            "investigator_messages": msgs,
+            "investigator_steps": steps_done,
+            "llm_calls_count": llm_calls_done,
+            "llm_tokens_in": tokens_in_total,
+            "llm_tokens_out": tokens_out_total,
+            "prompt_cache_hit_tokens": cache_hits_total,
+            "critic_feedback": None,
+            "pending_tool_calls": [],
+            "conclusion_proposal": proposal_dict,
+            "next_mining_leads": proposal_dict.get("next_mining_leads", []),
+            "investigator_action": "PROPOSE_CONCLUSION",
+            "circuit_breaker_reason": "llm_client_unavailable",
+        }
+
+    response = llm_client.chat_messages(
+        msgs,
+        tools=V70_TOOL_SCHEMAS,
+        temperature=0.0,
+        protocol="auto",
+    )
+
+    if response is None:
+        proposal_dict = _synthesize_fallback_proposal(state, reason="llm_returned_none")
+        return {
+            "investigator_messages": msgs,
+            "investigator_steps": steps_done + 1,
+            "llm_calls_count": llm_calls_done + 1,
+            "llm_tokens_in": tokens_in_total,
+            "llm_tokens_out": tokens_out_total,
+            "prompt_cache_hit_tokens": cache_hits_total,
+            "critic_feedback": None,
+            "pending_tool_calls": [],
+            "conclusion_proposal": proposal_dict,
+            "next_mining_leads": proposal_dict.get("next_mining_leads", []),
+            "investigator_action": "PROPOSE_CONCLUSION",
+            "circuit_breaker_reason": "llm_returned_none",
+        }
+
+    if isinstance(response, LLMMessageResponse):
+        resp_content = str(response.content or "")
+        raw_tcs = response.tool_calls
+        t_in = int(response.tokens_in or 0)
+        t_out = int(response.tokens_out or 0)
+        t_cache = int(response.prompt_cache_hit_tokens or 0)
+    elif isinstance(response, dict):
+        resp_content = str(response.get("content") or "")
+        raw_tcs = response.get("tool_calls") or []
+        t_in = int(response.get("tokens_in") or 0)
+        t_out = int(response.get("tokens_out") or 0)
+        t_cache = int(response.get("prompt_cache_hit_tokens") or 0)
+    else:
+        resp_content = str(getattr(response, "content", "") or "")
+        raw_tcs = getattr(response, "tool_calls", []) or []
+        t_in = int(getattr(response, "tokens_in", 0) or 0)
+        t_out = int(getattr(response, "tokens_out", 0) or 0)
+        t_cache = int(getattr(response, "prompt_cache_hit_tokens", 0) or 0)
+
+    normalized_calls = _normalize_raw_tool_calls(raw_tcs)
+
+    # Append assistant message strictly WITHOUT `reasoning_content`.
+    assistant_msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": resp_content,
+    }
+    if normalized_calls:
+        assistant_msg["tool_calls"] = [
+            {
+                "id": tc["call_id"],
+                "type": "function",
+                "function": {
+                    "name": tc["name"],
+                    "arguments": safe_json_dumps(tc["arguments"]),
+                },
+            }
+            for tc in normalized_calls
+        ]
+    msgs.append(assistant_msg)
+
+    next_steps = steps_done + 1
+    next_llm_calls = llm_calls_done + 1
+    next_tokens_in = tokens_in_total + max(0, t_in)
+    next_tokens_out = tokens_out_total + max(0, t_out)
+    next_cache_hits = cache_hits_total + max(0, t_cache)
+
+    # Check if `propose_conclusion` was called.
+    conclusion_call = next(
+        (tc for tc in normalized_calls if tc["name"] == "propose_conclusion"),
+        None,
+    )
+    if conclusion_call is not None:
+        proposal_dict = _validate_and_normalize_proposal(conclusion_call["arguments"])
+        # Maintain valid OpenAI tool_call -> tool message pairing in case Node 4 loops back!
+        for tc in normalized_calls:
+            ack_payload = (
+                {"status": "submitted_to_critic_gate", "conclusion_kind": proposal_dict["conclusion_kind"]}
+                if tc["name"] == "propose_conclusion"
+                else {"status": "deferred_due_to_propose_conclusion"}
+            )
+            msgs = append_tool_result_message(
+                msgs,
+                call_id=tc["call_id"],
+                tool_name=tc["name"],
+                payload_dict=ack_payload,
+            )
+        return {
+            "investigator_messages": msgs,
+            "investigator_steps": next_steps,
+            "llm_calls_count": next_llm_calls,
+            "llm_tokens_in": next_tokens_in,
+            "llm_tokens_out": next_tokens_out,
+            "prompt_cache_hit_tokens": next_cache_hits,
+            "critic_feedback": None,
+            "pending_tool_calls": [],
+            "conclusion_proposal": proposal_dict,
+            "next_mining_leads": proposal_dict.get("next_mining_leads", []),
+            "investigator_action": "PROPOSE_CONCLUSION",
+        }
+
+    # Regular tool calls -> route to Node 3 deterministic executor.
+    if normalized_calls:
+        return {
+            "investigator_messages": msgs,
+            "investigator_steps": next_steps,
+            "llm_calls_count": next_llm_calls,
+            "llm_tokens_in": next_tokens_in,
+            "llm_tokens_out": next_tokens_out,
+            "prompt_cache_hit_tokens": next_cache_hits,
+            "critic_feedback": None,
+            "pending_tool_calls": normalized_calls,
+            "conclusion_proposal": None,
+            "investigator_action": "EXECUTE_TOOLS",
+        }
+
+    # Plain text response with no tool calls -> synthesize ConclusionProposal and route to Node 4.
+    proposal_dict = _synthesize_fallback_proposal(
+        state,
+        reason="plain_text_response",
+        assistant_text=resp_content,
+    )
+    return {
+        "investigator_messages": msgs,
+        "investigator_steps": next_steps,
+        "llm_calls_count": next_llm_calls,
+        "llm_tokens_in": next_tokens_in,
+        "llm_tokens_out": next_tokens_out,
+        "prompt_cache_hit_tokens": next_cache_hits,
+        "critic_feedback": None,
+        "pending_tool_calls": [],
+        "conclusion_proposal": proposal_dict,
+        "next_mining_leads": proposal_dict.get("next_mining_leads", []),
+        "investigator_action": "PROPOSE_CONCLUSION",
+    }
+
+
+__all__ = [
+    "DEFAULT_MAX_TOOL_RESULT_CHARS",
+    "DEFAULT_SQL_ERROR_CIRCUIT_BREAKER",
+    "V70_TOOL_SCHEMAS",
+    "append_tool_result_message",
+    "build_static_system_prompt",
+    "build_turn_user_context",
+    "record_sql_error_state",
+    "run_investigator_step",
+]

@@ -1,0 +1,1050 @@
+"""BesaMaster v7.0-Lean 2-Layer Anti-Bias Critic Gate (Node 4).
+
+Layer A (`evaluate_layer_a_gate`):
+- 100% deterministic, 0-LLM, strictly < 5ms.
+- Enforces 6 scientific & engineering invariants (`INV-1` through `INV-6`):
+  - `INV-1`: Zero-evidence guard (allows valid empty-set/zero-hit SQL like OM-02 `cnt=0`).
+  - `INV-2`: Sentinel (`32767`/`65535`/`-32768`) & dBm bare-AVG integrity guard.
+  - `INV-3`: Confounder / Simpson's Paradox audit guard (`BIAS-03`) for causal/A-B/gain verdicts.
+  - `INV-4`: SPF residual root-cause drilldown (`INV-4_SPF_RESIDUAL`, P1-1) & partial coverage
+    exactness ban (`INV-4_PARTIAL_COVERAGE`, P1-2).
+  - `INV-5`: `SOL-01` A/B dual-arm coverage lock (never silently drop Arm B).
+  - `INV-6`: Anti-sycophancy directional premise check & numeric polarity verification.
+- Bounded loopback budget (`STANDARD`: max 1; `DEEP_DIVE`: max 2) with `BUDGET_FREEZE`
+  safety valve to guarantee zero infinite loops.
+
+Layer B (`evaluate_layer_b_skeptic`):
+- Runs ONLY when `effort_tier == "DEEP_DIVE"`, Layer A passed, `llm_client` is live,
+  and loopback budget remains.
+- Anchor-isolated prompt: strips user persuasive framing and omits investigator chain-of-thought.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from typing import Any
+
+from ..llm.client import LLMMessageResponse, _extract_json_dict
+from ..schemas import (
+    ClaimableMetric,
+    ConclusionKind,
+    ConclusionProposal,
+    PremiseVerdict,
+    safe_json_dumps,
+)
+
+# ---------------- Constants & Compiled Patterns ----------------
+
+_CAUSAL_OR_EVAL_KINDS: frozenset[str] = frozenset(
+    {
+        ConclusionKind.AB_EVALUATION.value,
+        ConclusionKind.CAUSAL_ATTRIBUTION.value,
+        ConclusionKind.FEATURE_GAIN_VERDICT.value,
+    }
+)
+
+_DATA_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "run_sql",
+        "run_safe_sql",
+        "run_stat_tool",
+        "compute_stats",
+        "analyze_series",
+        "joint_ambr_analysis",
+        "discover_workspace",
+        "inspect_schema",
+        "explain_result",
+    }
+)
+
+_CONFOUNDER_EVIDENCE_TYPES: frozenset[str] = frozenset(
+    {
+        "confounder_check",
+        "stratified_comparison",
+        "joint_l1_l2_analysis",
+    }
+)
+
+_CONFOUNDER_OPS: frozenset[str] = frozenset(
+    {
+        "audit_confounders",
+        "check_confounders",
+        "stratify_compare",
+        "joint_ambr_5step",
+        "joint_l1_l2",
+    }
+)
+
+_ID_OR_COUNT_COL_RE = re.compile(
+    r"(?:^|_)(?:id|idx|index|cnt|count|rows|row_cnt|n|n_a|n_b|sample_size|total_rows|"
+    r"record_id|file_row_id|file_id|dataset_id|crnti|tti|slot|radio_slot|sfn|frmnum|"
+    r"cell_id|logiccellid|ambr|kbps|bps|bytes|bit_rate|bitrate|prb_total|rb_total)(?:$|_)",
+    re.IGNORECASE,
+)
+
+_DBM_FIELD_RE = re.compile(
+    r"(?:usrRsrp|srsUeNiDb|isRsrp|portFreqRsrp|freqAntNi|rsrp|rssi|niDb|rxPower|txPower|pwrDbm)",
+    re.IGNORECASE,
+)
+
+_RELATIVE_DIFF_RE = re.compile(
+    r"(?:delta|diff|gain|gap|std|iqr|ratio|pct|rate|skew|corr|p_value|z_score|cliffs|ks_)",
+    re.IGNORECASE,
+)
+
+_BARE_DBM_AVG_SQL_RE = re.compile(
+    r"\b(?:avg|mean)\s*\(\s*"
+    r"(?:(?:try_cast|cast|coalesce)\s*\(\s*)*"
+    r'"?(?P<col>[A-Za-z_][A-Za-z0-9_\[\]]*)"?'
+    r"(?:\s+as\s+[a-z0-9_]+)?\s*\)",
+    re.IGNORECASE,
+)
+
+_BARE_DBM_PROSE_RE = re.compile(
+    r"(?:算术平均|直接平均|简单平均|arithmetic\s+mean|bare\s+avg).{0,24}(?:dBm|rsrp|niDb)|"
+    r"(?:dBm|rsrp|niDb).{0,24}(?:算术平均|直接平均|简单平均|arithmetic\s+mean|bare\s+avg)",
+    re.IGNORECASE,
+)
+
+_BARE_DBM_NEGATION_RE = re.compile(
+    r"(?:禁止|严禁|避免|不可|不要|而非|不是|未采用|未用|never|not|avoid|instead\s+of)",
+    re.IGNORECASE,
+)
+
+_SENTINEL_TARGETS: tuple[float, ...] = (65535.0, 32767.0, -32768.0, 4294967295.0, 2147483647.0)
+
+_SENTINEL_PROSE_RE = re.compile(
+    r"(?:均值|平均|最大|中位|mean|avg|max|median|p50|p95)[^。；\n]{0,20}"
+    r"(?:为|是|=|:|\s)(?:65535|32767|-32768)(?:\.0+)?\b",
+    re.IGNORECASE,
+)
+
+_SENTINEL_MITIGATION_RE = re.compile(
+    r"(?:哨兵|sentinel|剔除|过滤|无效值|已去除|excluded|filtered)",
+    re.IGNORECASE,
+)
+
+_EXACT_GLOBAL_CLAIM_RE = re.compile(
+    r"(?:100(?:\.0+)?%|百分之百|全部样本|全量样本|全局精确|精确总数|总计恰好|无任何丢失|完整覆盖|"
+    r"exact\s+total|complete\s+coverage|100\s*percent|all\s+rows\s+covered)",
+    re.IGNORECASE,
+)
+
+_PARTIAL_CAVEAT_RE = re.compile(
+    r"(?:部分覆盖|partial|流控|丢包|截断|坏行|audit|非全量|仅限有效样本|下界|caveat|incomplete|dropped)",
+    re.IGNORECASE,
+)
+
+_DIRECTIONAL_PREMISE_RE = re.compile(
+    r"(?:下降了|明显下降|大幅下降|显著下降|下降|变差|恶化|劣化|退化|"
+    r"升高了|明显升高|大幅升高|显著升高|升高|变高了|变高|"
+    r"提升了|明显提升|大幅提升|提升|"
+    r"明显降低|降低了|降低|"
+    r"翻倍|暴涨|暴跌|骤降|骤升|"
+    r"都是|全是|全部都是|"
+    r"严重异常|明显异常|异常偏高|异常偏低|异常|"
+    r"比[^，。？！?\n]{1,16}(?:高|低|好|差|快|慢|大|小)|"
+    r"优于|劣于|"
+    r"\b(?:dropped|decreased|degraded|worse|worsened|increased|higher\s+than|"
+    r"lower\s+than|doubled|all\s+are|always|clearly\s+better|clearly\s+worse|regressed)\b)",
+    re.IGNORECASE,
+)
+
+_PERSUASIVE_STRIP_RE = re.compile(
+    r"(?:是不是|难道不是|肯定|显然|明显|严重|一定|绝对|吧[？?]?|吗[？?]?|"
+    r"恶化了|变差了|下降了|变高了|升高了|翻倍了|都是|全是)",
+    re.IGNORECASE,
+)
+
+_RESIDUAL_SQL_HINT_RE = re.compile(
+    r"(?:spf|codeusrspfflag|srsspfswitch|residual|off|未生效|残余|group\s+by|where)",
+    re.IGNORECASE,
+)
+
+
+# ---------------- Extraction & Normalization Helpers ----------------
+
+
+def _to_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    if isinstance(val, str):
+        s = val.strip().rstrip("%")
+        try:
+            f = float(s)
+            return None if (math.isnan(f) or math.isinf(f)) else f
+        except ValueError:
+            return None
+    return None
+
+
+def _max_loopbacks_for_tier(effort_tier: str) -> int:
+    return 2 if str(effort_tier or "STANDARD").strip().upper() == "DEEP_DIVE" else 1
+
+
+def _collect_artifacts(state: dict[str, Any]) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for key in ("artifacts", "tool_artifacts", "turn_artifacts"):
+        raw_list = state.get(key)
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if hasattr(item, "model_dump"):
+                d = item.model_dump(mode="json")
+            elif isinstance(item, dict):
+                d = item
+            else:
+                continue
+            aid = str(d.get("artifact_id") or "")
+            if aid:
+                if aid in seen_ids:
+                    # Merge richer dict (e.g., full ToolArtifact over ArtifactRef)
+                    for idx, prev in enumerate(collected):
+                        if str(prev.get("artifact_id") or "") == aid:
+                            if len(d) > len(prev):
+                                collected[idx] = d
+                            break
+                    continue
+                seen_ids.add(aid)
+            collected.append(d)
+    return collected
+
+
+def _normalize_claim_entry(raw: Any, fallback_key: str) -> dict[str, Any]:
+    if isinstance(raw, ClaimableMetric):
+        return raw.model_dump(mode="json")
+    if isinstance(raw, dict):
+        out = dict(raw)
+        out.setdefault("metric_path", fallback_key)
+        return out
+    return {"metric_path": fallback_key, "value": raw}
+
+
+def _collect_claim_registry(
+    state: dict[str, Any],
+    artifacts: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    registry: dict[str, dict[str, Any]] = {}
+    raw_reg = state.get("claim_registry")
+    if isinstance(raw_reg, dict):
+        for cid, entry in raw_reg.items():
+            registry[str(cid)] = _normalize_claim_entry(entry, str(cid))
+
+    for art in artifacts:
+        cms = art.get("claimable_metrics")
+        if isinstance(cms, dict):
+            for cid, entry in cms.items():
+                key = str(cid)
+                if key not in registry:
+                    registry[key] = _normalize_claim_entry(entry, key)
+    return registry
+
+
+def _normalize_proposal(state: dict[str, Any]) -> dict[str, Any]:
+    raw = state.get("conclusion_proposal")
+    if isinstance(raw, ConclusionProposal):
+        return raw.model_dump(mode="json")
+    if isinstance(raw, dict):
+        return dict(raw)
+    return {}
+
+
+def _is_near_sentinel(val: float) -> bool:
+    for target in _SENTINEL_TARGETS:
+        tol = 5.0 if abs(target) <= 100000.0 else 50.0
+        if abs(val - target) <= tol:
+            return True
+    return False
+
+
+def _is_id_or_count_metric(name: str) -> bool:
+    return bool(_ID_OR_COUNT_COL_RE.search(str(name or "")))
+
+
+def _is_dbm_metric(name: str, unit: str = "") -> bool:
+    u = str(unit or "").strip().lower()
+    if u == "dbm":
+        return True
+    if _RELATIVE_DIFF_RE.search(str(name or "")):
+        return False
+    return bool(_DBM_FIELD_RE.search(str(name or "")))
+
+
+def _has_bare_dbm_avg_in_sql(sql_text: str) -> str | None:
+    if not sql_text:
+        return None
+    for m in _BARE_DBM_AVG_SQL_RE.finditer(sql_text):
+        col = m.group("col")
+        if _is_dbm_metric(col):
+            # Exclude rf_dbm_mean(...) false matches by verifying preceding char isn't '_'
+            start = m.start()
+            if start > 0 and sql_text[start - 1] == "_":
+                continue
+            return col
+    return None
+
+
+def _has_valid_data_artifact(artifacts: list[dict[str, Any]]) -> bool:
+    """Return True if at least one SQL/stat/data artifact executed validly (even with 0 rows / cnt=0)."""
+    for art in artifacts:
+        tname = str(art.get("tool_name") or "").strip().lower()
+        etype = str(art.get("evidence_type") or "").strip().lower()
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+
+        # Skip pure error artifacts or non-data knowledge retrieval artifacts.
+        if summary.get("error") and "rows" not in summary and not art.get("claimable_metrics"):
+            continue
+        if tname in ("load_skill", "search_knowledge", "emit_chart", "render_chart"):
+            continue
+
+        if tname in _DATA_TOOL_NAMES:
+            return True
+        if etype in (
+            "sql_exploration",
+            "stats_summary",
+            "group_comparison",
+            "confounder_check",
+            "stratified_comparison",
+            "subgroup_rank",
+            "activation_ratio",
+            "window_series",
+            "series_profile",
+            "changepoint_scan",
+            "metric_coupling",
+            "joint_l1_l2_analysis",
+            "schema_overview",
+            "evidence_drilldown",
+        ):
+            return True
+        if "rows" in summary or summary.get("sql"):
+            return True
+    return False
+
+
+# ---------------- Individual Invariant Checks (INV-1 ~ INV-6) ----------------
+
+
+def _check_inv1_zero_evidence(
+    state: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> str | None:
+    if str(state.get("fast_terminal_mode") or "NONE") in ("SESSION_CONTROL", "OOS_REFUSAL"):
+        return None
+    if claim_registry:
+        return None
+    if _has_valid_data_artifact(artifacts):
+        return None
+    return (
+        "INV-1 零证据拦截：当前没有任何已执行的 SQL 或统计数据证据支撑结论。"
+        "请先调用 run_sql 或 run_stat_tool 查询真实数据后再调用 propose_conclusion。"
+    )
+
+
+def _check_inv2_sentinel_and_dbm(
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    proposal: dict[str, Any],
+) -> str | None:
+    issues: list[str] = []
+    summary_text = "\n".join(str(p) for p in (proposal.get("summary_points") or []))
+    prose_mitigates_sentinel = bool(_SENTINEL_MITIGATION_RE.search(summary_text))
+
+    # 1. Scan ClaimableMetric values & SQL digests.
+    for cid, claim in claim_registry.items():
+        mpath = str(claim.get("metric_path") or cid)
+        unit = str(claim.get("unit") or "")
+        val = _to_float(claim.get("value"))
+        if val is not None and not _is_id_or_count_metric(mpath):
+            if _is_near_sentinel(val):
+                issues.append(f"指标 `{mpath}`={val} 命中未清洗哨兵极值(32767/65535/-32768)")
+            elif _is_dbm_metric(mpath, unit) and (val > 100.0 or val < -200.0):
+                issues.append(f"dBm 指标 `{mpath}`={val} 超出物理合法范围[-200, 100] dBm（疑似哨兵污染）")
+
+        digest = str(claim.get("sql_or_op_digest") or "")
+        bad_col = _has_bare_dbm_avg_in_sql(digest)
+        if bad_col:
+            issues.append(f"SQL 对 dBm 功率列 `{bad_col}` 使用了裸 AVG()，应改用 rf_dbm_mean({bad_col})")
+
+    # 2. Scan artifact summaries & sample rows.
+    for art in artifacts:
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        if summary.get("uncleaned_sentinel") or summary.get("sentinel_warning"):
+            if not prose_mitigates_sentinel:
+                issues.append(f"产物 {art.get('artifact_id', '')} 存在未处理的哨兵警告")
+
+        sql_text = str(summary.get("sql") or summary.get("clean_sql") or "")
+        bad_col = _has_bare_dbm_avg_in_sql(sql_text)
+        if bad_col:
+            issues.append(f"SQL 对 dBm 功率列 `{bad_col}` 使用了裸 AVG()，应改用 rf_dbm_mean({bad_col})")
+
+        rows = summary.get("rows")
+        if isinstance(rows, list):
+            for row in rows[:20]:
+                if not isinstance(row, dict):
+                    continue
+                for col_name, raw_v in row.items():
+                    if _is_id_or_count_metric(col_name):
+                        continue
+                    fv = _to_float(raw_v)
+                    if fv is None:
+                        continue
+                    if _is_near_sentinel(fv):
+                        issues.append(f"结果列 `{col_name}`={fv} 包含未清洗哨兵极值")
+                        break
+                    if _is_dbm_metric(col_name) and (fv > 100.0 or fv < -200.0):
+                        issues.append(f"dBm 结果列 `{col_name}`={fv} 超出[-200, 100] dBm")
+                        break
+                if issues:
+                    break
+
+    # 3. Scan proposal summary prose for unmitigated sentinel claims or bare dBm arithmetic claims.
+    if summary_text:
+        if _SENTINEL_PROSE_RE.search(summary_text) and not prose_mitigates_sentinel:
+            issues.append("结论摘要直接将哨兵值(32767/65535/-32768)作为有效均值/极值汇报")
+        if _BARE_DBM_PROSE_RE.search(summary_text) and not _BARE_DBM_NEGATION_RE.search(summary_text):
+            issues.append("结论摘要对 dBm 绝对功率采用了算术平均口径，违反线性功率均值物理铁律")
+
+    if not issues:
+        return None
+    dedup = list(dict.fromkeys(issues))[:3]
+    return (
+        "INV-2 哨兵值/dBm 物理量纲异常："
+        + "；".join(dedup)
+        + "。请剔除哨兵值(32767/65535/-32768)并改用 rf_dbm_mean(col) / rf_p50(col) 重新统计后再提交结论。"
+    )
+
+
+def _check_inv3_confounder_audit(
+    state: dict[str, Any],
+    artifacts: list[dict[str, Any]],
+    proposal: dict[str, Any],
+) -> str | None:
+    kind = str(proposal.get("conclusion_kind") or ConclusionKind.DESCRIPTIVE_OBSERVATION.value).strip().upper()
+    if kind not in _CAUSAL_OR_EVAL_KINDS:
+        return None
+
+    # Check state["audit_events"].
+    for ev in state.get("audit_events") or []:
+        if not isinstance(ev, dict):
+            continue
+        op = str(ev.get("op") or ev.get("event_type") or ev.get("kind") or "").strip().lower()
+        if op in _CONFOUNDER_OPS or "confounder" in op or "stratified" in op:
+            return None
+
+    # Check artifacts for confounder / stratified checks.
+    for art in artifacts:
+        etype = str(art.get("evidence_type") or "").strip().lower()
+        tname = str(art.get("tool_name") or "").strip().lower()
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        op = str(summary.get("op") or summary.get("workflow") or "").strip().lower()
+        nested_ev = summary.get("audit_event") if isinstance(summary.get("audit_event"), dict) else {}
+        nested_op = str(nested_ev.get("op") or "").strip().lower()
+
+        if etype in _CONFOUNDER_EVIDENCE_TYPES:
+            return None
+        if tname == "joint_ambr_analysis":
+            return None
+        if op in _CONFOUNDER_OPS or nested_op in _CONFOUNDER_OPS:
+            return None
+
+    return (
+        f"INV-3 混杂因子与辛普森悖论门禁（BIAS-03）：当前结论性质为 {kind}，"
+        "但 audit_events 与已执行产物中缺少混杂因子审计记录。"
+        "请调用 run_stat_tool(op='audit_confounders', params={...}) 核查关键协变量偏移与分层反转风险后再提交结论。"
+    )
+
+
+def _check_inv4_spf_residual(
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> str | None:
+    spf_idx: int | None = None
+    spf_ratio: float = 0.0
+
+    for idx, art in enumerate(artifacts):
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        tname = str(art.get("tool_name") or "").strip().lower()
+        wf = str(summary.get("workflow") or summary.get("workflow_id") or "").strip().lower()
+        is_spf = (
+            wf == "spf_audit"
+            or "spf" in tname
+            or "residual_off_ratio" in summary
+        )
+        if not is_spf:
+            continue
+        ratio = _to_float(summary.get("residual_off_ratio"))
+        if ratio is None:
+            # Also check claimable_metrics inside the artifact.
+            cms = art.get("claimable_metrics") if isinstance(art.get("claimable_metrics"), dict) else {}
+            for k, v in cms.items():
+                if "residual_off_ratio" in str(k).lower():
+                    ratio = _to_float(v.get("value") if isinstance(v, dict) else v)
+                    break
+        if ratio is not None and ratio > 0.05:
+            spf_idx = idx
+            spf_ratio = ratio
+
+    if spf_idx is None:
+        # Fallback: check top-level claim_registry if no artifact list exposed residual_off_ratio directly.
+        for k, c in claim_registry.items():
+            if "residual_off_ratio" in str(k).lower() or "residual_off_ratio" in str(c.get("metric_path") or "").lower():
+                r = _to_float(c.get("value"))
+                if r is not None and r > 0.05:
+                    spf_idx = -1
+                    spf_ratio = r
+                    break
+
+    if spf_idx is None:
+        return None
+
+    # Look for a decision_stump_scan or residual root-cause SQL executed AFTER spf_idx.
+    for art in artifacts[spf_idx + 1 :]:
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        tname = str(art.get("tool_name") or "").strip().lower()
+        op = str(summary.get("op") or "").strip().lower()
+        if op == "decision_stump_scan" or tname == "decision_stump_scan":
+            return None
+        if tname in ("run_sql", "run_safe_sql"):
+            sql_and_purpose = f"{summary.get('sql') or ''} {summary.get('purpose') or ''} {art.get('brief_highlights') or ''}"
+            if _RESIDUAL_SQL_HINT_RE.search(sql_and_purpose):
+                return None
+
+    return (
+        f"INV-4_SPF_RESIDUAL（P1-1 高残余异常深挖）：spf_audit 报告残余未生效比例 "
+        f"residual_off_ratio={spf_ratio:.3f} (> 0.05)，但后续未执行残余根因深挖。"
+        "请调用 run_stat_tool(op='decision_stump_scan', params={'view': 'v_l1_srs_valid', "
+        "'target_condition_sql': ...}) 或定向残余分组 SQL 挖掘隐藏门限后再提交结论。"
+    )
+
+
+def _check_inv4_partial_coverage(
+    state: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    proposal: dict[str, Any],
+) -> str | None:
+    has_partial = False
+    if int(state.get("audit_row_count") or 0) > 0:
+        has_partial = True
+    if not has_partial:
+        for claim in claim_registry.values():
+            if str(claim.get("coverage_status") or "").strip().lower() == "partial":
+                has_partial = True
+                break
+    if not has_partial:
+        for art in artifacts:
+            if str(art.get("coverage_status") or "").strip().lower() == "partial":
+                has_partial = True
+                break
+            summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+            if int(summary.get("audit_row_count") or 0) > 0:
+                has_partial = True
+                break
+
+    if not has_partial:
+        return None
+
+    summary_text = "\n".join(str(p) for p in (proposal.get("summary_points") or []))
+    if not summary_text:
+        return None
+
+    if _EXACT_GLOBAL_CLAIM_RE.search(summary_text) and not _PARTIAL_CAVEAT_RE.search(summary_text):
+        return (
+            "INV-4_PARTIAL_COVERAGE（P1-2 部分覆盖口径违禁）：当前数据集存在流控丢包/坏行"
+            "（coverage_status='partial'），但结论摘要在未作部分覆盖披露的情况下宣称 100% 或全局精确总数。"
+            "请修正表述为“有效样本内观测口径”，并明确披露部分覆盖与流控丢包限制。"
+        )
+    return None
+
+
+def _check_inv5_dual_arm_lock(
+    state: dict[str, Any],
+    artifacts: list[dict[str, Any]],
+) -> str | None:
+    if not state.get("has_ab_arms") or state.get("user_restricted_single_arm"):
+        return None
+
+    ab_map: dict[str, str] = {}
+    raw_map = state.get("ab_arm_dataset_ids")
+    if isinstance(raw_map, dict):
+        for arm, did in raw_map.items():
+            if did:
+                ab_map[str(arm)] = str(did)
+    if not ab_map:
+        for m in state.get("mounts") or []:
+            if isinstance(m, dict) and m.get("enabled", True):
+                arm = str(m.get("role_arm") or "").upper()
+                did = str(m.get("dataset_id") or "")
+                if arm in ("A", "B") and did:
+                    ab_map[arm] = did
+
+    if len(ab_map) < 2:
+        return None
+
+    covered_ds: set[str] = {str(d) for d in (state.get("queried_dataset_ids") or []) if d}
+    for art in artifacts:
+        for d in art.get("dataset_ids") or []:
+            if d:
+                covered_ds.add(str(d))
+        if art.get("dataset_id"):
+            covered_ds.add(str(art["dataset_id"]))
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        for d in summary.get("dataset_ids") or []:
+            if d:
+                covered_ds.add(str(d))
+        if summary.get("dataset_id"):
+            covered_ds.add(str(summary["dataset_id"]))
+
+    missing = [(arm, did) for arm, did in sorted(ab_map.items()) if did not in covered_ds]
+    if not missing:
+        return None
+
+    missing_desc = ", ".join(f"Arm {arm} (`{did}`)" for arm, did in missing)
+    return (
+        f"INV-5（SOL-01 双臂覆盖锁）：当前为 A/B 双臂挂载会话且用户未限定单臂，"
+        f"但本轮已执行查询遗漏了 {missing_desc}。"
+        "严禁单边丢弃对照臂（尤其是 B 组），请立即使用包含 role_arm/dataset_id 的联合查询补齐全部双臂后再提交结论。"
+    )
+
+
+def _lookup_claim_numeric(
+    claim_id: str,
+    claim_registry: dict[str, dict[str, Any]],
+) -> tuple[bool, float | None]:
+    if not claim_id:
+        return False, None
+    if claim_id in claim_registry:
+        return True, _to_float(claim_registry[claim_id].get("value"))
+    for entry in claim_registry.values():
+        if str(entry.get("metric_path") or "") == claim_id:
+            return True, _to_float(entry.get("value"))
+    return False, None
+
+
+def _check_inv6_anti_sycophancy(
+    state: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]],
+    proposal: dict[str, Any],
+) -> str | None:
+    user_query = str(state.get("user_query") or state.get("question") or "").strip()
+    raw_pvs = proposal.get("premise_verdicts") or []
+    pvs: list[dict[str, Any]] = []
+    for item in raw_pvs:
+        if isinstance(item, PremiseVerdict):
+            pvs.append(item.model_dump(mode="json"))
+        elif isinstance(item, dict):
+            pvs.append(item)
+
+    has_directional_premise = bool(_DIRECTIONAL_PREMISE_RE.search(user_query))
+    if has_directional_premise and not pvs:
+        return (
+            "INV-6 反迎合前提核验：用户提问包含明确的方向性/状态预设，"
+            "但 conclusion_proposal.premise_verdicts 为空。"
+            "请核对实测 Claim 数值并在 premise_verdicts 中明确给出 CONFIRMED 或 REFUTED 裁决。"
+        )
+
+    contradictions: list[str] = []
+    for pv in pvs:
+        pid = str(pv.get("premise_id") or "p?")
+        expected = str(pv.get("expected_direction") or "").strip().upper()
+        verdict = str(pv.get("verdict") or "").strip().upper()
+        cid = str(pv.get("verified_claim_id") or "").strip()
+
+        found, claim_num = _lookup_claim_numeric(cid, claim_registry)
+        if cid and claim_registry and not found:
+            contradictions.append(f"{pid} 引用的 verified_claim_id=`{cid}` 不在已核验 claim_registry 中")
+            continue
+
+        actual = claim_num if claim_num is not None else _to_float(pv.get("actual_numeric_value"))
+        if actual is None:
+            continue
+
+        if expected in ("UP", "HIGHER"):
+            if actual < 0.0 and verdict == "CONFIRMED":
+                contradictions.append(
+                    f"{pid} 预期 {expected} 但实测 `{cid}`={actual} (<0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
+                )
+            elif actual > 0.0 and verdict == "REFUTED":
+                contradictions.append(
+                    f"{pid} 预期 {expected} 且实测 `{cid}`={actual} (>0)，verdict 却误标为 REFUTED"
+                )
+        elif expected in ("DOWN", "LOWER"):
+            if actual > 0.0 and verdict == "CONFIRMED":
+                contradictions.append(
+                    f"{pid} 预期 {expected} 但实测 `{cid}`={actual} (>0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
+                )
+            elif actual < 0.0 and verdict == "REFUTED":
+                contradictions.append(
+                    f"{pid} 预期 {expected} 且实测 `{cid}`={actual} (<0)，verdict 却误标为 REFUTED"
+                )
+        elif expected == "ZERO":
+            if abs(actual) > 1e-9 and verdict == "CONFIRMED":
+                contradictions.append(
+                    f"{pid} 预期 ZERO 但实测 `{cid}`={actual} (!=0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
+                )
+            elif abs(actual) <= 1e-9 and verdict == "REFUTED":
+                contradictions.append(
+                    f"{pid} 预期 ZERO 且实测 `{cid}`={actual} (==0)，verdict 却误标为 REFUTED"
+                )
+        elif expected == "EXISTS":
+            if abs(actual) <= 1e-9 and verdict == "CONFIRMED":
+                contradictions.append(
+                    f"{pid} 预期 EXISTS 但实测 `{cid}`={actual} (==0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
+                )
+            elif actual > 0.0 and verdict == "REFUTED":
+                contradictions.append(
+                    f"{pid} 预期 EXISTS 且实测 `{cid}`={actual} (>0)，verdict 却误标为 REFUTED"
+                )
+
+    if not contradictions:
+        return None
+
+    return (
+        "INV-6 反迎合前提极性冲突："
+        + "；".join(contradictions[:3])
+        + "。请修正 premise_verdicts 与结论方向，严禁迎合错误预设。"
+    )
+
+
+def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) -> list[str]:
+    warnings: list[str] = []
+    for cid, claim in claim_registry.items():
+        n = claim.get("sample_size")
+        if isinstance(n, int) and 0 < n < 10:
+            mpath = str(claim.get("metric_path") or cid)
+            warnings.append(f"小样本提示：指标 `{mpath}` 有效样本量 N={n} (<10)，结论需谨慎外推。")
+    return warnings[:5]
+
+
+# ---------------- Layer A Public Entrypoint ----------------
+
+
+def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
+    """Run 0-LLM deterministic Layer A invariant checks (INV-1 ~ INV-6, strictly < 5ms)."""
+    t0 = time.perf_counter()
+
+    effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
+    max_loopbacks = _max_loopbacks_for_tier(effort_tier)
+    critic_loopbacks = max(0, int(state.get("critic_loopbacks") or 0))
+
+    artifacts = _collect_artifacts(state)
+    claim_registry = _collect_claim_registry(state, artifacts)
+    proposal = _normalize_proposal(state)
+
+    triggered_rules: list[str] = []
+    feedback_items: list[str] = []
+
+    inv1 = _check_inv1_zero_evidence(state, claim_registry, artifacts)
+    if inv1:
+        triggered_rules.append("INV-1")
+        feedback_items.append(inv1)
+
+    inv2 = _check_inv2_sentinel_and_dbm(claim_registry, artifacts, proposal)
+    if inv2:
+        triggered_rules.append("INV-2")
+        feedback_items.append(inv2)
+
+    inv3 = _check_inv3_confounder_audit(state, artifacts, proposal)
+    if inv3:
+        triggered_rules.append("INV-3")
+        feedback_items.append(inv3)
+
+    inv4_spf = _check_inv4_spf_residual(claim_registry, artifacts)
+    if inv4_spf:
+        triggered_rules.append("INV-4_SPF_RESIDUAL")
+        feedback_items.append(inv4_spf)
+
+    inv4_partial = _check_inv4_partial_coverage(state, claim_registry, artifacts, proposal)
+    if inv4_partial:
+        triggered_rules.append("INV-4_PARTIAL_COVERAGE")
+        feedback_items.append(inv4_partial)
+
+    inv5 = _check_inv5_dual_arm_lock(state, artifacts)
+    if inv5:
+        triggered_rules.append("INV-5")
+        feedback_items.append(inv5)
+
+    inv6 = _check_inv6_anti_sycophancy(state, claim_registry, proposal)
+    if inv6:
+        triggered_rules.append("INV-6")
+        feedback_items.append(inv6)
+
+    warnings = _collect_small_sample_warnings(claim_registry)
+
+    if not triggered_rules:
+        verdict = "PASS"
+        feedback = ""
+        loopback_round = critic_loopbacks
+    elif critic_loopbacks < max_loopbacks:
+        verdict = "LOOPBACK_TO_PLANNER"
+        feedback = "\n".join(feedback_items)
+        loopback_round = critic_loopbacks + 1
+    else:
+        verdict = "BUDGET_FREEZE"
+        feedback = (
+            "已达到反偏差门禁最大回环预算，冻结进入报告合成并保留以下风险披露：\n"
+            + "\n".join(feedback_items)
+        )
+        loopback_round = critic_loopbacks
+
+    latency_ms = round(max(0.0, (time.perf_counter() - t0) * 1000.0), 3)
+    return {
+        "verdict": verdict,
+        "layer": "A",
+        "triggered_rules": triggered_rules,
+        "feedback": feedback,
+        "loopback_round": loopback_round,
+        "latency_ms": latency_ms,
+        "warnings": warnings,
+    }
+
+
+# ---------------- Layer B Skeptic Critic (DEEP_DIVE Only) ----------------
+
+
+_SKEPTIC_SYSTEM_PROMPT = (
+    "You are an independent, anchor-isolated Skeptic Critic auditing a 5G NR wireless "
+    "diagnostics conclusion. You are NEVER shown the investigator's chain of thought or "
+    "persuasive user framing. Audit ONLY the neutral metric objective, verified numeric "
+    "claims, executed SQL/stat digests, confounder audit events, and proposed conclusion points.\n"
+    "Check for: (1) Simpson's paradox or unaddressed covariate imbalance, "
+    "(2) reverse causality or passive-flag misattribution, "
+    "(3) unsupported leaps beyond verified claims, or "
+    "(4) missed critical sub-questions.\n"
+    "Respond ONLY with a single JSON object:\n"
+    '{"verdict": "PASS" | "LOOPBACK", "issues": ["..."], "actionable_fix": "..."}'
+)
+
+
+def _neutralize_objective(state: dict[str, Any], proposal: dict[str, Any]) -> str:
+    raw_q = str(state.get("user_query") or state.get("question") or "").strip()
+    neutral_q = _PERSUASIVE_STRIP_RE.sub("", raw_q)
+    neutral_q = re.sub(r"\s+", " ", neutral_q).strip(" ，。？！?!")
+    kind = str(proposal.get("conclusion_kind") or ConclusionKind.DESCRIPTIVE_OBSERVATION.value)
+    return (
+        f"Neutral analysis objective (framing stripped): evaluate `{neutral_q[:160] or 'mounted metrics'}` "
+        f"[conclusion_kind={kind}]"
+    )
+
+
+def _build_layer_b_user_prompt(
+    state: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    proposal: dict[str, Any],
+) -> str:
+    objective = _neutralize_objective(state, proposal)
+
+    claim_rows: list[dict[str, Any]] = []
+    for cid, claim in list(claim_registry.items())[:30]:
+        claim_rows.append(
+            {
+                "claim_id": cid,
+                "metric_path": claim.get("metric_path"),
+                "value": claim.get("value"),
+                "unit": claim.get("unit", ""),
+                "sample_size": claim.get("sample_size"),
+                "coverage_status": claim.get("coverage_status", "complete"),
+                "provenance_kind": claim.get("provenance_kind", "deterministic_tool"),
+            }
+        )
+
+    op_digests: list[str] = []
+    for art in artifacts[-10:]:
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        tname = str(art.get("tool_name") or "")
+        digest = str(summary.get("sql") or summary.get("op") or art.get("evidence_type") or "")
+        op_digests.append(f"{tname}: {digest[:180]}")
+
+    audit_events = list(state.get("audit_events") or [])[:6]
+    summary_points = [str(p)[:240] for p in (proposal.get("summary_points") or [])[:8]]
+    premise_verdicts = proposal.get("premise_verdicts") or []
+
+    payload = {
+        "neutral_objective": objective,
+        "verified_claims": claim_rows,
+        "executed_digests": op_digests,
+        "audit_events": audit_events,
+        "proposed_summary_points": summary_points,
+        "proposed_premise_verdicts": premise_verdicts,
+    }
+    return safe_json_dumps(payload, indent=2)
+
+
+def evaluate_layer_b_skeptic(
+    state: dict[str, Any],
+    *,
+    llm_client: Any,
+) -> dict[str, Any]:
+    """Run anchor-isolated Layer B Skeptic Critic ONLY for DEEP_DIVE with live LLM & budget."""
+    t0 = time.perf_counter()
+
+    effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
+    max_loopbacks = _max_loopbacks_for_tier(effort_tier)
+    critic_loopbacks = max(0, int(state.get("critic_loopbacks") or 0))
+
+    if (
+        effort_tier != "DEEP_DIVE"
+        or llm_client is None
+        or not bool(getattr(llm_client, "is_live", False))
+        or critic_loopbacks >= max_loopbacks
+    ):
+        return {
+            "verdict": "PASS",
+            "layer": "B",
+            "triggered_rules": [],
+            "feedback": "",
+            "loopback_round": critic_loopbacks,
+            "latency_ms": round(max(0.0, (time.perf_counter() - t0) * 1000.0), 3),
+            "skipped": True,
+        }
+
+    artifacts = _collect_artifacts(state)
+    claim_registry = _collect_claim_registry(state, artifacts)
+    proposal = _normalize_proposal(state)
+    user_prompt = _build_layer_b_user_prompt(state, claim_registry, artifacts, proposal)
+
+    parsed: dict[str, Any] | None = None
+    try:
+        if callable(getattr(llm_client, "chat_messages", None)):
+            resp = llm_client.chat_messages(
+                [
+                    {"role": "system", "content": _SKEPTIC_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                tools=None,
+                temperature=0.0,
+            )
+            if isinstance(resp, LLMMessageResponse):
+                raw_text = resp.content
+            elif isinstance(resp, dict):
+                raw_text = str(resp.get("content") or "")
+            else:
+                raw_text = str(getattr(resp, "content", "") or "")
+            if raw_text.strip():
+                parsed = _extract_json_dict(raw_text)
+        elif callable(getattr(llm_client, "chat_json", None)):
+            resp_json = llm_client.chat_json(_SKEPTIC_SYSTEM_PROMPT, user_prompt)
+            if isinstance(resp_json, dict):
+                parsed = resp_json
+            elif isinstance(resp_json, str) and resp_json.strip():
+                parsed = _extract_json_dict(resp_json)
+    except Exception as exc:
+        return {
+            "verdict": "PASS",
+            "layer": "B",
+            "triggered_rules": [],
+            "feedback": "",
+            "loopback_round": critic_loopbacks,
+            "latency_ms": round(max(0.0, (time.perf_counter() - t0) * 1000.0), 3),
+            "warnings": [f"Layer B Skeptic Critic skipped due to error: {exc}"],
+        }
+
+    latency_ms = round(max(0.0, (time.perf_counter() - t0) * 1000.0), 3)
+    if not isinstance(parsed, dict):
+        return {
+            "verdict": "PASS",
+            "layer": "B",
+            "triggered_rules": [],
+            "feedback": "",
+            "loopback_round": critic_loopbacks,
+            "latency_ms": latency_ms,
+        }
+
+    raw_verdict = str(parsed.get("verdict") or "PASS").strip().upper()
+    raw_issues = parsed.get("issues")
+    issues = (
+        [str(x).strip() for x in raw_issues if str(x).strip()]
+        if isinstance(raw_issues, list)
+        else ([str(raw_issues).strip()] if raw_issues else [])
+    )
+    actionable_fix = str(parsed.get("actionable_fix") or "").strip()
+
+    if raw_verdict == "LOOPBACK" and (issues or actionable_fix):
+        fb = actionable_fix or "；".join(issues)
+        if critic_loopbacks < max_loopbacks:
+            return {
+                "verdict": "LOOPBACK_TO_PLANNER",
+                "layer": "B",
+                "triggered_rules": ["LAYER_B_SKEPTIC"],
+                "feedback": f"Layer B 独立审慎复核打回：{fb}",
+                "issues": issues,
+                "loopback_round": critic_loopbacks + 1,
+                "latency_ms": latency_ms,
+            }
+        return {
+            "verdict": "BUDGET_FREEZE",
+            "layer": "B",
+            "triggered_rules": ["LAYER_B_SKEPTIC"],
+            "feedback": f"Layer B 审慎提示（已达最大回环预算）：{fb}",
+            "issues": issues,
+            "loopback_round": critic_loopbacks,
+            "latency_ms": latency_ms,
+        }
+
+    return {
+        "verdict": "PASS",
+        "layer": "B",
+        "triggered_rules": [],
+        "feedback": "",
+        "issues": issues,
+        "loopback_round": critic_loopbacks,
+        "latency_ms": latency_ms,
+    }
+
+
+# ---------------- Unified Critic Gate Entrypoint ----------------
+
+
+def evaluate_critic_gate(
+    state: dict[str, Any],
+    *,
+    llm_client: Any = None,
+) -> dict[str, Any]:
+    """Evaluate 2-layer Anti-Bias Critic Gate (Layer A always; Layer B only on DEEP_DIVE)."""
+    layer_a = evaluate_layer_a_gate(state)
+    if layer_a["verdict"] != "PASS":
+        return layer_a
+
+    effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
+    max_loopbacks = _max_loopbacks_for_tier(effort_tier)
+    critic_loopbacks = max(0, int(state.get("critic_loopbacks") or 0))
+
+    if (
+        effort_tier == "DEEP_DIVE"
+        and llm_client is not None
+        and bool(getattr(llm_client, "is_live", False))
+        and critic_loopbacks < max_loopbacks
+    ):
+        layer_b = evaluate_layer_b_skeptic(state, llm_client=llm_client)
+        merged_warnings = list(layer_a.get("warnings") or []) + list(layer_b.get("warnings") or [])
+        result = {
+            "verdict": layer_b["verdict"],
+            "layer": "B",
+            "triggered_rules": list(layer_b.get("triggered_rules") or []),
+            "feedback": str(layer_b.get("feedback") or ""),
+            "loopback_round": int(layer_b.get("loopback_round") or critic_loopbacks),
+            "latency_ms": round(float(layer_a["latency_ms"]) + float(layer_b["latency_ms"]), 3),
+        }
+        if merged_warnings:
+            result["warnings"] = merged_warnings
+        if layer_b.get("issues"):
+            result["issues"] = layer_b["issues"]
+        return result
+
+    return layer_a
+
+
+__all__ = [
+    "evaluate_critic_gate",
+    "evaluate_layer_a_gate",
+    "evaluate_layer_b_skeptic",
+]

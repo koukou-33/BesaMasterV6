@@ -12,11 +12,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 import math
 import re
-from typing import Any
+from typing import Any, Literal
 
-from .schemas import ClaimableMetric, ToolArtifact, VerifiedClaim
+from .schemas import ClaimableMetric, PremiseVerdict, ToolArtifact, VerifiedClaim
 
-_CLAIM_TAG_RE = re.compile(r"\{\{\s*claim:([A-Za-z0-9_\-]+)\s*\}\}")
+_CLAIM_TAG_RE = re.compile(r"\{\{\s*(?:claim:)?([A-Za-z0-9_.$:\-\[\]]+)\s*\}\}")
 
 # [v6.2] 射频频段/3GPP 频段代号与数字前置型中文无线实体标签（严格正负号/词边界防护，绝不盲目豁免 +4.9 或 4.9 dB）
 _RF_BAND_UNIT_ALTS = (
@@ -49,7 +49,7 @@ _RF_BAND_AND_PREFIX_ENTITY_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 # 严禁通过用户 domain_facts 豁免的实测统计量纲黑名单（凡紧随以下统计单位的数字必须 100% 源自 {{claim:id}}）
-_STAT_UNIT_BODY = r"(?:%|pp|pct|dBm|dBi|dBc|dB|Ts|μs|us|ns|ms|s|Bytes?/RB|B/RB|bps/Hz|bit/s/Hz|[GMk]?bps|σ|sigma|倍)"
+_STAT_UNIT_BODY = r"(?:%|pp|pct|dBm|dBi|dBc|dB|Ts|μs|us|ns|ms|s|Bytes?/RB|B/RB|bps/Hz|bit/s/Hz|[GMk]?bps|σ|sigma|倍|x)"
 _STAT_METRIC_UNIT_GUARD_RE = re.compile(rf"^\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_])", re.IGNORECASE)
 _STATISTICAL_CLAIM_UNITS_RE = _STAT_METRIC_UNIT_GUARD_RE
 _CONTAINS_STAT_METRIC_RE = re.compile(
@@ -377,6 +377,69 @@ def _numbers_match(
     return False
 
 
+def claimable_metric_to_verified_claim(
+    claim_id: str,
+    metric: ClaimableMetric | dict[str, Any],
+    *,
+    artifact_id: str = "registry",
+    evidence_kind: Literal["fact", "principle_inference", "boundary"] = "fact",
+) -> VerifiedClaim:
+    """将 ClaimableMetric 规范化为 VerifiedClaim，完整保留 Provenance 2.0 元数据。"""
+    cm = metric if isinstance(metric, ClaimableMetric) else ClaimableMetric.model_validate(metric)
+    return VerifiedClaim(
+        claim_id=str(claim_id),
+        claim_text=cm.label or cm.metric_path or str(claim_id),
+        artifact_id=str(artifact_id),
+        metric_path=cm.metric_path or str(claim_id),
+        value=cm.value,
+        unit=cm.unit,
+        evidence_kind=evidence_kind,
+        provenance_kind=cm.provenance_kind,
+        sql_or_op_digest=cm.sql_or_op_digest,
+        sample_size=cm.sample_size,
+    )
+
+
+def clone_or_normalize_verified_claim(
+    claim: VerifiedClaim | dict[str, Any],
+    *,
+    source_metric: ClaimableMetric | None = None,
+) -> VerifiedClaim:
+    """深拷贝或规范化 VerifiedClaim，确保 Provenance 2.0 字段不丢失并可由源 ClaimableMetric 回填。"""
+    vc = claim.model_copy(deep=True) if isinstance(claim, VerifiedClaim) else VerifiedClaim.model_validate(claim)
+    if source_metric is not None:
+        if vc.provenance_kind == "deterministic_tool" and source_metric.provenance_kind != "deterministic_tool":
+            vc.provenance_kind = source_metric.provenance_kind
+        if vc.sql_or_op_digest is None and source_metric.sql_or_op_digest is not None:
+            vc.sql_or_op_digest = source_metric.sql_or_op_digest
+        if vc.sample_size is None and source_metric.sample_size is not None:
+            vc.sample_size = source_metric.sample_size
+    return vc
+
+
+def _coerce_claims_list(
+    claims: Sequence[VerifiedClaim] | dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]],
+) -> list[VerifiedClaim]:
+    """统一支持 list[VerifiedClaim] 与 dict[claim_id, ClaimableMetric|VerifiedClaim] 两种入参形态。"""
+    if isinstance(claims, dict):
+        out: list[VerifiedClaim] = []
+        for cid, item in claims.items():
+            if isinstance(item, VerifiedClaim):
+                vc = clone_or_normalize_verified_claim(item)
+                if not vc.claim_id:
+                    vc.claim_id = str(cid)
+                out.append(vc)
+            elif isinstance(item, ClaimableMetric):
+                out.append(claimable_metric_to_verified_claim(str(cid), item))
+            elif isinstance(item, dict):
+                if "artifact_id" in item and "evidence_kind" in item:
+                    out.append(clone_or_normalize_verified_claim(item))
+                else:
+                    out.append(claimable_metric_to_verified_claim(str(cid), item))
+        return out
+    return [clone_or_normalize_verified_claim(c) for c in claims]
+
+
 def verify_claims_against_artifacts(
     claims: list[VerifiedClaim],
     artifacts: dict[str, ToolArtifact],
@@ -412,7 +475,8 @@ def verify_claims_against_artifacts(
             continue
 
         if expected_unit and c.unit and expected_unit.lower() != c.unit.lower():
-            if not ({expected_unit.lower(), c.unit.lower()} <= {"ratio", "%"}):
+            unit_pair = {expected_unit.lower(), c.unit.lower()}
+            if not (unit_pair <= {"ratio", "%"} or unit_pair <= {"x", "倍"}):
                 errors.append(
                     f"[{c.claim_id}] 单位不匹配: 声明 {c.unit!r} != 产物单位 {expected_unit!r}"
                 )
@@ -490,7 +554,7 @@ def _render_claim_placeholders(template_or_text: str, claim_map: dict[str, Verif
         elif c.value is None:
             parts.append("NULL（覆盖受限）")
         else:
-            sep = "" if c.unit in ("%", "pp", "") else " "
+            sep = "" if c.unit in ("%", "pp", "x", "") else " "
             parts.append(f"{c.value}{sep}{c.unit}".strip())
             if c.unit:
                 consume = _match_trailing_duplicate_unit(template_or_text[end_pos:], c.unit)
@@ -501,33 +565,35 @@ def _render_claim_placeholders(template_or_text: str, claim_map: dict[str, Verif
     return "".join(parts)
 
 
+_CLAIM_ID_PAT = r"\{\{\s*(?:claim:)?([A-Za-z0-9_.$:\-\[\]]+)\s*\}\}"
+
 _DECREASE_TRANSITION_RE = re.compile(
-    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,8}?)\s*"
+    rf"{_CLAIM_ID_PAT}\s*(?:[^\n,，。；;()（）]{{0,8}}?)\s*"
     r"(?:降至|降到|下降至|下降到|降低至|降低到|跌至|跌到|回落至|回落到|减少至|减少到|"
     r"下滑至|下滑到|衰减至|衰减到|缩减至|缩减到|骤降至|骤降到|剧降至|剧降到|掉至|掉到|下跌至|下跌到|跌落至|跌落到)"
-    r"\s*(?:约|仅|至多|至少)?\s*\{\{claim:(c\d+)\}\}"
+    rf"\s*(?:约|仅|至多|至少)?\s*{_CLAIM_ID_PAT}"
 )
 _INCREASE_TRANSITION_RE = re.compile(
-    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,8}?)\s*"
+    rf"{_CLAIM_ID_PAT}\s*(?:[^\n,，。；;()（）]{{0,8}}?)\s*"
     r"(?:升至|升到|上升至|上升到|升高至|升高到|增至|增到|增加至|增加到|提高至|提高到|"
     r"涨至|涨到|上涨至|上涨到|抬升至|抬升到|攀升至|攀升到|跳升至|跳升到|跃升至|跃升到|拉升至|拉升到)"
-    r"\s*(?:约|仅|至多|至少)?\s*\{\{claim:(c\d+)\}\}"
+    rf"\s*(?:约|仅|至多|至少)?\s*{_CLAIM_ID_PAT}"
 )
 _COMPARE_LOWER_RE = re.compile(
-    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,6}?)\s*(?<!不)(?:低于|小于)\s*(?:[^\n,，。；;()（）]{0,8}?)\s*\{\{claim:(c\d+)\}\}"
+    rf"{_CLAIM_ID_PAT}\s*(?:[^\n,，。；;()（）]{{0,6}}?)\s*(?<!不)(?:低于|小于)\s*(?:[^\n,，。；;()（）]{{0,8}}?)\s*{_CLAIM_ID_PAT}"
 )
 _COMPARE_HIGHER_RE = re.compile(
-    r"\{\{claim:(c\d+)\}\}\s*(?:[^\n,，。；;()（）]{0,6}?)\s*(?<!不)(?:高于|大于)\s*(?:[^\n,，。；;()（）]{0,8}?)\s*\{\{claim:(c\d+)\}\}"
+    rf"{_CLAIM_ID_PAT}\s*(?:[^\n,，。；;()（）]{{0,6}}?)\s*(?<!不)(?:高于|大于)\s*(?:[^\n,，。；;()（）]{{0,8}}?)\s*{_CLAIM_ID_PAT}"
 )
 _SIGNED_DELTA_PATH_RE = re.compile(
-    r"(?:^|\.)(?:delta|rel_pct|diff_delta|step_delta|target_delta|peer_delta|did_delta|x_delta|y_delta)$",
+    r"(?:^|\.)(?:delta|rel_pct|diff_delta|step_delta|target_delta|peer_delta|did_delta|x_delta|y_delta|p50_delta|mean_delta|delta_pct|delta_db|delta_pp)$",
     re.IGNORECASE,
 )
 _DELTA_DECREASE_RE = re.compile(
-    r"(?<!未)(?<!不)(?<!没有)(?:下降|降低|减少|下跌|回落|衰减|下滑|缩减|骤降|剧降)(?:了|约|达|为)?\s*\{\{claim:(c\d+)\}\}"
+    rf"(?<!未)(?<!不)(?<!没有)(?:下降|降低|减少|下跌|回落|衰减|下滑|缩减|骤降|剧降)(?:了|约|达|为)?\s*{_CLAIM_ID_PAT}"
 )
 _DELTA_INCREASE_RE = re.compile(
-    r"(?<!未)(?<!不)(?<!没有)(?:上升|升高|增加|提高|上涨|抬升|攀升|增长|提升)(?:了|约|达|为)?\s*\{\{claim:(c\d+)\}\}"
+    rf"(?<!未)(?<!不)(?<!没有)(?:上升|升高|增加|提高|上涨|抬升|攀升|增长|提升)(?:了|约|达|为)?\s*{_CLAIM_ID_PAT}"
 )
 
 
@@ -662,17 +728,18 @@ def _check_directional_polarity(
 
 def render_and_verify_direct_answer(
     template_or_text: str,
-    claims: list[VerifiedClaim],
+    claims: Sequence[VerifiedClaim] | dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]],
     *,
     extra_exempt_numbers: set[float] | None = None,
     domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
     extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
 ) -> tuple[str, list[str]]:
-    """渲染 `{{claim:id}}` 占位符，并扫描剩余自由文本中是否夹带未核验统计数字与方向极性反转。"""
+    """渲染 `{{claim:id}}` / `{{id}}` 占位符，并扫描剩余自由文本中是否夹带未核验统计数字与方向极性反转。"""
     errors: list[str] = []
-    claim_map = {c.claim_id: c for c in claims}
+    norm_claims = _coerce_claims_list(claims)
+    claim_map = {c.claim_id: c for c in norm_claims}
 
-    # 先检查所有 {{claim:id}} 标签是否合法
+    # 先检查所有 {{claim:id}} / {{id}} 标签是否合法
     for m in _CLAIM_TAG_RE.finditer(template_or_text):
         cid = m.group(1)
         if cid not in claim_map:
@@ -689,7 +756,14 @@ def render_and_verify_direct_answer(
         extra_context_patterns=extra_context_patterns,
     )
 
-    verified_items = [(float(c.value), c.unit) for c in claims if isinstance(c.value, (int, float))]
+    verified_items: list[tuple[float, str]] = [
+        (float(c.value), c.unit)
+        for c in norm_claims
+        if isinstance(c.value, (int, float)) and not isinstance(c.value, bool)
+    ]
+    for c in norm_claims:
+        if isinstance(c.sample_size, int) and not isinstance(c.sample_size, bool) and c.sample_size > 0:
+            verified_items.append((float(c.sample_size), "条"))
     exempt_set = set(_KNOWN_SENTINEL_CONSTANTS) | (extra_exempt_numbers or set())
 
     for m in _NUMBER_TOKEN_RE.finditer(residual):
@@ -729,7 +803,7 @@ def verify_bare_number_free_template(
 
 def diagnose_template_against_claims(
     template_text: str,
-    claims: list[VerifiedClaim],
+    claims: Sequence[VerifiedClaim] | dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]],
     *,
     domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
     strict_placeholder_only: bool = True,
@@ -750,8 +824,9 @@ def diagnose_template_against_claims(
     - `repair_hint`: str（可直接回喂给 LLM 做最小原地替换/删除的中文修复指令）
     - `diagnostics`: list[dict[str, Any]]（细粒度 `VerifierDiagnostic` 结构列表）
     """
-    claim_map = {c.claim_id: c for c in claims}
-    valid_ids_preview = ", ".join(f"{{{{claim:{c.claim_id}}}}}" for c in claims[:16]) or "（当前无可用 claim）"
+    norm_claims = _coerce_claims_list(claims)
+    claim_map = {c.claim_id: c for c in norm_claims}
+    valid_ids_preview = ", ".join(f"{{{{claim:{c.claim_id}}}}}" for c in norm_claims[:16]) or "（当前无可用 claim）"
 
     invalid_claim_tags: list[str] = []
     invalid_claim_ids: list[str] = []
@@ -763,7 +838,8 @@ def diagnose_template_against_claims(
     for m in _CLAIM_TAG_RE.finditer(template_text):
         cid = m.group(1)
         if cid not in claim_map:
-            tag_str = f"{{{{claim:{cid}}}}}"
+            raw_tag = m.group(0)
+            tag_str = f"{{{{claim:{cid}}}}}" if "claim:" in raw_tag else f"{{{{{cid}}}}}"
             if tag_str not in invalid_claim_tags:
                 invalid_claim_tags.append(tag_str)
             if cid not in invalid_claim_ids:
@@ -778,7 +854,7 @@ def diagnose_template_against_claims(
                     "error_kind": "UNDEFINED_CLAIM_TAG",
                     "offending_token": tag_str,
                     "context_snippet": snippet,
-                    "candidate_claims": [f"{{{{claim:{c.claim_id}}}}}" for c in claims[:8]],
+                    "candidate_claims": [f"{{{{claim:{c.claim_id}}}}}" for c in norm_claims[:8]],
                     "fix_instruction": fix_msg,
                 }
             )
@@ -809,8 +885,9 @@ def diagnose_template_against_claims(
 
         matched_claims = [
             c
-            for c in claims
+            for c in norm_claims
             if isinstance(c.value, (int, float))
+            and not isinstance(c.value, bool)
             and _numbers_match(num_val, float(c.value), is_pct_token=is_pct, actual_unit=c.unit)
         ]
         if not strict_placeholder_only and matched_claims:
@@ -866,4 +943,205 @@ def diagnose_template_against_claims(
         "repair_hint": repair_hint,
         "diagnostics": diagnostics,
     }
+
+
+def verify_report_template(
+    template_text: str,
+    claims: Sequence[VerifiedClaim] | dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]],
+    *,
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
+    strict_placeholder_only: bool = True,
+    extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
+    extra_exempt_numbers: set[float] | None = None,
+    target_field: str = "report_markdown",
+) -> dict[str, Any]:
+    """v7.0 统一报告模板核验入口（兼容 `list[VerifiedClaim]` 与 `dict[claim_id, ClaimableMetric]`）。"""
+    return diagnose_template_against_claims(
+        template_text,
+        claims,
+        domain_fact_texts=domain_fact_texts,
+        strict_placeholder_only=strict_placeholder_only,
+        extra_context_patterns=extra_context_patterns,
+        extra_exempt_numbers=extra_exempt_numbers,
+        target_field=target_field,
+    )
+
+
+def _strip_claim_wrapper(raw_id: str) -> str:
+    s = str(raw_id or "").strip()
+    m = _CLAIM_TAG_RE.fullmatch(s)
+    if m:
+        return m.group(1).strip()
+    if s.startswith("claim:"):
+        return s[len("claim:") :].strip()
+    return s
+
+
+def validate_premise_verdicts(
+    premise_verdicts: Sequence[PremiseVerdict | dict[str, Any]],
+    claim_registry: dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]] | Sequence[VerifiedClaim],
+) -> tuple[list[PremiseVerdict], list[str]]:
+    """v7.0 P1-2 结构化用户前提核验（INV-4）：
+    1. 校验每条 PremiseVerdict.verified_claim_id 是否真实存在于 claim_registry（兼容 claim_id 与 metric_path 查找）；
+    2. 当 actual_numeric_value 为 None 时自动从引擎 Claim 回填，非 None 时校验数值一致性（不一致以引擎实测值为准）；
+    3. 基于 expected_direction（UP/DOWN/HIGHER/LOWER/EXISTS/ZERO）与实测数值符号执行 0-LLM 确定性极性裁决，
+       发现方向矛盾时强制覆写 verdict='REFUTED' 并返回 violation_messages。
+    """
+    by_id: dict[str, ClaimableMetric | VerifiedClaim] = {}
+    by_path: dict[str, tuple[str, ClaimableMetric | VerifiedClaim]] = {}
+
+    if isinstance(claim_registry, dict):
+        for raw_key, raw_item in claim_registry.items():
+            key = str(raw_key).strip()
+            if isinstance(raw_item, (ClaimableMetric, VerifiedClaim)):
+                obj: ClaimableMetric | VerifiedClaim = raw_item
+            elif isinstance(raw_item, dict):
+                if "artifact_id" in raw_item and "evidence_kind" in raw_item:
+                    obj = VerifiedClaim.model_validate(raw_item)
+                else:
+                    obj = ClaimableMetric.model_validate(raw_item)
+            else:
+                continue
+            by_id[key] = obj
+            mp = str(getattr(obj, "metric_path", "") or "").strip()
+            if mp and mp not in by_path:
+                by_path[mp] = (key, obj)
+    else:
+        for raw_vc in claim_registry or []:
+            vc = clone_or_normalize_verified_claim(raw_vc)
+            by_id[vc.claim_id] = vc
+            if vc.metric_path and vc.metric_path not in by_path:
+                by_path[vc.metric_path] = (vc.claim_id, vc)
+
+    validated: list[PremiseVerdict] = []
+    violations: list[str] = []
+    eps = 1e-6
+
+    for idx, raw_pv in enumerate(premise_verdicts or []):
+        try:
+            pv = (
+                raw_pv.model_copy(deep=True)
+                if isinstance(raw_pv, PremiseVerdict)
+                else PremiseVerdict.model_validate(raw_pv)
+            )
+        except Exception as exc:
+            violations.append(f"[premise#{idx}] PremiseVerdict 结构非法: {exc}")
+            continue
+
+        clean_cid = _strip_claim_wrapper(pv.verified_claim_id)
+        pv.verified_claim_id = clean_cid
+
+        resolved_claim = by_id.get(clean_cid)
+        if resolved_claim is None and clean_cid in by_path:
+            canonical_key, resolved_claim = by_path[clean_cid]
+            pv.verified_claim_id = canonical_key
+
+        if resolved_claim is None:
+            violations.append(
+                f"[{pv.premise_id}] verified_claim_id={clean_cid!r} 不存在于已核验 Claim 注册表中，无法确认前提。"
+            )
+            pv.verdict = "INCONCLUSIVE"
+            validated.append(pv)
+            continue
+
+        claim_val = getattr(resolved_claim, "value", None)
+        claim_unit = str(getattr(resolved_claim, "unit", "") or "")
+
+        if isinstance(claim_val, (int, float)) and not isinstance(claim_val, bool) and math.isfinite(float(claim_val)):
+            actual_f = float(claim_val)
+            if pv.actual_numeric_value is None:
+                pv.actual_numeric_value = actual_f
+            else:
+                claimed_f = float(pv.actual_numeric_value)
+                if not _numbers_match(
+                    claimed_f,
+                    actual_f,
+                    is_pct_token=(claim_unit == "%"),
+                    actual_unit=claim_unit,
+                ):
+                    violations.append(
+                        f"[{pv.premise_id}] actual_numeric_value={claimed_f:g} 与引擎 Claim "
+                        f"{pv.verified_claim_id} 实测值 {actual_f:g} 不一致，已强制以引擎实测值为准。"
+                    )
+                    pv.actual_numeric_value = actual_f
+
+            exp = pv.expected_direction
+            if exp in ("DOWN", "LOWER"):
+                if actual_f > eps:
+                    if pv.verdict != "REFUTED":
+                        violations.append(
+                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp}，但 {pv.verified_claim_id} "
+                            f"实测值={actual_f:g} 为正值，已强制判定为 REFUTED。"
+                        )
+                        pv.verdict = "REFUTED"
+                elif actual_f < -eps:
+                    if pv.verdict == "REFUTED":
+                        violations.append(
+                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
+                            f"实测值={actual_f:g} 为负值，不应标为 REFUTED，已更正为 CONFIRMED。"
+                        )
+                        pv.verdict = "CONFIRMED"
+                elif pv.verdict == "CONFIRMED":
+                    violations.append(
+                        f"[{pv.premise_id}] 前提预期 {exp} 但 {pv.verified_claim_id} 实测变化为零，判定降级为 INCONCLUSIVE。"
+                    )
+                    pv.verdict = "INCONCLUSIVE"
+            elif exp in ("UP", "HIGHER"):
+                if actual_f < -eps:
+                    if pv.verdict != "REFUTED":
+                        violations.append(
+                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp}，但 {pv.verified_claim_id} "
+                            f"实测值={actual_f:g} 为负值，已强制判定为 REFUTED。"
+                        )
+                        pv.verdict = "REFUTED"
+                elif actual_f > eps:
+                    if pv.verdict == "REFUTED":
+                        violations.append(
+                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
+                            f"实测值={actual_f:g} 为正值，不应标为 REFUTED，已更正为 CONFIRMED。"
+                        )
+                        pv.verdict = "CONFIRMED"
+                elif pv.verdict == "CONFIRMED":
+                    violations.append(
+                        f"[{pv.premise_id}] 前提预期 {exp} 但 {pv.verified_claim_id} 实测变化为零，判定降级为 INCONCLUSIVE。"
+                    )
+                    pv.verdict = "INCONCLUSIVE"
+            elif exp == "EXISTS":
+                if actual_f <= eps:
+                    if pv.verdict != "REFUTED":
+                        violations.append(
+                            f"[{pv.premise_id}] 存在性冲突：前提预期 EXISTS，但 {pv.verified_claim_id} "
+                            f"实测值={actual_f:g} 非正值，已强制判定为 REFUTED。"
+                        )
+                        pv.verdict = "REFUTED"
+                elif pv.verdict == "REFUTED":
+                    violations.append(
+                        f"[{pv.premise_id}] 存在性冲突：前提预期 EXISTS 且 {pv.verified_claim_id} "
+                        f"实测值={actual_f:g} 为正值，不应标为 REFUTED，已更正为 CONFIRMED。"
+                    )
+                    pv.verdict = "CONFIRMED"
+            elif exp == "ZERO":
+                if abs(actual_f) > eps:
+                    if pv.verdict != "REFUTED":
+                        violations.append(
+                            f"[{pv.premise_id}] 零值前提冲突：前提预期 ZERO，但 {pv.verified_claim_id} "
+                            f"实测值={actual_f:g} 非零值，已强制判定为 REFUTED。"
+                        )
+                        pv.verdict = "REFUTED"
+                elif pv.verdict == "REFUTED":
+                    violations.append(
+                        f"[{pv.premise_id}] 零值前提冲突：前提预期 ZERO 且 {pv.verified_claim_id} "
+                        f"实测值为零，不应标为 REFUTED，已更正为 CONFIRMED。"
+                    )
+                    pv.verdict = "CONFIRMED"
+        elif claim_val is None:
+            violations.append(
+                f"[{pv.premise_id}] Claim {pv.verified_claim_id} 实测值为 NULL（覆盖受限或空集），判定降级为 INCONCLUSIVE。"
+            )
+            pv.verdict = "INCONCLUSIVE"
+
+        validated.append(pv)
+
+    return validated, violations
+
 
