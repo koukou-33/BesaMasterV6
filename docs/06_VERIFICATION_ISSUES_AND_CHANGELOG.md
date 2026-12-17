@@ -48,7 +48,10 @@
 | **V-48** | 2026-12-15 | **真实 LLM（DeepSeek-Chat）在线评测 6 项生产级缺陷闭环修复**（`LIVE-01~06`） | 根治真实在线大模型直连评测暴露的 6 项生产级问题：正交诊断域切换（如 TA → SPF `FEATURE_AUDIT`）强制 `INIT_OR_SWITCH_PLAN` 归档旧计划并清空泄漏的局部 25s 时间窗（`LIVE-01`）；加固 RL-5 后置护栏，3 份数据横向对比强锁 `MULTI_BENCHMARK` 不卡 HITL、含控制指令与指标观测追问强锁 `METRIC_OBSERVE` 不丢图（`LIVE-02`）；统一 `extract_cell_display_id()` 同时兼容 ETL `{logicCellId}_{l2PhyCellInst}` 与旧桩 `{inst}_{logicCell}` 消除 `1=4.9GHz` 展示反转（`LIVE-03`）；`_render_claim_placeholders()` 折叠尾随重复单位并保护中文复合词与英文前缀（`LIVE-04`）；Verify-Repair 升级为差量精简载荷与单层局部修复，大幅削减修复轮 Token 并收紧首轮零裸数字 Prompt（`LIVE-05`）；全局 `OBSERVE` 首次引入局部时间窗强制收敛至 `NARROW_SCOPE` / `LOCALIZE`（`LIVE-06`） | `e4a3ac2` | 已修复并回归通过 |
 | **V-49** | 2026-12-15 | **MT02 T6 归档重激活防 `CROSS_PLAN_CORRELATE` 误判与焦点时间窗一致性加固**（`LIVE-07`） | 真实 DeepSeek 复测 MT02 T6（`"回到刚才SFN 151的TA突变，如果101改成3.5G小区呢"`）将显式回切误判为 `CROSS_PLAN_CORRELATE`，导致停留在 SPF 计划沿用 `wall_time_range=None` 形成 `sfn=151` 与 `wtr=None` 矛盾态；新增 `should_force_archived_plan_reactivation()` 在在线解释器与记忆归约器双层强锁回切重激活至 `INIT_OR_SWITCH_PLAN`（恢复原 `wall_time_range` 与 `event_anchor` 并清空误判 `linked_plan_ids`），同时明晰在线 Prompt 边界并保持 MT03 真实跨计划关联不受影响 | `a0d7ed8` | 已修复并回归通过 |
 | **V-50** | 2026-12-16 | **真实在线意图盲区、无线高级排障与纯 L2 537 全链路 0 崩溃修复**（`IB-01`~`IB-08`） | 针对生产实测暴露的 8 项意图盲区与纯 L2 537 崩溃问题完成闭环修复：纯 L2 537 全工具无缝视图绑定 `bind_primary_metric_view()`（补齐 `bler`/`harqNackFlag` 字典与 ETL 数值转型、`rank>1` 误码分组交叉只读 SQL、`schRank↔bler` 同轴相关性与双面板图、SPF 缺失诚实边界、`record_id` 回查，全链路 0 崩溃，`IB-08`）；补全 `bfgain`/`postSinr` 数组别名、首轮 `sfn` 精确锚定与单秒 `[-15s,+10s]` 自动展宽、新增 `SWITCH_DRIVEN` vs `MEASUREMENT_DRIVEN` 开关/测量双工况归因（`IB-03`）；开放式单指标相关性探索保留 `METRIC_COUPLING` 1-to-N 扫描不降级（`IB-02`）；时频域干扰分布产出 `symIdx` 子群排行 + `freqAntNi[*]` 频域极差 + `SYM_RB` 热力图（`IB-01`）；全量硬词锁接入否定前缀感知 `_has_non_negated_match()` 消除否定前置句劫持（`IB-04`）；扩展 L1×L2 跨层吞吐/权值触发与按 AMBR 兼看特性+rank/MCS `full` 模式（`IB-05`）；多数据集模糊指代触发 `WAITING_HITL` 且双集单跑显式声明作用域与排除组（`IB-06`）；单轮多意图复合问句并发执行并完整呈现全部子任务结论（`IB-07`） | `2cdb764` | 已修复并回归通过 |
-| **V-51** | 2026-12-16 | **系统级鲁棒性总收口 3 项隐蔽缺陷修复**（`ROB-01`、`POL-01`、`ROB-02`） | 针对 4 大系统级压测与真 LLM 人工审读发现的最后 3 项收口缺陷完成闭环治理：在 `render_chart.py` 为全 NULL 被稀疏裁剪的缺失指标增加前置守卫，返回合法空图 Spec 与友好边界说明彻底根治 `BinderException`（`ROB-01`）；在 `verifier.py` 新增确定性方向极性核验 `_check_directional_polarity()`（拦截「从低值降至高值」「从高值升至低值」「大小关系反转」及有符号差值方向矛盾并触发 Loop 3 自修复），并在 `synthesizer.py` 新增规则 5 严禁迎合用户错误前提（`POL-01`）；为 `langgraph_checkpoints.sqlite` 启用 `PRAGMA auto_vacuum=INCREMENTAL` 并新增 `prune_session_checkpoints()`，轮末压缩当前线程中间 superstep/writes 并按每会话最近 3 轮滑窗清理历史已完结线程（100% 保护 `WAITING_HITL` 断点），消除 20 轮长会话 11.4 MB 存储膨胀（`ROB-02`） | 当前提交 | 已修复并回归通过 |
+| **V-51** | 2026-12-16 | **系统级鲁棒性总收口 3 项隐蔽缺陷修复**（`ROB-01`、`POL-01`、`ROB-02`） | 针对 4 大系统级压测与真 LLM 人工审读发现的最后 3 项收口缺陷完成闭环治理：在 `render_chart.py` 为全 NULL 被稀疏裁剪的缺失指标增加前置守卫，返回合法空图 Spec 与友好边界说明彻底根治 `BinderException`（`ROB-01`）；在 `verifier.py` 新增确定性方向极性核验 `_check_directional_polarity()`（拦截「从低值降至高值」「从高值升至低值」「大小关系反转」及有符号差值方向矛盾并触发 Loop 3 自修复），并在 `synthesizer.py` 新增规则 5 严禁迎合用户错误前提（`POL-01`）；为 `langgraph_checkpoints.sqlite` 启用 `PRAGMA auto_vacuum=INCREMENTAL` 并新增 `prune_session_checkpoints()`，轮末压缩当前线程中间 superstep/writes 并按每会话最近 3 轮滑窗清理历史已完结线程（100% 保护 `WAITING_HITL` 断点），消除 20 轮长会话 11.4 MB 存储膨胀（`ROB-02`） | `ea50efc` | 已修复并回归通过 |
+| **V-52** | 2026-12-16 | **真实场测实用性与 Web 工作台可用性 13 项缺陷闭环**（`UAT-01~06`、`UX-01~07`） | 修复 L2 537 字符串 `ambr`/`tb0AckNack` 转型抹空与自然排序、平稳白噪声伪变点与大气波导机理召回、因果图剥离被动 `codeUsrSpfFlag` 防 `H4` 反超 `H1`、多源字段校验、多指标补采与 `Slot×Sym×Ktc×RB` 四维干扰热力图，并完成左侧双源勾选补挂、多面板防截断与紧凑回查表等 7 项前端体验升级 | `b40c20e` | 已修复并回归通过 |
+| **V-53** | 2026-12-16 | **双源下“按 AMBR 查 L1 指标变化与分布”防误劫持** | 隔离仅以 `ambr` 作为分组维度查看 L1 指标（干扰/RSRP/SINR/TA）与固化 5 步跨层联合分析，在 DuckDB `v_l1_srs_valid`/`raw` 零膨胀投影 `crnti→ambr` 并支持分 AMBR 统计、散点与时频热力图分面 | `97d9676` | 已修复并回归通过 |
+| **V-54** | 2026-12-16 | **外场泛化盲区、防偏差与系统内存/时延问题基线归档及 `v7.0-Lean` 架构定稿**（`GEN-01`、`SOL-01`、`BIAS-01~03`、`SYS-01~03`） | 系统性归档 `97d9676` 基线实测与研发×测试联合评审识别的 **5 大业务/无线防偏差问题**（`G2~G5` 未见长尾组合泛化撞墙、多轮追问 A/B 双臂隐式丢 B 组、`dBm` 裸算术 `AVG` 与正哨兵指数溢出、`G4` 禁口算差值失真与手填 Claim 伪造风险、区分描述与因果的混杂/反迎合/残余深挖门禁）与 **3 大系统/安全/时延问题**（现网 `run_safe_sql_tool` 锁盘前 5 视图 `SELECT *` 全表物化 4,000 列 OOM 隐患、本地 Windows 子进程逃逸/冷启与 `where_sql` 旁路注入防护、串行多轮 LLM 时延膨胀与多轨状态割裂），收敛输出 `v7.0-Lean` 架构与 30 题 Holdout 盲测详设定稿（`docs/09`、`docs/10`） | `fba8ed2`+ | 基线已立项定稿（待 Phase 0~2 闭环验收） |
 
 ---
 
@@ -845,9 +848,53 @@
   - 在 `tests/test_v62_uat_and_ux_fixes.py` 新增 `test_v53_per_ambr_l1_interference_query_not_hijacked_to_joint_analysis`（含正向分 AMBR 干扰变化+分布+双图分面验证与负向 AMBR SPF 特性审计保活验证）；
   - 全量门禁：`srs-agent validate` 100% PASS、`pytest -q` **121/121 PASS**、`evals/run_eval.py` **30/30 PASS**、`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` **7/7 PASS（`STDERR_BYTES=0`）**。
 
+---
 
+### V-54：外场泛化盲区、防偏差与系统内存/时延问题基线归档及 BesaMaster `v7.0-Lean` 架构定稿（`GEN-01`、`SOL-01`、`BIAS-01~03`、`SYS-01~03`）
 
+- **复盘背景与基线锚点**：
+  - 基于 `main @ 97d9676` 完成外场 4 大实战案例 + 5 项未见工程泛化探针（`G1~G5`）实测，并经研发与测试联合架构评审，系统性梳理出制约 Agent 自由度、无偏差数据处理、跨轮深挖与本地 Windows/DeepSeek 稳定落地的 **8 大核心问题基线（5 项业务与无线防偏差问题 + 3 项系统内存/安全/时延架构问题）**，统一收敛承载至 `v7.0-Lean` 详细设计与测试签收基线（见 `docs/09_V70_CODEAGENT_ARCHITECTURE_AND_DETAILED_DESIGN.md` 与 `docs/10_V70_CODEAGENT_TEST_AND_EVAL_DESIGN.md`）。
 
+- **一、业务泛化与无线统计防偏差问题基线（5 项）**：
+  1. **`GEN-01`（P0 · 静态 10 类意图与固定剧本无法承载外场长尾组合深挖，对应探针 `G2~G5`）**：
+     - **复现与业务痛点**：未预置剧本的外场自由工程问题在 `97d9676` 上普遍失灵——① **`G2`**：找出 L2 537 高误码 Top-3 `crnti` 再跨表反查 L1 SRS 信道质量与带宽；② **`G3`**：多条件联合阈值切片（如 `101` 小区 `preSinr < 6 & taValue < 20` 样本数与 RSRP 中位数，含 `cnt=0` 空集边界）易被误判为 `DATA_AUDIT` 全表盘点；③ **`G4`**：跨符号差值（`sym10/11` 相对 `sym13`）在前后半段的二次变化量；④ **`G5`**：针对 `AMBR=1000M` 限制 `schRank <= 2` 的 What-If 反事实 BLER 与吞吐估算。此前每遇新组合（如 `IB-08`、`V-53`）需跨 5~10 个文件堆叠正则与硬编码分支，维护成本不可持续。
+     - **根因定位**：`agent/harness_nodes.py::harness_planner_node()` 虽装配了 `ContextAssembler` 但未调用 LLM 自主规划；单纯依赖“固定句式 + 填参数”（如已膨胀至 1,274 行的 `tools/compute_stats.py`）无法穷举多步 CTE 窗口推导、跨表动态 `JOIN` 与自定义衍生公式。
+     - **收敛方案（黄金分工）**：确立 **`run_stat_tool`（6 大参数化确定性统计原语，固定算法骨架填参直查 `TEMP VIEW` 门牌号零复制） + `run_sql`（五重受控自由 DuckDB SQL，覆盖多步 CTE / 跨层 `JOIN` / `NTILE` / `FILTER` 反事实）** 协同体系，配套 `discover_workspace`（4,000 列语义检索）与 `load_skill`（按需渐进披露诊断 SOP）。
+  2. **`SOL-01`（P0 · 多轮追问 A/B 双臂挂载会话隐式丢弃 B 组退化为单臂分析）**：
+     - **复现与业务痛点**：会话同时挂载并启用 `A` / `B` 双臂数据集，首轮对比正常，次轮简短追问（如“那在 `symIdx=10` 上差多少？”未重复提及“对比/两组”）时回退 `SINGLE` 绑定仅查第 1 份数据集，静默丢弃 B 组导致多轮对比断链。
+     - **根因定位**：`agent/redlines.py::_resolve_dataset_bindings()` 在非 `AB_COMPARISON` 主意图下默认回落 `{"SINGLE": enabled_ids[0]}`，未将 `has_ab_arms` 作为会话级常驻约束透传锁定。
+     - **收敛方案**：只要会话同时启用 `A` 与 `B` 双臂（`has_ab_arms == True`）且用户未显式限定单组，`intake_guard` 无条件锁定双臂数据集并将 `role_arm` 分组要求与上轮双臂 `ArtifactRef` 摘要常驻注入主脑上下文；Layer A `INV-5` 对单臂漏查执行确定性回环补齐。
+  3. **`BIAS-01`（P0 · 自由 SQL 对 `dBm` 绝对功率列裸调算术 `AVG()` 失真与正大哨兵指数溢出）**：
+     - **业务风险**：大模型极易对 `usrRsrp` / `srsUeNiDb` / `isRsrp` 等对数域功率列写算术 `AVG(col)`（如 `-70 dBm` 与 `-100 dBm` 各半误算为 `-85 dBm`，真实线性均值应为 `-73.0 dBm`）；且若列内残留未入字典正大哨兵（如 `32767`），`POWER(10.0, x/10.0)` 会直接溢出为 `DOUBLE Inf`。
+     - **收敛方案**：在 `data/duckdb_session.py` 预注册带 `[-200, 100] dBm` 安全区间过滤的 `rf_dbm_mean(x)` 及 `rf_p50`/`rf_p95`/`rf_iqr` 只读宏；在 `safe_sql.py` C++ AST 层联动 `v1.yaml` 精准阻断对 `dBm` 绝对功率列的裸 `AVG()`（穿透 `CAST`/`TRY_CAST`，保留相对差值 `dB` 合法统计），返回宏改写指令引导 1 步自修。
+  4. **`BIAS-02`（P0 · `G4` 差值禁口算失真与“LLM 手填 Claim 伪造零幻觉”信任边界风险）**：
+     - **业务风险**：① `verifier.py` 禁止模型口算减法，若 SQL 仅查出单点中位数未直接产出差值列，模型被迫放弃定量差值或乱套旧数（`G4` 现象）；② 若允许 LLM 自行调用 `emit_claim(value, is_exact_ratio)` 手填数值，错误算术或漏标流控 `partial` 的精确比率将被洗白绕过 `verifier.py`。
+     - **收敛方案**：实施 **100% 引擎级单向 Provenance 2.0**——严禁 LLM 手填数值，所有 `ClaimableMetric` 仅由 DuckDB 查询结果行或 `run_stat_tool` 引擎自动生成，由引擎根据 `v_audit_rows > 0` 强制打标 `coverage_status="partial"` 并注入真实 `sample_size`；规范所有差值/变化率必须在 SQL `SELECT` 中直接算出 `delta` / `ratio_pct` 列。
+  5. **`BIAS-03`（P1 · 混杂审计误伤描述性查询、反向前提迎合、轮发权重与高残余深挖闭环）**：
+     - **业务风险**：变带宽 `freqUserRbNum` 混杂易致辛普森悖论、1T4R/2T4R 混排未去重易放大 2 倍权重、用户反向错误前提易诱发模型迎合；但若对纯描述性查看也强拦混杂审计会增加无谓回环（`P1-1`），靠中文正则猜极性方向也存在脆弱边界（`P1-2`）。
+     - **收敛方案**：建立 `<5ms` 0-LLM `Layer A` 科学不变量门禁（`INV-1~INV-6`）——按 `ConclusionKind` 区分纯描述观测（直接放行）与因果/优劣/收益定性（必查 `audit_confounders`）；以结构化 `premise_verdicts` 绑定引擎实测差值符号做 0-LLM 反迎合校验；强锁混合流数下的 `sounding_round` 去重口径；对高残余未生效样本（`>5%`）自动联动泛化的 `decision_stump_scan` 挖掘隐藏门槛特征。
 
+- **二、系统架构、本地 Windows 内存安全与 DeepSeek 时延/成本问题基线（3 项）**：
+  6. **`SYS-01`（P0 · 现网 `run_safe_sql_tool` 断盘前 5 视图 `SELECT *` 全表物化导致 4,000 列宽表 OOM 地雷）**：
+     - **现网代码定位**：`tools/drilldown_and_sql.py:167-182`。
+     - **根因定位**：执行 `SET enable_external_access = false;` 切断磁盘权限后，指向 Parquet 的 `TEMP VIEW` 门牌号无法再回查磁盘；现网代码为此在断盘前对全部 5 张活跃视图执行了 `CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname}` 全量复制（且限制 `memory_limit="512MB"`）。在 `SQL-First` 高频查询真实外场 200MB / ~4,000 列宽表时，哪怕 SQL 仅查 2 列也会解压复制双份 4,000 列全表（`valid` + `raw`），必然触发 Windows OOM 或 2~3s 延迟。
+     - **收敛方案**：升级为 **C++ AST 驱动的按需表+列裁剪极窄物化**——断盘前从已校验 AST 精确提取实际引用的视图与列名集合，仅复制命中的表与列（`COUNT(*)` 仅投射单列，禁止宽表无小 `LIMIT` 的裸 `SELECT *`，且严禁将 `v_l1_srs_arrays` 纳入物化，长数组统一走 `array_channel_stats` 按 `rxAntNum` 流式聚合），再执行 `SET enable_external_access = false;`，将单次物化开销从数百 MB 压降至 `< 2MB`（`< 20ms`）。
+  7. **`SYS-02`（P0 · 本地 Windows 子进程沙箱逃逸/冷启风险规避与 `where_sql` 旁路注入封堵）**：
+     - **根因定位**：本地 Windows 无 Docker 下，纯 CPython AST 黑白名单无法彻底封死 `str.format`、无双下划线帧属性 `gi_frame.f_builtins` 穿透及科学计算库 C 级文件 I/O，且 `spawn` 冷启耗时 1.5~3.5s；同时 `run_stat_tool` 接收的自定义条件片段若直接拼接可能绕过 `safe_sql`。
+     - **收敛方案**：Phase 1~2 砍掉 Python 子进程沙箱，保持本地 Windows 纯单进程零冷启架构（毫秒级 `con.interrupt()` 强中断、零孤儿进程、零 Parquet 句柄锁）；`run_stat_tool` 所有 `where_sql` / `group_a_where` / `target_condition_sql` 参数强制拼装通过 `safe_sql.validate_readonly_sql` C++ AST 白名单校验。
+  8. **`SYS-03`（P0/P1 · 串行多轮 LLM 时延膨胀、多轨状态割裂、Claim 上下文膨胀与 DeepSeek 双协议容错）**：
+     - **根因定位**：① 独立 Node 1 LLM + 多步规划 + 默认 Skeptic Critic + 合成会产生 6~12 次串行调用（35~80s）；② 在线自然语言快轨白名单与中途跨轨升级易重演误劫持与状态撕裂；③ 明细 SQL 若无上限注册 Claim 会撑爆 Node 5 上下文推高 Verify-Repair（`P1-3`）。
+     - **收敛方案**：① **在线统一单环**：Node 1 改为 100% 0-LLM `intake_guard`（仅放行 `RL-1~3`、`Tier-0` 纯事实复用与显式按钮参数 `explicit_shortcut="joint_5step"`，并保留 0-LLM 事实抽取保活 `MT01~MT07`），其余 100% 自然语言提问直入 `investigator_agent`，日常 `STANDARD` 收敛至 **2~4 次 LLM（P50 ≤ 12s，P95 ≤ 22s）**，`Skeptic Critic` 仅在手动开启 `DEEP_DIVE` 时触发；② `InternalLLMClient.chat_messages` 支持 `native_tools` / `json_codeact` 自动降级并逐字节锁定 `messages[0]` 静态前缀（目标 KV Cache 命中率 `≥ 65%`）；③ `run_sql` 返回 `>15` 行时仅取 Top-12 注册 Claim，缺列报错自动回传 Top-5 相似列名，连续报错满 2 次或超时优雅降级兜底（0 次 HTTP 500）。
 
+- **三、问题基线 → 研发阶段 → 量化验收门禁追踪矩阵**：
 
+| 问题基线编号 | 类别 | 现网关联模块 | 计划闭环阶段 | 绑定自动化测试 / Holdout 盲测门禁 |
+| :--- | :--- | :--- | :---: | :--- |
+| **`SOL-01`** | 多轮业务状态 | `agent/redlines.py`、`agent/harness_nodes.py` | **Phase 0 ~ 1** | `BT-08`、`tests/test_v70_intake_and_sol01.py`、20 轮混合压测 |
+| **`GEN-01`** (`G2~G5`) | 外场泛化自由度 | `agent/investigator.py`、`tools/drilldown_and_sql.py`、`tools/stat_tools.py` | **Phase 1 ~ 2** | `OM-01~OM-20`（实网盲测 Phase 1 `≥85%` 且 `G2~G5` 4/4，Phase 2 `≥90%`） |
+| **`SYS-01`** | 4,000 列宽表零 OOM | `safe_sql.py`、`tools/drilldown_and_sql.py` | **Phase 1** | `SQL-13~17`（4,000 列×10,000 行 `256MB` 限额下 `<50ms` 零 OOM） |
+| **`BIAS-01`** | 射频功率物理量纲 | `data/duckdb_session.py`、`safe_sql.py` | **Phase 1** | `BT-01`、`SQL-18~23`（裸 `AVG(dBm)` 100% 拦截 + `32767` 零 `Inf` 溢出） |
+| **`BIAS-02`** | 引擎单向造 Claim | `tools/drilldown_and_sql.py`、`tools/stat_tools.py`、`verifier.py` | **Phase 1** | `OM-03`(`G4`)、`BT-04`、`BT-09`、`SQL-25~26`（终稿裸数字 `= 0`） |
+| **`SYS-03`** | 统一单环与时延/容错 | `llm/client.py`、`agent/investigator.py`、`agent/harness_nodes.py` | **Phase 1** | `tests/test_v70_llm_protocol.py`、实网 `STANDARD` P50 `≤12s` / KV Cache `≥65%` |
+| **`SYS-02`** | Windows 单进程与防注入 | `tools/stat_tools.py`、`safe_sql.py` | **Phase 1 ~ 2** | `SQL-01~12`、`test_v70_stat_tools_accuracy.py`（`where_sql` 注入 100% 阻断） |
+| **`BIAS-03`** | 科学不变量与深挖门禁 | `agent/critic_gate.py`、`tools/stat_tools.py` | **Phase 2** | `BT-02/03/05/06/07/10`、`OM-07/08`（实网 `BT-01~10 ≥ 90%`） |
