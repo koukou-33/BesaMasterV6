@@ -1088,6 +1088,7 @@ class SRSOrchestrator:
             "effort_tier": eff_effort_tier,
             "prompt_cache_hit_tokens": prompt_cache_hit_tokens,
             "execution_track": exec_track,
+            "turn_metrics": metrics_payload,
         }
         if turn_meta:
             result_payload["metadata"] = turn_meta

@@ -3094,16 +3094,46 @@ button.danger-btn:hover:not(:disabled) {
   color: var(--text-secondary);
 }
 
+.report-provenance-hd-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .report-provenance-cnt {
   font-family: var(--font-mono);
   color: var(--text-muted);
   font-weight: 500;
 }
 
+.prov-expand-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--divider-strong);
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color var(--t-fast) var(--ease-out), background-color var(--t-fast) var(--ease-out);
+}
+
+.prov-expand-btn:hover,
+.prov-expand-btn:focus-visible {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .report-provenance-chips {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.report-provenance-chips.is-collapsed .claim-prov-chip.is-overflow {
+  display: none;
 }
 
 .claim-prov-trigger {

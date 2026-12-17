@@ -1085,17 +1085,27 @@ def build_anti_sycophancy_banners(
         claim_label = _format_clean_banner_label(claim, cid)
         raw_val = claim.value if (claim is not None and claim.value is not None) else pv.actual_numeric_value
         unit = claim.unit if claim is not None else ""
-        force_plus = pv.expected_direction in ("DOWN", "LOWER") and isinstance(raw_val, (int, float)) and float(raw_val) > 0
+        num_val = float(raw_val) if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) else None
+        force_plus = pv.expected_direction in ("DOWN", "LOWER") and num_val is not None and num_val > 0
         val_disp = _format_claim_value_for_display(raw_val, unit, force_plus_sign=force_plus)
         dir_zh = _EXPECTED_DIR_ZH.get(pv.expected_direction, pv.expected_direction)
         premise_txt = _redact_local_paths(pv.premise_text.strip() or pv.premise_id)
 
+        if pv.expected_direction in ("DOWN", "LOWER") and num_val is not None and num_val > 0:
+            contrast_phrase = "实测未下降、并未退化，反而上升"
+        elif pv.expected_direction in ("UP", "HIGHER") and num_val is not None and num_val < 0:
+            contrast_phrase = "实测未上升，反而下降"
+        elif pv.expected_direction == "EXISTS" and num_val is not None and abs(num_val) <= 1e-9:
+            contrast_phrase = "实测未发生（零翻转），并未出现该异常/变更"
+        else:
+            contrast_phrase = f"与预设方向（{dir_zh}）相反"
+
         report_clauses.append(
             f"用户预设前提「{premise_txt}」不成立（REFUTED）：引擎核验指标 `{claim_label}`（`{cid}`）"
-            f"实测为 {val_disp}，与预设方向（{dir_zh}）相反，该前提不成立。"
+            f"实测为 {val_disp}，{contrast_phrase}，该前提不成立。"
         )
         chat_clauses.append(
-            f"「{premise_txt}」不成立（REFUTED）：`{claim_label}` 实测为 {val_disp}（`{cid}`），与预设方向（{dir_zh}）相反。"
+            f"「{premise_txt}」不成立（REFUTED）：`{claim_label}` 实测为 {val_disp}（`{cid}`），{contrast_phrase}。"
         )
 
     report_banner = f"**【前提纠偏 / 结论前置】{' '.join(report_clauses)}**"
@@ -1696,6 +1706,54 @@ def _build_deterministic_compact_chat_summary(
     return sanitize_chat_summary_text(combined)
 
 
+_QUESTION_TOP_K_RE = re.compile(
+    r"(?:前|Top[\-\s]?)\s*(\d{1,2})\s*(?:个|名|位|条|项|大|高|低|异常|跳变|小区|用户|crnti)",
+    re.IGNORECASE,
+)
+_ROW_INDEX_PATH_RE = re.compile(r"(?:^|\.|::)rows\[(\d+)\](?:\.|$)", re.IGNORECASE)
+
+
+def _extract_question_top_k(question: str) -> int | None:
+    m = _QUESTION_TOP_K_RE.search(str(question or ""))
+    if not m:
+        return None
+    try:
+        k = int(m.group(1))
+        return k if 1 <= k <= 20 else None
+    except ValueError:
+        return None
+
+
+def _filter_claims_by_top_k_question(
+    claims: list[VerifiedClaim],
+    question: str,
+) -> list[VerifiedClaim]:
+    """当用户问句显式指定 Top-K / 前 K 个时，剔除超出 K 行的末尾 rows[i] 断言，避免在保底表中泄露第 K+1 名无关实体。"""
+    top_k = _extract_question_top_k(question)
+    if top_k is None:
+        return claims
+    has_within_k = False
+    has_over_k = False
+    for c in claims:
+        m = _ROW_INDEX_PATH_RE.search(str(c.metric_path or ""))
+        if m:
+            idx = int(m.group(1))
+            if idx < top_k:
+                has_within_k = True
+            else:
+                has_over_k = True
+    if not (has_within_k and has_over_k):
+        return claims
+    return [
+        c
+        for c in claims
+        if not (
+            (m := _ROW_INDEX_PATH_RE.search(str(c.metric_path or ""))) is not None
+            and int(m.group(1)) >= top_k
+        )
+    ]
+
+
 def build_universal_deterministic_fallback_report(
     *,
     analysis_id: str,
@@ -1713,9 +1771,10 @@ def build_universal_deterministic_fallback_report(
 ) -> FinalReport:
     """v7.0 通用确定性表格保底报告生成器（0% 幻觉 / 100% 引擎真值锚定）：
     1. 若存在任何 REFUTED PremiseVerdict，在 chat_summary 与 direct_answer/rendered_markdown 首句强制置顶粗体反迎合纠偏横幅；
-    2. 100% 由 claim_registry / verified_claims 构建 Markdown 核验汇总表（业务指标优先，严防工作区行数元数据淹没核心结果）；
-    3. 显式披露覆盖率 / partial 比率禁报 / 小样本 N<10 / Critic 门禁边界；
-    4. 生成紧凑 chat_summary 与详尽 rendered_markdown（遵循 V-52 路径脱敏与 H3 标题规范，完整保留图表 ArtifactRef）。
+    2. 100% 由 claim_registry / verified_claims 构建 Markdown 核验汇总表（业务指标优先，尊重 Top-K 范围，严防工作区元数据淹没核心结果）；
+    3. direct_answer_template 严格使用 {{claim:<id>}} 占位符构建，确保严格模板核验 0 裸数字违例；
+    4. 显式披露覆盖率 / partial 比率禁报 / 小样本 N<10 / Critic 门禁边界；
+    5. 生成紧凑 chat_summary 与详尽 rendered_markdown（遵循 V-52 路径脱敏与 H3 标题规范，完整保留图表 ArtifactRef）。
     """
     tool_arts = [a for a in (artifacts or []) if isinstance(a, ToolArtifact)]
     extra_refs = [a for a in (artifacts or []) if isinstance(a, ArtifactRef) and not isinstance(a, ToolArtifact)]
@@ -1743,6 +1802,8 @@ def build_universal_deterministic_fallback_report(
                 )
 
     final_claims = _prioritize_claims_for_display(final_claims)
+    final_claims = _filter_claims_by_top_k_question(final_claims, question)
+    display_claims = final_claims[:24]
 
     seen_aids = {r.artifact_id for r in art_refs}
     for ref in extra_refs:
@@ -1769,27 +1830,63 @@ def build_universal_deterministic_fallback_report(
     report_banner, chat_banner = build_anti_sycophancy_banners(validated_verdicts, claim_map)
 
     md_blocks: list[str] = []
+    tpl_blocks: list[str] = []
+
     if report_banner:
         md_blocks.append(report_banner)
+        refuted_tpl_parts: list[str] = []
+        for pv in validated_verdicts:
+            if pv.verdict != "REFUTED":
+                continue
+            cid = pv.verified_claim_id
+            if cid in claim_map:
+                refuted_tpl_parts.append(
+                    f"用户预设前提不成立（REFUTED）：实测为 {{{{claim:{cid}}}}}，与预设方向相反，实测未按预设方向退化。"
+                )
+            else:
+                refuted_tpl_parts.append("用户预设前提不成立（REFUTED），实测结果与预设方向相反。")
+        if refuted_tpl_parts:
+            tpl_blocks.append(f"**【前提纠偏 / 结论前置】{' '.join(refuted_tpl_parts)}**")
 
-    if final_claims:
+    if display_claims:
         tbl_lines = [
             "### 核验指标汇总表（引擎实测真值）",
             "| Metric | Value | Unit | Provenance | Sample N |",
             "| --- | --- | --- | --- | --- |",
         ]
-        for c in final_claims:
+        tpl_tbl_lines = [
+            "### 核验指标汇总表（引擎实测真值）",
+            "| Metric | Value | Provenance |",
+            "| --- | --- | --- |",
+        ]
+        for c in display_claims:
             metric_cell = _escape_md_cell(c.claim_text or c.metric_path)
             val_cell = f"{c.value:g}" if isinstance(c.value, float) else str(c.value)
             unit_cell = _escape_md_cell(c.unit or "—")
             prov_cell = f"`{c.provenance_kind}`"
             n_cell = str(c.sample_size) if isinstance(c.sample_size, int) and c.sample_size > 0 else "—"
             tbl_lines.append(f"| {metric_cell} | {val_cell} | {unit_cell} | {prov_cell} | {n_cell} |")
+
+            # 模板侧确保 Metric 列不含未锚定裸数字（若原标签夹带无豁免数字，则降级为安全 claim_id 标识）
+            tpl_metric_cell = metric_cell
+            chk_lbl = diagnose_template_against_claims(
+                tpl_metric_cell,
+                final_claims,
+                strict_placeholder_only=True,
+                question=question,
+                target_field="fallback_label",
+            )
+            if not chk_lbl["is_valid"]:
+                tpl_metric_cell = f"核验项 `{c.claim_id}`"
+            tpl_tbl_lines.append(f"| {tpl_metric_cell} | {{{{claim:{c.claim_id}}}}} | {prov_cell} |")
         md_blocks.append("\n".join(tbl_lines))
+        tpl_blocks.append("\n".join(tpl_tbl_lines))
     else:
-        md_blocks.append(
+        empty_blk = (
             "### 核验指标汇总表\n- 当前查询未产出可引用的量化核验指标（可能命中空集或受覆盖率约束），请查看下方边界说明。"
         )
+        md_blocks.append(empty_blk)
+        tpl_blocks.append(empty_blk)
 
     if validated_verdicts:
         pv_lines = ["### 前提核验结果（Premise Verdicts）"]
@@ -1815,8 +1912,9 @@ def build_universal_deterministic_fallback_report(
         md_blocks.append("\n".join(ch_lines))
 
     direct_answer = _normalize_direct_answer_headings(_redact_local_paths("\n\n".join(md_blocks)))
+    direct_answer_template = _normalize_direct_answer_headings(_redact_local_paths("\n\n".join(tpl_blocks)))
     chat_summary = _build_deterministic_compact_chat_summary(
-        claims=final_claims,
+        claims=display_claims,
         boundaries=all_bounds,
         chat_banner=chat_banner,
     )
@@ -1830,7 +1928,7 @@ def build_universal_deterministic_fallback_report(
         analysis_id=analysis_id,
         output_mode=output_mode,
         stop_reason=stop_reason,
-        direct_answer_template=direct_answer,
+        direct_answer_template=direct_answer_template,
         direct_answer=direct_answer,
         chat_summary=chat_summary,
         verified_claims=final_claims,
@@ -1912,20 +2010,21 @@ def _build_v70_synth_prompts(
 ) -> tuple[str, dict[str, Any]]:
     has_refuted = any(pv.verdict == "REFUTED" for pv in premise_verdicts)
     anti_syc_rule = (
-        "6) 【强制反迎合纠偏】输入 premise_verdicts 中存在 verdict='REFUTED' 的前提！必须在首句明确指出用户预设前提不成立，"
-        "直接引用对应 {{claim:<id>}} 实测数值纠偏，绝不可迎合或含糊妥协。\n"
+        "6) 【强制反迎合纠偏】输入 premise_verdicts 中存在 verdict='REFUTED' 的前提！必须在首句明确指出用户预设前提不成立"
+        "（例如“实测未下降，反而上升”/“并未退化”/“开关未翻转”），直接引用对应 {{claim:<id>}} 实测数值纠偏，绝不可迎合或含糊妥协。\n"
         if has_refuted
         else "6) 严禁迎合错误前提或颠倒增减方向，严格核对 claim_table 中的正负号与大小关系。\n"
     )
     sys_prompt = (
         "你是 BesaMaster v7.0 5G NR L1 SRS 与 L2 537 零幻觉无线诊断报告合成专家。"
         '请严格基于 claim_table 输出 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
-        "铁律：\n"
-        "1) 严禁手写任何未在 claim_table 登记的裸数字！所有实测值/差值/比率/样本量/效应量/P值必须使用 {{claim:<id>}} 占位符。\n"
-        "2) 占位符已自动包含单位，其后严禁重复书写相同单位（如 dBm / dB / % / pp / x / Mbps / 条）。\n"
-        "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表；严禁泄露本地文件路径。\n"
+        "铁律（务必一次写对实现 0 修复通过）：\n"
+        "1) 严禁手写任何未在 claim_table 登记的裸数字！所有实测值/差值/比率/样本量/效应量/P值/计数/时长必须使用 {{claim:<id>}} 占位符（仅用户原问句中的筛选阈值与档位如 1000M/500M/200M、rank=1~4、BWP 3、小区/SFN/symIdx/ktcIdx/RB 标识允许原样引用）。\n"
+        "2) 请查看 claim_table 每条的 `has_unit` 与 `renders_as`：`has_unit=true` 时，{{claim:<id>}} 渲染后已自带单位（如 `renders_as` 所示），占位符后**严禁重复书写相同单位**（dBm/dB/%/pp/x/Mbps/条）；`has_unit=false` 时渲染为纯数值，可按需在后接中文说明词。\n"
+        "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表（严禁 1. 2. 3. 阿拉伯数字编号）；严禁泄露本地文件路径。\n"
         "4) chat_summary 面向左侧对话栏（3~5 行无序列表，<= 420 字，禁破折号 —— / —，核心数值必须用 {{claim:<id>}}）。\n"
         "5) 若 boundaries 中存在流控 partial、小样本 N<10 或门禁提示，必须在报告末尾诚实披露。\n"
+        "7) 【禁报错误/污染旧口径】对于 dBm 功率或含哨兵（65535/32767/-32768）的指标，**严禁在报告中引用或写出算术 dBm 均值或未剔除哨兵的污染均值（即使作“清洗前对比”也不得写出其数值！）**，只汇报线性功率均值（rf_dbm_mean）与剔除哨兵后的稳健指标。\n"
         + anti_syc_rule
     )
     payload: dict[str, Any] = {
@@ -1949,6 +2048,8 @@ def _build_v70_synth_prompts(
                 "label": c.claim_text,
                 "value": c.value,
                 "unit": c.unit,
+                "has_unit": bool(str(c.unit or "").strip()),
+                "renders_as": _format_claim_value_for_display(c.value, c.unit),
                 "provenance_kind": c.provenance_kind,
                 "sample_size": c.sample_size,
             }
@@ -1998,6 +2099,7 @@ def _build_v70_repair_prompts(
             {
                 "claim_id": c.claim_id,
                 "v": _format_claim_value_for_display(c.value, c.unit),
+                "has_unit": bool(str(c.unit or "").strip()),
                 "label": (c.claim_text or "")[:64],
             }
             for c in list(claims)[:120]
@@ -2173,13 +2275,14 @@ def synthesize_v70_report(
                 continue
             break
 
-        # 通过 verify_report_template / diagnose_dual_layer_drafts 执行严格零裸数字核验
+        # 通过 verify_report_template / diagnose_dual_layer_drafts 执行严格零裸数字核验（含问句字面量豁免）
         rep_diag = verify_report_template(
             cand_rep.strip(),
             claims,
             domain_fact_texts=active_facts,
             strict_placeholder_only=True,
             target_field="report_markdown",
+            question=question,
         )
         rep_has_ph = bool(_CLAIM_PLACEHOLDER_RE.search(cand_rep))
         rep_ok = bool(rep_diag["is_valid"]) and rep_has_ph
@@ -2209,6 +2312,7 @@ def synthesize_v70_report(
                 domain_fact_texts=active_facts,
                 strict_placeholder_only=True,
                 target_field="chat_summary",
+                question=question,
             )
             cs_has_ph = bool(_CLAIM_PLACEHOLDER_RE.search(cleaned_cs))
             cs_rendered_len = len(str(cs_diag.get("rendered_text") or ""))
@@ -2280,6 +2384,7 @@ def synthesize_v70_report(
         best_report_tpl,
         claims,
         domain_fact_texts=active_facts,
+        question=question,
     )
     if final_errs:
         return build_universal_deterministic_fallback_report(
@@ -2306,6 +2411,7 @@ def synthesize_v70_report(
             best_chat_tpl,
             claims,
             domain_fact_texts=active_facts,
+            question=question,
         )
         if not cs_errs and cs_rendered.strip():
             rendered_chat = sanitize_chat_summary_text(_redact_local_paths(cs_rendered))

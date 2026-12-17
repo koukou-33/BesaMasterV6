@@ -1995,7 +1995,7 @@ def _exec_decision_stump_scan(
 
         # Pairwise 2-特征 AND 组合挖掘（使用 C 级 int.bit_count，毫秒级完成）
         single_pool.sort(key=lambda d: (d["_score"], d["info_gain"], d["recall"] * d["lift"]), reverse=True)
-        pair_inputs = single_pool[:18]
+        pair_inputs = single_pool[:24]
         pair_candidates: list[dict[str, Any]] = []
         for i in range(len(pair_inputs)):
             r1 = pair_inputs[i]
@@ -2033,6 +2033,29 @@ def _exec_decision_stump_scan(
                 continue
             seen_masks.add(m_bits)
             clean_rule = {k: v for k, v in item.items() if not k.startswith("_")}
+            # 检测与高纯度规则 95%+ 共现的必要协同特征条件（解决真复合门限下子集掩码被单特征吸收导致的协同特征遗漏，如 freqUserRbNum<32 AND ktcIdx=2）
+            item_pos_mask = m_bits & y_mask
+            item_pos_cnt = item_pos_mask.bit_count()
+            co_exprs: list[str] = []
+            co_feats: list[str] = []
+            if item_pos_cnt > 0 and float(item.get("hit_rate") or 0.0) >= 0.8:
+                item_feat_set = set(item["features"])
+                for peer in best_per_feature:
+                    p_feat = peer["features"][0]
+                    if p_feat in item_feat_set or p_feat in co_feats:
+                        continue
+                    if float(peer.get("lift") or 0.0) < 1.3:
+                        continue
+                    overlap = (item_pos_mask & peer["_mask"]).bit_count()
+                    if overlap / float(item_pos_cnt) >= 0.95:
+                        co_exprs.append(str(peer["rule_expr"]))
+                        co_feats.append(p_feat)
+                        if len(co_exprs) >= 2:
+                            break
+            if co_exprs:
+                clean_rule["co_occurring_conditions"] = co_exprs
+                clean_rule["joint_rule_expr"] = f"{clean_rule['rule_expr']} AND {' AND '.join(co_exprs)}"
+                clean_rule["joint_features"] = [*clean_rule["features"], *co_feats]
             clean_rule["rank"] = len(top_rules) + 1
             top_rules.append(clean_rule)
             if len(top_rules) >= top_k:
@@ -2085,7 +2108,7 @@ def _exec_decision_stump_scan(
     )
 
     for r_i, rule in enumerate(top_rules[:3]):
-        expr = rule["rule_expr"]
+        expr = str(rule.get("joint_rule_expr") or rule["rule_expr"])
         for r_k, r_u, r_lbl in (
             ("hit_rate", "ratio", f"Top-{r_i+1} 规则({expr})命中率"),
             ("lift", "x", f"Top-{r_i+1} 规则({expr})Lift 提升倍数"),
@@ -2107,10 +2130,18 @@ def _exec_decision_stump_scan(
 
     if top_rules:
         best = top_rules[0]
+        best_expr = str(best.get("joint_rule_expr") or best["rule_expr"])
+        second_part = ""
+        if len(top_rules) >= 2:
+            r2 = top_rules[1]
+            second_part = (
+                f"; Top-2 [{r2['rule_expr']}] 命中率={r2['hit_rate']:.3f}, Lift={r2['lift']:.2f}x"
+            )
         highlights = (
             f"decision_stump_scan(N={n_total}, pos={n_pos}, base={base_rate:.3f}): "
-            f"Top-1 规则 [{best['rule_expr']}] 命中率={best['hit_rate']:.3f}, "
+            f"Top-1 规则 [{best_expr}] 命中率={best['hit_rate']:.3f}, "
             f"Lift={best['lift']:.2f}x, 支持度={best['support_n']}条, IG={best['info_gain']:.4f}"
+            f"{second_part}"
         )
     else:
         highlights = f"decision_stump_scan(N={n_total}, pos={n_pos}): 未检出显著高 Lift 特征阈值规则"

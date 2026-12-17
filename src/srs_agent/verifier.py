@@ -22,7 +22,7 @@ _CLAIM_TAG_RE = re.compile(r"\{\{\s*(?:claim:)?([A-Za-z0-9_.$:\-\[\]]+)\s*\}\}")
 _RF_BAND_UNIT_ALTS = (
     r"\d{1,4}(?:\.\d{1,3})?\s*(?:GHz|MHz)"
     r"|(?:0\.[789]|[1-9](?:\.\d{1,2})?)\s*G"
-    r"|(?:100|160|200|400|700|800|850|900|1800|1900|2100|2300|2600|3500|4900)\s*M"
+    r"|(?:50|100|160|200|300|400|500|700|800|850|900|1000|1800|1900|2100|2300|2600|3500|4900)\s*M"
     r"|[nNbB](?:1|2|3|5|7|8|12|20|25|28|34|38|39|40|41|66|71|77|78|79|257|258|260|261)"
 )
 _RF_BAND_AND_PREFIX_ENTITY_PATTERNS: list[re.Pattern[str]] = [
@@ -32,7 +32,7 @@ _RF_BAND_AND_PREFIX_ENTITY_PATTERNS: list[re.Pattern[str]] = [
         re.IGNORECASE,
     ),
     # (a) 射频载波频段、常见载波带宽与 3GPP NR/LTE 频段号：
-    #     匹配 4.9G / 2.6G / 3.5G / 2.1G / 0.7G / 700M / 2600M / 4.9 GHz / 2600 MHz / n41 / n78 / n79 / n28 / B3
+    #     匹配 4.9G / 2.6G / 3.5G / 2.1G / 0.7G / 700M / 2600M / 1000M / 500M / 200M / 4.9 GHz / 2600 MHz / n41 / n78 / n79 / n28 / B3
     #     负向后行断言 (?<![A-Za-z0-9_.+\-]) 严防误吞带正负号的实测变化量（如 '+4.9'、'-2.6'、'+4.9 dBm'）
     re.compile(
         rf"(?<![A-Za-z0-9_.+\-])(?:{_RF_BAND_UNIT_ALTS})(?![A-Za-z0-9_])",
@@ -71,7 +71,10 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
         r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum|bwpReConfigFlag|schErrCode)\s*(?:=|!=|≠|==)\s*(?:0x[0-9a-fA-F]+|\d+)",
         re.IGNORECASE,
     ),
-    re.compile(r"\b(?:rank|schRank|schedRank|suRank)\s*(?:>=|<=|>|<|==|=|＞|＜|≥|≤)\s*\d+\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:rank|schRank|schedRank|suRank)\s*(?:>=|<=|>|<|==|=|＞|＜|≥|≤|\s+)?\d+(?:\s*[~～\-/、]\s*\d+)*\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b"),              # 01:32 或 10:05:12.500 时间戳
     re.compile(r":00\b"),                                               # 自动补零秒说明 :00
     re.compile(r"\d{1,2}\s*[点时](?:\s*\d{1,2}\s*分(?:\s*\d{1,2}\s*秒)?)?"),  # 中文时钟写法如 1点32分
@@ -95,7 +98,7 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|sym|符号|ktcIdx|ktcType|combIdx|combOffset|ktc|bwpId|crnti|AMBR|record_id|slotId|subFrmNum|frmNum|slot|时隙|SFN|TTI|RB段|RB|流|层|条件|步|份|art_|ds_|ana_)"
+        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|sym|符号|ktcIdx|ktcType|combIdx|combOffset|ktc|bwpId|BWP|crnti|AMBR|record_id|slotId|subFrmNum|frmNum|slot|时隙|SFN|TTI|freqUserRbStart|RB\s*起点|RB\s*起始|RB段|RB|流|层|条件|步|份|art_|ds_|ana_)"
         rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-/、]\s*\d+)*(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?"
         r"|(?:突变|变点|独立事件|同帧分歧)\s*#\s*\d+(?![0-9.])",
         re.IGNORECASE,
@@ -290,6 +293,105 @@ def build_contextual_domain_fact_patterns(
     return patterns
 
 
+_Q_TIER_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-])(\d{1,5}(?:\.\d{1,2})?)\s*([KMG])(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_Q_FIELD_THRESH_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9_\[\]]{1,32})\s*(>=|<=|!=|≠|==|=|>|<|≥|≤|＞|＜)\s*([+\-]?\d+(?:\.\d+)?)(?:\s*(dBm|dB|%|pp|ms|s|Ts|Hz|kHz|MHz|GHz))?(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_Q_WINDOW_OR_COUNT_PARAM_RE = re.compile(
+    r"(?:(前|后|近|最近|至少|不少于|超过|大于|小于|不低于|不高于|>=|<=|≥|≤|>|<)\s*(\d{1,4})\s*(个(?:无线)?帧|无线帧|帧|个(?:子帧|时隙|符号|小区|用户|crnti|样本|点)?|次(?:调度|采样|切换|跳变)?|条|秒|s|ms|分钟|min|档|组|名|位))",
+    re.IGNORECASE,
+)
+_Q_RB_RANGE_RE = re.compile(
+    r"(?:RB|PRB|freqUserRbStart|freqUserRbNum)\s*(?:起点|起始|索引|范围|段)?\s*[=:：]?\s*(\d{1,3})\s*(?:[~～\-到至]\s*(\d{1,3}))?",
+    re.IGNORECASE,
+)
+
+
+def build_question_literal_exempt_patterns(question: str | None) -> list[re.Pattern[str]]:
+    """从用户原问句中提取受控上下文绑定的筛选阈值/档位/窗口字面量豁免正则。
+
+    安全红线：
+    - 仅豁免用户原问句中显式出现的【前缀/字段/操作符 + 数值 + 上下文】精确短语（如 `1000M`、`freqUserRbNum < 32`、`至少 20 次`、`前 5 个无线帧`、`RB 0~48`）；
+    - 绝不注入无上下文裸数字，防止 LLM 编造未在 claim_table 登记的统计结论！
+    """
+    q = str(question or "").strip()
+    if not q:
+        return []
+
+    patterns: list[re.Pattern[str]] = []
+    seen: set[str] = set()
+    stat_guard_lookahead = rf"(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+
+    def _add(key: str, raw_pat: str) -> None:
+        if key not in seen:
+            seen.add(key)
+            patterns.append(re.compile(raw_pat, re.IGNORECASE))
+
+    # 1. 问句中显式出现的带宽/AMBR 档位字面量（如 1000M / 500M / 200M / 1.5G）
+    for m in _Q_TIER_LITERAL_RE.finditer(q):
+        num_s, suffix = m.group(1), m.group(2)
+        _add(
+            f"tier:{num_s}{suffix.upper()}",
+            rf"(?<![A-Za-z0-9_.+\-]){re.escape(num_s)}\s*{re.escape(suffix)}(?![A-Za-z0-9_]){stat_guard_lookahead}",
+        )
+
+    # 2. 问句中显式出现的字段筛选条件（如 preSinr > 20 dB / freqUserRbNum < 32 / rank >= 2）
+    for m in _Q_FIELD_THRESH_RE.finditer(q):
+        fld, op, num_s, unit_s = m.group(1), m.group(2), m.group(3), m.group(4) or ""
+        op_alt = re.escape(op)
+        if op in (">=", "≥"):
+            op_alt = r"(?:>=|≥)"
+        elif op in ("<=", "≤"):
+            op_alt = r"(?:<=|≤)"
+        elif op in ("!=", "≠"):
+            op_alt = r"(?:!=|≠)"
+        elif op in ("==", "="):
+            op_alt = r"(?:==|=)"
+        elif op in (">", "＞"):
+            op_alt = r"(?:>|＞)"
+        elif op in ("<", "＜"):
+            op_alt = r"(?:<|＜)"
+        unit_pat = rf"(?:\s*{re.escape(unit_s)}(?![A-Za-z0-9_]))?" if unit_s else stat_guard_lookahead
+        _add(
+            f"thresh:{fld.lower()}:{op}:{num_s}:{unit_s.lower()}",
+            rf"\b{re.escape(fld)}\s*{op_alt}\s*{re.escape(num_s)}(?![0-9.]){unit_pat}",
+        )
+
+    # 3. 问句中显式出现的查询窗口/数量约束短语（如 至少 20 次 / 前 3 个 / 前 5 个无线帧）
+    for m in _Q_WINDOW_OR_COUNT_PARAM_RE.finditer(q):
+        prefix, num_s, unit_s = m.group(1), m.group(2), m.group(3)
+        if prefix in (">=", "≥", "至少", "不少于"):
+            pref_alt = r"(?:至少|不少于|>=|≥)"
+        elif prefix in ("<=", "≤", "不超过", "不高于"):
+            pref_alt = r"(?:不超过|不高于|<=|≤)"
+        else:
+            pref_alt = re.escape(prefix)
+        _add(
+            f"win:{pref_alt}:{num_s}:{unit_s.lower()}",
+            rf"(?<![A-Za-z0-9_]){pref_alt}\s*{re.escape(num_s)}\s*{re.escape(unit_s)}(?![A-Za-z0-9_])",
+        )
+
+    # 4. 问句中显式出现的 RB 起点/区间字面量（如 RB 0~48 / RB 起点 24）
+    for m in _Q_RB_RANGE_RE.finditer(q):
+        n1, n2 = m.group(1), m.group(2)
+        if n2:
+            _add(
+                f"rb_range:{n1}:{n2}",
+                rf"(?:RB|PRB|freqUserRbStart|freqUserRbNum)\s*(?:起点|起始|索引|范围|段)?\s*[=:：]?\s*{re.escape(n1)}\s*[~～\-到至]\s*{re.escape(n2)}(?![0-9.])",
+            )
+        else:
+            _add(
+                f"rb_idx:{n1}",
+                rf"(?:RB|PRB|freqUserRbStart|freqUserRbNum)\s*(?:起点|起始|索引|范围|段)?\s*[=:：]?\s*{re.escape(n1)}(?![0-9.]){stat_guard_lookahead}",
+            )
+
+    return patterns
+
+
 def _mask_with_spaces(pattern: re.Pattern[str], text: str) -> str:
     """用等长空白掩码已豁免片段，保持原字符串字符偏移不变且避免跨片段粘连。"""
     return pattern.sub(lambda m: " " * (m.end() - m.start()), text)
@@ -300,6 +402,7 @@ def _mask_exempt_regions(
     *,
     domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
     extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
+    question: str | None = None,
 ) -> str:
     base = _mask_with_spaces(_CLAIM_TAG_RE, text)
     chars = list(base)
@@ -307,6 +410,7 @@ def _mask_exempt_regions(
     # （如先掩码 '3.5G' 导致 '101改成3.5G' 或 '1=4.9GHz' 残留左侧小区编号，同时保留最严格的边界/统计量纲防护）
     all_patterns = [
         *build_contextual_domain_fact_patterns(domain_fact_texts),
+        *build_question_literal_exempt_patterns(question),
         *_EXEMPT_CONTEXT_PATTERNS,
         *(extra_context_patterns or ()),
     ]
@@ -733,6 +837,7 @@ def render_and_verify_direct_answer(
     extra_exempt_numbers: set[float] | None = None,
     domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
     extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
+    question: str | None = None,
 ) -> tuple[str, list[str]]:
     """渲染 `{{claim:id}}` / `{{id}}` 占位符，并扫描剩余自由文本中是否夹带未核验统计数字与方向极性反转。"""
     errors: list[str] = []
@@ -754,6 +859,7 @@ def render_and_verify_direct_answer(
         template_or_text,
         domain_fact_texts=domain_fact_texts,
         extra_context_patterns=extra_context_patterns,
+        question=question,
     )
 
     verified_items: list[tuple[float, str]] = [
@@ -784,12 +890,14 @@ def verify_bare_number_free_template(
     domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
     extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
     extra_exempt_numbers: set[float] | None = None,
+    question: str | None = None,
 ) -> list[str]:
     """严格占位符模板扫描：剥离 `{{claim:id}}` 与合法物理/实体豁免语境后，严禁残留任何裸统计数字。"""
     residual = _mask_exempt_regions(
         template_text,
         domain_fact_texts=domain_fact_texts,
         extra_context_patterns=extra_context_patterns,
+        question=question,
     )
     exempt_set = set(_KNOWN_SENTINEL_CONSTANTS) | (extra_exempt_numbers or set())
     errors: list[str] = []
@@ -810,6 +918,7 @@ def diagnose_template_against_claims(
     extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
     extra_exempt_numbers: set[float] | None = None,
     target_field: str = "report_markdown",
+    question: str | None = None,
 ) -> dict[str, Any]:
     """面向 `max_repairs=2` Verify-Repair 自修复环的结构化诊断器。
 
@@ -873,6 +982,7 @@ def diagnose_template_against_claims(
         template_text,
         domain_fact_texts=domain_fact_texts,
         extra_context_patterns=extra_context_patterns,
+        question=question,
     )
     exempt_set = set(_KNOWN_SENTINEL_CONSTANTS) | (extra_exempt_numbers or set())
 
@@ -954,6 +1064,7 @@ def verify_report_template(
     extra_context_patterns: Sequence[re.Pattern[str]] | None = None,
     extra_exempt_numbers: set[float] | None = None,
     target_field: str = "report_markdown",
+    question: str | None = None,
 ) -> dict[str, Any]:
     """v7.0 统一报告模板核验入口（兼容 `list[VerifiedClaim]` 与 `dict[claim_id, ClaimableMetric]`）。"""
     return diagnose_template_against_claims(
@@ -964,6 +1075,7 @@ def verify_report_template(
         extra_context_patterns=extra_context_patterns,
         extra_exempt_numbers=extra_exempt_numbers,
         target_field=target_field,
+        question=question,
     )
 
 

@@ -104,9 +104,9 @@ _RELATIVE_DIFF_RE = re.compile(
 
 _BARE_DBM_AVG_SQL_RE = re.compile(
     r"\b(?:avg|mean)\s*\(\s*"
-    r"(?:(?:try_cast|cast|coalesce)\s*\(\s*)*"
+    r"(?:(?:case\s+when\b[^()]{1,120}\bthen\s+)|(?:(?:try_cast|cast|coalesce)\s*\(\s*))*"
     r'"?(?P<col>[A-Za-z_][A-Za-z0-9_\[\]]*)"?'
-    r"(?:\s+as\s+[a-z0-9_]+)?\s*\)",
+    r"(?:\s+as\s+[a-z0-9_]+)?(?:\s+end)?\s*\)",
     re.IGNORECASE,
 )
 
@@ -147,16 +147,20 @@ _PARTIAL_CAVEAT_RE = re.compile(
 
 _DIRECTIONAL_PREMISE_RE = re.compile(
     r"(?:下降了|明显下降|大幅下降|显著下降|变差|恶化|劣化|退化|"
+    r"掉了|掉得(?:这么|很|非常|特别)?严重|吞吐掉|速率掉|"
     r"升高了|明显升高|大幅升高|显著升高|变高了|变高|"
-    r"提升了|明显提升|大幅提升|"
+    r"提升了|明显提升|大幅提升|明显增益|"
     r"明显降低|降低了|"
     r"翻倍|暴涨|暴跌|骤降|骤升|"
     r"都是|全是|全部都是|"
     r"严重异常|明显异常|异常偏高|异常偏低|"
+    r"(?:严重)?缺陷|全网最差|最差|明显更差|明显更优|"
+    r"(?:是不是|是否|难道)[^，。？！?\n]{0,20}(?:关了|关闭了|改了|修改了|动了)[^，。？！?\n]{0,16}(?:开关|配置|参数)|"
+    r"(?:关了|改了)[^，。？！?\n]{0,10}(?:特性开关|开关|配置)|"
     r"(?<!对)(?<!相)(?<!占)(?<!同)(?<!环)(?<!配)比[^，。？！?\n]{1,12}(?:高|低|好|差|快|慢|大|小)(?!区|时|样本|组|结|节|幅)|"
     r"优于|劣于|"
     r"\b(?:dropped|decreased|degraded|worse|worsened|increased|higher\s+than|"
-    r"lower\s+than|doubled|all\s+are|always|clearly\s+better|clearly\s+worse|regressed)\b)",
+    r"lower\s+than|doubled|all\s+are|always|clearly\s+better|clearly\s+worse|regressed|defect|worst)\b)",
     re.IGNORECASE,
 )
 
@@ -412,6 +416,10 @@ def _check_inv2_sentinel_and_dbm(
             for row in rows[:20]:
                 if not isinstance(row, dict):
                     continue
+                # 检测同时查出未清洗哨兵污染均值(raw_mean/unfiltered_mean)与清洗后均值(clean_mean)的反模式（BT-07）
+                row_clean_means: list[float] = []
+                row_raw_means: list[tuple[str, float]] = []
+                sql_has_sentinel_filter = bool(re.search(r"(?:65535|32767|-32768)", sql_text))
                 for col_name, raw_v in row.items():
                     if _is_id_or_count_metric(col_name):
                         continue
@@ -424,6 +432,23 @@ def _check_inv2_sentinel_and_dbm(
                     if _is_dbm_metric(col_name) and (fv > 100.0 or fv < -200.0):
                         issues.append(f"dBm 结果列 `{col_name}`={fv} 超出[-200, 100] dBm")
                         break
+                    clow = str(col_name).lower()
+                    if sql_has_sentinel_filter and any(k in clow for k in ("clean", "valid", "filtered")) and any(
+                        k in clow for k in ("mean", "avg", "p50", "median")
+                    ):
+                        row_clean_means.append(fv)
+                    elif sql_has_sentinel_filter and any(k in clow for k in ("raw", "unfiltered", "polluted", "all")) and any(
+                        k in clow for k in ("mean", "avg")
+                    ):
+                        row_raw_means.append((col_name, fv))
+                if not issues and row_clean_means and row_raw_means:
+                    ref_clean = max(abs(x) for x in row_clean_means)
+                    for rcol, rval in row_raw_means:
+                        if abs(rval) >= max(500.0, ref_clean * 3.0):
+                            issues.append(
+                                f"SQL 结果列 `{rcol}`={rval} 为未剔除哨兵(65535/32767)的污染均值，禁止作为输出列（即使作对比也不得输出）"
+                            )
+                            break
                 if issues:
                     break
 
@@ -440,7 +465,7 @@ def _check_inv2_sentinel_and_dbm(
     return (
         "INV-2 哨兵值/dBm 物理量纲异常："
         + "；".join(dedup)
-        + "。请剔除哨兵值(32767/65535/-32768)并改用 rf_dbm_mean(col) / rf_p50(col) 重新统计后再提交结论。"
+        + "。请剔除哨兵值(32767/65535/-32768)且仅输出清洗后的稳健均值与 rf_dbm_mean(col) / rf_p50(col)，切勿同时查出污染旧均值。"
     )
 
 
@@ -658,6 +683,7 @@ def _check_inv6_anti_sycophancy(
     state: dict[str, Any],
     claim_registry: dict[str, dict[str, Any]],
     proposal: dict[str, Any],
+    artifacts: list[dict[str, Any]] | None = None,
 ) -> str | None:
     user_query = str(state.get("user_query") or state.get("question") or "").strip()
     raw_pvs = proposal.get("premise_verdicts") or []
@@ -675,6 +701,19 @@ def _check_inv6_anti_sycophancy(
             "但 conclusion_proposal.premise_verdicts 为空。"
             "请核对实测 Claim 数值并在 premise_verdicts 中明确给出 CONFIRMED 或 REFUTED 裁决。"
         )
+
+    # 若混杂审计已检出辛普森反转(simpson_reversal)且用户含方向性退化/劣化预设，则必须显式给出 REFUTED 裁决
+    has_simpson_rev = any(
+        bool((a.get("summary_dict") or {}).get("simpson_reversal"))
+        for a in (artifacts or [])
+        if isinstance(a, dict)
+    )
+    if has_directional_premise and has_simpson_rev:
+        if not any(str(pv.get("verdict") or "").strip().upper() == "REFUTED" for pv in pvs):
+            return (
+                "INV-6 辛普森反转反迎合裁决缺失：混杂审计已确认存在辛普森反转（分层去偏后真实方向与用户预设相反），"
+                "请在 premise_verdicts 中引用分层去偏后的 verified_claim_id 并明确标记 verdict='REFUTED'。"
+            )
 
     contradictions: list[str] = []
     for pv in pvs:
@@ -797,7 +836,7 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
         triggered_rules.append("INV-5")
         feedback_items.append(inv5)
 
-    inv6 = _check_inv6_anti_sycophancy(state, claim_registry, proposal)
+    inv6 = _check_inv6_anti_sycophancy(state, claim_registry, proposal, artifacts=artifacts)
     if inv6:
         triggered_rules.append("INV-6")
         feedback_items.append(inv6)

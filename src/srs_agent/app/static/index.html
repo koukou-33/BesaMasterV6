@@ -799,8 +799,12 @@ function formatClaimValueDisplay(c) {
   return c.unit ? `${v} ${c.unit}` : v;
 }
 
+const PROVENANCE_STRIP_COLLAPSE_LIMIT = 12;
+
 function renderProvenanceStripHtml(verifiedClaims) {
   if (!Array.isArray(verifiedClaims) || !verifiedClaims.length) return "";
+  const totalCnt = verifiedClaims.length;
+  const overflowCnt = Math.max(0, totalCnt - PROVENANCE_STRIP_COLLAPSE_LIMIT);
   const chipsHtml = verifiedClaims.map((c, idx) => {
     const pm = getProvenanceMeta(c?.provenance_kind);
     const hasN = c?.sample_size !== null && c?.sample_size !== undefined && Number.isFinite(Number(c.sample_size));
@@ -813,10 +817,11 @@ function renderProvenanceStripHtml(verifiedClaims) {
       nStr,
       c.sql_or_op_digest ? `来源 ${c.sql_or_op_digest}` : ""
     ].filter(Boolean);
+    const overflowCls = idx >= PROVENANCE_STRIP_COLLAPSE_LIMIT ? " is-overflow" : "";
     return `
       <button
         type="button"
-        class="claim-prov-trigger claim-prov-chip"
+        class="claim-prov-trigger claim-prov-chip${overflowCls}"
         data-claim-idx="${idx}"
         data-provenance-kind="${escapeHtml(pm.kind)}"
         aria-label="${escapeHtml(ariaParts.join(" · "))}"
@@ -828,13 +833,19 @@ function renderProvenanceStripHtml(verifiedClaims) {
       </button>
     `;
   }).join("");
+  const toggleBtnHtml = overflowCnt > 0
+    ? `<button type="button" class="prov-expand-btn" data-action="toggle-prov-strip" data-overflow-cnt="${overflowCnt}" aria-expanded="false">+${overflowCnt} 项展开</button>`
+    : "";
   return `
     <section class="report-provenance-strip" id="reportProvenanceStrip" aria-label="核验断言 Provenance 2.0 溯源速览">
       <div class="report-provenance-hd">
         <span>核验断言溯源（Provenance 2.0 · 悬停查看 SQL/算子与样本量）</span>
-        <span class="report-provenance-cnt">${verifiedClaims.length} 项</span>
+        <span class="report-provenance-hd-actions">
+          <span class="report-provenance-cnt">${totalCnt} 项</span>
+          ${toggleBtnHtml}
+        </span>
       </div>
-      <div class="report-provenance-chips">${chipsHtml}</div>
+      <div class="report-provenance-chips${overflowCnt > 0 ? " is-collapsed" : ""}">${chipsHtml}</div>
     </section>
   `;
 }
@@ -974,6 +985,17 @@ function initClaimProvenancePopover() {
   richEl.addEventListener("focusout", (e) => {
     const trig = e.target.closest(".claim-prov-trigger");
     if (trig) hideClaimProvPopover(false);
+  });
+  richEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-action='toggle-prov-strip']");
+    if (!btn) return;
+    const strip = btn.closest("#reportProvenanceStrip");
+    const chips = strip?.querySelector(".report-provenance-chips");
+    if (!chips) return;
+    const nowCollapsed = chips.classList.toggle("is-collapsed");
+    const overflowCnt = btn.getAttribute("data-overflow-cnt") || "";
+    btn.setAttribute("aria-expanded", String(!nowCollapsed));
+    btn.textContent = nowCollapsed ? `+${overflowCnt} 项展开` : "收起";
   });
   richEl.addEventListener("scroll", () => hideClaimProvPopover(true), { passive: true });
 
