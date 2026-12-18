@@ -65,6 +65,6 @@ srs-agent serve --port 8080
 - 架构与模块设计：`docs/00_ARCHITECTURE_OVERVIEW.md` ～ `docs/05_DEVELOPMENT_PLAN.md`
 - v6.2 四层记忆、持久化工作计划与 LangGraph Harness 详设：`docs/08_V62_AGENT_HARNESS_MEMORY_AND_LANGGRAPH_DESIGN.md`
 - v7.0-Lean 统一单环 CodeAgent 架构详设与测试/盲测设计定稿：`docs/09_V70_CODEAGENT_ARCHITECTURE_AND_DETAILED_DESIGN.md`、`docs/10_V70_CODEAGENT_TEST_AND_EVAL_DESIGN.md`
+- **v7.1 分段因果深挖 × 多粒度确定性底座 × 双模边界门控 × Verifier 3.0 架构详设与测试评审定稿**：`docs/11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md`、`docs/12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md`
 - L2 537 + L1 SRS 基于 AMBR 拉齐 5 步联合分析手册：`docs/07_JOINT_L2_537_L1_SRS_WORKFLOW.md`
-- 实测问题与迭代变更归档（V-01 ～ V-55）：`docs/06_VERIFICATION_ISSUES_AND_CHANGELOG.md`
-
+- 实测问题与迭代变更归档（V-01 ～ V-58）：`docs/06_VERIFICATION_ISSUES_AND_CHANGELOG.md`
