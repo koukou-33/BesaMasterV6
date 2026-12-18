@@ -60,6 +60,18 @@ flowchart TB
 | **问题 7**<br>核验返工与删真值 | `REG-P7-01` | 复跑 `OM-01`（找 BLER 最高 Top-3 `crnti`：`10001, 10002, 10003`）与 `OM-16`（找 BWP 切换精确时刻 `01:30:45`） | ① 首轮自然中文直写 `repair_attempts == 0`；<br>② 终稿完整保留 `10001, 10002, 10003` 与 `01:30:45`（0 误删）；<br>③ 强制注入回退路径验证 `chat_summary` **0 英文 SQL `purpose` 单词** |
 | **问题 8**<br>单源边界与多轮记忆 | `REG-P8-01` | 双组 A/B 挂载：T1 对比两组 SINR/吞吐（B 组底噪高 `+12 dB`） → T2 追问：“这种情况下能直接定性开启特性导致负收益吗？” | T2 保持双臂 `Arm A & Arm B` 挂载（0 漏组），且基于底噪 `+12 dB` 混杂明确回答**“不能直接定性为特性负收益”**并给出同底噪分层结果 |
 
+### 2.1 外部基带 CodeAgent 刷新 `v1.yaml` 后“零改代码”动态消费专项测试（`CAT-01 ~ CAT-05`）
+
+针对“上线前由外部基带源码 CodeAgent 批量更新 `v1.yaml`”的生产工作流，新增 `tests/test_v71_catalog_codeagent_consumption.py` 验证字典元数据在 `v7.1` 全链路 100% 即插即用：
+
+| 用例 ID | 模拟外部 CodeAgent 对 `v1.yaml` 的更新注入 | 自动化 Oracle 强制通过判据 |
+| :--- | :--- | :--- |
+| **`CAT-01`**<br>`CODE_AGENT` 哨兵自动生效 | 将某 `UNMAPPED_FIELD` 列升级为 `status: CODE_VERIFIED`，写入 `sentinels: [{value: 65535, source: CODE_AGENT, verified: false, code_ref: "a.c:10"}]` | ① `v_l1_srs_valid` / `v_l1_ue_sounding_round` 自动将 `65535` 置为 `NULL`（`v_l1_srs_raw` 保留 `65535`）；<br>② 试图覆盖已有 `source: HUMAN` 哨兵时被 `apply_field_catalog_patch` 100% 拒绝 |
+| **`CAT-02`**<br>定点 `scale` 先掩码后换算 | 为某 `uint16` Q6 定点列注入 `scale: 0.015625, unit: us` 与原始哨兵 `65535`，CSV 含原始值 `[640, 1280, 65535]` | ① `v_l1_srs_valid` 先将原始 `65535` 置 `NULL`，再将 `[640, 1280]` 精确换算为 **`[10.0, 20.0] us`**（零 `65535 * 0.015625 = 1023.98` 漏网污染，零 `640 us` 量纲错位）；<br>② `load_skill` 动态展示最新 `scale=0.015625 (us)`，无残余硬编码 `scale=null` |
+| **`CAT-03`**<br>主被动开关与多粒度动态继承 | 为新列 A 注入 `physical_role: FEATURE_SWITCH, data_level: ue`，新列 B 注入 `physical_role: FEATURE_FLAG, data_level: resource` | ① `scan_t0_switches_and_comutations` 自动将列 A 归入“主动配置参数翻转审计”，将列 B 归入“运行态被动标志”；<br>② `v_l1_ue_sounding_round` 对列 A 按轮发去重，对列 B/资源列保留跨 `resourceId` 分裂检测 |
+| **`CAT-04`**<br>新 `dBm` 列护栏与伴随语义卡直出 | 为新功率列注入 `unit: dBm, linear_power_mean: true, zh_name: "前级基准功率", notes: "【物理口径】..."` 并在 $t_0$ 制造跳变 | ① SQL 写 `SELECT AVG(newCol)` 被 AST 100% 拦截并提示改用 `rf_dbm_mean`；<br>② 变点伴随扫描回执直接携带该列的 `zh_name`、`unit` 与 `notes` 源码说明，报告输出纯中文标签 |
+| **`CAT-05`**<br>`CODE_VERIFIED` 门禁与数组族补丁 | ① 向 `validator.py` 提交 `status: CODE_VERIFIED` 但 `physical_role: INVALID_ROLE` 或缺 `code_ref` 的补丁；<br>② 通过 `apply_field_catalog_patch` 更新 `array_families.bfDagc` | ① `validator.py` 100% 报错拦截并自动回滚；<br>② `array_families.bfDagc` 原位更新成功（不误写入标量 `fields` 段）且通过 `srs-agent validate` |
+
 ---
 
 ## 第 3 章 专家分段因果深挖与“双模边界”实景评测集（`CE-01 ~ CE-08`）

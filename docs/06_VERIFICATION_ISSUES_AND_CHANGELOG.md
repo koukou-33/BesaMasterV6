@@ -1053,9 +1053,10 @@
     2. **数据源收敛聚焦 `L1 SRS + L2 537` 双源**：当前不引入独立的前级 MARP 等外部日志源，充分挖掘 `L1 SRS` 宽表内已实际采集存在的全部有效物理列/诊断列，底层时间锚点预留扩展口；
     3. **默认严守数据边界 · 仅在用户主动设问时触发越界核证与双证伪**：默认模式（`STRICT_OBSERVABLE_ONLY`）绝对不越界；仅当用户主动提出越界怀疑或二选一归因（如*“开关还是外界环境”*、*“会不会是环境或前级 MARP 恶化”*）时，激活 `USER_TRIGGERED_HYPOTHESIS_AUDIT`，用表内已有指标与物理一致性定律执行证伪（支持 `BOTH_REFUTED` 双证伪）并诚实声明日志观测终点。
 
-- **`v7.1` 四层架构与测试基线交付物**：
-  - 架构与工程详细设计定稿：[`docs/11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md`](./11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md)（涵盖标准时间四元组、长尾定点哨兵自动隔离与脏值 `SUPERSEDED_TAINTED` 作废、`v_l1_ue_sounding_round` 防膨胀防稀释视图与 `[0..K-1]` 全流感知、数图双通道每序列独立配额保极值直出与四大领域无损套图回归、`ContrastAnchor` 同锚点深挖三探针、`signal_chain_ontology.yaml` 与双模边界门控、`FocusState 2.5` 多轮记忆及 `Verifier 3.0` 自然中文直写 + 双账本静默核验，分 Wave 1~3 平滑演进）；
-  - 测试验收、八大问题 1:1 回归矩阵与双模边界评测设计定稿：[`docs/12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md`](./12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md)（涵盖七道签收门禁、`REG-P1~P8` 对症回归矩阵、`CE-01~08` 分段因果与边界轨迹集及 `Verifier 3.0` 双账本正负向对抗矩阵）。
+- **`v7.1` 四层架构、外部基带 CodeAgent 字典消费闭环与测试基线交付物**：
+  - 架构与工程详细设计定稿：[`docs/11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md`](./11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md)（涵盖后台 `ts_epoch_ms` 连续对齐与报告原生整秒 `HH:MM:SS + SFN/Slot` 不拼假毫秒、`v1.yaml` 权威字典 6 大消费链路与打通外部 CodeAgent 5 处断头路［默认激活带 `code_ref` 的 `CODE_AGENT` 哨兵、`v_*_valid` 先掩码原始哨兵再自动乘 `scale` 换算、清除 `skills.py` 硬编码 `scale=null`、`validator.py` 强检 `CODE_VERIFIED`、`crystallizer.py` 支持 `array_families` + 变点扫描自动挂载 `notes` 源码语义卡］、`v_l1_ue_sounding_round` 防膨胀防稀释视图与 `[0..K-1]` 全流感知、数图双通道每序列独立配额保极值直出与四大领域无损套图回归、`ContrastAnchor` 同锚点深挖三探针、`signal_chain_ontology.yaml` 与双模边界门控、`FocusState 2.5` 多轮记忆及 `Verifier 3.0` 自然中文直写 + 双账本静默核验，分 Wave 1~3 平滑演进）；
+  - 测试验收、八大问题 1:1 回归矩阵与双模边界评测设计定稿：[`docs/12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md`](./12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md)（涵盖七道签收门禁、`REG-P1~P8` 对症回归矩阵、`CAT-01~05` 外部 CodeAgent 刷新 `v1.yaml` 零改代码动态生效测试、`CE-01~08` 分段因果与边界轨迹集及 `Verifier 3.0` 双账本正负向对抗矩阵）；
+  - 外部基带源码 CodeAgent 协同与刷字典规范同步升级：[`docs/04_CODE_AGENT_COLLAB_AND_CASE.md`](./04_CODE_AGENT_COLLAB_AND_CASE.md)、[`knowledge_assets/field_catalog/l1_srs/README.md`](../knowledge_assets/field_catalog/l1_srs/README.md)（补充核对 CSV 导出防 `scale` 二次缩放、原始值哨兵优先、追溯赋值源头区分 `FEATURE_SWITCH` vs `FEATURE_FLAG`、精准 `data_level` 多粒度映射及前级 DAGC/MARP 接口列标注规范与批量刷新提示词模板）。
 
 
 

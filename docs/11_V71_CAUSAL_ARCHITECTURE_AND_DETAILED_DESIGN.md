@@ -187,6 +187,34 @@ sequenceDiagram
 
 ---
 
+### 2.4 `v1.yaml` 权威字段字典全链路动态消费契约（打通外部基带源码 CodeAgent 闭环）
+
+在现网实战流程中，上线前会由持有基带 C/C++ 源码权限的**外部 CodeAgent** 扫描打点结构体与算法文件，批量补全 `knowledge_assets/field_catalog/{l1_srs,l2_537}/v1.yaml`（参见 [`docs/04_CODE_AGENT_COLLAB_AND_CASE.md`](./04_CODE_AGENT_COLLAB_AND_CASE.md) 与 [`knowledge_assets/field_catalog/l1_srs/README.md`](../knowledge_assets/field_catalog/l1_srs/README.md)）。在 `v7.1` 放开 4,186 列深挖后，**`v1.yaml` 是整个诊断系统认识私有基带指标含义、Q 格式定点缩放、C 源码哨兵与主被动开关属性的唯一权威真相源（Single Source of Truth）**。
+
+#### （1）`v1.yaml` 的 6 大运行时消费链路
+1. **视图清洗、量纲还原与长短数组分流**（`duckdb_session.py` + `etl_srs.py`）：消费 `sentinels`、`scale`/`offset` 与 `array_families`（`main_flat` vs `arrays_list`）；
+2. **自然语言找列与混合语义检索**（`discover_workspace.py` + `knowledge/store.py`）：消费 `zh_name`、`aliases`、`notes`（对 `VERIFIED` 与 `CODE_VERIFIED` 提权），将工程师口语精准映射至私有 TLV 列名；
+3. **射频物理量纲防算术平均红线**（`safe_sql.py` + `metrics.py`）：消费 `unit: dBm` / `linear_power_mean: true`，新字段一旦标为 `dBm`，SQL AST 自动拦截裸 `AVG()`；
+4. **多物理粒度自动归属与变点开关/非物理列过滤**（`duckdb_session.py` + `causal_probes.py`）：直接消费 `data_level`（`cell / ue / resource / stream / antenna / rb`）决定轮发去重或子维极差防稀释，消费 `physical_role` 区分 `IDENTITY / TIME_COORD`（剔除伪相关列）、`FEATURE_SWITCH / THRESHOLD`（主动配置参数）与 `FEATURE_FLAG`（运行态被动标志）；
+5. **宽表伴随扫描自动挂载源码语义卡**（`causal_probes.py` $\rightarrow$ `investigator.py`）：当 `scan_t0_switches_and_comutations` 从 4,186 列扫出 Top-20 伴随跳变列时，引擎自动拼接每列在 `v1.yaml` 中的 `{zh_name, physical_role, data_level, unit, notes, code_ref, status}` 一并回传，使大模型无需盲猜列名即可直接依据源码 `notes` 理解冷门指标机理；
+6. **纯中文报告合成与 `Verifier 3.0` 标签层**（`synthesizer.py` + `drilldown_and_sql.py`）：消费 `zh_name` 与 `unit` 生成中文指标名，彻底取代英文 SQL `purpose`。
+
+#### （2）根治现网 5 处“外部 CodeAgent 写进 `v1.yaml` 但运行时未吃透”的断头路
+1. **打通 `CODE_VERIFIED` / `source: CODE_AGENT` 哨兵自动准入（改造 `knowledge/catalog.py::get_sentinels_map`）**：
+   - **现网痛点**：外部 CodeAgent 合入补丁强制标记 `status: CODE_VERIFIED` 且新增哨兵为 `source: CODE_AGENT, verified: false`，而现网 `get_sentinels_map()` 仅读取 `source == "HUMAN" or verified is True`，导致批量刷完源码后哨兵未在视图生效；
+   - **`v7.1` 契约**：默认配置 `trust_code_agent_sentinels = True`，凡携带非空 `code_ref` 的 `CODE_AGENT` 哨兵与 `HUMAN` 哨兵一并在 `v_*_valid` 生效（四级优先级保持 `SESSION_EXCLUDE_VALUES > HUMAN > CODE_AGENT > AUTO_HEURISTIC`，`HUMAN` 严禁被覆盖；2.3 节的启发式双峰探测仅兜底仍处于 `UNMAPPED_FIELD` 的残余列）。
+2. **打通视图层定点 `scale`（及可选 `offset`）自动物理换算 + 清除静态硬编码（改造 `duckdb_session.py` & `knowledge/skills.py`）**：
+   - **现网痛点**：CodeAgent 写入 Q 格式缩放（如 `scale: 0.015625, unit: us`）后，现网 `v_l1_srs_valid` 仍输出未乘 `scale` 的原始整数，而 `get_field_unit()` 已返回 `'us'`，造成数值与物理单位错位；且 `skills.py` 硬编码了“`taValue/srsMaxTmDelay` 的 `scale=null`”静态文本；
+   - **`v7.1` 契约**：在 `v_l1_srs_valid` / `v_l1_srs_resource` / `v_l1_ue_sounding_round` 中，严格按 **“先对 CSV 原始值匹配 `sentinels` 置 `NULL` $\rightarrow$ 再对 `scale not in (None, 1, 1.0)` 的列执行 `(TRY_CAST(raw AS DOUBLE) + COALESCE(offset, 0.0)) * scale`”** 投影出真实物理量（`v_l1_srs_raw` 始终保留未缩放的原始定点整数供核对源码）；同时全面移除 `skills.py` 中写死的 `scale=null` 文案，改为运行时动态读取 `v1.yaml`。
+3. **信号链本体 100% 绑定 `v1.yaml` 既有枚举白名单（零重复字典维护）**：
+   - 第 4.1 节的 `signal_chain_ontology.yaml` 不另建字段名清单，而是直接绑定 `_concepts.yaml` / `v1.yaml` 已有的 16 种 `physical_role` 与 10 种 `data_level`——基带每升级一个版本、外部 CodeAgent 重刷一次 `v1.yaml`，`v7.1` **零改 Python 代码**即可自动继承全部新字段的粒度、量纲、哨兵与主被动开关角色。
+4. **静态门禁 `validator.py` 强化 `CODE_VERIFIED` 同等强校验**：
+   - 升级 `knowledge/validator.py`，对 `status == "CODE_VERIFIED"` 的标量与数组族执行与 `VERIFIED` 完全一致的校验（`physical_role` 必在 `_concepts.yaml` 白名单内、`dtype != "unknown"`、`code_ref` 非空、`scale` 与 `unit` 匹配），防止外部 CodeAgent 拼写瑕疵静默漏入运行时。
+5. **固化引擎 `crystallizer.py` 支持 `array_families` 补丁**：
+   - 升级 `apply_field_catalog_patch` 自动识别或通过 `section="fields" | "array_families"` 参数支持对 `bfDagc`、`dfmIfDagc`、`instBfSinrGain`、`isRsrp` 等数组族提交源码核实补丁。
+
+---
+
 ## 第 3 章 Layer 1：同锚点深挖探针与无损数图双通道详设
 
 ### 3.1 数图双通道彻底分离：破除 50 行残图、废除 30s 粗分桶、支持 4 流同图（根治 问题四）
@@ -338,6 +366,6 @@ class ContrastAnchor(BaseModel):
 
 | 波次 | 目标模块与文件清单 | 核心交付物 |
 | :--- | :--- | :--- |
-| **Wave 1：<br>多粒度防稀释底座与无损数图双通道** | • `src/srs_agent/data/duckdb_session.py`<br>• `src/srs_agent/data/time_align.py` / `etl_l2_537.py` / `etl_srs.py`<br>• `src/srs_agent/tools/render_chart.py`<br>• `src/srs_agent/tools/stat_tools.py`<br>• `src/srs_agent/safe_sql.py` | 1. 标准时间四元组（后台 `ts_epoch_ms` 连续对齐 + 对外原生整秒 `wall_time_hms` `'HH:MM:SS'` + `radio_time_label`，报告不拼假毫秒）及 `uwTime` 解析友好改写提示；<br>2. 长尾列定点哨兵双峰自动掩码；<br>3. `v_l1_ue_sounding_round`（防行膨胀 + `usrRsrp_res_spread_db` 极差列）与 `[0..K-1]` 动态全流感知；<br>4. `emit_chart` 每序列独立 `2,500` 点保极值直出 + 4 流同图叠加（破除 50 行截断）；<br>5. `domain_workflow` 100% 透传 SPF / 2D 时频热力图 / 15 图 L1+L2 套图。 |
+| **Wave 1：<br>多粒度防稀释底座、`v1.yaml` 零断层消费与无损数图双通道** | • `src/srs_agent/data/duckdb_session.py`<br>• `src/srs_agent/data/time_align.py` / `etl_l2_537.py` / `etl_srs.py`<br>• `src/srs_agent/knowledge/{catalog,validator,crystallizer,skills}.py`<br>• `src/srs_agent/tools/render_chart.py`<br>• `src/srs_agent/tools/stat_tools.py`<br>• `src/srs_agent/safe_sql.py` | 1. 标准时间四元组（后台 `ts_epoch_ms` 连续对齐 + 对外原生整秒 `wall_time_hms` `'HH:MM:SS'` + `radio_time_label`，报告不拼假毫秒）及 `uwTime` 解析友好改写提示；<br>2. **`v1.yaml` 全链路动态消费**：默认激活 `CODE_AGENT`（带 `code_ref`）哨兵、`v_*_valid` 先掩码原始哨兵再自动执行 `(raw + offset) * scale` 量纲还原、清除 `skills.py` 硬编码 `scale=null`、`validator.py` 强检 `CODE_VERIFIED`、`crystallizer.py` 支持 `array_families` + `UNMAPPED_FIELD` 残余列双峰哨兵兜底；<br>3. `v_l1_ue_sounding_round`（防行膨胀 + `usrRsrp_res_spread_db` 极差列）与 `[0..K-1]` 动态全流感知；<br>4. `emit_chart` 每序列独立 `2,500` 点保极值直出 + 4 流同图叠加（破除 50 行截断）；<br>5. `domain_workflow` 100% 透传 SPF / 2D 时频热力图 / 15 图 L1+L2 套图。 |
 | **Wave 2：<br>`Verifier 3.0` 无感双账本与脏证据作废** | • `src/srs_agent/schemas.py`<br>• `src/srs_agent/tools/registry.py`<br>• `src/srs_agent/tools/drilldown_and_sql.py`<br>• `src/srs_agent/verifier.py`<br>• `src/srs_agent/agent/synthesizer.py` | 1. 证据池 `SUPERSEDED_TAINTED` 脏统计自动作废与黑名单；<br>2. `QueriedEntityWhitelist` 自动采集真实查出的 `crnti`、时间戳、`SFN`、小区号；<br>3. 合成器切换为自然中文直写 + 后台 `<5ms` 双账本静默对齐核验；<br>4. 保底摘要与表格 100% 中文化（清零英文 SQL `purpose`）。 |
 | **Wave 3：<br>分段因果深挖探针、双模边界门控与 `FocusState 2.5`** | • `src/srs_agent/tools/causal_probes.py` *(新增)*<br>• `knowledge_assets/field_catalog/signal_chain_ontology.yaml` *(新增)*<br>• `src/srs_agent/agent/memory.py`<br>• `src/srs_agent/agent/investigator.py`<br>• `src/srs_agent/agent/critic_gate.py`<br>• `src/srs_agent/agent/harness_nodes.py` | 1. `ContrastAnchor` 与三大同锚点探针（现象定锚、跨层/子维拆解、$t_0$ 参数开关剥离 + 4,186 列伴随跳变全提取）；<br>2. `signal_chain_ontology.yaml` 与 `BoundaryMode` 双模门控（默认严守可见边界零猜测 vs 用户设问触发物理证伪与 `BOTH_REFUTED` 双证伪）；<br>3. `FocusState 2.5` 跨轮锚点/双臂硬锁继承、弹性 `4→7` 步软着陆与表内实测线索驱动的 `next_mining_leads`。 |
