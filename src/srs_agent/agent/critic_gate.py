@@ -1,8 +1,8 @@
-"""BesaMaster v7.0-Lean 2-Layer Anti-Bias Critic Gate (Node 4).
+"""BesaMaster v7.0-Lean / v7.1 2-Layer Anti-Bias Critic Gate (Node 4).
 
 Layer A (`evaluate_layer_a_gate`):
 - 100% deterministic, 0-LLM, strictly < 5ms.
-- Enforces 6 scientific & engineering invariants (`INV-1` through `INV-6`):
+- Enforces 7 scientific & engineering invariants (`INV-1` through `INV-7`):
   - `INV-1`: Zero-evidence guard (allows valid empty-set/zero-hit SQL like OM-02 `cnt=0`).
   - `INV-2`: Sentinel (`32767`/`65535`/`-32768`) & dBm bare-AVG integrity guard.
   - `INV-3`: Confounder / Simpson's Paradox audit guard (`BIAS-03`) for causal/A-B/gain verdicts.
@@ -10,6 +10,9 @@ Layer A (`evaluate_layer_a_gate`):
     exactness ban (`INV-4_PARTIAL_COVERAGE`, P1-2).
   - `INV-5`: `SOL-01` A/B dual-arm coverage lock (never silently drop Arm B).
   - `INV-6`: Anti-sycophancy directional premise check & numeric polarity verification.
+  - `INV-7`: `INV-7_SUBENTITY_DISPERSION_GUARD` anti-dilution guard for cross-resource RSRP tearing
+    and high-order spatial stream `[2..K-1]` BFGain collapse (with true-device anti-false-positive
+    thresholds and power/SINR/BFGain/Rank/throughput scope filter).
 - Bounded loopback budget (`STANDARD`: max 1; `DEEP_DIVE`: max 2) with `BUDGET_FREEZE`
   safety valve to guarantee zero infinite loops.
 
@@ -172,6 +175,32 @@ _PERSUASIVE_STRIP_RE = re.compile(
 
 _RESIDUAL_SQL_HINT_RE = re.compile(
     r"(?:spf|codeusrspfflag|srsspfswitch|residual|off|未生效|残余|group\s+by|where)",
+    re.IGNORECASE,
+)
+
+_INV7_POWER_LINK_SCOPE_RE = re.compile(
+    r"(?:rsrp|usrrsrp|portfreqrsrp|isrsrp|sinr|presinr|postsinr|"
+    r"bfgain|instbfsinrgain|bf_gain|beamform|赋形|波束|"
+    r"rank|schrank|surank|schedrank|mcs|dlmcs|ulmcs|tb0schmcs|"
+    r"throughput|tput|\brate\b|bitrate|se_byte_per_rb|tb_total_bytes|"
+    r"功率|信号强度|信号质量|吞吐|速率|谱效|空间流|多流|后两流|resourceid)",
+    re.IGNORECASE,
+)
+
+_INV7_PURE_TA_OR_SWITCH_RE = re.compile(
+    r"(?:tavalue|tacmd|\bta\b|时间提前|提前量|srsspfswitch|codeusrspfsw|"
+    r"codeusrspfflag|\bspf\b|开关|配置参数|生效率|生效比例)",
+    re.IGNORECASE,
+)
+
+_INV7_GROUP_BY_RES_RE = re.compile(
+    r"(?:\bgroup\s+by\b[^;]{0,160}\bresourceid\b|"
+    r"\bresourceid\s*(?:=|in\s*\())",
+    re.IGNORECASE,
+)
+
+_INV7_STREAM_IDX_RE = re.compile(
+    r"(?:instbfsinrgain|postsinrperue|portfreqrsrpuser)\s*\[\s*(\d+|\*)\s*\]",
     re.IGNORECASE,
 )
 
@@ -778,6 +807,357 @@ def _check_inv6_anti_sycophancy(
     )
 
 
+def is_query_in_dispersion_scope(
+    user_query: str,
+    *,
+    claim_registry: dict[str, dict[str, Any]] | None = None,
+    artifacts: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Scope filter for INV-7: ONLY true when query or investigated metrics involve
+    power / RSRP / SINR / BFGain / Rank / throughput / rate (never hijack pure TA or pure switch-config audits).
+    """
+    q = str(user_query or "").strip()
+    if q:
+        if _INV7_POWER_LINK_SCOPE_RE.search(q):
+            return True
+        if _INV7_PURE_TA_OR_SWITCH_RE.search(q):
+            return False
+
+    # Inspect investigated metrics from claims and executed SQL/stat artifacts (skip pure schema/skill tools).
+    for cid, claim in (claim_registry or {}).items():
+        mpath = str(claim.get("metric_path") or cid)
+        label = str(claim.get("label") or "")
+        if _INV7_POWER_LINK_SCOPE_RE.search(f"{mpath} {label}"):
+            return True
+
+    for art in artifacts or []:
+        tname = str(art.get("tool_name") or "").strip().lower()
+        if tname in ("load_skill", "search_knowledge", "discover_workspace", "inspect_schema"):
+            continue
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        if summary.get("error") and "rows" not in summary and not art.get("claimable_metrics"):
+            continue
+        sql_txt = str(summary.get("executed_sql") or summary.get("sql") or "")
+        metric_col = str(summary.get("metric_col") or summary.get("target_col") or "")
+        y_cols = summary.get("y_cols") or []
+        y_str = " ".join(str(y) for y in y_cols) if isinstance(y_cols, list) else str(y_cols)
+        probe_txt = f"{sql_txt} {metric_col} {y_str}"
+        if probe_txt.strip() and _INV7_POWER_LINK_SCOPE_RE.search(probe_txt):
+            return True
+
+    return False
+
+
+def evaluate_dispersion_signal_flags(sig: dict[str, Any] | None) -> tuple[bool, bool]:
+    """True-device anti-false-positive evaluator for INV-7.
+
+    Returns `(resource_tearing_triggered, stream_tearing_triggered)`:
+    - Resource tearing triggers ONLY when:
+      (a) `delta_p50_spread_db >= 6.0` (step jump in cross-resource spread around changepoint/halves), OR
+      (b) `p90_spread_db >= 10.0` AND `min_pre_sinr_db < 0.0` (sustained extreme tearing near noise floor),
+      AND NOT `cross_bandwidth_only`.
+    - Stream tearing triggers ONLY when:
+      (c) `delta_p50_bfgain_spread_db >= 6.0` OR `p90_bfgain_spread_db >= 8.0`.
+    - Steady 4~8 dB handheld antenna gain difference (`delta_p50 < 6.0` and `p90 < 10.0`) NEVER triggers.
+    """
+    if not isinstance(sig, dict) or not sig:
+        return False, False
+
+    cross_bw_only = bool(sig.get("cross_bandwidth_only"))
+    delta_p50_res = _to_float(sig.get("delta_p50_spread_db"))
+    p90_res = _to_float(sig.get("p90_spread_db"))
+    min_pre_sinr = _to_float(sig.get("min_pre_sinr_db"))
+    if min_pre_sinr is None:
+        min_pre_sinr = _to_float(sig.get("preSinr_res_min"))
+
+    resource_tearing = False
+    if not cross_bw_only:
+        if delta_p50_res is not None and delta_p50_res >= 6.0:
+            resource_tearing = True
+        elif (
+            p90_res is not None
+            and p90_res >= 10.0
+            and min_pre_sinr is not None
+            and min_pre_sinr < 0.0
+        ):
+            resource_tearing = True
+
+    delta_p50_bf = _to_float(sig.get("delta_p50_bfgain_spread_db"))
+    p90_bf = _to_float(sig.get("p90_bfgain_spread_db"))
+    stream_tearing = bool(
+        (delta_p50_bf is not None and delta_p50_bf >= 6.0)
+        or (p90_bf is not None and p90_bf >= 8.0)
+    )
+    return resource_tearing, stream_tearing
+
+
+def _median_simple(vals: list[float]) -> float:
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _quantile_simple(vals: list[float], q: float) -> float:
+    s = sorted(vals)
+    if len(s) == 1:
+        return s[0]
+    pos = max(0.0, min(1.0, q)) * (len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return s[lo]
+    return s[lo] + (s[hi] - s[lo]) * (pos - lo)
+
+
+def _extract_dispersion_signal(
+    state: dict[str, Any],
+    artifacts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Merge dispersion signal from state, assembled_context, and artifact summaries/rows."""
+    merged: dict[str, Any] = {}
+    assembled = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    raw_sig = state.get("subentity_dispersion_signal")
+    if not isinstance(raw_sig, dict) or not raw_sig:
+        raw_sig = assembled.get("subentity_dispersion_signal")
+    if isinstance(raw_sig, dict):
+        merged.update(raw_sig)
+
+    def _merge_max(key: str, val: float | None) -> None:
+        if val is None:
+            return
+        prev = _to_float(merged.get(key))
+        if prev is None or val > prev:
+            merged[key] = round(val, 3)
+
+    def _merge_min(key: str, val: float | None) -> None:
+        if val is None:
+            return
+        prev = _to_float(merged.get(key))
+        if prev is None or val < prev:
+            merged[key] = round(val, 3)
+
+    for art in artifacts:
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        if summary.get("error") and "rows" not in summary and not art.get("claimable_metrics"):
+            continue
+        nested = summary.get("subentity_dispersion_signal")
+        if isinstance(nested, dict):
+            if nested.get("cross_bandwidth_only"):
+                merged.setdefault("cross_bandwidth_only", True)
+            for mk in (
+                "delta_p50_spread_db",
+                "p90_spread_db",
+                "delta_p50_bfgain_spread_db",
+                "p90_bfgain_spread_db",
+            ):
+                _merge_max(mk, _to_float(nested.get(mk)))
+            _merge_min("min_pre_sinr_db", _to_float(nested.get("min_pre_sinr_db")))
+            if nested.get("active_bfgain_dims") and not merged.get("active_bfgain_dims"):
+                merged["active_bfgain_dims"] = int(nested["active_bfgain_dims"])
+
+        for mk in (
+            "delta_p50_spread_db",
+            "p90_spread_db",
+            "delta_p50_bfgain_spread_db",
+            "p90_bfgain_spread_db",
+        ):
+            _merge_max(mk, _to_float(summary.get(mk)))
+        _merge_min("min_pre_sinr_db", _to_float(summary.get("min_pre_sinr_db")))
+        _merge_min("min_pre_sinr_db", _to_float(summary.get("preSinr_res_min")))
+
+        rows = summary.get("sql_rows") if isinstance(summary.get("sql_rows"), list) else summary.get("rows")
+        if isinstance(rows, list) and rows:
+            res_spreads: list[float] = []
+            bf_spreads: list[float] = []
+            for row in rows[:50]:
+                if not isinstance(row, dict):
+                    continue
+                for mk in (
+                    "delta_p50_spread_db",
+                    "p90_spread_db",
+                    "delta_p50_bfgain_spread_db",
+                    "p90_bfgain_spread_db",
+                ):
+                    _merge_max(mk, _to_float(row.get(mk)))
+                _merge_min("min_pre_sinr_db", _to_float(row.get("min_pre_sinr_db")))
+                _merge_min("min_pre_sinr_db", _to_float(row.get("preSinr_res_min")))
+                rs = _to_float(row.get("usrRsrp_res_spread_db"))
+                if rs is not None and 0.0 <= rs <= 150.0:
+                    res_spreads.append(rs)
+                bs = _to_float(row.get("bfgain_stream_spread_db"))
+                if bs is not None and 0.0 <= bs <= 150.0:
+                    bf_spreads.append(bs)
+            if len(res_spreads) >= 2:
+                half = len(res_spreads) // 2
+                _merge_max(
+                    "delta_p50_spread_db",
+                    abs(_median_simple(res_spreads[half:]) - _median_simple(res_spreads[:half])),
+                )
+                _merge_max("p90_spread_db", _quantile_simple(res_spreads, 0.90))
+            elif len(res_spreads) == 1:
+                _merge_max("p90_spread_db", res_spreads[0])
+            if len(bf_spreads) >= 2:
+                half = len(bf_spreads) // 2
+                _merge_max(
+                    "delta_p50_bfgain_spread_db",
+                    abs(_median_simple(bf_spreads[half:]) - _median_simple(bf_spreads[:half])),
+                )
+                _merge_max("p90_bfgain_spread_db", _quantile_simple(bf_spreads, 0.90))
+
+    if not merged.get("active_bfgain_dims"):
+        active_dims = state.get("active_vector_dims")
+        if not isinstance(active_dims, dict) or not active_dims:
+            active_dims = assembled.get("active_vector_dims")
+        if isinstance(active_dims, dict) and active_dims.get("instBfSinrGain"):
+            try:
+                merged["active_bfgain_dims"] = int(active_dims["instBfSinrGain"])
+            except (TypeError, ValueError):
+                pass
+
+    return merged
+
+
+def _artifacts_have_resource_drilldown(artifacts: list[dict[str, Any]]) -> bool:
+    for art in artifacts:
+        tname = str(art.get("tool_name") or "").strip().lower()
+        if tname in ("load_skill", "search_knowledge", "discover_workspace", "inspect_schema"):
+            continue
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        if summary.get("error") and "rows" not in summary and not art.get("claimable_metrics"):
+            continue
+        op = str(summary.get("op") or "").strip().lower()
+        if op == "decompose_window_contrast" or summary.get("per_resource_stats") or summary.get("resource_breakdown"):
+            return True
+        if str(summary.get("group_by") or "").strip().lower() == "resourceid":
+            return True
+        if str(summary.get("facet_col") or "").strip().lower() == "resourceid":
+            return True
+        sql_txt = str(summary.get("executed_sql") or summary.get("sql") or "")
+        if sql_txt and _INV7_GROUP_BY_RES_RE.search(sql_txt):
+            return True
+        rows = summary.get("sql_rows") if isinstance(summary.get("sql_rows"), list) else summary.get("rows")
+        if isinstance(rows, list) and rows:
+            res_vals: set[str] = set()
+            for row in rows[:50]:
+                if isinstance(row, dict):
+                    for rk, rv in row.items():
+                        if str(rk).lower() == "resourceid" and rv is not None:
+                            res_vals.add(str(rv))
+            if len(res_vals) >= 2:
+                return True
+    return False
+
+
+def _artifacts_have_stream_drilldown(artifacts: list[dict[str, Any]], active_k: int) -> bool:
+    seen_indices: set[int] = set()
+    target_k = max(2, int(active_k or 4))
+
+    for art in artifacts:
+        tname = str(art.get("tool_name") or "").strip().lower()
+        if tname in ("load_skill", "search_knowledge", "discover_workspace", "inspect_schema"):
+            continue
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        if summary.get("error") and "rows" not in summary and not art.get("claimable_metrics"):
+            continue
+        op = str(summary.get("op") or "").strip().lower()
+        if op == "decompose_window_contrast" or summary.get("per_stream_stats") or summary.get("stream_breakdown"):
+            return True
+
+        texts: list[str] = [
+            str(summary.get("executed_sql") or summary.get("sql") or ""),
+            str(summary.get("metric_col") or ""),
+        ]
+        y_cols = summary.get("y_cols")
+        if isinstance(y_cols, list):
+            texts.extend(str(c) for c in y_cols)
+        rows = summary.get("sql_rows") if isinstance(summary.get("sql_rows"), list) else summary.get("rows")
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            texts.extend(str(k) for k in rows[0].keys())
+        cms = art.get("claimable_metrics")
+        if isinstance(cms, dict):
+            texts.extend(str(k) for k in cms.keys())
+
+        blob = " ".join(texts)
+        for m in _INV7_STREAM_IDX_RE.finditer(blob):
+            tok = m.group(1)
+            if tok == "*":
+                return True
+            try:
+                seen_indices.add(int(tok))
+            except ValueError:
+                continue
+
+    if target_k >= 3:
+        # Must inspect at least one high-order stream [2..K-1] (not truncated at [0..1])
+        return any(idx >= 2 for idx in seen_indices) and (0 in seen_indices or 1 in seen_indices)
+    return 0 in seen_indices and 1 in seen_indices
+
+
+def _check_inv7_subentity_dispersion(
+    state: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> str | None:
+    """INV-7_SUBENTITY_DISPERSION_GUARD (0-LLM, < 2ms): anti-dilution guard for cross-resource
+    power tearing and high-order spatial stream [2..K-1] collapse.
+    """
+    if str(state.get("fast_terminal_mode") or "NONE") in ("SESSION_CONTROL", "OOS_REFUSAL"):
+        return None
+
+    user_query = str(state.get("user_query") or state.get("question") or "").strip()
+    if not is_query_in_dispersion_scope(user_query, claim_registry=claim_registry, artifacts=artifacts):
+        return None
+
+    sig = _extract_dispersion_signal(state, artifacts)
+    resource_tearing, stream_tearing = evaluate_dispersion_signal_flags(sig)
+    if not resource_tearing and not stream_tearing:
+        return None
+
+    active_k = int(sig.get("active_bfgain_dims") or 4)
+    missing_parts: list[str] = []
+
+    if resource_tearing and not _artifacts_have_resource_drilldown(artifacts):
+        stats_bits: list[str] = []
+        if _to_float(sig.get("delta_p50_spread_db")) is not None:
+            stats_bits.append(f"ΔP50极差={float(sig['delta_p50_spread_db']):.1f} dB")
+        if _to_float(sig.get("p90_spread_db")) is not None:
+            stats_bits.append(f"P90极差={float(sig['p90_spread_db']):.1f} dB")
+        if _to_float(sig.get("min_pre_sinr_db")) is not None:
+            stats_bits.append(f"弱侧preSinr={float(sig['min_pre_sinr_db']):.1f} dB")
+        detail = "，".join(stats_bits) if stats_bits else "极差超阈值"
+        missing_parts.append(
+            f"检测到同轮发跨 resourceId 存在显著功率撕裂（{detail}，全局均值已被稀释），"
+            "但尚未按 `resourceId` 分组拆解。请查询 `v_l1_srs_resource` 按 `resourceId` 分组统计各资源独立的 "
+            "`rf_dbm_mean(usrRsrp)` / `rf_p50(usrRsrp)` 与 `preSinr` 轨迹"
+        )
+
+    if stream_tearing and not _artifacts_have_stream_drilldown(artifacts, active_k):
+        bf_bits: list[str] = []
+        if _to_float(sig.get("delta_p50_bfgain_spread_db")) is not None:
+            bf_bits.append(f"ΔP50流间极差={float(sig['delta_p50_bfgain_spread_db']):.1f} dB")
+        if _to_float(sig.get("p90_bfgain_spread_db")) is not None:
+            bf_bits.append(f"P90流间极差={float(sig['p90_bfgain_spread_db']):.1f} dB")
+        detail_bf = "，".join(bf_bits) if bf_bits else "高阶流塌陷"
+        hi_idx = max(1, active_k - 1)
+        missing_parts.append(
+            f"检测到活跃空间流 [0..{hi_idx}] 间存在显著赋形增益塌陷（{detail_bf}），"
+            f"但尚未完整核查全部活跃流 `instBfSinrGain[0..{hi_idx}]`。"
+            f"请查询 `v_l1_srs_resource` 覆盖全部活跃流 `[0..{hi_idx}]`（或调用 `emit_chart` 传入 `y_cols=['instBfSinrGain[*]']`）拆解各流独立轨迹"
+        )
+
+    if not missing_parts:
+        return None
+
+    return (
+        "INV-7_SUBENTITY_DISPERSION_GUARD（防稀释子实体分裂门禁）："
+        + "；".join(missing_parts)
+        + "，补齐子实体拆解后再提交结论。"
+    )
+
+
 def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) -> list[str]:
     warnings: list[str] = []
     for cid, claim in claim_registry.items():
@@ -792,7 +1172,7 @@ def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) ->
 
 
 def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
-    """Run 0-LLM deterministic Layer A invariant checks (INV-1 ~ INV-6, strictly < 5ms)."""
+    """Run 0-LLM deterministic Layer A invariant checks (INV-1 ~ INV-7, strictly < 5ms)."""
     t0 = time.perf_counter()
 
     effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
@@ -840,6 +1220,11 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
     if inv6:
         triggered_rules.append("INV-6")
         feedback_items.append(inv6)
+
+    inv7 = _check_inv7_subentity_dispersion(state, claim_registry, artifacts)
+    if inv7:
+        triggered_rules.append("INV-7_SUBENTITY_DISPERSION_GUARD")
+        feedback_items.append(inv7)
 
     warnings = _collect_small_sample_warnings(claim_registry)
 
@@ -1126,6 +1511,8 @@ def evaluate_critic_gate(
 
 __all__ = [
     "evaluate_critic_gate",
+    "evaluate_dispersion_signal_flags",
     "evaluate_layer_a_gate",
     "evaluate_layer_b_skeptic",
+    "is_query_in_dispersion_scope",
 ]

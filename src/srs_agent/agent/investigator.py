@@ -17,6 +17,7 @@ Implements:
 from __future__ import annotations
 
 import copy
+import re
 import uuid
 from typing import Any
 
@@ -30,6 +31,7 @@ from ..schemas import (
     safe_json_dumps,
     sanitize_json_value,
 )
+from .critic_gate import evaluate_dispersion_signal_flags, is_query_in_dispersion_scope
 
 DEFAULT_MAX_TOOL_RESULT_CHARS: int = 1800
 DEFAULT_SQL_ERROR_CIRCUIT_BREAKER: int = 3
@@ -106,11 +108,14 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "run_sql",
             "description": (
-                "Execute a single read-only DuckDB SELECT/WITH query over pre-cleaned views "
-                "(v_l1_srs_valid, v_l1_srs_raw, v_audit_rows, v_l2_537_valid, v_segment_window). "
-                "NEVER query v_l1_srs_arrays here. Always use rf_dbm_mean(col)/rf_p50(col) for "
-                "dBm fields, double-quote bracketed columns, compute delta/ratio in SELECT, and "
-                "GROUP BY to keep rows <= 15."
+                "Execute a single read-only DuckDB SELECT/WITH query over pre-cleaned multi-grain views "
+                "(v_l1_ue_sounding_round, v_l1_srs_resource, v_l1_srs_valid, v_l1_timefreq_ni, "
+                "v_l1_srs_raw, v_audit_rows, v_l2_537_tti, v_l2_537_valid, v_segment_window). "
+                "NEVER query v_l1_srs_arrays here. NEVER cast date-less uwTime to TIMESTAMP — use "
+                "built-in ts_epoch_ms, ts_rel_sec, wall_time_hms, radio_time_label. Always use "
+                "rf_dbm_mean(col)/rf_p50(col) for dBm fields, double-quote bracketed columns, "
+                "compute delta/ratio in SELECT, and aggregate by physical entities/regimes instead "
+                "of dumping >15 raw rows or fabricating coarse 30s/tti_bucket bins."
             ),
             "parameters": {
                 "type": "object",
@@ -138,7 +143,8 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "audit_confounders (covariate SMD/TVD + Simpson check), decision_stump_scan "
                 "(threshold/pairwise rule discovery), co_moving_causal_scan (non-spurious "
                 "Spearman/Pearson co-movement), array_channel_stats (streaming rxAntNum-trimmed "
-                "v_l1_srs_arrays stats), domain_workflow (spf_audit/changepoint/joint_l1_l2/tdd_cli/ta_causal)."
+                "v_l1_srs_arrays stats), domain_workflow (1-step lossless stats + full chart suites: "
+                "spf_audit/changepoint/joint_l1_l2/tdd_cli/ta_causal with optional where_sql)."
             ),
             "parameters": {
                 "type": "object",
@@ -164,7 +170,8 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "decision_stump_scan: {view, target_condition_sql, candidate_features?, where_sql?, top_k?}; "
                             "co_moving_causal_scan: {view, target_col, where_sql?, candidate_cols?, top_k?}; "
                             "array_channel_stats: {array_col, where_sql?, group_by?, trim_col?}; "
-                            "domain_workflow: {workflow: 'spf_audit'|'changepoint'|'joint_l1_l2'|'tdd_cli'|'ta_causal', ...}."
+                            "domain_workflow: {workflow: 'spf_audit'|'changepoint'|'joint_l1_l2'|'tdd_cli'|'ta_causal', where_sql?, ...} "
+                            "(emits full lossless native chart suites + structured stats in 1 step)."
                         ),
                     },
                 },
@@ -178,7 +185,9 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "emit_chart",
             "description": (
                 "Generate an interactive ECharts 5 ChartSpec (scatter, bar, cdf, heatmap, pie) "
-                "from a previous artifact's rows or a sandboxed inline_sql aggregation."
+                "streaming full per-series data directly from DuckDB (no 50-row truncation) via "
+                "source_artifact_id or sandboxed inline_sql. Supports wildcard multi-stream y_cols "
+                "(e.g., 'instBfSinrGain[*]') and optional stacked dual_panel_metrics."
             ),
             "parameters": {
                 "type": "object",
@@ -194,17 +203,21 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "x_col": {
                         "type": "string",
-                        "description": "Column name for X-axis (or pie category name).",
+                        "description": "Column name for X-axis (prefer ts_epoch_ms/wall_time_hms/radio_slot for time series, or pie category name).",
                     },
                     "y_cols": {
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "description": "One or more Y-axis value columns (heatmap: [y_col, value_col]).",
+                        "description": (
+                            "One or more Y-axis value columns. Supports wildcard vector auto-expansion "
+                            "such as 'instBfSinrGain[*]' or 'postSinrPerUe[*]' to plot all active [0..K-1] "
+                            "streams on one chart (heatmap: [y_col, value_col])."
+                        ),
                     },
                     "source_artifact_id": {
                         "type": "string",
-                        "description": "Optional prior ToolArtifact ID whose rows supply chart data.",
+                        "description": "Optional prior ToolArtifact ID whose executed_sql streams full chart series from DuckDB.",
                     },
                     "inline_sql": {
                         "type": "string",
@@ -212,7 +225,15 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "facet_col": {
                         "type": "string",
-                        "description": "Optional grouping/faceting column (e.g., role_arm, cell_key, ambr).",
+                        "description": "Optional grouping/faceting column (e.g., role_arm, cell_key, resourceId, ambr).",
+                    },
+                    "dual_panel_metrics": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional secondary-panel Y-axis metric columns for a linked 2-panel stacked "
+                            "ECharts chart sharing the time X-axis and dataZoom."
+                        ),
                     },
                     "subtitle": {
                         "type": "string",
@@ -356,29 +377,42 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "1. `discover_workspace(query, column_pattern, source_types, top_k)`: Inspect real columns, "
         "units, scales, sentinels, 3 non-null samples, and coverage metadata. Use before guessing obscure column names.\n"
         "2. `load_skill(skill_id)`: Load on-demand diagnostic SOP checklist & SQL patterns for complex domain topics.\n"
-        "3. `run_sql(sql, purpose)`: Single read-only DuckDB SELECT/WITH query over pre-cleaned views "
-        "(`v_l1_srs_valid`, `v_l1_srs_raw`, `v_audit_rows`, `v_l2_537_valid`, `v_segment_window`). "
+        "3. `run_sql(sql, purpose)`: Single read-only DuckDB SELECT/WITH query over pre-cleaned multi-grain views "
+        "(`v_l1_ue_sounding_round`, `v_l1_srs_resource`, `v_l1_srs_valid`, `v_l1_timefreq_ni`, `v_l1_srs_raw`, "
+        "`v_audit_rows`, `v_l2_537_tti`, `v_l2_537_valid`, `v_segment_window`). "
         "Compute all deltas, differences, and ratios directly inside SQL `SELECT`.\n"
         "4. `run_stat_tool(op, params)`: Parameterized deterministic stats with Provenance 2.0 claims: "
         "`compare_groups`, `audit_confounders`, `decision_stump_scan`, `co_moving_causal_scan`, "
-        "`array_channel_stats`, `domain_workflow`.\n"
-        "5. `emit_chart(chart_type, title, x_col, y_cols, source_artifact_id, inline_sql, facet_col, subtitle)`: "
-        "Build ECharts 5 visuals (`scatter`, `bar`, `cdf`, `heatmap`, `pie`) from artifact rows or inline SQL.\n"
+        "`array_channel_stats`, `domain_workflow` (`spf_audit`, `tdd_cli`, `joint_l1_l2`, `changepoint`, `ta_causal`, "
+        "supporting optional `where_sql` — each 1-step suite automatically emits complete lossless chart suites!).\n"
+        "5. `emit_chart(chart_type, title, x_col, y_cols, source_artifact_id, inline_sql, facet_col, dual_panel_metrics, subtitle)`: "
+        "Stream full per-series ECharts 5 visuals (`scatter`, `bar`, `cdf`, `heatmap`, `pie`) directly from DuckDB "
+        "(no 50-row truncation), supporting wildcard multi-stream `y_cols=['instBfSinrGain[*]']` and optional `dual_panel_metrics`.\n"
         "6. `propose_conclusion(conclusion_kind, summary_points, premise_verdicts, memory_facts_to_upsert, next_mining_leads)`: "
         "Finish investigation and hand structured findings to the anti-bias critic gate.\n\n"
         "## Compact Diagnostic Skill Index\n"
         f"{skill_table}\n\n"
         "## Mandatory RF Physics & Anti-Bias Redlines\n"
         "- **Schema Lookup Rule**: ALWAYS use the real column names listed in `Workspace Brief` below (or call `discover_workspace` for wide-table search). NEVER query `information_schema.columns`, `duckdb_columns()`, or `PRAGMA` (blocked by sandbox).\n"
+        "- **Standard Time Quadruple & No Coarse Bucketing**: Every L1/L2 view exposes 4 standard time columns: "
+        "`ts_epoch_ms` (internal continuous numeric axis for ordering/windowing/plotting), `ts_rel_sec` (elapsed seconds from 0), "
+        "`wall_time_hms` (native `'HH:MM:SS'` wall clock — never fabricate fake `.mmm`), and `radio_time_label` (`'HH:MM:SS (SFN ..., Slot ...)'`). "
+        "NEVER call `CAST(uwTime AS TIMESTAMP)`, `TRY_CAST(uwTime AS TIMESTAMP)`, `STRPTIME(..., uwTime)`, or `DATE_TRUNC(..., uwTime)` on date-less `uwTime`. "
+        "NEVER fabricate artificial `30s` or `tti_bucket` coarse buckets that flatten millisecond/frame transitions.\n"
+        "- **Multi-Grain Semantic Views & Anti-Dilution Rule**:\n"
+        "  - `v_l1_ue_sounding_round`: Strictly 1 row per `(dataset_id, cell_key, crnti, sounding_round_id)` — ALWAYS use for fair 1:1 `1T4R`/`2T4R` sounding-round dedup (e.g. SPF activation ratio, UE-level ratios) and cross-resource spread checks (`usrRsrp_res_spread_db`, `preSinr_res_min`, `active_resource_cnt`).\n"
+        "  - `v_l1_srs_resource` (alias `v_l1_srs_valid`): Resource & full active spatial-stream `[0..K-1]` grain with `bfgain_stream_spread_db` & `bfgain_min_stream_val` — MUST group by `resourceId` and inspect all active streams `[0..K-1]` whenever cross-resource power tearing or high-order stream collapse is detected.\n"
+        "  - `v_l1_timefreq_ni`: Time-frequency interference grain (`slotIdx`, `symIdx`, `ktcIdx`, `freqUserRbStart`, `freqUserRbNum`, `srsUeNiDb`).\n"
+        "  - `v_l2_537_tti` (alias `v_l2_537_valid`): L2 TTI scheduling grain with pre-normalized `tb_total_bytes`, `se_byte_per_rb`, and `bler_pct` (`0~100%`).\n"
         "- **Ratio & Count Naming (`P1-1`)**: Columns named `*_pct` MUST be scaled to `0~100` (multiply by `100.0`); `0~1` proportions MUST be named `*_ratio`. Always include `COUNT(*) AS n` in `GROUP BY` aggregations so the engine records accurate sample sizes `N`.\n"
         "- **dBm Linear Power Rule (`BIAS-01`)**: For absolute power/noise fields in dBm (`usrRsrp`, `srsUeNiDb`, "
         "`isRsrp`, `portFreqRsrpUser`, etc.), ALWAYS use `rf_dbm_mean(col)` or quantile macros `rf_p50(col)`, "
         "`rf_p95(col)`, `rf_iqr(col)`. NEVER call bare `AVG(col)` (or `AVG(CASE WHEN ... col ... END)`) on dBm "
         "columns — do NOT even compute or output arithmetic dBm mean \"for comparison\".\n"
         "- **Bracketed Identifiers**: Double-quote bracketed scalarized array columns in DuckDB SQL, "
-        "e.g. `\"postSinrPerUe[0]\"`, `\"isRsrp[0]\"`.\n"
+        "e.g. `\"postSinrPerUe[0]\"`, `\"instBfSinrGain[2]\"`, `\"isRsrp[0]\"`.\n"
         "- **Sentinel Filtering**: Exclude invalid sentinels (`32767`, `65535`, `-32768`, etc.) in `WHERE` / "
-        "`FILTER` BEFORE computing averages or maxima (prefer pre-cleaned `v_l1_srs_valid` / `v_l2_537_valid`, and "
+        "`FILTER` BEFORE computing averages or maxima (prefer pre-cleaned `v_l1_srs_valid` / `v_l1_srs_resource` / `v_l2_537_valid`, and "
         "verify `MAX(col)` for unregistered sentinels like `65535`). NEVER emit an uncleaned sentinel-polluted "
         "`AVG(col)` column in SQL outputs (not even \"for comparison\") — output ONLY the sentinel-filtered clean "
         "mean/p50/max (and optionally the sentinel percentage).\n"
@@ -398,40 +432,52 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "- **SOL-01 Dual-Arm Lock**: When A/B dual-arm lock is active (and the user did not explicitly restrict "
         "to a single arm), NEVER drop Arm B; include `role_arm` / `dataset_id` grouping covering all mounted arms.\n"
         "- **Time-Series Anomaly Window Discipline**: NEVER locate anomaly/dip/jump periods with `ORDER BY uwTime LIMIT 12` "
-        "(which only sees the first few seconds). Use `ORDER BY <metric> ASC/DESC`, `LAG()` delta rankings, bucketed "
-        "extremes, or `run_stat_tool(op='domain_workflow', params={'workflow': 'changepoint', ...})` to locate true anomaly windows.\n"
-        "- **Aggregation & Coverage Discipline**: Aggregate via `GROUP BY` instead of dumping >15 raw rows "
+        "(which only sees the first few seconds). Use `ORDER BY <metric> ASC/DESC`, `LAG()` delta rankings over `ts_epoch_ms`, "
+        "or `run_stat_tool(op='domain_workflow', params={'workflow': 'changepoint', ...})` to locate true anomaly windows.\n"
+        "- **Aggregation & Coverage Discipline**: Aggregate by physical entities/regimes via `GROUP BY` instead of dumping >15 raw rows "
         "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
         "(`v_audit_rows > 0`), never claim 100% or exact global totals without disclosing flow-control loss.\n"
         "- **Pre-Conclusion Sub-Question Completeness Checklist**: Before calling `propose_conclusion`, verify EVERY "
         "sub-question in the user prompt has an engine-computed metric or exact timestamp in your tool outputs: "
         "(a) both overall delta AND half-split delta when both are requested, (b) pre-N-frame vs normal baseline delta, "
-        "(c) exact switch/transition wall-clock `uwTime` when asked to locate switch moments, (d) all Top-K jump "
-        "magnitudes and CSV file/row provenance, and (e) companion KPIs (e.g., both throughput gain % AND BLER delta in pp "
+        "(c) exact switch/transition native wall-clock `wall_time_hms` / `radio_time_label` when asked to locate switch moments, "
+        "(d) all Top-K jump magnitudes and CSV file/row provenance, and (e) companion KPIs (e.g., both throughput gain % AND BLER delta in pp "
         "for L2 A/B throughput audits).\n"
         "- **Zero Mental Math**: Never invent or mentally subtract/divide numbers; derive every reported metric, "
         "delta, or ratio directly from `run_sql` or `run_stat_tool` outputs.\n\n"
-        "## Mandatory Visualization Discipline\n"
-        "- Whenever the question involves time-series trends/changepoints (`taValue`/`usrRsrp`/`preSinr`/`srsUeNiDb` over time), "
-        "multi-cell / A-B / AMBR / Rank comparisons, or time-frequency interference distributions (`symIdx`/`slotIdx`/`ktcIdx`/RB), "
-        "you MUST invoke `emit_chart(...)` (or `run_stat_tool(op='domain_workflow', ...)`) to emit at least 1 interactive ECharts chart "
-        "BEFORE calling `propose_conclusion` (you may call `emit_chart(inline_sql=...)` in parallel with `run_sql` to save rounds)."
+        "## Mandatory Visualization Discipline (1-Step Domain Suites & Lossless Charts)\n"
+        "- **Prefer 1-Step `domain_workflow` Suites**: For SPF activation/OFF funnel (`spf_audit` -> 2 native charts), "
+        "TDD CLI time-frequency interference (`tdd_cli` -> NI scatter + 2D `Slot×Sym×Ktc×RB` heatmap), "
+        "L1 SRS + L2 537 AMBR joint analysis (`joint_l1_l2` -> full 15 cross-layer charts), changepoint detection (`changepoint`), "
+        "and TA jump causal analysis (`ta_causal`), invoke `run_stat_tool(op='domain_workflow', params={'workflow': ..., 'where_sql': ...})` "
+        "in 1 step to emit complete lossless chart suites + structured stats.\n"
+        "- Whenever the question involves time-series trends/changepoints (`taValue`/`usrRsrp`/`preSinr`/`srsUeNiDb`/`instBfSinrGain[*]` over time), "
+        "multi-cell / A-B / AMBR / Rank / per-`resourceId` comparisons, or time-frequency interference distributions (`symIdx`/`slotIdx`/`ktcIdx`/RB), "
+        "you MUST invoke `run_stat_tool(op='domain_workflow', ...)` or `emit_chart(...)` (e.g., `x_col='ts_epoch_ms'`, `y_cols=['instBfSinrGain[*]']`, `facet_col='cell_key'`) "
+        "to emit at least 1 interactive ECharts chart BEFORE calling `propose_conclusion` (you may call `emit_chart(inline_sql=...)` in parallel with `run_sql` to save rounds)."
     )
 
 
 _WIDE_VIEW_CORE_PRIORITY: tuple[str, ...] = (
     "role_arm", "alias_label", "dataset_id", "cell_key", "logicCellId", "cellId",
-    "crnti", "ambr", "uwTime", "wall_time_ms", "frmNum", "slotIdx", "slotId", "symIdx",
-    "ktcIdx", "radio_slot", "domain_id", "bwpId", "bwpReConfigFlag", "resourceId",
-    "taValue", "usrRsrp", "preSinr", "preSinrUeCurr", "srsUeNiDb", "userLevelRsrp",
+    "crnti", "ambr", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label",
+    "uwTime", "wall_time_ms", "frmNum", "slotIdx", "slotId", "symIdx",
+    "ktcIdx", "radio_slot", "sounding_round_id", "domain_id", "bwpId", "bwpReConfigFlag", "resourceId",
+    "taValue", "usrRsrp", "usrRsrp_round_dbm", "usrRsrp_res_spread_db", "active_resource_cnt",
+    "preSinr", "preSinr_round_p50", "preSinr_res_min", "preSinrUeCurr",
+    "srsUeNiDb", "srsUeNiDb_round_dbm", "srsUeNiDb_res_spread_db", "userLevelRsrp",
     "userLevelNi", "freqUserRbStart", "freqUserRbNum", "rxAntNum", "txAntNum",
     "ueLayerNum", "userNum", "compFlag", "resourceDtxStatus", "codeUsrSpfFlag",
     "srsSpfSwitch", "isAiranActInd", "codeUsrSpfSw", "spfPreSinrThd",
     "spfPreSinr3D4DThd", "spfModelType", "kFactor", "srsMaxTmDelay",
-    "postSinrPerUe[0]", "cheReliaRho[0]", "instBfSinrGain[0]", "portFreqRsrpUser[0]",
+    "bfgain_stream_spread_db", "bfgain_min_stream_val",
+    "instBfSinrGain[0]", "instBfSinrGain[1]", "instBfSinrGain[2]", "instBfSinrGain[3]",
+    "postSinrPerUe[0]", "postSinrPerUe[1]", "postSinrPerUe[2]", "postSinrPerUe[3]",
+    "cheReliaRho[0]", "cheReliaRho[1]", "portFreqRsrpUser[0]", "portFreqRsrpUser[1]",
     "isRsrp[0]", "schErrCode", "schType", "suRank", "schRank", "schedRank",
-    "cw0SuMcs", "tb0SchMcs", "dlMcs", "ulMcs", "bler", "tb0Bler", "dlBler",
-    "tb0AckNack", "harqNackFlag", "allocRbNum", "tb0TbByteLength", "taCmd",
+    "cw0SuMcs", "tb0SchMcs", "dlMcs", "ulMcs", "bler", "bler_pct", "tb0Bler", "dlBler",
+    "tb0AckNack", "harqNackFlag", "allocRbNum", "tb0TbByteLength", "tb_total_bytes",
+    "se_byte_per_rb", "taCmd",
 )
 
 
@@ -468,7 +514,10 @@ def _format_view_columns_line(view_name: str, cols: list[str], *, max_full: int 
     )
 
 
-def _extract_active_views(datasets: list[dict[str, Any]]) -> list[str]:
+def _extract_active_views(
+    datasets: list[dict[str, Any]],
+    available_views: list[str] | None = None,
+) -> list[str]:
     source_types: set[str] = set()
     for ds in datasets:
         if not isinstance(ds, dict):
@@ -477,10 +526,81 @@ def _extract_active_views(datasets: list[dict[str, Any]]) -> list[str]:
             source_types.add(str(st).strip().lower())
     views: list[str] = []
     if not source_types or "l1_srs" in source_types:
-        views.extend(["v_l1_srs_valid", "v_l1_srs_raw", "v_audit_rows", "v_segment_window"])
+        views.extend(
+            [
+                "v_l1_ue_sounding_round",
+                "v_l1_srs_resource",
+                "v_l1_srs_valid",
+                "v_l1_timefreq_ni",
+                "v_l1_srs_raw",
+                "v_audit_rows",
+                "v_segment_window",
+            ]
+        )
     if "l2_537" in source_types:
-        views.append("v_l2_537_valid")
-    return views
+        views.extend(["v_l2_537_tti", "v_l2_537_valid"])
+    if isinstance(available_views, list) and available_views:
+        for av in available_views:
+            avs = str(av or "").strip()
+            if avs and avs != "v_l1_srs_arrays" and avs not in views:
+                views.append(avs)
+    return list(dict.fromkeys(views))
+
+
+def _get_state_or_assembled(state: dict[str, Any], key: str) -> Any:
+    val = state.get(key)
+    if val is not None and val != {} and val != []:
+        return val
+    assembled = state.get("assembled_context")
+    if isinstance(assembled, dict):
+        return assembled.get(key)
+    return val
+
+
+def _format_scaled_columns_lines(scaled_columns: dict[str, Any]) -> list[str]:
+    """Group scalarized vector siblings (e.g. cheReliaRho[0..3]) and format dual-caliber reminders."""
+    grouped: dict[str, tuple[list[int], Any, Any, str]] = {}
+    scalars: list[tuple[str, Any, Any, str]] = []
+    idx_re = re.compile(r"^(.+)\[(\d+)\]$")
+
+    for col_name, info in scaled_columns.items():
+        cname = str(col_name or "").strip()
+        if not cname:
+            continue
+        if isinstance(info, dict):
+            scale = info.get("scale")
+            offset = info.get("offset", 0.0)
+            unit = str(info.get("unit") or "").strip() or "物理量"
+        elif isinstance(info, (tuple, list)) and len(info) >= 2:
+            scale = info[0]
+            offset = info[1]
+            unit = str(info[2]).strip() if len(info) >= 3 and info[2] else "物理量"
+        else:
+            continue
+        if scale is None:
+            continue
+        m = idx_re.match(cname)
+        if m:
+            base, idx_s = m.group(1), int(m.group(2))
+            if base not in grouped:
+                grouped[base] = ([idx_s], scale, offset, unit)
+            else:
+                grouped[base][0].append(idx_s)
+        else:
+            scalars.append((cname, scale, offset, unit))
+
+    out: list[str] = []
+    for base, (idxs, scale, _offset, unit) in sorted(grouped.items()):
+        lo, hi = min(idxs), max(idxs)
+        lbl = f"{base}[{lo}..{hi}]" if hi > lo else f"{base}[{lo}]"
+        out.append(
+            f"  - `{lbl}`: [已按 scale={scale} 换算为 {unit}；若按 CSV 原始整数过滤请换算门限或对照 v_l1_srs_raw]"
+        )
+    for cname, scale, _offset, unit in sorted(scalars):
+        out.append(
+            f"  - `{cname}`: [已按 scale={scale} 换算为 {unit}；若按 CSV 原始整数过滤请换算门限或对照 v_l1_srs_raw]"
+        )
+    return out[:20]
 
 
 def _format_workspace_brief(state: dict[str, Any]) -> str:
@@ -516,34 +636,117 @@ def _format_workspace_brief(state: dict[str, Any]) -> str:
     else:
         lines.append("Mounted datasets: (none listed in state)")
 
-    views = _extract_active_views(datasets)
+    avail_views = _get_state_or_assembled(state, "available_views")
+    views = _extract_active_views(
+        datasets,
+        available_views=avail_views if isinstance(avail_views, list) else None,
+    )
     lines.append(f"Active SQL views: {', '.join(views)}")
 
     # P0-1: Inject exact real columns of active views so LLM never blindly guesses columns!
-    active_view_cols = state.get("active_view_columns")
-    if not isinstance(active_view_cols, dict) or not active_view_cols:
-        assembled = state.get("assembled_context")
-        if isinstance(assembled, dict) and isinstance(assembled.get("active_view_columns"), dict):
-            active_view_cols = assembled["active_view_columns"]
+    active_view_cols = _get_state_or_assembled(state, "active_view_columns")
     if isinstance(active_view_cols, dict) and active_view_cols:
         lines.append("Exact Available Columns per View (ONLY query columns listed here or found via `discover_workspace`):")
         l1_valid_cols = active_view_cols.get("v_l1_srs_valid")
+        l2_valid_cols = active_view_cols.get("v_l2_537_valid")
         for vname in views:
             vcols = active_view_cols.get(vname)
             if not isinstance(vcols, list) or not vcols:
                 continue
             if (
-                vname in ("v_l1_srs_raw", "v_audit_rows")
+                vname in ("v_l1_srs_raw", "v_audit_rows", "v_l1_srs_resource")
                 and isinstance(l1_valid_cols, list)
                 and l1_valid_cols
                 and len(vcols) == len(l1_valid_cols)
             ):
                 lines.append(f"  - `{vname}`: same schema as `v_l1_srs_valid`")
+            elif (
+                vname == "v_l2_537_tti"
+                and isinstance(l2_valid_cols, list)
+                and l2_valid_cols
+                and len(vcols) == len(l2_valid_cols)
+            ):
+                lines.append(f"  - `{vname}`: same schema as `v_l2_537_valid`")
             else:
                 lines.append(_format_view_columns_line(vname, vcols))
 
     if not datasets or any("l1_srs" in (d.get("source_types") or []) for d in datasets):
         lines.append("Long arrays view: `v_l1_srs_arrays` (ONLY via `run_stat_tool(op='array_channel_stats')`)")
+
+    # Wave 1: Active Vector Dimensions [0..K-1]
+    active_vector_dims = _get_state_or_assembled(state, "active_vector_dims")
+    if isinstance(active_vector_dims, dict) and active_vector_dims:
+        dim_tokens: list[str] = []
+        for fam, k_raw in sorted(active_vector_dims.items()):
+            try:
+                k_int = int(k_raw)
+            except (TypeError, ValueError):
+                continue
+            if k_int <= 0:
+                continue
+            dim_tokens.append(f"{fam}[0..{k_int - 1}]" if k_int > 1 else f"{fam}[0]")
+        if dim_tokens:
+            lines.append(f"Active Vector Dimensions: {', '.join(dim_tokens)}")
+
+    # Wave 1: Auto-Detected Sentinels on residual UNMAPPED_FIELD columns
+    auto_sentinels = _get_state_or_assembled(state, "auto_detected_sentinels")
+    if isinstance(auto_sentinels, dict) and auto_sentinels:
+        sent_tokens: list[str] = []
+        for col, info in sorted(auto_sentinels.items()):
+            if isinstance(info, dict):
+                s_vals = info.get("sentinels") or []
+                s_str = "/".join(str(x) for x in s_vals) if s_vals else "sentinel"
+                ratio = info.get("ratio_pct")
+                if ratio is not None:
+                    sent_tokens.append(f"{col} [auto_sentinel_masked: {s_str} ({float(ratio):.1f}%)]")
+                else:
+                    sent_tokens.append(f"{col} [auto_sentinel_masked: {s_str}]")
+            elif isinstance(info, (list, tuple)) and info:
+                sent_tokens.append(f"{col} [auto_sentinel_masked: {'/'.join(str(x) for x in info)}]")
+        if sent_tokens:
+            lines.append("Auto-Detected Sentinels: " + ", ".join(sent_tokens[:16]))
+
+    # Wave 1: Scaled Columns (Raw vs Physical Caliber dual-caliber reminders)
+    scaled_cols = _get_state_or_assembled(state, "scaled_columns")
+    if isinstance(scaled_cols, dict) and scaled_cols:
+        sc_lines = _format_scaled_columns_lines(scaled_cols)
+        if sc_lines:
+            lines.append("Scaled Columns (Raw vs Physical Caliber):")
+            lines.extend(sc_lines)
+
+    # Wave 1: Anti-Dilution Dispersion Alert (only when tearing detected AND query in power/SINR/BFGain/Rank/throughput scope)
+    disp_sig = _get_state_or_assembled(state, "subentity_dispersion_signal")
+    question_txt = str(state.get("question") or state.get("user_query") or "").strip()
+    if isinstance(disp_sig, dict) and disp_sig and is_query_in_dispersion_scope(question_txt):
+        res_tear, stream_tear = evaluate_dispersion_signal_flags(disp_sig)
+        alert_items: list[str] = []
+        if res_tear:
+            spread_parts: list[str] = []
+            if disp_sig.get("delta_p50_spread_db") is not None:
+                spread_parts.append(f"ΔP50={float(disp_sig['delta_p50_spread_db']):.1f} dB")
+            if disp_sig.get("p90_spread_db") is not None:
+                spread_parts.append(f"P90={float(disp_sig['p90_spread_db']):.1f} dB")
+            if disp_sig.get("min_pre_sinr_db") is not None:
+                spread_parts.append(f"弱侧preSinr={float(disp_sig['min_pre_sinr_db']):.1f} dB")
+            alert_items.append(
+                f"【防稀释警报】检测到同轮发跨 `resourceId` 存在严重功率撕裂（{', '.join(spread_parts)}，全局均值已被稀释）！"
+                "必须按 `resourceId` 分组查 `v_l1_srs_resource` 拆解各资源独立轨迹。"
+            )
+        if stream_tear:
+            bf_parts: list[str] = []
+            if disp_sig.get("delta_p50_bfgain_spread_db") is not None:
+                bf_parts.append(f"ΔP50={float(disp_sig['delta_p50_bfgain_spread_db']):.1f} dB")
+            if disp_sig.get("p90_bfgain_spread_db") is not None:
+                bf_parts.append(f"P90={float(disp_sig['p90_bfgain_spread_db']):.1f} dB")
+            k_hi = max(1, int(disp_sig.get("active_bfgain_dims") or 4) - 1)
+            alert_items.append(
+                f"【防稀释警报】检测到空间流间存在显著赋形增益塌陷（{', '.join(bf_parts)}）！"
+                f"必须覆盖全部活跃流 `instBfSinrGain[0..{k_hi}]`（或 `emit_chart` 使用 `y_cols=['instBfSinrGain[*]']`）拆解各流轨迹。"
+            )
+        if alert_items:
+            lines.append("Anti-Dilution Dispersion Alert:")
+            for item in alert_items:
+                lines.append(f"  - {item}")
 
     known_cells = state.get("known_cells") or []
     if known_cells:

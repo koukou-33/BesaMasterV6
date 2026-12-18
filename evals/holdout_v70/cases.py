@@ -690,7 +690,11 @@ def _oracle_om13(con: duckdb.DuckDBPyConnection, meta: dict[str, Any]) -> Oracle
         """
         WITH joined AS (
             SELECT
-                CAST(l1."cheReliaRho[0]" AS DOUBLE) / 32767.0 AS rho_norm,
+                CASE
+                    WHEN ABS(CAST(l1."cheReliaRho[0]" AS DOUBLE)) > 1.5
+                    THEN CAST(l1."cheReliaRho[0]" AS DOUBLE) / 32767.0
+                    ELSE CAST(l1."cheReliaRho[0]" AS DOUBLE)
+                END AS rho_norm,
                 CAST(l2.tb0SchMcs AS DOUBLE) AS mcs,
                 CAST(l2.harqNackFlag AS DOUBLE) AS nack
             FROM v_l2_537_valid l2

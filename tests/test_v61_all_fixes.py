@@ -60,12 +60,12 @@ def test_knowledge_assets_validator_passes_and_catches_c_prefix_typos(tmp_path: 
     shutil.copytree(ASSETS_ROOT, staged_u)
     cat_file = staged_u / "field_catalog" / "l1_srs" / "v1.yaml"
     cat_data = yaml.safe_load(cat_file.read_text(encoding="utf-8"))
-    cat_data["fields"]["testU8Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint8"}
-    cat_data["fields"]["testU16Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint16"}
-    cat_data["fields"]["testU32Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint32"}
-    cat_data["array_families"]["testU8Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint8", "length": 2, "storage": "main_flat"}
-    cat_data["array_families"]["testU16Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint16", "length": 2, "storage": "main_flat"}
-    cat_data["array_families"]["testU32Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint32", "length": 2, "storage": "main_flat"}
+    cat_data["fields"]["testU8Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint8", "physical_role": "FEATURE_FLAG", "code_ref": "test/u8.c:L10"}
+    cat_data["fields"]["testU16Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint16", "physical_role": "CHANNEL_DISPERSION", "code_ref": "test/u16.c:L20"}
+    cat_data["fields"]["testU32Field"] = {"status": "CODE_VERIFIED", "data_level": "ue", "dtype": "uint32", "physical_role": "PROPAGATION_DELAY", "code_ref": "test/u32.c:L30"}
+    cat_data["array_families"]["testU8Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint8", "physical_role": "DIAGNOSTIC_ARRAY", "code_ref": "test/u8_arr.c:L10", "length": 2, "storage": "main_flat"}
+    cat_data["array_families"]["testU16Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint16", "physical_role": "DIAGNOSTIC_ARRAY", "code_ref": "test/u16_arr.c:L20", "length": 2, "storage": "main_flat"}
+    cat_data["array_families"]["testU32Arr"] = {"status": "CODE_VERIFIED", "data_level": "antenna", "dtype": "uint32", "physical_role": "DIAGNOSTIC_ARRAY", "code_ref": "test/u32_arr.c:L30", "length": 2, "storage": "main_flat"}
     cat_file.write_text(yaml.safe_dump(cat_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     assert validate_knowledge_assets(staged_u) == []
     mapped = prod_load_catalog_dtypes(cat_file)

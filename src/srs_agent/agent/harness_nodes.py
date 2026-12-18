@@ -14,6 +14,7 @@ from collections.abc import Callable
 import contextvars
 import datetime as dt
 import hashlib
+import inspect
 from pathlib import Path
 import re
 import time
@@ -77,7 +78,10 @@ from ..tools.analyze_series import run_analyze_series
 from ..tools.compute_stats import run_compute_stats
 from ..tools.discover_workspace import run_discover_workspace
 from ..tools.drilldown_and_sql import (
+    _UWTIME_GUARD_GUIDANCE,
     SqlColumnNotFoundError,
+    _open_session_duckdb_compat,
+    is_uwtime_guard_error,
     run_explain_result,
     run_safe_sql_tool,
 )
@@ -92,7 +96,11 @@ from ..tools.render_chart import (
 from ..tools.search_knowledge import run_search_knowledge
 from ..tools.stat_tools import run_stat_tool
 from .context_assembler import ContextAssembler
-from .critic_gate import evaluate_critic_gate
+from .critic_gate import (
+    evaluate_critic_gate,
+    evaluate_dispersion_signal_flags,
+    is_query_in_dispersion_scope,
+)
 from .gate import (
     SemanticDedupGuard,
     estimate_effective_window_slots,
@@ -2799,6 +2807,8 @@ def _build_compact_v70_tool_payload(
     op_label: str,
     artifact: ToolArtifact,
     registered_claims: dict[str, dict[str, Any]],
+    child_chart_refs: list[dict[str, Any]] | None = None,
+    anti_dilution_warning: str | None = None,
 ) -> dict[str, Any]:
     """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 1800 chars，削减冗余字段控制单轮 Token）。"""
     sd = artifact.summary_dict if isinstance(artifact.summary_dict, dict) else {}
@@ -2810,6 +2820,8 @@ def _build_compact_v70_tool_payload(
         "coverage_status": artifact.coverage_status,
         "brief_highlights": str(artifact.brief_highlights or "")[:240],
     }
+    if anti_dilution_warning:
+        payload["anti_dilution_warning"] = anti_dilution_warning
     if registered_claims:
         payload["registered_claims"] = registered_claims
     if artifact.limitations:
@@ -2845,11 +2857,21 @@ def _build_compact_v70_tool_payload(
         compact_sd = {
             k: v
             for k, v in sd.items()
-            if k not in ("raw_samples", "sample_values", "bootstrap_samples")
+            if k not in ("raw_samples", "sample_values", "bootstrap_samples", "child_chart_refs")
         }
+        refs = child_chart_refs if child_chart_refs is not None else (
+            sd.get("child_chart_refs") if isinstance(sd.get("child_chart_refs"), list) else []
+        )
+        if refs:
+            compact_sd["child_chart_count"] = len(refs)
+            compact_sd["child_chart_titles"] = [
+                str(r.get("brief_highlights") or r.get("artifact_id") or "")[:64]
+                for r in refs[:15]
+                if isinstance(r, dict)
+            ]
         payload["stat_summary"] = compact_sd
     elif tool_name == "emit_chart":
-        payload["chart"] = {
+        chart_info: dict[str, Any] = {
             "chart_type": sd.get("chart_type") or op_label,
             "title": sd.get("title"),
             "row_count": artifact.row_count,
@@ -2857,10 +2879,413 @@ def _build_compact_v70_tool_payload(
             "downsampled": bool(sd.get("downsampled")),
             "has_chart_spec": bool(artifact.chart_spec_path),
         }
+        if sd.get("regime_digest"):
+            chart_info["regime_digest"] = sd["regime_digest"]
+        payload["chart"] = chart_info
     else:
         if sd:
             payload["summary"] = sd
     return sanitize_json_value(payload)
+
+
+def _compute_subentity_dispersion_signal(
+    con: duckdb.DuckDBPyConnection,
+    meta: dict[str, Any],
+    recipes: dict[str, dict[str, Any]],
+    active_vector_dims: dict[str, int],
+) -> dict[str, Any]:
+    """Pure DuckDB single-shot lightweight dispersion probe (<15ms) over L1 SRS narrow columns.
+
+    Computes:
+    - Cross-resource RSRP spread within same `(bwpId, freqUserRbNum)` sounding rounds:
+      `delta_p50_spread_db`, `p90_spread_db`, `p50_spread_db`, `min_pre_sinr_db`, `cross_bandwidth_only`
+    - Cross-stream BFGain spread across active `instBfSinrGain[0..K-1]`:
+      `delta_p50_bfgain_spread_db`, `p90_bfgain_spread_db`, `active_bfgain_dims`
+    """
+    if not meta.get("has_l1"):
+        return {}
+    rec = recipes.get("v_l1_srs_valid") or recipes.get("v_l1_srs_resource")
+    if not isinstance(rec, dict) or not rec.get("read_src_sql"):
+        return {}
+
+    read_src_sql = str(rec["read_src_sql"])
+    where_sql = str(rec.get("where_sql") or "TRUE")
+    merged_sentinels: dict[str, list[Any]] = rec.get("merged_sentinels") or {}
+    l1_cols = [str(c) for c in (meta.get("l1_columns") or rec.get("columns") or [])]
+    l1_col_by_low = {c.lower(): c for c in l1_cols}
+
+    sig: dict[str, Any] = {}
+
+    def _clean_num_expr(col_real: str, lo: float, hi: float) -> str:
+        q = sql_ident(col_real)
+        s_vals = merged_sentinels.get(col_real) or []
+        sent_clause = ""
+        if s_vals:
+            lits = ", ".join(str(v) for v in s_vals if isinstance(v, (int, float)))
+            if lits:
+                sent_clause = f" AND TRY_CAST(src.{q} AS DOUBLE) NOT IN ({lits})"
+        return (
+            f"CASE WHEN TRY_CAST(src.{q} AS DOUBLE) BETWEEN {lo} AND {hi}{sent_clause} "
+            f"THEN TRY_CAST(src.{q} AS DOUBLE) ELSE NULL END"
+        )
+
+    # Part A: Cross-resource RSRP spread within same (bwpId, freqUserRbNum) & sounding round
+    res_col = l1_col_by_low.get("resourceid")
+    rsrp_col = l1_col_by_low.get("usrrsrp")
+    sinr_col = l1_col_by_low.get("presinr")
+    if res_col and rsrp_col:
+        ds_expr = "src.dataset_id" if "dataset_id" in l1_col_by_low else "'ds'"
+        cell_expr = f"src.{sql_ident(l1_col_by_low['cell_key'])}" if "cell_key" in l1_col_by_low else "'c'"
+        crnti_expr = f"src.{sql_ident(l1_col_by_low['crnti'])}" if "crnti" in l1_col_by_low else "0"
+        if "sounding_round_id" in l1_col_by_low:
+            rnd_expr = f"src.{sql_ident(l1_col_by_low['sounding_round_id'])}"
+        elif "radio_slot" in l1_col_by_low:
+            rnd_expr = f"FLOOR(COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['radio_slot'])} AS DOUBLE), 0.0) / 80.0)"
+        elif "file_row_id" in l1_col_by_low:
+            rnd_expr = f"FLOOR(COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['file_row_id'])} AS DOUBLE), 0.0) / 4.0)"
+        else:
+            rnd_expr = "0"
+        bwp_expr = f"COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['bwpid'])} AS BIGINT), -1)" if "bwpid" in l1_col_by_low else "0"
+        rb_expr = f"COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['frequserrbnum'])} AS BIGINT), -1)" if "frequserrbnum" in l1_col_by_low else "0"
+        ord_expr = (
+            f"COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['radio_slot'])} AS DOUBLE), "
+            f"TRY_CAST(src.{sql_ident(l1_col_by_low['file_row_id'])} AS DOUBLE), 0.0)"
+            if ("radio_slot" in l1_col_by_low and "file_row_id" in l1_col_by_low)
+            else (
+                f"COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['radio_slot'])} AS DOUBLE), 0.0)"
+                if "radio_slot" in l1_col_by_low
+                else (
+                    f"COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['file_row_id'])} AS DOUBLE), 0.0)"
+                    if "file_row_id" in l1_col_by_low
+                    else "0.0"
+                )
+            )
+        )
+        rsrp_clean = _clean_num_expr(rsrp_col, -200.0, 100.0)
+        sinr_clean = _clean_num_expr(sinr_col, -50.0, 80.0) if sinr_col else "NULL::DOUBLE"
+        res_q = sql_ident(res_col)
+        try:
+            res_row = con.execute(
+                f"""
+                WITH rounds AS (
+                    SELECT
+                        {ds_expr} AS _ds,
+                        {cell_expr} AS _cell,
+                        {crnti_expr} AS _crnti,
+                        {rnd_expr} AS _rnd,
+                        {bwp_expr} AS _bwp,
+                        {rb_expr} AS _rb,
+                        MAX({rsrp_clean}) - MIN({rsrp_clean}) AS spread_db,
+                        MIN({sinr_clean}) AS min_sinr,
+                        MIN({ord_expr}) AS ord_val
+                    FROM {read_src_sql} AS src
+                    WHERE ({where_sql}) AND src.{res_q} IS NOT NULL
+                    GROUP BY 1, 2, 3, 4, 5, 6
+                    HAVING COUNT(DISTINCT src.{res_q}) >= 2
+                       AND COUNT({rsrp_clean}) >= 2
+                ),
+                ranked AS (
+                    SELECT
+                        spread_db,
+                        min_sinr,
+                        ROW_NUMBER() OVER (ORDER BY ord_val) AS rn,
+                        COUNT(*) OVER () AS tot
+                    FROM rounds
+                )
+                SELECT
+                    COUNT(*) AS round_cnt,
+                    QUANTILE_CONT(spread_db, 0.50) AS p50_spread,
+                    QUANTILE_CONT(spread_db, 0.90) AS p90_spread,
+                    MAX(spread_db) AS max_spread,
+                    CASE WHEN COUNT(min_sinr) >= 10
+                         THEN QUANTILE_CONT(min_sinr, 0.10)
+                         ELSE MIN(min_sinr) END AS min_pre_sinr,
+                    QUANTILE_CONT(spread_db, 0.50) FILTER (WHERE rn <= tot / 2.0) AS h1_p50,
+                    COUNT(*) FILTER (WHERE rn <= tot / 2.0) AS h1_n,
+                    QUANTILE_CONT(spread_db, 0.50) FILTER (WHERE rn > tot / 2.0) AS h2_p50,
+                    COUNT(*) FILTER (WHERE rn > tot / 2.0) AS h2_n,
+                    QUANTILE_CONT(spread_db, 0.50) FILTER (WHERE rn <= tot * 0.25) AS q1_p50,
+                    COUNT(*) FILTER (WHERE rn <= tot * 0.25) AS q1_n,
+                    QUANTILE_CONT(spread_db, 0.50) FILTER (WHERE rn > tot * 0.25 AND rn <= tot * 0.50) AS q2_p50,
+                    COUNT(*) FILTER (WHERE rn > tot * 0.25 AND rn <= tot * 0.50) AS q2_n,
+                    QUANTILE_CONT(spread_db, 0.50) FILTER (WHERE rn > tot * 0.50 AND rn <= tot * 0.75) AS q3_p50,
+                    COUNT(*) FILTER (WHERE rn > tot * 0.50 AND rn <= tot * 0.75) AS q3_n,
+                    QUANTILE_CONT(spread_db, 0.50) FILTER (WHERE rn > tot * 0.75) AS q4_p50,
+                    COUNT(*) FILTER (WHERE rn > tot * 0.75) AS q4_n
+                FROM ranked
+                """
+            ).fetchone()
+            if res_row and int(res_row[0] or 0) > 0:
+                round_cnt = int(res_row[0])
+                p50_sp = float(res_row[1]) if res_row[1] is not None else 0.0
+                p90_sp = float(res_row[2]) if res_row[2] is not None else 0.0
+                max_sp = float(res_row[3]) if res_row[3] is not None else 0.0
+                min_sinr_v = float(res_row[4]) if res_row[4] is not None else None
+                h1_p50, h1_n = res_row[5], int(res_row[6] or 0)
+                h2_p50, h2_n = res_row[7], int(res_row[8] or 0)
+                delta_half = (
+                    abs(float(h2_p50) - float(h1_p50))
+                    if (h1_p50 is not None and h2_p50 is not None and h1_n >= 2 and h2_n >= 2)
+                    else 0.0
+                )
+                q_vals: list[float] = []
+                for qp_idx, qn_idx in ((9, 10), (11, 12), (13, 14), (15, 16)):
+                    if res_row[qp_idx] is not None and int(res_row[qn_idx] or 0) >= 3:
+                        q_vals.append(float(res_row[qp_idx]))
+                delta_q = (max(q_vals) - min(q_vals)) if len(q_vals) >= 2 else 0.0
+                delta_p50 = max(delta_half, delta_q)
+                sig["same_bw_multi_res_rounds"] = round_cnt
+                sig["p50_spread_db"] = round(p50_sp, 2)
+                sig["p90_spread_db"] = round(p90_sp, 2)
+                sig["max_spread_db"] = round(max_sp, 2)
+                sig["delta_p50_spread_db"] = round(delta_p50, 2)
+                if min_sinr_v is not None:
+                    sig["min_pre_sinr_db"] = round(min_sinr_v, 2)
+                sig["cross_bandwidth_only"] = False
+            else:
+                sig["same_bw_multi_res_rounds"] = 0
+                sig["cross_bandwidth_only"] = True
+        except Exception:
+            pass
+
+    # Part B: Cross-stream instBfSinrGain[0..K-1] spread (lambda-free list_max / list_min)
+    bf_idx_cols: list[tuple[int, str]] = []
+    bf_pat = re.compile(r"^instBfSinrGain\[(\d+)\]$", re.IGNORECASE)
+    for c in l1_cols:
+        m = bf_pat.match(c)
+        if m:
+            bf_idx_cols.append((int(m.group(1)), c))
+    bf_idx_cols.sort(key=lambda x: x[0])
+    active_bf_k = int(active_vector_dims.get("instBfSinrGain") or 0)
+    if active_bf_k >= 2:
+        bf_idx_cols = [pair for pair in bf_idx_cols if pair[0] < active_bf_k]
+    else:
+        bf_idx_cols = bf_idx_cols[:8]
+
+    if len(bf_idx_cols) >= 2:
+        clean_terms = [_clean_num_expr(cname, -100.0, 100.0) for _, cname in bf_idx_cols]
+        list_expr = "[" + ", ".join(clean_terms) + "]"
+        cnt_expr = " + ".join(f"(CASE WHEN ({t}) IS NOT NULL THEN 1 ELSE 0 END)" for t in clean_terms)
+        ord_bf_expr = (
+            f"COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['radio_slot'])} AS DOUBLE), 0.0)"
+            if "radio_slot" in l1_col_by_low
+            else (
+                f"COALESCE(TRY_CAST(src.{sql_ident(l1_col_by_low['file_row_id'])} AS DOUBLE), 0.0)"
+                if "file_row_id" in l1_col_by_low
+                else "0.0"
+            )
+        )
+        try:
+            bf_row = con.execute(
+                f"""
+                WITH bf_rows AS (
+                    SELECT
+                        (list_max({list_expr}) - list_min({list_expr})) AS bf_spread,
+                        {ord_bf_expr} AS ord_val
+                    FROM {read_src_sql} AS src
+                    WHERE ({where_sql}) AND ({cnt_expr}) >= 2
+                ),
+                ranked AS (
+                    SELECT
+                        bf_spread,
+                        ROW_NUMBER() OVER (ORDER BY ord_val) AS rn,
+                        COUNT(*) OVER () AS tot
+                    FROM bf_rows
+                    WHERE bf_spread IS NOT NULL
+                )
+                SELECT
+                    COUNT(*) AS bf_cnt,
+                    QUANTILE_CONT(bf_spread, 0.50) AS p50_bf,
+                    QUANTILE_CONT(bf_spread, 0.90) AS p90_bf,
+                    QUANTILE_CONT(bf_spread, 0.50) FILTER (WHERE rn <= tot / 2.0) AS h1_p50,
+                    COUNT(*) FILTER (WHERE rn <= tot / 2.0) AS h1_n,
+                    QUANTILE_CONT(bf_spread, 0.50) FILTER (WHERE rn > tot / 2.0) AS h2_p50,
+                    COUNT(*) FILTER (WHERE rn > tot / 2.0) AS h2_n,
+                    QUANTILE_CONT(bf_spread, 0.50) FILTER (WHERE rn <= tot * 0.25) AS q1_p50,
+                    COUNT(*) FILTER (WHERE rn <= tot * 0.25) AS q1_n,
+                    QUANTILE_CONT(bf_spread, 0.50) FILTER (WHERE rn > tot * 0.25 AND rn <= tot * 0.50) AS q2_p50,
+                    COUNT(*) FILTER (WHERE rn > tot * 0.25 AND rn <= tot * 0.50) AS q2_n,
+                    QUANTILE_CONT(bf_spread, 0.50) FILTER (WHERE rn > tot * 0.50 AND rn <= tot * 0.75) AS q3_p50,
+                    COUNT(*) FILTER (WHERE rn > tot * 0.50 AND rn <= tot * 0.75) AS q3_n,
+                    QUANTILE_CONT(bf_spread, 0.50) FILTER (WHERE rn > tot * 0.75) AS q4_p50,
+                    COUNT(*) FILTER (WHERE rn > tot * 0.75) AS q4_n
+                FROM ranked
+                """
+            ).fetchone()
+            if bf_row and int(bf_row[0] or 0) > 0:
+                p50_bf = float(bf_row[1]) if bf_row[1] is not None else 0.0
+                p90_bf = float(bf_row[2]) if bf_row[2] is not None else 0.0
+                h1_p50, h1_n = bf_row[3], int(bf_row[4] or 0)
+                h2_p50, h2_n = bf_row[5], int(bf_row[6] or 0)
+                delta_half_bf = (
+                    abs(float(h2_p50) - float(h1_p50))
+                    if (h1_p50 is not None and h2_p50 is not None and h1_n >= 2 and h2_n >= 2)
+                    else 0.0
+                )
+                q_bf: list[float] = []
+                for qp_idx, qn_idx in ((7, 8), (9, 10), (11, 12), (13, 14)):
+                    if bf_row[qp_idx] is not None and int(bf_row[qn_idx] or 0) >= 3:
+                        q_bf.append(float(bf_row[qp_idx]))
+                delta_q_bf = (max(q_bf) - min(q_bf)) if len(q_bf) >= 2 else 0.0
+                sig["active_bfgain_dims"] = len(bf_idx_cols)
+                sig["p50_bfgain_spread_db"] = round(p50_bf, 2)
+                sig["p90_bfgain_spread_db"] = round(p90_bf, 2)
+                sig["delta_p50_bfgain_spread_db"] = round(max(delta_half_bf, delta_q_bf), 2)
+        except Exception:
+            pass
+
+    if not sig:
+        return {}
+    res_tear, stream_tear = evaluate_dispersion_signal_flags(sig)
+    sig["resource_tearing_detected"] = bool(res_tear)
+    sig["stream_tearing_detected"] = bool(stream_tear)
+    return sanitize_json_value(sig)
+
+
+def _snapshot_workspace_metadata(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount],
+    scope: ScopeFilter | None,
+    compute_dispersion: bool = True,
+) -> dict[str, Any]:
+    """Wave 1 极速只读工作区元数据快照（defer_views=True，<15ms）：
+    采集全部语义视图列名、活跃向量维数 [0..K-1]、自动检出哨兵、scale 双口径列及轻量防稀释撕裂信号。
+    """
+    empty: dict[str, Any] = {
+        "active_view_columns": {},
+        "available_views": [],
+        "active_vector_dims": {},
+        "auto_detected_sentinels": {},
+        "scaled_columns": {},
+        "subentity_dispersion_signal": {},
+    }
+    if not dataset_ids:
+        return empty
+    try:
+        sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+        with _open_session_duckdb_compat(
+            rt.db,
+            catalog=rt.catalog,
+            dataset_ids=dataset_ids,
+            mounts=mounts,
+            scope=scope,
+            catalog_sentinels=sentinels_map,
+            threads=1,
+            memory_limit="256MB",
+            defer_views=True,
+        ) as (con, meta):
+            view_cols: dict[str, list[str]] = {}
+            recipes: dict[str, dict[str, Any]] = meta.get("_view_recipes") or {}
+            ordered_vnames = (
+                "v_l1_ue_sounding_round",
+                "v_l1_srs_resource",
+                "v_l1_srs_valid",
+                "v_l1_timefreq_ni",
+                "v_l1_srs_raw",
+                "v_audit_rows",
+                "v_l2_537_tti",
+                "v_l2_537_valid",
+            )
+            for vname in ordered_vnames:
+                rec = recipes.get(vname)
+                if isinstance(rec, dict) and rec.get("columns"):
+                    view_cols[vname] = [str(c) for c in rec["columns"]]
+            for vname, rec in recipes.items():
+                if vname not in view_cols and isinstance(rec, dict) and rec.get("columns"):
+                    view_cols[str(vname)] = [str(c) for c in rec["columns"]]
+            if not view_cols.get("v_l1_srs_valid") and meta.get("l1_columns"):
+                view_cols["v_l1_srs_valid"] = [str(c) for c in meta["l1_columns"]]
+            if not view_cols.get("v_l2_537_valid") and meta.get("l2_columns"):
+                view_cols["v_l2_537_valid"] = [str(c) for c in meta["l2_columns"]]
+
+            available_views: list[str] = []
+            raw_av = meta.get("available_views")
+            if isinstance(raw_av, list) and raw_av:
+                available_views = [str(v) for v in raw_av if str(v) and str(v) != "v_l1_srs_arrays"]
+            else:
+                if meta.get("has_l1"):
+                    available_views.extend(
+                        [
+                            "v_l1_ue_sounding_round",
+                            "v_l1_srs_resource",
+                            "v_l1_srs_valid",
+                            "v_l1_timefreq_ni",
+                            "v_l1_srs_raw",
+                            "v_audit_rows",
+                        ]
+                    )
+                if meta.get("has_l2"):
+                    available_views.extend(["v_l2_537_tti", "v_l2_537_valid"])
+                if meta.get("has_l1") and meta.get("has_l2"):
+                    available_views.append("v_segment_window")
+
+            # Active Vector Dimensions [0..K-1]
+            active_vector_dims: dict[str, int] = {}
+            raw_dims = meta.get("active_vector_dims")
+            if isinstance(raw_dims, dict) and raw_dims:
+                for k_fam, v_dim in raw_dims.items():
+                    try:
+                        vi = int(v_dim)
+                        if vi > 0:
+                            active_vector_dims[str(k_fam)] = vi
+                    except (TypeError, ValueError):
+                        continue
+            elif meta.get("has_l1"):
+                l1_cols = [str(c) for c in (meta.get("l1_columns") or view_cols.get("v_l1_srs_valid") or [])]
+                for fam in ("instBfSinrGain", "postSinrPerUe", "portFreqRsrpUser", "cheReliaRho"):
+                    fam_re = re.compile(rf"^{re.escape(fam)}\[(\d+)\]$")
+                    idxs = sorted(int(m.group(1)) for c in l1_cols if (m := fam_re.match(c)))
+                    if idxs:
+                        active_vector_dims[fam] = max(idxs) + 1
+
+            # Auto-Detected Sentinels
+            raw_auto_s = meta.get("auto_detected_sentinels")
+            auto_detected_sentinels: dict[str, Any] = (
+                sanitize_json_value(raw_auto_s) if isinstance(raw_auto_s, dict) else {}
+            )
+
+            # Scaled Columns (Raw vs Physical Caliber)
+            raw_scaled = meta.get("scaled_columns")
+            scaled_columns: dict[str, Any] = (
+                sanitize_json_value(raw_scaled) if isinstance(raw_scaled, dict) else {}
+            )
+            if not scaled_columns and meta.get("has_l1") and callable(
+                getattr(rt.catalog, "get_column_scale_offset", None)
+            ):
+                for c in meta.get("l1_columns") or view_cols.get("v_l1_srs_valid") or []:
+                    try:
+                        sc_info = rt.catalog.get_column_scale_offset(str(c), source_type="l1_srs")
+                    except Exception:
+                        sc_info = None
+                    if sc_info is not None:
+                        s_val, o_val, u_val = sc_info
+                        if s_val is not None and (abs(float(s_val) - 1.0) > 1e-12 or abs(float(o_val or 0.0)) > 1e-12):
+                            scaled_columns[str(c)] = {
+                                "scale": float(s_val),
+                                "offset": float(o_val or 0.0),
+                                "unit": str(u_val or ""),
+                            }
+
+            dispersion_sig: dict[str, Any] = {}
+            if compute_dispersion and meta.get("has_l1"):
+                dispersion_sig = _compute_subentity_dispersion_signal(
+                    con, meta, recipes, active_vector_dims
+                )
+
+            return sanitize_json_value(
+                {
+                    "active_view_columns": view_cols,
+                    "available_views": available_views,
+                    "active_vector_dims": active_vector_dims,
+                    "auto_detected_sentinels": auto_detected_sentinels,
+                    "scaled_columns": scaled_columns,
+                    "subentity_dispersion_signal": dispersion_sig,
+                }
+            )
+    except Exception:
+        return empty
 
 
 def _snapshot_active_view_columns(
@@ -2871,33 +3296,15 @@ def _snapshot_active_view_columns(
     scope: ScopeFilter | None,
 ) -> dict[str, list[str]]:
     """P0-1: 极速只读元数据快照（defer_views=True，零全表扫描），获取当前会话各活跃视图真实列名清单。"""
-    if not dataset_ids:
-        return {}
-    try:
-        sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
-        with open_session_duckdb(
-            rt.db,
-            dataset_ids=dataset_ids,
-            mounts=mounts,
-            scope=scope,
-            catalog_sentinels=sentinels_map,
-            threads=1,
-            memory_limit="256MB",
-            defer_views=True,
-        ) as (_con, meta):
-            out: dict[str, list[str]] = {}
-            recipes = meta.get("_view_recipes") or {}
-            for vname in ("v_l1_srs_valid", "v_l1_srs_raw", "v_audit_rows", "v_l2_537_valid"):
-                rec = recipes.get(vname)
-                if isinstance(rec, dict) and rec.get("columns"):
-                    out[vname] = [str(c) for c in rec["columns"]]
-            if not out.get("v_l1_srs_valid") and meta.get("l1_columns"):
-                out["v_l1_srs_valid"] = [str(c) for c in meta["l1_columns"]]
-            if not out.get("v_l2_537_valid") and meta.get("l2_columns"):
-                out["v_l2_537_valid"] = [str(c) for c in meta["l2_columns"]]
-            return out
-    except Exception:
-        return {}
+    snap = _snapshot_workspace_metadata(
+        rt,
+        dataset_ids=dataset_ids,
+        mounts=mounts,
+        scope=scope,
+        compute_dispersion=False,
+    )
+    cols = snap.get("active_view_columns")
+    return dict(cols) if isinstance(cols, dict) else {}
 
 
 _V70_SUPPLEMENT_INTERROGATIVE_RE = re.compile(
@@ -3144,15 +3551,29 @@ def v70_intake_node(
                 summary_points=summary_pts,
             ).model_dump(mode="json")
 
-    # P0-1: 仅需走 SQL/调查器时采集当前会话各活跃视图真实列名快照（<5ms 元数据只读，零扫描）
-    active_view_columns: dict[str, list[str]] = {}
+    # P0-1 & Wave 1: 仅需走 SQL/调查器时采集当前会话各语义视图列名、活跃向量维数、自动哨兵、scale 双口径与防稀释信号（<15ms）
+    ws_meta: dict[str, Any] = {
+        "active_view_columns": {},
+        "available_views": [],
+        "active_vector_dims": {},
+        "auto_detected_sentinels": {},
+        "scaled_columns": {},
+        "subentity_dispersion_signal": {},
+    }
     if intake_route == "INVESTIGATOR" and target_ds_ids:
-        active_view_columns = _snapshot_active_view_columns(
+        ws_meta = _snapshot_workspace_metadata(
             rt,
             dataset_ids=target_ds_ids,
             mounts=mounts,
             scope=eff_scope,
+            compute_dispersion=True,
         )
+    active_view_columns: dict[str, list[str]] = dict(ws_meta.get("active_view_columns") or {})
+    available_views: list[str] = list(ws_meta.get("available_views") or [])
+    active_vector_dims: dict[str, int] = dict(ws_meta.get("active_vector_dims") or {})
+    auto_detected_sentinels: dict[str, Any] = dict(ws_meta.get("auto_detected_sentinels") or {})
+    scaled_columns: dict[str, Any] = dict(ws_meta.get("scaled_columns") or {})
+    subentity_dispersion_signal: dict[str, Any] = dict(ws_meta.get("subentity_dispersion_signal") or {})
 
     # 更新 M2 active_plan 元数据（0-LLM，持久化 SOL-01 双臂上下文）
     if intake_route not in ("FAST_TERMINAL", "TIER0_META"):
@@ -3288,6 +3709,11 @@ def v70_intake_node(
         "has_brush": bool(intake.get("has_brush")),
         "oos_boundary_note": intake.get("oos_boundary_note"),
         "active_view_columns": active_view_columns,
+        "available_views": available_views,
+        "active_vector_dims": active_vector_dims,
+        "auto_detected_sentinels": auto_detected_sentinels,
+        "scaled_columns": scaled_columns,
+        "subentity_dispersion_signal": subentity_dispersion_signal,
         "claim_registry": tier0_reused_claim_registry,
         "audit_row_count": 0,
     }
@@ -3304,6 +3730,11 @@ def v70_intake_node(
             "explicit_shortcut": intake.get("explicit_shortcut"),
             "effort_tier": v70_defaults["effort_tier"],
             "active_view_cols_views": sorted(active_view_columns.keys()),
+            "active_vector_dims": active_vector_dims,
+            "auto_detected_sentinels_cnt": len(auto_detected_sentinels),
+            "scaled_columns_cnt": len(scaled_columns),
+            "dispersion_resource_tearing": bool(subentity_dispersion_signal.get("resource_tearing_detected")),
+            "dispersion_stream_tearing": bool(subentity_dispersion_signal.get("stream_tearing_detected")),
             "tier0_reused_artifacts": len(reused_artifact_ids),
             "llm_calls_in_intake": 0,
         },
@@ -3667,24 +4098,34 @@ def v70_tool_executor_node(
                     mounts=mounts,
                     scope=eff_scope,
                 )
-                produced_arts = [art]
-                batch_sql_ok += 1
                 sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
-                sql_rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
-                covered = _infer_covered_dataset_ids_for_query(
-                    call_ds_ids=call_ds_ids,
-                    has_ab_arms=has_ab_arms,
-                    ab_arm_dataset_ids=ab_arm_dataset_ids,
-                    sql_or_where_texts=[sql_str],
-                    rows=sql_rows if isinstance(sql_rows, list) else None,
-                )
-                for did in covered:
-                    if did not in queried_dataset_ids:
-                        queried_dataset_ids.append(did)
-                aud_val = sd.get("audit_row_count")
-                if aud_val is None:
-                    aud_val = sd.get("audit_row_cnt")
-                audit_row_count = max(audit_row_count, int(aud_val or 0))
+                if sd.get("counts_toward_sql_breaker") is False or sd.get("uwTime_guard"):
+                    # Wave 1: uwTime 时间解析护栏不计入 SQL 连续报错熔断次数！
+                    error_payload = {
+                        "error": str(sd.get("error") or "SafeSqlUwTimeError"),
+                        "message": str(sd.get("message") or art.brief_highlights or _UWTIME_GUARD_GUIDANCE),
+                        "fix_guidance": str(sd.get("fix_guidance") or _UWTIME_GUARD_GUIDANCE),
+                        "counts_toward_sql_breaker": False,
+                        "uwTime_guard": True,
+                    }
+                else:
+                    produced_arts = [art]
+                    batch_sql_ok += 1
+                    sql_rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
+                    covered = _infer_covered_dataset_ids_for_query(
+                        call_ds_ids=call_ds_ids,
+                        has_ab_arms=has_ab_arms,
+                        ab_arm_dataset_ids=ab_arm_dataset_ids,
+                        sql_or_where_texts=[sql_str],
+                        rows=sql_rows if isinstance(sql_rows, list) else None,
+                    )
+                    for did in covered:
+                        if did not in queried_dataset_ids:
+                            queried_dataset_ids.append(did)
+                    aud_val = sd.get("audit_row_count")
+                    if aud_val is None:
+                        aud_val = sd.get("audit_row_cnt")
+                    audit_row_count = max(audit_row_count, int(aud_val or 0))
 
             elif tool_name == "run_stat_tool":
                 stat_op = str(args.get("op") or "").strip()
@@ -3733,21 +4174,30 @@ def v70_tool_executor_node(
                     if isinstance(raw_y, list)
                     else ([str(raw_y)] if raw_y else [])
                 )
-                art = run_emit_chart(
-                    rt,
-                    dataset_ids=call_ds_ids,
-                    chart_type=str(args.get("chart_type") or "bar"),  # type: ignore[arg-type]
-                    title=str(args.get("title") or "Chart"),
-                    x_col=str(args.get("x_col") or ""),
-                    y_cols=y_cols,
-                    source_artifact_id=args.get("source_artifact_id"),
-                    inline_sql=args.get("inline_sql"),
-                    facet_col=args.get("facet_col"),
-                    subtitle=str(args.get("subtitle") or ""),
-                    mounts=mounts,
-                    scope=eff_scope,
-                    prior_artifacts=prior_loaded_arts,
-                )
+                emit_kwargs: dict[str, Any] = {
+                    "dataset_ids": call_ds_ids,
+                    "chart_type": str(args.get("chart_type") or "bar"),
+                    "title": str(args.get("title") or "Chart"),
+                    "x_col": str(args.get("x_col") or ""),
+                    "y_cols": y_cols,
+                    "source_artifact_id": args.get("source_artifact_id"),
+                    "inline_sql": args.get("inline_sql"),
+                    "facet_col": args.get("facet_col"),
+                    "subtitle": str(args.get("subtitle") or ""),
+                    "mounts": mounts,
+                    "scope": eff_scope,
+                    "prior_artifacts": prior_loaded_arts,
+                }
+                if args.get("dual_panel_metrics") is not None:
+                    try:
+                        emit_sig = inspect.signature(run_emit_chart)
+                        if "dual_panel_metrics" in emit_sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in emit_sig.parameters.values()
+                        ):
+                            emit_kwargs["dual_panel_metrics"] = args.get("dual_panel_metrics")
+                    except (TypeError, ValueError):
+                        pass
+                art = run_emit_chart(rt, **emit_kwargs)
                 produced_arts = [art]
 
             elif tool_name == "joint_ambr_analysis":
@@ -3802,15 +4252,25 @@ def v70_tool_executor_node(
                 "message": str(exc),
             }
         except UnsafeSqlError as exc:
-            batch_sql_errs.append(f"unsafe_sql:{str(exc)[:80]}")
-            error_payload = {
-                "error": "UnsafeSqlError",
-                "message": str(exc),
-                "fix_guidance": (
-                    "请遵守只读视图沙箱规范：仅查询预清洗视图、对 dBm 绝对功率列使用 rf_dbm_mean(col)/rf_p50(col)、"
-                    "禁止查 v_l1_srs_arrays（改用 run_stat_tool(op='array_channel_stats')）。"
-                ),
-            }
+            if is_uwtime_guard_error(exc):
+                # Wave 1: uwTime guard NEVER increments SQL circuit breaker
+                error_payload = {
+                    "error": "SafeSqlUwTimeError",
+                    "message": str(exc) or _UWTIME_GUARD_GUIDANCE,
+                    "fix_guidance": _UWTIME_GUARD_GUIDANCE,
+                    "counts_toward_sql_breaker": False,
+                    "uwTime_guard": True,
+                }
+            else:
+                batch_sql_errs.append(f"unsafe_sql:{str(exc)[:80]}")
+                error_payload = {
+                    "error": "UnsafeSqlError",
+                    "message": str(exc),
+                    "fix_guidance": (
+                        "请遵守只读视图沙箱规范：仅查询预清洗视图、对 dBm 绝对功率列使用 rf_dbm_mean(col)/rf_p50(col)、"
+                        "禁止查 v_l1_srs_arrays（改用 run_stat_tool(op='array_channel_stats')）。"
+                    ),
+                }
         except KeyError as exc:
             error_payload = {
                 "error": "KeyError",
@@ -3818,12 +4278,21 @@ def v70_tool_executor_node(
                 "available_skills": list(SKILL_IDS) if tool_name == "load_skill" else [],
             }
         except Exception as exc:
-            if tool_name == "run_sql":
-                batch_sql_errs.append(f"{type(exc).__name__}:{str(exc)[:80]}")
-            error_payload = {
-                "error": type(exc).__name__,
-                "message": str(exc)[:400],
-            }
+            if is_uwtime_guard_error(exc):
+                error_payload = {
+                    "error": "SafeSqlUwTimeError",
+                    "message": str(exc) or _UWTIME_GUARD_GUIDANCE,
+                    "fix_guidance": _UWTIME_GUARD_GUIDANCE,
+                    "counts_toward_sql_breaker": False,
+                    "uwTime_guard": True,
+                }
+            else:
+                if tool_name == "run_sql":
+                    batch_sql_errs.append(f"{type(exc).__name__}:{str(exc)[:80]}")
+                error_payload = {
+                    "error": type(exc).__name__,
+                    "message": str(exc)[:400],
+                }
 
         call_latency_ms = round((time.perf_counter() - t_call) * 1000.0, 2)
         footer_for_msg = round_budget_footer if idx_tc == last_tc_idx else None
@@ -3857,15 +4326,19 @@ def v70_tool_executor_node(
                 )
             continue
 
-        # 成功分支：合并 ClaimableMetric、记录 ArtifactRef、更新先验列表、发射 SSE
+        # 成功分支：合并 ClaimableMetric、记录 ArtifactRef（含 domain_workflow child_chart_refs 透传）、更新先验列表、发射 SSE
         primary_art = produced_arts[0]
         total_added_claims = 0
         merged_briefs: dict[str, dict[str, Any]] = {}
         cur_scope_hash = compute_scope_hash(eff_scope, call_ds_ids, mount_hash)
+        seen_new_ref_ids: set[str] = {r.artifact_id for r in new_refs}
+        collected_child_chart_refs: list[dict[str, Any]] = []
 
         for idx_a, prod_art in enumerate(produced_arts):
             ref = ArtifactRef.model_validate(prod_art.model_dump())
-            new_refs.append(ref)
+            if ref.artifact_id not in seen_new_ref_ids:
+                seen_new_ref_ids.add(ref.artifact_id)
+                new_refs.append(ref)
             if prod_art.artifact_id not in seen_prior_aids:
                 seen_prior_aids.add(prod_art.artifact_id)
                 prior_loaded_arts.append(prod_art)
@@ -3913,6 +4386,88 @@ def v70_tool_executor_node(
                 for ev_a in ev_anchors:
                     _upsert_known_event(memory.active_plan.focus, ev_a)
 
+            # Wave 1: 无损透传 domain_workflow 等产物携带的全部 child_chart_refs / child_chart_artifact_ids
+            prod_sd = prod_art.summary_dict if isinstance(prod_art.summary_dict, dict) else {}
+            raw_child_refs = prod_sd.get("child_chart_refs")
+            child_ref_objs: list[ArtifactRef] = []
+            seen_child_local: set[str] = set()
+            if isinstance(raw_child_refs, list):
+                for raw_cr in raw_child_refs:
+                    try:
+                        cr_obj = (
+                            raw_cr if isinstance(raw_cr, ArtifactRef) else ArtifactRef.model_validate(raw_cr)
+                        )
+                    except Exception:
+                        continue
+                    if cr_obj.artifact_id and cr_obj.artifact_id not in seen_child_local:
+                        seen_child_local.add(cr_obj.artifact_id)
+                        child_ref_objs.append(cr_obj)
+            raw_child_ids = prod_sd.get("child_chart_artifact_ids")
+            if isinstance(raw_child_ids, list):
+                for raw_cid in raw_child_ids:
+                    cid_s = str(raw_cid or "").strip()
+                    if not cid_s or cid_s in seen_child_local:
+                        continue
+                    loaded_child = rt.load_artifact(cid_s)
+                    if loaded_child is not None:
+                        seen_child_local.add(cid_s)
+                        child_ref_objs.append(ArtifactRef.model_validate(loaded_child.model_dump()))
+
+            for child_ref in child_ref_objs:
+                collected_child_chart_refs.append(child_ref.model_dump(mode="json"))
+                if child_ref.artifact_id not in seen_new_ref_ids:
+                    seen_new_ref_ids.add(child_ref.artifact_id)
+                    new_refs.append(child_ref)
+                loaded_child = rt.load_artifact(child_ref.artifact_id)
+                if loaded_child is not None:
+                    if loaded_child.artifact_id not in seen_prior_aids:
+                        seen_prior_aids.add(loaded_child.artifact_id)
+                        prior_loaded_arts.append(loaded_child)
+                    c_briefs, c_added = _merge_artifact_claims_into_registry(claim_registry, loaded_child)
+                    merged_briefs.update(c_briefs)
+                    total_added_claims += c_added
+                    if memory.active_plan is not None:
+                        c_entry, c_anchors, _ = artifact_to_index_entry(
+                            loaded_child,
+                            turn_id=state["analysis_id"],
+                            scope_hash=cur_scope_hash,
+                            mount_config_hash=mount_hash,
+                            dataset_ids=call_ds_ids,
+                            focus=memory.active_plan.focus,
+                        )
+                        c_existing = next(
+                            (
+                                i
+                                for i, x in enumerate(memory.active_plan.artifact_index)
+                                if x.artifact_id == c_entry.artifact_id
+                            ),
+                            None,
+                        )
+                        if c_existing is not None:
+                            memory.active_plan.artifact_index[c_existing] = c_entry
+                        else:
+                            memory.active_plan.artifact_index.append(c_entry)
+                        for ev_a in c_anchors:
+                            _upsert_known_event(memory.active_plan.focus, ev_a)
+                emit_turn_event(
+                    "artifact_ready",
+                    state,
+                    node="v70_tool_executor",
+                    step_no=steps_taken,
+                    payload={
+                        "artifact_id": child_ref.artifact_id,
+                        "tool_name": child_ref.tool_name,
+                        "evidence_type": child_ref.evidence_type.value,
+                        "grain": child_ref.grain.value,
+                        "coverage_status": child_ref.coverage_status,
+                        "cache_hit": False,
+                        "row_count": child_ref.row_count,
+                        "has_chart_spec": bool(child_ref.chart_spec_path),
+                        "brief_highlights": child_ref.brief_highlights,
+                        "tool_latency_ms": 0.0,
+                    },
+                )
+
         emit_turn_event(
             "sql_or_tool_step",
             state,
@@ -3931,12 +4486,42 @@ def v70_tool_executor_node(
             },
         )
 
+        # Wave 1: 若当前数据集存在严重子实体功率/流间撕裂且问句涉及功率/SINR/BFGain/Rank/速率，
+        # 且本步 run_sql 尚未按 resourceId 分组或覆盖高阶流，则在回执中置顶防稀释提醒
+        tool_anti_dilution_warn: str | None = None
+        disp_sig = assembled_ctx.get("subentity_dispersion_signal")
+        q_text = str(state.get("question") or "")
+        if (
+            tool_name == "run_sql"
+            and isinstance(disp_sig, dict)
+            and disp_sig
+            and is_query_in_dispersion_scope(q_text)
+        ):
+            res_t, stream_t = evaluate_dispersion_signal_flags(disp_sig)
+            sql_low = str(args.get("sql") or "").lower()
+            warn_bits: list[str] = []
+            if res_t and "resourceid" not in sql_low:
+                sp_v = disp_sig.get("p90_spread_db") or disp_sig.get("delta_p50_spread_db") or 0.0
+                warn_bits.append(
+                    f"【防稀释警报】检测到同轮发跨 resourceId 严重功率撕裂（极差约 {float(sp_v):.1f} dB，全局均值已被稀释），"
+                    "请按 resourceId 分组查 v_l1_srs_resource 拆解各资源独立轨迹。"
+                )
+            if stream_t and "instbfsinrgain[2]" not in sql_low and "instbfsinrgain[3]" not in sql_low:
+                k_hi = max(1, int(disp_sig.get("active_bfgain_dims") or 4) - 1)
+                warn_bits.append(
+                    f"【防稀释警报】检测到高阶空间流塌陷，请查 v_l1_srs_resource 覆盖全部活跃流 instBfSinrGain[0..{k_hi}]。"
+                )
+            if warn_bits:
+                tool_anti_dilution_warn = " ".join(warn_bits)
+
         if not is_shortcut_run:
             compact_payload = _build_compact_v70_tool_payload(
                 tool_name=tool_name,
                 op_label=op_label,
                 artifact=primary_art,
                 registered_claims=merged_briefs,
+                child_chart_refs=collected_child_chart_refs or None,
+                anti_dilution_warning=tool_anti_dilution_warn,
             )
             investigator_messages = append_tool_result_message(
                 investigator_messages,
@@ -4006,7 +4591,7 @@ def v70_critic_gate_node(
     rt: ToolRuntime,
     llm_client: InternalLLMClient | None = None,
 ) -> dict[str, Any]:
-    """v7.0-Lean Node 4：Layer A 0-LLM 科学不变量（INV-1~INV-6）+ Layer B DEEP_DIVE 独立审慎复核。"""
+    """v7.0-Lean / v7.1 Node 4：Layer A 0-LLM 科学不变量（INV-1~INV-7）+ Layer B DEEP_DIVE 独立审慎复核。"""
     tok = get_active_cancel_token()
     if tok is not None:
         tok.check()
@@ -4014,7 +4599,7 @@ def v70_critic_gate_node(
     steps_taken = int(state.get("steps_taken") or 0)
     bind_log_context(node_name="v70_critic_gate", step_no=steps_taken)
 
-    # 加载完整 ToolArtifact 供 INV-1~INV-6 审计（不写回 checkpoint State）
+    # 加载完整 ToolArtifact 供 INV-1~INV-7 审计（不写回 checkpoint State）
     ordered_aids: list[str] = []
     for aid in state.get("reused_artifact_ids") or []:
         if aid and aid not in ordered_aids:
@@ -4040,6 +4625,8 @@ def v70_critic_gate_node(
     eval_state["artifacts"] = loaded_arts
     eval_state["claim_registry"] = dict(assembled_ctx.get("claim_registry") or {})
     eval_state["audit_row_count"] = int(assembled_ctx.get("audit_row_count") or 0)
+    eval_state["subentity_dispersion_signal"] = dict(assembled_ctx.get("subentity_dispersion_signal") or {})
+    eval_state["active_vector_dims"] = dict(assembled_ctx.get("active_vector_dims") or {})
     eval_state["investigator_budget_exhausted"] = inv_budget_exhausted
     eval_state["v70_effective_max_steps"] = eff_max_steps
     eval_state["circuit_breaker_reason"] = cb_reason

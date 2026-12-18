@@ -109,6 +109,7 @@ def _run_oracle_for_case(
         dataset_ids=ds_ids,
         mounts=mounts,
         catalog_sentinels=sentinels,
+        catalog=rt.catalog,
         threads=2,
         memory_limit="1GB",
     ) as (con, meta):

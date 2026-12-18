@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import inspect
 import re
 import time
 from typing import Any, Iterable
@@ -12,6 +13,13 @@ import duckdb
 from ..data.duckdb_session import open_session_duckdb
 from ..data.header_norm import build_clean_array_sql_expr, sql_ident
 from ..safe_sql import UnsafeSqlError, analyze_and_validate_readonly_sql, run_sandboxed_sql
+
+try:
+    from ..safe_sql import SafeSqlUwTimeError  # type: ignore[attr-defined]
+except ImportError:
+    class SafeSqlUwTimeError(UnsafeSqlError):  # type: ignore[no-redef]
+        """Fallback sentinel class when safe_sql has not exported SafeSqlUwTimeError yet."""
+
 from ..schemas import (
     ClaimableMetric,
     DrillLevel,
@@ -23,10 +31,73 @@ from ..schemas import (
 )
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
 
+_UWTIME_GUARD_GUIDANCE: str = (
+    "视图已预置后台连续数值轴 ts_epoch_ms、相对秒 ts_rel_sec 与原生整秒墙钟列 wall_time_hms ('HH:MM:SS')，"
+    "请直接使用它们排序或过滤，无需将无日期的 uwTime 转为 TIMESTAMP。"
+)
+
+_DERIVED_VIEW_NAMES: frozenset[str] = frozenset(
+    {
+        "v_segment_window",
+        "v_l1_ue_sounding_round",
+        "v_l1_srs_resource",
+        "v_l1_timefreq_ni",
+        "v_l2_537_tti",
+    }
+)
+
+_DERIVED_VIRTUAL_COLS_LOWER: frozenset[str] = frozenset(
+    {
+        "ts_epoch_ms",
+        "ts_rel_sec",
+        "wall_time_hms",
+        "radio_time_label",
+        "bfgain_stream_spread_db",
+        "bfgain_min_stream_val",
+        "tb_total_bytes",
+        "se_byte_per_rb",
+        "bler_pct",
+        "usrrsrp_round_dbm",
+        "usrrsrp_res_max_dbm",
+        "usrrsrp_res_min_dbm",
+        "usrrsrp_res_spread_db",
+        "active_resource_cnt",
+        "srsuenidb_round_dbm",
+        "srsuenidb_res_spread_db",
+        "presinr_round_p50",
+        "presinr_res_min",
+    }
+)
+
 _WIDE_VIEW_COL_THRESHOLD: int = 64
 _WIDE_VIEW_STAR_MAX_LIMIT: int = 50
 _AUTO_CLAIM_MAX_ROWS: int = 12
 _TRUNCATION_HINT_THRESHOLD: int = 15
+
+
+def is_uwtime_guard_error(exc: BaseException) -> bool:
+    """Safely detect SafeSqlUwTimeError even across deferred or reloaded safe_sql definitions."""
+    if isinstance(exc, SafeSqlUwTimeError):
+        return True
+    for cls in type(exc).__mro__:
+        if cls.__name__ == "SafeSqlUwTimeError":
+            return True
+    return False
+
+
+def _open_session_duckdb_compat(db: Any, *, catalog: Any | None = None, **kwargs: Any) -> Any:
+    """Pass `catalog=rt.catalog` when `open_session_duckdb` accepts it (backward-safe)."""
+    call_kwargs = dict(kwargs)
+    if catalog is not None:
+        try:
+            sig = inspect.signature(open_session_duckdb)
+            if "catalog" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                call_kwargs["catalog"] = catalog
+        except (TypeError, ValueError):
+            pass
+    return open_session_duckdb(db, **call_kwargs)
 
 _AUTO_CLAIM_SKIP_COLS_LOWER: frozenset[str] = frozenset(
     {
@@ -282,8 +353,9 @@ def run_explain_result(
 
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
 
-    with open_session_duckdb(
+    with _open_session_duckdb_compat(
         rt.db,
+        catalog=rt.catalog,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=eff_scope,
@@ -360,37 +432,105 @@ def run_explain_result(
     )
 
 
+def _format_scaled_col_expr(
+    base_expr: str,
+    col_name: str,
+    scale_entry: Any,
+) -> str:
+    """Apply idempotent `(TRY_CAST(x AS DOUBLE) + offset) * scale` projection for scaled columns."""
+    q = sql_ident(col_name)
+    scale: float | None = None
+    offset: float = 0.0
+    if isinstance(scale_entry, dict):
+        raw_s = scale_entry.get("scale")
+        scale = float(raw_s) if raw_s is not None else None
+        offset = float(scale_entry.get("offset") or 0.0)
+    elif isinstance(scale_entry, (tuple, list)) and len(scale_entry) >= 2:
+        scale = float(scale_entry[0]) if scale_entry[0] is not None else None
+        offset = float(scale_entry[1] or 0.0)
+    if scale is None or (abs(scale - 1.0) <= 1e-12 and abs(offset) <= 1e-12):
+        return f"{base_expr} AS {q}" if base_expr != f"src.{q}" else base_expr
+    val_cast = f"TRY_CAST(({base_expr}) AS DOUBLE)"
+    if abs(scale) < 1e-3 and abs(offset) <= 1e-12:
+        return (
+            f"CASE WHEN {val_cast} IS NULL THEN NULL "
+            f"WHEN ABS({val_cast}) <= 1.0 THEN {val_cast} "
+            f"ELSE {val_cast} * ({scale!r}) END AS {q}"
+        )
+    if abs(offset) > 1e-12:
+        return f"(({val_cast} + ({offset!r})) * ({scale!r})) AS {q}"
+    return f"({val_cast} * ({scale!r})) AS {q}"
+
+
 def _build_narrow_recipe_select_sql(
     recipe: dict[str, Any],
     needed_cols: list[str] | None,
     *,
     star_limit: int | None = None,
+    catalog: Any | None = None,
+    apply_scale: bool = False,
 ) -> str:
     """根据 open_session_duckdb 的视图配方直接构造极窄列投影 SQL（规避 4,000 列 VIEW 绑定开销）。"""
+    from ..data import duckdb_session as _duckdb_session_mod
+
+    ext_builder = getattr(_duckdb_session_mod, "build_narrow_recipe_select_sql", None)
+    if callable(ext_builder):
+        return str(ext_builder(recipe, needed_cols, star_limit=star_limit))
+
     read_src_sql = str(recipe["read_src_sql"])
     where_sql = str(recipe.get("where_sql") or "TRUE")
     has_ambr_join = bool(recipe.get("has_ambr_join"))
     ambr_join_sql = str(recipe.get("ambr_join_sql") or "")
     merged_sentinels: dict[str, list[Any]] = recipe.get("merged_sentinels") or {}
+    col_exprs: dict[str, str] = recipe.get("col_exprs") or recipe.get("derived_sql_map") or {}
+    recipe_scales: dict[str, Any] = recipe.get("scale_offset_map") or recipe.get("scaled_columns") or {}
+
+    def _resolve_scale(col_name: str) -> Any:
+        if not apply_scale:
+            return None
+        if col_name in recipe_scales:
+            return recipe_scales[col_name]
+        if catalog is not None and callable(getattr(catalog, "get_column_scale_offset", None)):
+            try:
+                return catalog.get_column_scale_offset(col_name, source_type="l1_srs")
+            except Exception:
+                return None
+        return None
+
+    def _project_one(col_name: str) -> str:
+        q = sql_ident(col_name)
+        if col_name in col_exprs:
+            expr = str(col_exprs[col_name]).strip()
+            if re.search(r"\bAS\s+\"?[A-Za-z0-9_\[\]]+\"?\s*$", expr, re.IGNORECASE):
+                return expr
+            return f"({expr}) AS {q}"
+        if col_name in merged_sentinels:
+            s_vals = merged_sentinels[col_name]
+            lit_list = ", ".join(
+                ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
+                for v in s_vals
+            )
+            base_expr = f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END"
+        else:
+            base_expr = f"src.{q}"
+        sc = _resolve_scale(col_name)
+        if sc is not None:
+            return _format_scaled_col_expr(base_expr, col_name, sc)
+        return f"{base_expr} AS {q}" if base_expr != f"src.{q}" else base_expr
 
     if needed_cols is None:
         # 完整列投影（仅限 <=64 列视图或已带 LIMIT <= 50 的宽表抽样）
-        raw_cols = [c for c in (recipe.get("columns") or []) if c not in ("role_arm", "alias_label") and not (has_ambr_join and c == "ambr")]
+        raw_cols = [
+            c
+            for c in (recipe.get("columns") or [])
+            if c not in ("role_arm", "alias_label") and not (has_ambr_join and c == "ambr")
+        ]
         select_exprs: list[str] = ["m.role_arm", "m.alias_label"]
         if has_ambr_join:
             select_exprs.append("am.ambr_val AS ambr")
-        if merged_sentinels:
+        if merged_sentinels or col_exprs or (apply_scale and (recipe_scales or catalog is not None)):
             for c in raw_cols:
-                q = sql_ident(c)
-                if c in merged_sentinels:
-                    s_vals = merged_sentinels[c]
-                    lit_list = ", ".join(
-                        ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
-                        for v in s_vals
-                    )
-                    select_exprs.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
-                else:
-                    select_exprs.append(f"src.{q}")
+                select_exprs.append(_project_one(c))
         else:
             select_exprs.append("src.*")
         join_mounts = "LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id"
@@ -412,21 +552,78 @@ def _build_narrow_recipe_select_sql(
         elif c == "ambr" and has_ambr_join:
             proj_exprs.append("am.ambr_val AS ambr")
         else:
-            q = sql_ident(c)
-            if c in merged_sentinels:
-                s_vals = merged_sentinels[c]
-                lit_list = ", ".join(
-                    ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
-                    for v in s_vals
-                )
-                proj_exprs.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
-            else:
-                proj_exprs.append(f"src.{q}")
+            proj_exprs.append(_project_one(c))
 
     join_mounts = "LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id" if need_mounts else ""
     join_ambr = ambr_join_sql if need_ambr else ""
     proj_sql = ", ".join(proj_exprs) if proj_exprs else "1 AS __dummy"
     return f"SELECT {proj_sql} FROM {read_src_sql} AS src {join_mounts} {join_ambr} WHERE {where_sql}"
+
+
+def _build_uwtime_guard_artifact(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    sql: str,
+    purpose: str,
+    scope: ScopeFilter | None,
+    exc: BaseException,
+    t0: float,
+) -> ToolArtifact:
+    """Return a structured non-breaker error artifact when SQL tries to cast date-less uwTime to TIMESTAMP."""
+    raw_msg = str(exc).strip()
+    if not raw_msg:
+        msg = _UWTIME_GUARD_GUIDANCE
+    elif "ts_epoch_ms" not in raw_msg or "wall_time_hms" not in raw_msg:
+        msg = f"{raw_msg} {_UWTIME_GUARD_GUIDANCE}"
+    else:
+        msg = raw_msg
+
+    rt.logger.emit(
+        "tool_exec",
+        "sql_uwtime_guard",
+        {"sql": sql, "reason": msg, "counts_toward_sql_breaker": False},
+        level="INFO",
+    )
+    qfp = compute_query_fingerprint(
+        {
+            "tool": "run_safe_sql_uwtime_guard",
+            "ds": sorted(dataset_ids),
+            "sql": sql,
+            "scope": scope.model_dump() if scope else {},
+        }
+    )
+    return rt.register_artifact(
+        tool_name="drilldown_and_sql",
+        op="run_safe_sql",
+        evidence_type=EvidenceType.SQL_EXPLORATION,
+        grain=DrillLevel.RECORD,
+        coverage_status="partial",
+        query_fingerprint=qfp,
+        semantic_fingerprint=compute_semantic_fingerprint(
+            tool_name="drilldown_and_sql",
+            op="run_safe_sql",
+            dataset_ids=dataset_ids,
+            metrics=[],
+            evidence_type=EvidenceType.SQL_EXPLORATION,
+            drill_level=DrillLevel.RECORD,
+            scope=scope,
+        ),
+        row_count=0,
+        brief_highlights=f"uwTime 时间解析护栏（不计入 SQL 熔断）：{msg}",
+        summary_dict={
+            "error": "SafeSqlUwTimeError",
+            "uwTime_guard": True,
+            "counts_toward_sql_breaker": False,
+            "message": msg,
+            "fix_guidance": _UWTIME_GUARD_GUIDANCE,
+            "purpose": purpose,
+            "sql": sql,
+            "row_count": 0,
+        },
+        limitations=[msg],
+        latency_ms=(time.perf_counter() - t0) * 1000.0,
+    )
 
 
 def run_safe_sql_tool(
@@ -441,11 +638,22 @@ def run_safe_sql_tool(
     """在 AST 按需列裁剪物化 + `SET enable_external_access = false;` 白名单沙箱中执行只读 SQL。"""
     t0 = time.perf_counter()
 
-    # 1. 前置 C++ AST 校验与裁剪计划提取（含 dBm 裸 AVG 护栏与 v_l1_srs_arrays 阻断）
+    # 1. 前置 C++ AST 校验与裁剪计划提取（含 uwTime 护栏、dBm 裸 AVG 护栏与 v_l1_srs_arrays 阻断）
     try:
         plan = analyze_and_validate_readonly_sql(sql, catalog=rt.catalog)
-    except UnsafeSqlError as exc:
-        rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
+    except Exception as exc:
+        if is_uwtime_guard_error(exc):
+            return _build_uwtime_guard_artifact(
+                rt,
+                dataset_ids=dataset_ids,
+                sql=sql,
+                purpose=purpose,
+                scope=scope,
+                exc=exc,
+                t0=t0,
+            )
+        if isinstance(exc, UnsafeSqlError):
+            rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
         raise
 
     qfp = compute_query_fingerprint(
@@ -464,10 +672,20 @@ def run_safe_sql_tool(
     audit_row_cnt = 0
     materialized_cols_map: dict[str, list[str]] = {}
     mat_ms = 0.0
-    defer_views = "v_segment_window" not in plan.referenced_views
+    from ..data import duckdb_session as _duckdb_session_mod
 
-    with open_session_duckdb(
+    has_ext_recipe_builder = callable(getattr(_duckdb_session_mod, "build_narrow_recipe_select_sql", None))
+    if has_ext_recipe_builder:
+        defer_views = "v_segment_window" not in plan.referenced_views
+    else:
+        needs_derived_views = bool(plan.referenced_views & _DERIVED_VIEW_NAMES) or any(
+            c.lower() in _DERIVED_VIRTUAL_COLS_LOWER for c in plan.referenced_columns
+        )
+        defer_views = not needs_derived_views
+
+    with _open_session_duckdb_compat(
         rt.db,
+        catalog=rt.catalog,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
@@ -495,10 +713,17 @@ def run_safe_sql_tool(
         view_enabled = {
             "v_l1_srs_valid": bool(meta.get("has_l1")),
             "v_l1_srs_raw": bool(meta.get("has_l1")),
+            "v_l1_srs_resource": bool(meta.get("has_l1")),
+            "v_l1_ue_sounding_round": bool(meta.get("has_l1")),
+            "v_l1_timefreq_ni": bool(meta.get("has_l1")),
             "v_audit_rows": bool(meta.get("has_l1")),
             "v_l2_537_valid": bool(meta.get("has_l2")),
+            "v_l2_537_tti": bool(meta.get("has_l2")),
             "v_segment_window": bool(meta.get("has_l1") and meta.get("has_l2")),
         }
+        for av in meta.get("available_views") or []:
+            if av and av != "v_l1_srs_arrays":
+                view_enabled[str(av)] = True
 
         missing_views = [v for v in sorted(plan.referenced_views) if not view_enabled.get(v, False)]
         if missing_views:
@@ -513,12 +738,27 @@ def run_safe_sql_tool(
 
         for vname in sorted(plan.referenced_views):
             recipe = recipes.get(vname)
-            if recipe is not None:
+            if has_ext_recipe_builder and recipe is not None:
+                use_recipe = True
+            else:
+                use_recipe = recipe is not None and (defer_views or vname not in _DERIVED_VIEW_NAMES)
+                if use_recipe and not defer_views:
+                    # 若当前查询涉及虚拟衍生列（如 ts_epoch_ms / bfgain_stream_spread_db），且配方不含对应表达式，
+                    # 则改从已挂载 DuckDB 视图投影物化（保留列裁剪，确保衍生列不缺失）
+                    r_exprs = (recipe or {}).get("col_exprs") or (recipe or {}).get("derived_sql_map") or {}
+                    if any(
+                        c.lower() in _DERIVED_VIRTUAL_COLS_LOWER and c not in r_exprs
+                        for c in plan.referenced_columns
+                    ):
+                        use_recipe = False
+
+            if use_recipe and recipe is not None:
                 actual_cols = list(recipe.get("columns") or [])
             else:
                 actual_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {vname}").fetchall()]
             real_view_cols_by_view[vname] = actual_cols
             actual_by_lower = {c.lower(): c for c in actual_cols}
+            apply_scale = vname in ("v_l1_srs_valid", "v_l1_srs_resource")
 
             view_has_star = vname in plan.star_views
             if view_has_star:
@@ -534,15 +774,26 @@ def run_safe_sql_tool(
                     raise UnsafeSqlError(msg)
                 if len(actual_cols) > _WIDE_VIEW_COL_THRESHOLD:
                     mat_lim = max(1, min(_WIDE_VIEW_STAR_MAX_LIMIT, int(plan.top_limit or _WIDE_VIEW_STAR_MAX_LIMIT)))
-                    if recipe is not None:
-                        mat_sql = _build_narrow_recipe_select_sql(recipe, None, star_limit=mat_lim)
+                    if use_recipe and recipe is not None:
+                        mat_sql = _build_narrow_recipe_select_sql(
+                            recipe,
+                            None,
+                            star_limit=mat_lim,
+                            catalog=rt.catalog,
+                            apply_scale=apply_scale,
+                        )
                         con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
                     else:
                         con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname} LIMIT {mat_lim};")
                     materialized_cols_map[vname] = [f"* (LIMIT {mat_lim})"]
                 else:
-                    if recipe is not None:
-                        mat_sql = _build_narrow_recipe_select_sql(recipe, None)
+                    if use_recipe and recipe is not None:
+                        mat_sql = _build_narrow_recipe_select_sql(
+                            recipe,
+                            None,
+                            catalog=rt.catalog,
+                            apply_scale=apply_scale,
+                        )
                         con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
                     else:
                         con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname};")
@@ -560,8 +811,13 @@ def run_safe_sql_tool(
                     fallback_col = actual_by_lower.get("dataset_id") or (actual_cols[0] if actual_cols else None)
                     if fallback_col is not None:
                         needed_cols = [fallback_col]
-                if recipe is not None:
-                    mat_sql = _build_narrow_recipe_select_sql(recipe, needed_cols)
+                if use_recipe and recipe is not None:
+                    mat_sql = _build_narrow_recipe_select_sql(
+                        recipe,
+                        needed_cols,
+                        catalog=rt.catalog,
+                        apply_scale=apply_scale,
+                    )
                     con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
                 else:
                     proj_sql = ", ".join(sql_ident(c) for c in needed_cols) if needed_cols else "1 AS __dummy"
@@ -572,9 +828,13 @@ def run_safe_sql_tool(
         if not defer_views:
             for v_drop in (
                 "v_segment_window",
+                "v_l1_ue_sounding_round",
+                "v_l1_timefreq_ni",
+                "v_l1_srs_resource",
                 "v_l1_srs_valid",
                 "v_l1_srs_raw",
                 "v_audit_rows",
+                "v_l2_537_tti",
                 "v_l2_537_valid",
                 "v_l1_srs_arrays",
             ):
@@ -615,8 +875,19 @@ def run_safe_sql_tool(
                 )
                 raise SqlColumnNotFoundError(missing_col=missing_col, suggestions=suggestions) from exc
             raise
-        except UnsafeSqlError as exc:
-            rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
+        except Exception as exc:
+            if is_uwtime_guard_error(exc):
+                return _build_uwtime_guard_artifact(
+                    rt,
+                    dataset_ids=dataset_ids,
+                    sql=sql,
+                    purpose=purpose,
+                    scope=scope,
+                    exc=exc,
+                    t0=t0,
+                )
+            if isinstance(exc, UnsafeSqlError):
+                rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
             raise
 
     # 5. 引擎单向 Auto-Claim 2.0（BIAS-02 / SYS-03）：最多注册前 12 行，自动注入 provenance / N / partial
@@ -689,6 +960,7 @@ def run_safe_sql_tool(
         "purpose": purpose,
         "row_count": len(rows),
         "sql": plan.clean_sql,
+        "executed_sql": plan.clean_sql,
         "sql_rows": sql_rows_for_summary,
         "audit_row_count": audit_row_cnt,
         "audit_row_cnt": audit_row_cnt,
