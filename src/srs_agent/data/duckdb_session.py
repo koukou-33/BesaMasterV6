@@ -1,8 +1,19 @@
-"""每次查询按需初始化的 `:memory:` DuckDB 临时安全视图（Windows 零锁 + 多 Session 零串扰）。"""
+"""每次查询按需初始化的 `:memory:` DuckDB 临时安全视图（Windows 零锁 + 多 Session 零串扰）。
+
+Wave 1 Layer 0 确定性多物理粒度底座：
+1. 标准时间坐标四元组：`ts_epoch_ms`、`ts_rel_sec`、`wall_time_hms` (`HH:MM:SS`)、`radio_time_label`；
+2. `v1.yaml` 哨兵优先 + 定点 `scale/offset` 自动换算（含 `main_flat` 与 `v_l1_srs_arrays` `list_transform`，防二次缩放）；
+3. 残余 `UNMAPPED_FIELD` `>=16-bit` 硬件极值自动哨兵启发式掩码（严格排除 `-1` 与 `255`）；
+4. 多物理粒度防稀释视图家族：`v_l1_ue_sounding_round`、`v_l1_srs_resource` / `v_l1_srs_valid`、
+   `v_l1_timefreq_ni`、`v_l1_srs_raw`、`v_l1_srs_arrays`、`v_l2_537_tti` / `v_l2_537_valid`、`v_segment_window`。
+"""
 
 from __future__ import annotations
 
 import hashlib
+import math
+import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -12,9 +23,127 @@ import duckdb
 from ..schemas import ScopeFilter, SessionDatasetMount
 from .header_norm import sql_ident
 from .metadata_db import MetadataDB
+from .time_align import build_time_quadruple_cte_sql
 
-# 进程内轻量 Schema 缓存：(parquet_files_hash) -> list[col_name]
+# 进程内轻量 Schema / 图像缓存
 _SCHEMA_CACHE: dict[str, list[str]] = {}
+_SCHEMA_TYPES_CACHE: dict[str, list[tuple[str, str]]] = {}
+_AUTO_SENTINEL_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
+_ACTIVE_VEC_DIMS_CACHE: dict[str, dict[str, int]] = {}
+_DEFAULT_CATALOG: Any | None = None
+_DEFAULT_CATALOG_LOADED: bool = False
+
+_ARRAY_IDX_RE = re.compile(r"^(.+)\[(\d+)\]$")
+_TLV_LEN_RE = re.compile(r"^tlv\d+_.*len$", re.IGNORECASE)
+
+# 仅兜底 >=16-bit C 定点边界极值，严禁包含 -1 或 255
+_AUTO_SENTINEL_CANDIDATES: tuple[int, ...] = (32767, -32768, 65535, 2147483647, 4294967295)
+
+_AUTO_SENTINEL_SKIP_COLS_LOWER: frozenset[str] = frozenset(
+    {
+        "record_id",
+        "dataset_id",
+        "file_id",
+        "file_row_id",
+        "domain_id",
+        "radio_slot",
+        "cell_key",
+        "segment_id",
+        "sounding_round_id",
+        "scs_khz",
+        "slot_in_frame",
+        "csv_structure_status",
+        "flow_status",
+        "crnti",
+        "logiccellid",
+        "l2phycellinst",
+        "frmnum",
+        "subfrmnum",
+        "slotid",
+        "slotno",
+        "slotidx",
+        "tti",
+        "uwtticnt1",
+        "uwdate",
+        "uwtime",
+        "resourceid",
+        "symidx",
+        "ktcidx",
+        "combidx",
+        "bwpid",
+        "compflag",
+        "ambr",
+    }
+)
+
+_NUMERIC_TYPE_TOKENS: tuple[str, ...] = (
+    "INT",
+    "DOUBLE",
+    "FLOAT",
+    "REAL",
+    "DECIMAL",
+    "NUMERIC",
+)
+
+_TRACKED_VECTOR_FAMILIES: tuple[str, ...] = (
+    "instBfSinrGain",
+    "postSinrPerUe",
+    "portFreqRsrpUser",
+    "cheReliaRho",
+)
+
+_TIME_QUAD_COLS: tuple[str, ...] = (
+    "ts_epoch_ms",
+    "ts_rel_sec",
+    "wall_time_hms",
+    "radio_time_label",
+)
+
+_TIME_QUAD_COLS_SET: frozenset[str] = frozenset(_TIME_QUAD_COLS)
+
+_L1_STREAM_SPREAD_COLS: tuple[str, ...] = (
+    "bfgain_stream_spread_db",
+    "bfgain_min_stream_val",
+)
+
+_L2_DERIVED_COLS: tuple[str, ...] = (
+    "tb_total_bytes",
+    "se_byte_per_rb",
+    "bler_pct",
+)
+
+
+def _get_default_catalog() -> Any | None:
+    """按需懒加载默认 KnowledgeCatalog（供未显式传入 catalog 的调用方自动消费 v1.yaml）。"""
+    global _DEFAULT_CATALOG, _DEFAULT_CATALOG_LOADED
+    if _DEFAULT_CATALOG_LOADED:
+        return _DEFAULT_CATALOG
+    _DEFAULT_CATALOG_LOADED = True
+    try:
+        from ..knowledge.catalog import KnowledgeCatalog
+
+        candidates = [
+            Path(__file__).resolve().parents[3] / "knowledge_assets",
+            Path.cwd() / "knowledge_assets",
+        ]
+        for cand in candidates:
+            if (cand / "field_catalog").is_dir():
+                _DEFAULT_CATALOG = KnowledgeCatalog(cand)
+                break
+    except Exception:
+        _DEFAULT_CATALOG = None
+    return _DEFAULT_CATALOG
+
+
+def _paths_cache_key(paths: list[str]) -> str:
+    parts: list[str] = []
+    for p in sorted(paths):
+        try:
+            st = os.stat(p)
+            parts.append(f"{p}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append(p)
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def _parquet_list_sql(paths: list[str]) -> str:
@@ -22,18 +151,35 @@ def _parquet_list_sql(paths: list[str]) -> str:
     return "[" + ", ".join(escaped) + "]"
 
 
-def _get_unified_columns(con: duckdb.DuckDBPyConnection, parquet_paths: list[str]) -> list[str]:
-    key = hashlib.sha1("|".join(sorted(parquet_paths)).encode("utf-8")).hexdigest()[:16]
-    cached = _SCHEMA_CACHE.get(key)
+def _get_unified_schema(con: duckdb.DuckDBPyConnection, parquet_paths: list[str]) -> list[tuple[str, str]]:
+    key = _paths_cache_key(parquet_paths)
+    cached = _SCHEMA_TYPES_CACHE.get(key)
     if cached is not None:
         return cached
     plist = _parquet_list_sql(parquet_paths)
     rows = con.execute(
         f"DESCRIBE SELECT * FROM read_parquet({plist}, union_by_name=true) LIMIT 0"
     ).fetchall()
-    cols = [str(r[0]) for r in rows]
-    _SCHEMA_CACHE[key] = cols
-    return cols
+    schema = [(str(r[0]), str(r[1])) for r in rows]
+    _SCHEMA_TYPES_CACHE[key] = schema
+    _SCHEMA_CACHE[key] = [c for c, _ in schema]
+    return schema
+
+
+def _get_unified_columns(con: duckdb.DuckDBPyConnection, parquet_paths: list[str]) -> list[str]:
+    key = _paths_cache_key(parquet_paths)
+    cached = _SCHEMA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    schema = _get_unified_schema(con, parquet_paths)
+    return [c for c, _ in schema]
+
+
+def _is_numeric_duckdb_type(dtype_str: str) -> bool:
+    u = str(dtype_str or "").upper()
+    if "[]" in u or "LIST" in u or "STRUCT" in u or "MAP" in u:
+        return False
+    return any(tok in u for tok in _NUMERIC_TYPE_TOKENS)
 
 
 def _normalize_hms_8(t_str: str) -> str:
@@ -91,6 +237,1061 @@ def _build_scope_where(scope: ScopeFilter | None, cols_set: set[str]) -> str:
     return " AND ".join(clauses)
 
 
+def _format_sql_literal_list(vals: list[Any]) -> str:
+    return ", ".join(
+        ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
+        for v in vals
+    )
+
+
+def _build_col_projection_expr(
+    col: str,
+    *,
+    sentinels: list[Any] | None = None,
+    scale_offset: tuple[float, float, str] | tuple[float, float] | None = None,
+    src_alias: str = "src",
+) -> str:
+    """生成单列“先哨兵掩码 -> 再定点 scale/offset 物理换算（含防二次缩放幂等护栏）”SQL 表达式（不含 AS 别名）。"""
+    ref = f"{src_alias}.{sql_ident(col)}"
+    s_vals = list(sentinels or [])
+    has_sent = bool(s_vals)
+    lit_list = _format_sql_literal_list(s_vals) if has_sent else ""
+
+    scale = 1.0
+    offset = 0.0
+    need_scale = False
+    if scale_offset is not None:
+        scale = float(scale_offset[0])
+        offset = float(scale_offset[1]) if len(scale_offset) >= 2 else 0.0
+        need_scale = abs(scale - 1.0) > 1e-12 or abs(offset) > 1e-12
+
+    if not need_scale:
+        if has_sent:
+            return f"CASE WHEN {ref} IN ({lit_list}) THEN NULL ELSE {ref} END"
+        return ref
+
+    dbl_ref = f"TRY_CAST({ref} AS DOUBLE)"
+    scaled_expr = f"({dbl_ref} + {offset!r}) * {scale!r}" if abs(offset) > 1e-12 else f"({dbl_ref} * {scale!r})"
+    idempotent_guard = abs(scale) < 1e-3 and abs(offset) <= 1e-12
+
+    clauses: list[str] = []
+    if has_sent:
+        clauses.append(f"WHEN {ref} IN ({lit_list}) THEN NULL")
+    clauses.append(f"WHEN {dbl_ref} IS NULL THEN NULL")
+    if idempotent_guard:
+        clauses.append(f"WHEN ABS({dbl_ref}) <= 1.0 THEN {dbl_ref}")
+    clauses.append(f"ELSE {scaled_expr}")
+    return "CASE " + " ".join(clauses) + " END"
+
+
+def _get_catalog_sentinels_safe(
+    cat: Any | None,
+    source_type: str,
+    *,
+    include_array_families: bool = True,
+) -> dict[str, list[Any]]:
+    if cat is None or not hasattr(cat, "get_sentinels_map"):
+        return {}
+    try:
+        return dict(
+            cat.get_sentinels_map(
+                source_type,
+                trust_code_agent=True,
+                include_array_families=include_array_families,
+            )
+            or {}
+        )
+    except TypeError:
+        try:
+            return dict(cat.get_sentinels_map(source_type) or {})
+        except Exception:
+            return {}
+    except Exception:
+        return {}
+
+
+def _get_catalog_col_scale_safe(
+    cat: Any | None,
+    col_name: str,
+    source_type: str,
+) -> tuple[float, float, str] | None:
+    if cat is None:
+        return None
+    fn = getattr(cat, "get_column_scale_offset", None)
+    if callable(fn):
+        try:
+            res = fn(col_name, source_type)
+            if res is not None:
+                return (float(res[0]), float(res[1]), str(res[2] or ""))
+            return None
+        except Exception:
+            return None
+    fn_map = getattr(cat, "get_scale_offset_map", None)
+    if callable(fn_map):
+        try:
+            smap = fn_map(source_type, include_array_families=True) or {}
+            base = re.sub(r"\[\d+\]$", "", col_name)
+            hit = smap.get(col_name) or smap.get(base)
+            if hit is not None:
+                return (float(hit[0]), float(hit[1]), str(hit[2] or "") if len(hit) > 2 else "")
+        except Exception:
+            return None
+    return None
+
+
+def _get_catalog_field_status_safe(cat: Any | None, col_name: str, source_type: str = "l1_srs") -> str:
+    if cat is None:
+        return "UNMAPPED_FIELD"
+    fn = getattr(cat, "get_field_status", None)
+    if callable(fn):
+        try:
+            return str(fn(col_name, source_type) or "UNMAPPED_FIELD").upper()
+        except Exception:
+            pass
+    fn_meta = getattr(cat, "get_field_meta", None)
+    if callable(fn_meta):
+        try:
+            meta = fn_meta(col_name, source_type)
+            if isinstance(meta, dict):
+                return str(meta.get("status") or "UNMAPPED_FIELD").upper()
+        except Exception:
+            pass
+    return "UNMAPPED_FIELD"
+
+
+def _resolve_sentinels_and_scales(
+    cols: list[str],
+    *,
+    source_type: str,
+    catalog: Any | None,
+    catalog_sentinels: dict[str, list[int | float]] | None,
+    scale_offset_map: dict[str, tuple[float, float] | tuple[float, float, str]] | None,
+    scope: ScopeFilter | None,
+) -> tuple[dict[str, list[Any]], dict[str, tuple[float, float, str]], dict[str, list[Any]]]:
+    """合并字典哨兵（含 CODE_AGENT 与 array_families）、会话排除值与定点 scale/offset 映射。"""
+    eff_catalog = catalog if catalog is not None else _get_default_catalog()
+
+    # 1) 哨兵字典：显式传 catalog 时优先从 catalog 读取并叠加 catalog_sentinels；未传 catalog 时尊重显式 catalog_sentinels 并补全 array_families
+    raw_sent_map: dict[str, list[Any]] = {}
+    if catalog is not None:
+        raw_sent_map = _get_catalog_sentinels_safe(catalog, source_type, include_array_families=True)
+    elif catalog_sentinels is None and eff_catalog is not None:
+        raw_sent_map = _get_catalog_sentinels_safe(eff_catalog, source_type, include_array_families=True)
+    elif eff_catalog is not None:
+        # 仅补充 array_families 级哨兵，避免丢失调用方未传 include_array_families 的数组族配置
+        arr_fams = (getattr(eff_catalog, "arrays_by_source", {}) or {}).get(source_type.lower()) or {}
+        if arr_fams:
+            all_cat_sent = _get_catalog_sentinels_safe(eff_catalog, source_type, include_array_families=True)
+            for fam_name in arr_fams:
+                if fam_name in all_cat_sent:
+                    raw_sent_map[fam_name] = list(all_cat_sent[fam_name])
+
+    if catalog_sentinels:
+        for k, vals in catalog_sentinels.items():
+            if not vals:
+                continue
+            merged = list(raw_sent_map.get(k, []))
+            for v in vals:
+                if v not in merged:
+                    merged.append(v)
+            raw_sent_map[k] = merged
+
+    col_sentinels: dict[str, list[Any]] = {}
+    for c in cols:
+        vals: list[Any] = []
+        if c in raw_sent_map:
+            vals.extend(raw_sent_map[c])
+        m_arr = _ARRAY_IDX_RE.match(c)
+        if m_arr:
+            fam = m_arr.group(1)
+            if fam in raw_sent_map:
+                for v in raw_sent_map[fam]:
+                    if v not in vals:
+                        vals.append(v)
+        if vals:
+            col_sentinels[c] = vals
+
+    if scope and scope.exclude_values:
+        cols_set = set(cols)
+        for col, vals in scope.exclude_values.items():
+            if col in cols_set and vals:
+                merged = list(col_sentinels.get(col, []))
+                for v in vals:
+                    if v not in merged:
+                        merged.append(v)
+                col_sentinels[col] = merged
+
+    # 2) Scale / Offset 映射（一次性获取 catalog 缩放字典，避免 4,000 列逐列正则扫描）
+    explicit_scale_norm: dict[str, tuple[float, float, str]] = {}
+    if scale_offset_map:
+        for k, v in scale_offset_map.items():
+            if isinstance(v, (tuple, list)) and len(v) >= 2:
+                sc = float(v[0])
+                off = float(v[1])
+                unit = str(v[2] or "") if len(v) >= 3 else ""
+                if abs(sc - 1.0) > 1e-12 or abs(off) > 1e-12:
+                    explicit_scale_norm[k] = (sc, off, unit)
+
+    cat_scale_map: dict[str, tuple[float, float, str]] = {}
+    if eff_catalog is not None:
+        fn_map = getattr(eff_catalog, "get_scale_offset_map", None)
+        if callable(fn_map):
+            try:
+                for k, v in (fn_map(source_type, include_array_families=True) or {}).items():
+                    if isinstance(v, (tuple, list)) and len(v) >= 2:
+                        sc = float(v[0])
+                        off = float(v[1])
+                        unit = str(v[2] or "") if len(v) >= 3 else ""
+                        if abs(sc - 1.0) > 1e-12 or abs(off) > 1e-12:
+                            cat_scale_map[k] = (sc, off, unit)
+            except Exception:
+                cat_scale_map = {}
+
+    col_scales: dict[str, tuple[float, float, str]] = {}
+    if explicit_scale_norm or cat_scale_map:
+        for c in cols:
+            hit = explicit_scale_norm.get(c)
+            base: str | None = None
+            if hit is None and "[" in c:
+                m_arr = _ARRAY_IDX_RE.match(c)
+                if m_arr:
+                    base = m_arr.group(1)
+                    hit = explicit_scale_norm.get(base)
+            if hit is None and cat_scale_map:
+                hit = cat_scale_map.get(c)
+                if hit is None and base is not None:
+                    hit = cat_scale_map.get(base)
+                if hit is None and c.lower().startswith("tlv"):
+                    hit = _get_catalog_col_scale_safe(eff_catalog, c, source_type)
+            if hit is not None and (abs(hit[0] - 1.0) > 1e-12 or abs(hit[1]) > 1e-12):
+                col_scales[c] = hit
+
+    return col_sentinels, col_scales, raw_sent_map
+
+
+def _detect_unmapped_auto_sentinels(
+    con: duckdb.DuckDBPyConnection,
+    l1_main_paths: list[str],
+    schema: list[tuple[str, str]],
+    *,
+    read_src_sql: str,
+    existing_sentinels: dict[str, list[Any]],
+    catalog: Any | None,
+    cancel_token: Any | None = None,
+) -> dict[str, dict[str, Any]]:
+    """对仍处于 UNMAPPED_FIELD 的残余数值列执行 >=16-bit 硬件边界极值自动哨兵探测（绝不误杀 -1 或 255）。"""
+    eff_catalog = catalog if catalog is not None else _get_default_catalog()
+    cols_set = {c for c, _ in schema}
+    fields_map: dict[str, Any] = {}
+    arrays_map: dict[str, Any] = {}
+    if eff_catalog is not None:
+        fields_map = (getattr(eff_catalog, "fields_by_source", {}) or {}).get("l1_srs") or {}
+        arrays_map = (getattr(eff_catalog, "arrays_by_source", {}) or {}).get("l1_srs") or {}
+
+    candidate_cols: list[str] = []
+    for col, dtype in schema:
+        if col in existing_sentinels:
+            continue
+        if not _is_numeric_duckdb_type(dtype):
+            continue
+        c_low = col.lower()
+        if c_low in _AUTO_SENTINEL_SKIP_COLS_LOWER or c_low.endswith("_is_filled") or _TLV_LEN_RE.match(col):
+            continue
+        if eff_catalog is not None:
+            meta_f = fields_map.get(col)
+            if meta_f is None and "[" in col:
+                m_a = _ARRAY_IDX_RE.match(col)
+                if m_a:
+                    bname = m_a.group(1)
+                    meta_f = fields_map.get(bname) or arrays_map.get(bname)
+            if isinstance(meta_f, dict):
+                status = str(meta_f.get("status") or "UNMAPPED_FIELD").strip().upper()
+                if status != "UNMAPPED_FIELD":
+                    continue
+                role = str(meta_f.get("physical_role") or "").upper()
+                notes = str(meta_f.get("notes") or "").upper()
+                if "[NON_PHYSICAL_METADATA" in notes or role in {"IDENTITY", "TIME_COORD"}:
+                    continue
+        candidate_cols.append(col)
+
+    if not candidate_cols:
+        return {}
+
+    cache_key = hashlib.sha1(
+        (_paths_cache_key(l1_main_paths) + "|" + ",".join(sorted(candidate_cols))).encode("utf-8")
+    ).hexdigest()[:20]
+    cached = _AUTO_SENTINEL_CACHE.get(cache_key)
+    if cached is not None:
+        return {k: dict(v) for k, v in cached.items()}
+
+    # Phase 1: 利用 Parquet RowGroup Metadata 零数据页 I/O 预筛（过滤掉绝不可能命中 >=16-bit 极值的列）
+    plist = _parquet_list_sql(l1_main_paths)
+    suspect_cols: list[str] = list(candidate_cols)
+    try:
+        meta_rows = con.execute(
+            f"""
+            SELECT path_in_schema, stats_min_value, stats_max_value
+            FROM parquet_metadata({plist})
+            """
+        ).fetchall()
+        col_bounds: dict[str, list[float]] = {}
+        for path_name, smin, smax in meta_rows:
+            cname = str(path_name or "")
+            if cname not in cols_set:
+                continue
+            try:
+                if smin is not None and str(smin).strip() != "":
+                    v_min = float(smin)
+                    if math.isfinite(v_min):
+                        b = col_bounds.get(cname)
+                        if b is None:
+                            col_bounds[cname] = [v_min, v_min]
+                        else:
+                            b[0] = min(b[0], v_min)
+                if smax is not None and str(smax).strip() != "":
+                    v_max = float(smax)
+                    if math.isfinite(v_max):
+                        b = col_bounds.get(cname)
+                        if b is None:
+                            col_bounds[cname] = [v_max, v_max]
+                        else:
+                            b[1] = max(b[1], v_max)
+            except (ValueError, TypeError):
+                continue
+
+        filtered: list[str] = []
+        for col in candidate_cols:
+            b = col_bounds.get(col)
+            if b is None:
+                filtered.append(col)
+                continue
+            lo, hi = b[0], b[1]
+            if lo == hi:
+                continue
+            if hi >= 32767.0 or lo <= -32768.0:
+                filtered.append(col)
+        suspect_cols = filtered
+    except Exception as exc:
+        if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+            raise
+        suspect_cols = list(candidate_cols)
+
+    if not suspect_cols:
+        _AUTO_SENTINEL_CACHE[cache_key] = {}
+        return {}
+
+    # Phase 2: 仅对命中边界候选的极少量列执行精确单趟统计
+    cand_in_sql = ", ".join(str(v) for v in _AUTO_SENTINEL_CANDIDATES)
+    where_valid = "WHERE flow_status = 'VALID_FLOW'" if "flow_status" in cols_set else ""
+    detected: dict[str, dict[str, Any]] = {}
+    chunk_size = 48
+
+    for i in range(0, len(suspect_cols), chunk_size):
+        if cancel_token is not None:
+            cancel_token.check()
+        chunk = suspect_cols[i : i + chunk_size]
+        exprs: list[str] = []
+        for col in chunk:
+            q = sql_ident(col)
+            dq = f"TRY_CAST({q} AS DOUBLE)"
+            exprs.append(f"COUNT({dq})")
+            for s in _AUTO_SENTINEL_CANDIDATES:
+                exprs.append(f"SUM(CASE WHEN {dq} = {float(s)!r} THEN 1 ELSE 0 END)")
+            exprs.append(f"COUNT(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN 1 END)")
+            exprs.append(
+                f"QUANTILE_CONT(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN ABS({dq}) END, 0.99)"
+            )
+            exprs.append(f"MIN(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN {dq} END)")
+            exprs.append(f"MAX(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN {dq} END)")
+
+        try:
+            row = con.execute(f"SELECT {', '.join(exprs)} FROM {read_src_sql} {where_valid}").fetchone()
+        except Exception as exc:
+            if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+                raise
+            continue
+        if not row:
+            continue
+
+        stride = 1 + len(_AUTO_SENTINEL_CANDIDATES) + 4
+        for idx_c, col in enumerate(chunk):
+            base = idx_c * stride
+            total_nn = int(row[base] or 0)
+            if total_nn <= 1:
+                continue
+            cand_hits = [int(row[base + 1 + j] or 0) for j in range(len(_AUTO_SENTINEL_CANDIDATES))]
+            clean_cnt = int(row[base + 1 + len(_AUTO_SENTINEL_CANDIDATES)] or 0)
+            p99_clean = row[base + 2 + len(_AUTO_SENTINEL_CANDIDATES)]
+            if clean_cnt <= 0 or p99_clean is None:
+                continue
+            try:
+                p99_val = float(p99_clean)
+            except (ValueError, TypeError):
+                continue
+            if not math.isfinite(p99_val):
+                continue
+
+            threshold = max(1000.0, 10.0 * abs(p99_val))
+            hit_sentinels: list[int] = []
+            hit_total = 0
+            for s_val, h_cnt in zip(_AUTO_SENTINEL_CANDIDATES, cand_hits):
+                if h_cnt > 0 and abs(float(s_val)) >= threshold:
+                    hit_sentinels.append(s_val)
+                    hit_total += h_cnt
+
+            if hit_sentinels and hit_total < total_nn:
+                detected[col] = {
+                    "sentinels": hit_sentinels,
+                    "ratio_pct": round(hit_total / total_nn * 100.0, 2),
+                }
+
+    _AUTO_SENTINEL_CACHE[cache_key] = {k: dict(v) for k, v in detected.items()}
+    return detected
+
+
+def _detect_active_vector_dims(
+    con: duckdb.DuckDBPyConnection,
+    l1_main_paths: list[str],
+    cols: list[str],
+    *,
+    read_src_sql: str,
+    merged_sentinels: dict[str, list[Any]],
+    l1_arr_paths: list[str] | None = None,
+    cancel_token: Any | None = None,
+) -> tuple[dict[str, int], list[str]]:
+    """探测 instBfSinrGain / postSinrPerUe / portFreqRsrpUser / cheReliaRho 的真实活跃空间流维数 K。"""
+    cols_set = set(cols)
+    fam_cols: dict[str, list[tuple[int, str]]] = {f: [] for f in _TRACKED_VECTOR_FAMILIES}
+    for c in cols:
+        m = _ARRAY_IDX_RE.match(c)
+        if m and m.group(1) in fam_cols:
+            fam_cols[m.group(1)].append((int(m.group(2)), c))
+    for f in fam_cols:
+        fam_cols[f].sort(key=lambda x: x[0])
+
+    flat_probe_cols: list[tuple[str, int, str]] = []
+    for f in _TRACKED_VECTOR_FAMILIES:
+        for idx_v, cname in fam_cols[f]:
+            flat_probe_cols.append((f, idx_v, cname))
+
+    sent_sig = "|".join(f"{k}:{merged_sentinels[k]}" for _, _, k in flat_probe_cols if k in merged_sentinels)
+    arr_sig = _paths_cache_key(l1_arr_paths) if l1_arr_paths else ""
+    cache_key = hashlib.sha1(
+        (_paths_cache_key(l1_main_paths) + "|" + arr_sig + "|" + sent_sig).encode("utf-8")
+    ).hexdigest()[:20]
+
+    cached = _ACTIVE_VEC_DIMS_CACHE.get(cache_key)
+    if cached is not None:
+        dims = dict(cached)
+    else:
+        dims = {}
+        if flat_probe_cols:
+            where_valid = "WHERE flow_status = 'VALID_FLOW'" if "flow_status" in cols_set else ""
+            cnt_exprs: list[str] = []
+            for _, _, cname in flat_probe_cols:
+                q = sql_ident(cname)
+                s_vals = merged_sentinels.get(cname)
+                if s_vals:
+                    lit = _format_sql_literal_list(s_vals)
+                    cnt_exprs.append(f"COUNT(CASE WHEN {q} IN ({lit}) THEN NULL ELSE {q} END)")
+                else:
+                    cnt_exprs.append(f"COUNT({q})")
+            try:
+                row = con.execute(f"SELECT {', '.join(cnt_exprs)} FROM {read_src_sql} {where_valid}").fetchone()
+            except Exception as exc:
+                if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+                    raise
+                row = None
+            if row:
+                for (fam, idx_v, _), cnt in zip(flat_probe_cols, row):
+                    if int(cnt or 0) > 0:
+                        dims[fam] = max(dims.get(fam, 0), idx_v + 1)
+
+        # 若某族不在主表（例如 postSinrPerUe 存入 arrays_parquet），尝试轻扫 arrays_parquet 活跃长度
+        if l1_arr_paths:
+            missing_fams = [f for f in _TRACKED_VECTOR_FAMILIES if f not in dims]
+            if missing_fams:
+                try:
+                    arr_schema = _get_unified_schema(con, l1_arr_paths)
+                    arr_col_set = {c for c, _ in arr_schema}
+                    arr_hits = [f for f in missing_fams if f in arr_col_set]
+                    if arr_hits:
+                        aplist = _parquet_list_sql(l1_arr_paths)
+                        a_exprs = [
+                            f"MAX(len(list_filter({sql_ident(f)}, lambda x: x IS NOT NULL)))"
+                            for f in arr_hits
+                        ]
+                        arow = con.execute(
+                            f"SELECT {', '.join(a_exprs)} FROM read_parquet({aplist}, union_by_name=true)"
+                        ).fetchone()
+                        if arow:
+                            for f, k_val in zip(arr_hits, arow):
+                                if k_val is not None and int(k_val) > 0:
+                                    dims[f] = int(k_val)
+                except Exception as exc:
+                    if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+                        raise
+
+        _ACTIVE_VEC_DIMS_CACHE[cache_key] = dict(dims)
+
+    k_bf = dims.get("instBfSinrGain", 0)
+    active_bf_cols = [cname for idx_v, cname in fam_cols["instBfSinrGain"] if idx_v < k_bf]
+    if not active_bf_cols and fam_cols["instBfSinrGain"]:
+        active_bf_cols = []
+    return dims, active_bf_cols
+
+
+def _build_bfgain_spread_exprs(
+    active_bf_cols: list[str],
+    *,
+    merged_sentinels: dict[str, list[Any]],
+    scale_offset_map: dict[str, tuple[float, float, str]],
+) -> tuple[str, str]:
+    """构造 bfgain_stream_spread_db 与 bfgain_min_stream_val 的清洗+缩放后向量极差 SQL 表达式。"""
+    if not active_bf_cols:
+        return "CAST(NULL AS DOUBLE)", "CAST(NULL AS DOUBLE)"
+
+    clean_exprs: list[str] = []
+    for c in active_bf_cols:
+        base_expr = _build_col_projection_expr(
+            c,
+            sentinels=merged_sentinels.get(c),
+            scale_offset=scale_offset_map.get(c),
+            src_alias="src",
+        )
+        clean_exprs.append(f"TRY_CAST({base_expr} AS DOUBLE)")
+
+    if len(clean_exprs) == 1:
+        e0 = clean_exprs[0]
+        return f"CASE WHEN {e0} IS NOT NULL THEN 0.0 ELSE NULL END", e0
+
+    args_sql = ", ".join(clean_exprs)
+    spread_sql = f"(GREATEST({args_sql}) - LEAST({args_sql}))"
+    min_sql = f"LEAST({args_sql})"
+    return spread_sql, min_sql
+
+
+def _build_l1_sounding_round_sql(
+    *,
+    read_src_sql: str,
+    cols: list[str],
+    where_sql: str,
+    has_ambr_join: bool,
+    ambr_join_sql: str,
+    merged_sentinels: dict[str, list[Any]],
+    scale_offset_map: dict[str, tuple[float, float, str]],
+    active_bf_cols: list[str],
+) -> tuple[str, list[str]]:
+    """构造 v_l1_ue_sounding_round 的窄列投影聚合 SQL（每轮发严格 1 行 + 同 (bwpId, freqUserRbNum) 跨 Resource 防稀释极差）。"""
+    cols_set = set(cols)
+    tq_cte, tq_keys = build_time_quadruple_cte_sql(
+        read_src_sql, cols_set, where_sql=where_sql, is_l2=False, cte_name="__sr_tq"
+    )
+    tq_join_cond = " AND ".join(f"src.{sql_ident(k)} = __sr_tq.{sql_ident(k)}" for k in tq_keys)
+
+    def _clean(cname: str, default_sql: str) -> str:
+        if cname not in cols_set:
+            return default_sql
+        return _build_col_projection_expr(
+            cname,
+            sentinels=merged_sentinels.get(cname),
+            scale_offset=scale_offset_map.get(cname),
+            src_alias="src",
+        )
+
+    bf_spread_expr, bf_min_expr = _build_bfgain_spread_exprs(
+        active_bf_cols,
+        merged_sentinels=merged_sentinels,
+        scale_offset_map=scale_offset_map,
+    )
+
+    has_sr_id = "sounding_round_id" in cols_set
+    has_res_id = "resourceId" in cols_set
+    ord_col = "src.file_row_id" if "file_row_id" in cols_set else (
+        "src.record_id" if "record_id" in cols_set else "ROW_NUMBER() OVER ()"
+    )
+    slot_ord = (
+        f"COALESCE(TRY_CAST(src.radio_slot AS BIGINT), TRY_CAST({ord_col} AS BIGINT))"
+        if "radio_slot" in cols_set
+        else f"TRY_CAST({ord_col} AS BIGINT)"
+    )
+
+    if has_sr_id:
+        sr_fallback_cte = ""
+        sr_from = "__sr_base"
+        sr_col_expr = "TRY_CAST(src.sounding_round_id AS BIGINT) AS sounding_round_id"
+    else:
+        # 兼容 Wave 1 上线前未物化 sounding_round_id 的存量 Parquet（零 BinderException）
+        sr_col_expr = f"CAST(NULL AS BIGINT) AS __sr_placeholder, {slot_ord} AS __slot_ord, TRY_CAST({ord_col} AS BIGINT) AS __row_ord"
+        if has_res_id:
+            sr_fallback_cte = """,
+    __sr_step AS (
+        SELECT
+            *,
+            CASE
+                WHEN __slot_ord - LAG(__slot_ord) OVER (
+                    PARTITION BY dataset_id, cell_key, crnti ORDER BY __slot_ord, __row_ord
+                ) > 80 THEN 1 ELSE 0
+            END AS __gap_flag
+        FROM __sr_base
+    ),
+    __sr_ready AS (
+        SELECT
+            * EXCLUDE (__sr_placeholder, __slot_ord, __row_ord, __gap_flag),
+            CAST(
+                SUM(__gap_flag) OVER (
+                    PARTITION BY dataset_id, cell_key, crnti ORDER BY __slot_ord, __row_ord
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                ) * 1000000
+                + ROW_NUMBER() OVER (
+                    PARTITION BY dataset_id, cell_key, crnti, resourceId ORDER BY __slot_ord, __row_ord
+                ) AS BIGINT
+            ) AS sounding_round_id
+        FROM __sr_step
+    )"""
+        else:
+            sr_fallback_cte = """,
+    __sr_ready AS (
+        SELECT
+            * EXCLUDE (__sr_placeholder, __slot_ord, __row_ord),
+            CAST(
+                DENSE_RANK() OVER (
+                    PARTITION BY dataset_id, cell_key, crnti ORDER BY __slot_ord
+                ) AS BIGINT
+            ) AS sounding_round_id
+        FROM __sr_base
+    )"""
+        sr_from = "__sr_ready"
+
+    state_specs: list[tuple[str, str]] = [
+        ("codeUsrSpfFlag", "CAST(NULL AS BIGINT)"),
+        ("srsSpfSwitch", "CAST(NULL AS BIGINT)"),
+        ("isAiranActInd", "CAST(NULL AS BIGINT)"),
+        ("codeUsrSpfSw", "CAST(NULL AS BIGINT)"),
+        ("taValue", "CAST(NULL AS DOUBLE)"),
+        ("bwpId", "CAST(NULL AS BIGINT)"),
+        ("freqUserRbNum", "CAST(NULL AS BIGINT)"),
+        ("ueLayerNum", "CAST(NULL AS BIGINT)"),
+        ("rxAntNum", "CAST(NULL AS BIGINT)"),
+        ("domain_id", "CAST(NULL AS VARCHAR)"),
+        ("radio_slot", "CAST(NULL AS BIGINT)"),
+        ("frmNum", "CAST(NULL AS BIGINT)"),
+        ("slotId", "CAST(NULL AS BIGINT)"),
+    ]
+
+    base_selects: list[str] = [
+        "src.dataset_id" if "dataset_id" in cols_set else "'default' AS dataset_id",
+        "src.cell_key" if "cell_key" in cols_set else "'0_0' AS cell_key",
+        "src.crnti" if "crnti" in cols_set else "CAST(NULL AS BIGINT) AS crnti",
+        sr_col_expr,
+        "m.role_arm",
+        "m.alias_label",
+        "am.ambr_val AS ambr" if has_ambr_join else (
+            "CAST(src.ambr AS VARCHAR) AS ambr" if "ambr" in cols_set else "CAST(NULL AS VARCHAR) AS ambr"
+        ),
+        f"{_clean('resourceId', 'CAST(NULL AS BIGINT)')} AS resourceId",
+        f"TRY_CAST({_clean('usrRsrp', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS usrRsrp",
+        f"TRY_CAST({_clean('srsUeNiDb', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS srsUeNiDb",
+        f"TRY_CAST({_clean('preSinr', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS preSinr",
+        f"{bf_spread_expr} AS bfgain_stream_spread_db",
+        f"{bf_min_expr} AS bfgain_min_stream_val",
+        "__sr_tq.ts_epoch_ms",
+        "__sr_tq.ts_rel_sec",
+        "__sr_tq.wall_time_hms",
+        "__sr_tq.radio_time_label",
+    ]
+    for col_n, default_t in state_specs:
+        base_selects.append(f"{_clean(col_n, default_t)} AS {sql_ident(col_n)}")
+
+    first_time_cols = ("domain_id", "radio_slot", "frmNum", "slotId", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label")
+    state_nonnull_cols = (
+        "role_arm",
+        "alias_label",
+        "codeUsrSpfFlag",
+        "srsSpfSwitch",
+        "isAiranActInd",
+        "codeUsrSpfSw",
+        "taValue",
+        "bwpId",
+        "freqUserRbNum",
+        "ueLayerNum",
+        "rxAntNum",
+        "ambr",
+    )
+
+    agg_state_selects: list[str] = []
+    for c in state_nonnull_cols:
+        q = sql_ident(c)
+        agg_state_selects.append(
+            f"ARG_MIN({q}, CASE WHEN {q} IS NULL THEN 1e30 ELSE COALESCE(ts_epoch_ms, 0.0) END) AS {q}"
+        )
+    for c in first_time_cols:
+        q = sql_ident(c)
+        agg_state_selects.append(f"ARG_MIN({q}, COALESCE(ts_epoch_ms, 0.0)) AS {q}")
+
+    active_res_expr = "COUNT(DISTINCT resourceId)" if has_res_id else "COUNT(*)"
+
+    full_sql = f"""
+    WITH {tq_cte},
+    __sr_base AS (
+        SELECT {", ".join(base_selects)}
+        FROM {read_src_sql} AS src
+        LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+        {ambr_join_sql}
+        LEFT JOIN __sr_tq ON {tq_join_cond}
+        WHERE {where_sql}
+    ){sr_fallback_cte},
+    __bw_spread AS (
+        SELECT
+            dataset_id, cell_key, crnti, sounding_round_id,
+            MAX(usrRsrp) AS __sub_rsrp_max,
+            MIN(usrRsrp) AS __sub_rsrp_min,
+            MAX(usrRsrp) - MIN(usrRsrp) AS __sub_rsrp_spread,
+            MAX(srsUeNiDb) - MIN(srsUeNiDb) AS __sub_ni_spread
+        FROM {sr_from}
+        GROUP BY dataset_id, cell_key, crnti, sounding_round_id, bwpId, freqUserRbNum
+    ),
+    __round_spread AS (
+        SELECT
+            dataset_id, cell_key, crnti, sounding_round_id,
+            ARG_MAX(__sub_rsrp_max, __sub_rsrp_spread) AS usrRsrp_res_max_dbm,
+            ARG_MAX(__sub_rsrp_min, __sub_rsrp_spread) AS usrRsrp_res_min_dbm,
+            MAX(__sub_rsrp_spread) AS usrRsrp_res_spread_db,
+            MAX(__sub_ni_spread) AS srsUeNiDb_res_spread_db
+        FROM __bw_spread
+        GROUP BY dataset_id, cell_key, crnti, sounding_round_id
+    ),
+    __round_agg AS (
+        SELECT
+            dataset_id, cell_key, crnti, sounding_round_id,
+            rf_dbm_mean(usrRsrp) AS usrRsrp_round_dbm,
+            {active_res_expr} AS active_resource_cnt,
+            rf_dbm_mean(srsUeNiDb) AS srsUeNiDb_round_dbm,
+            rf_p50(preSinr) AS preSinr_round_p50,
+            MIN(preSinr) AS preSinr_res_min,
+            MAX(bfgain_stream_spread_db) AS bfgain_stream_spread_db,
+            MIN(bfgain_min_stream_val) AS bfgain_min_stream_val,
+            {", ".join(agg_state_selects)}
+        FROM {sr_from}
+        GROUP BY dataset_id, cell_key, crnti, sounding_round_id
+    )
+    SELECT
+        a.dataset_id,
+        a.role_arm,
+        a.alias_label,
+        a.cell_key,
+        a.crnti,
+        a.sounding_round_id,
+        a.usrRsrp_round_dbm,
+        s.usrRsrp_res_max_dbm,
+        s.usrRsrp_res_min_dbm,
+        s.usrRsrp_res_spread_db,
+        a.active_resource_cnt,
+        a.srsUeNiDb_round_dbm,
+        s.srsUeNiDb_res_spread_db,
+        a.preSinr_round_p50,
+        a.preSinr_res_min,
+        a.bfgain_stream_spread_db,
+        a.bfgain_min_stream_val,
+        a.codeUsrSpfFlag,
+        a.srsSpfSwitch,
+        a.isAiranActInd,
+        a.codeUsrSpfSw,
+        a.taValue,
+        a.bwpId,
+        a.freqUserRbNum,
+        a.ueLayerNum,
+        a.rxAntNum,
+        a.ambr,
+        a.domain_id,
+        a.radio_slot,
+        a.frmNum,
+        a.slotId,
+        a.ts_epoch_ms,
+        a.ts_rel_sec,
+        a.wall_time_hms,
+        a.radio_time_label
+    FROM __round_agg a
+    LEFT JOIN __round_spread s
+      ON a.dataset_id IS NOT DISTINCT FROM s.dataset_id
+     AND a.cell_key IS NOT DISTINCT FROM s.cell_key
+     AND a.crnti IS NOT DISTINCT FROM s.crnti
+     AND a.sounding_round_id IS NOT DISTINCT FROM s.sounding_round_id
+    """.strip()
+
+    out_cols = [
+        "dataset_id",
+        "role_arm",
+        "alias_label",
+        "cell_key",
+        "crnti",
+        "sounding_round_id",
+        "usrRsrp_round_dbm",
+        "usrRsrp_res_max_dbm",
+        "usrRsrp_res_min_dbm",
+        "usrRsrp_res_spread_db",
+        "active_resource_cnt",
+        "srsUeNiDb_round_dbm",
+        "srsUeNiDb_res_spread_db",
+        "preSinr_round_p50",
+        "preSinr_res_min",
+        "bfgain_stream_spread_db",
+        "bfgain_min_stream_val",
+        "codeUsrSpfFlag",
+        "srsSpfSwitch",
+        "isAiranActInd",
+        "codeUsrSpfSw",
+        "taValue",
+        "bwpId",
+        "freqUserRbNum",
+        "ueLayerNum",
+        "rxAntNum",
+        "ambr",
+        "domain_id",
+        "radio_slot",
+        "frmNum",
+        "slotId",
+        "ts_epoch_ms",
+        "ts_rel_sec",
+        "wall_time_hms",
+        "radio_time_label",
+    ]
+    return full_sql, out_cols
+
+
+def _build_l1_timefreq_ni_sql(
+    *,
+    read_src_sql: str,
+    cols: list[str],
+    where_sql: str,
+    merged_sentinels: dict[str, list[Any]],
+    scale_offset_map: dict[str, tuple[float, float, str]],
+) -> tuple[str, list[str]]:
+    """构造 v_l1_timefreq_ni（时频干扰粒度，窄列零 4000 列扫描）。"""
+    cols_set = set(cols)
+    tq_cte, tq_keys = build_time_quadruple_cte_sql(
+        read_src_sql, cols_set, where_sql=where_sql, is_l2=False, cte_name="__tf_tq"
+    )
+    tq_join_cond = " AND ".join(f"src.{sql_ident(k)} = __tf_tq.{sql_ident(k)}" for k in tq_keys)
+
+    def _clean(cname: str, default_sql: str) -> str:
+        if cname not in cols_set:
+            return default_sql
+        return _build_col_projection_expr(
+            cname,
+            sentinels=merged_sentinels.get(cname),
+            scale_offset=scale_offset_map.get(cname),
+            src_alias="src",
+        )
+
+    if "slotIdx" in cols_set:
+        slot_idx_expr = _clean("slotIdx", "CAST(NULL AS BIGINT)")
+    elif "slot_in_frame" in cols_set:
+        slot_idx_expr = "src.slot_in_frame"
+    elif "slotId" in cols_set:
+        slot_idx_expr = "src.slotId"
+    else:
+        slot_idx_expr = "CAST(NULL AS BIGINT)"
+
+    if "ktcIdx" in cols_set:
+        ktc_expr = _clean("ktcIdx", "CAST(NULL AS BIGINT)")
+    elif "combIdx" in cols_set:
+        ktc_expr = _clean("combIdx", "CAST(NULL AS BIGINT)")
+    else:
+        ktc_expr = "CAST(NULL AS BIGINT)"
+
+    full_sql = f"""
+    WITH {tq_cte}
+    SELECT
+        {"src.dataset_id" if "dataset_id" in cols_set else "'default' AS dataset_id"},
+        m.role_arm,
+        {"src.cell_key" if "cell_key" in cols_set else "'0_0' AS cell_key"},
+        {"src.crnti" if "crnti" in cols_set else "CAST(NULL AS BIGINT) AS crnti"},
+        __tf_tq.ts_epoch_ms,
+        __tf_tq.ts_rel_sec,
+        __tf_tq.wall_time_hms,
+        __tf_tq.radio_time_label,
+        {"src.radio_slot" if "radio_slot" in cols_set else "CAST(NULL AS BIGINT) AS radio_slot"},
+        {slot_idx_expr} AS slotIdx,
+        {_clean("symIdx", "CAST(NULL AS BIGINT)")} AS symIdx,
+        {ktc_expr} AS ktcIdx,
+        {_clean("freqUserRbStart", "CAST(NULL AS BIGINT)")} AS freqUserRbStart,
+        {_clean("freqUserRbNum", "CAST(NULL AS BIGINT)")} AS freqUserRbNum,
+        {_clean("srsUeNiDb", "CAST(NULL AS DOUBLE)")} AS srsUeNiDb
+    FROM {read_src_sql} AS src
+    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
+    LEFT JOIN __tf_tq ON {tq_join_cond}
+    WHERE {where_sql}
+    """.strip()
+
+    out_cols = [
+        "dataset_id",
+        "role_arm",
+        "cell_key",
+        "crnti",
+        "ts_epoch_ms",
+        "ts_rel_sec",
+        "wall_time_hms",
+        "radio_time_label",
+        "radio_slot",
+        "slotIdx",
+        "symIdx",
+        "ktcIdx",
+        "freqUserRbStart",
+        "freqUserRbNum",
+        "srsUeNiDb",
+    ]
+    return full_sql, out_cols
+
+
+def _build_l2_derived_exprs(l2_cols: list[str]) -> dict[str, str]:
+    """构造 L2 537 TTI 粒度派生指标：tb_total_bytes、se_byte_per_rb、归一化 bler_pct (0~100%)。"""
+    ci = {c.lower(): c for c in l2_cols}
+    tb0_c = ci.get("tb0tbbytelength")
+    tb1_c = ci.get("tb1tbbytelength")
+    rb_c = ci.get("allocrbnum") or ci.get("rbnum")
+    bler_c = ci.get("bler") or ci.get("dlbler") or ci.get("tb0bler") or ci.get("ulbler") or ci.get("ibler")
+    harq_c = ci.get("harqnackflag")
+
+    if tb0_c and tb1_c:
+        tb_total_expr = (
+            f"(COALESCE(TRY_CAST(src.{sql_ident(tb0_c)} AS DOUBLE), 0.0) "
+            f"+ COALESCE(TRY_CAST(src.{sql_ident(tb1_c)} AS DOUBLE), 0.0))"
+        )
+    elif tb0_c:
+        tb_total_expr = f"COALESCE(TRY_CAST(src.{sql_ident(tb0_c)} AS DOUBLE), 0.0)"
+    elif tb1_c:
+        tb_total_expr = f"COALESCE(TRY_CAST(src.{sql_ident(tb1_c)} AS DOUBLE), 0.0)"
+    else:
+        tb_total_expr = "CAST(NULL AS DOUBLE)"
+
+    if rb_c and (tb0_c or tb1_c):
+        se_expr = f"({tb_total_expr} / NULLIF(TRY_CAST(src.{sql_ident(rb_c)} AS DOUBLE), 0.0))"
+    else:
+        se_expr = "CAST(NULL AS DOUBLE)"
+
+    if bler_c:
+        bq = f"TRY_CAST(src.{sql_ident(bler_c)} AS DOUBLE)"
+        bler_pct_expr = (
+            f"CASE WHEN {bq} IS NULL THEN NULL "
+            f"WHEN MAX({bq}) OVER () <= 1.0 THEN ({bq} * 100.0) "
+            f"ELSE {bq} END"
+        )
+    elif harq_c:
+        hq = f"TRY_CAST(src.{sql_ident(harq_c)} AS DOUBLE)"
+        bler_pct_expr = f"CASE WHEN {hq} IS NULL THEN NULL ELSE ({hq} * 100.0) END"
+    else:
+        bler_pct_expr = "CAST(NULL AS DOUBLE)"
+
+    return {
+        "tb_total_bytes": tb_total_expr,
+        "se_byte_per_rb": se_expr,
+        "bler_pct": bler_pct_expr,
+    }
+
+
+def build_narrow_recipe_select_sql(
+    recipe: dict[str, Any],
+    needed_cols: list[str] | None,
+    *,
+    star_limit: int | None = None,
+) -> str:
+    """根据 open_session_duckdb 的视图配方直接构造极窄列投影 SQL（支持时间四元组、哨兵+缩放、派生列与聚合视图）。"""
+    # 预构建聚合/窄语义视图（v_l1_ue_sounding_round / v_l1_timefreq_ni）
+    if recipe.get("full_select_sql"):
+        base_sql = str(recipe["full_select_sql"])
+        lim_clause = f" LIMIT {int(star_limit)}" if star_limit is not None else ""
+        if needed_cols is None:
+            return f"SELECT * FROM ({base_sql}) AS __sub{lim_clause}"
+        proj = ", ".join(sql_ident(c) for c in needed_cols) if needed_cols else "1 AS __dummy"
+        return f"SELECT {proj} FROM ({base_sql}) AS __sub{lim_clause}"
+
+    read_src_sql = str(recipe["read_src_sql"])
+    where_sql = str(recipe.get("where_sql") or "TRUE")
+    has_ambr_join = bool(recipe.get("has_ambr_join"))
+    ambr_join_sql = str(recipe.get("ambr_join_sql") or "")
+    merged_sentinels: dict[str, list[Any]] = recipe.get("merged_sentinels") or {}
+    scale_offset_map: dict[str, tuple[float, float, str]] = recipe.get("scale_offset_map") or {}
+    derived_sql_map: dict[str, str] = recipe.get("derived_sql_map") or {}
+    time_quad_ctx: dict[str, Any] | None = recipe.get("time_quad_ctx")
+    raw_parquet_cols: list[str] = list(recipe.get("raw_columns") or [])
+    if not raw_parquet_cols:
+        skip_virtual = {"role_arm", "alias_label"} | set(derived_sql_map.keys()) | _TIME_QUAD_COLS_SET
+        if has_ambr_join:
+            skip_virtual = skip_virtual | {"ambr"}
+        raw_parquet_cols = [c for c in (recipe.get("columns") or []) if c not in skip_virtual]
+
+    target_cols = list(recipe.get("columns") or []) if needed_cols is None else list(needed_cols)
+    need_mounts = needed_cols is None or any(c in ("role_arm", "alias_label") for c in target_cols)
+    need_ambr = has_ambr_join and (needed_cols is None or any(c == "ambr" for c in target_cols))
+    need_tq = (time_quad_ctx is not None) and (
+        needed_cols is None or any(c in _TIME_QUAD_COLS_SET for c in target_cols)
+    )
+
+    with_prefix = ""
+    tq_join_sql = ""
+    if need_tq and time_quad_ctx is not None:
+        tq_cte, tq_keys = build_time_quadruple_cte_sql(
+            read_src_sql,
+            set(time_quad_ctx["cols_set"]),
+            where_sql=where_sql,
+            is_l2=bool(time_quad_ctx.get("is_l2")),
+            cte_name="__tq",
+        )
+        with_prefix = f"WITH {tq_cte} "
+        tq_join_cond = " AND ".join(f"src.{sql_ident(k)} = __tq.{sql_ident(k)}" for k in tq_keys)
+        tq_join_sql = f"LEFT JOIN __tq ON {tq_join_cond}"
+
+    proj_exprs: list[str] = []
+    if needed_cols is None and not merged_sentinels and not scale_offset_map:
+        # 快速完整列投影（无哨兵无缩放视图，如 v_l1_srs_raw / v_audit_rows / v_l2_537_valid）
+        proj_exprs.extend(["m.role_arm", "m.alias_label"])
+        if has_ambr_join:
+            proj_exprs.append("am.ambr_val AS ambr")
+        if need_tq:
+            for tc in _TIME_QUAD_COLS:
+                if tc not in raw_parquet_cols:
+                    proj_exprs.append(f"__tq.{tc}")
+        for dc, dexpr in derived_sql_map.items():
+            if dc not in raw_parquet_cols:
+                proj_exprs.append(f"{dexpr} AS {sql_ident(dc)}")
+        proj_exprs.append("src.*")
+    else:
+        for c in target_cols:
+            if c == "role_arm":
+                proj_exprs.append("m.role_arm")
+            elif c == "alias_label":
+                proj_exprs.append("m.alias_label")
+            elif c == "ambr" and has_ambr_join:
+                proj_exprs.append("am.ambr_val AS ambr")
+            elif c in _TIME_QUAD_COLS_SET and need_tq and c not in raw_parquet_cols:
+                proj_exprs.append(f"__tq.{c}")
+            elif c in derived_sql_map and c not in raw_parquet_cols:
+                proj_exprs.append(f"{derived_sql_map[c]} AS {sql_ident(c)}")
+            else:
+                expr = _build_col_projection_expr(
+                    c,
+                    sentinels=merged_sentinels.get(c),
+                    scale_offset=scale_offset_map.get(c),
+                    src_alias="src",
+                )
+                q = sql_ident(c)
+                if expr == f"src.{q}":
+                    proj_exprs.append(expr)
+                else:
+                    proj_exprs.append(f"{expr} AS {q}")
+
+    join_mounts = "LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id" if need_mounts else ""
+    join_ambr = ambr_join_sql if need_ambr else ""
+    proj_sql = ", ".join(proj_exprs) if proj_exprs else "1 AS __dummy"
+    lim_clause = f" LIMIT {int(star_limit)}" if star_limit is not None else ""
+    return (
+        f"{with_prefix}SELECT {proj_sql} "
+        f"FROM {read_src_sql} AS src {join_mounts} {join_ambr} {tq_join_sql} "
+        f"WHERE {where_sql}{lim_clause}"
+    )
+
+
 RF_MACRO_STATEMENTS: tuple[str, ...] = (
     """
     CREATE OR REPLACE TEMP MACRO rf_dbm_mean(x) AS (
@@ -117,6 +1318,77 @@ def register_rf_macros(con: duckdb.DuckDBPyConnection) -> None:
         con.execute(stmt)
 
 
+def _build_arrays_view_sql(
+    con: duckdb.DuckDBPyConnection,
+    l1_arr_paths: list[str],
+    *,
+    catalog: Any | None,
+    raw_sent_map: dict[str, list[Any]],
+    scale_offset_map: dict[str, tuple[float, float] | tuple[float, float, str]] | None,
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """构造 v_l1_srs_arrays 视图 SQL（对配置了 sentinels 或 scale/offset 的长数组族应用 list_transform）。"""
+    aplist = _parquet_list_sql(l1_arr_paths)
+    arr_schema = _get_unified_schema(con, l1_arr_paths)
+    eff_catalog = catalog if catalog is not None else _get_default_catalog()
+
+    explicit_scale_norm: dict[str, tuple[float, float, str]] = {}
+    if scale_offset_map:
+        for k, v in scale_offset_map.items():
+            if isinstance(v, (tuple, list)) and len(v) >= 2:
+                sc = float(v[0])
+                off = float(v[1])
+                unit = str(v[2] or "") if len(v) >= 3 else ""
+                if abs(sc - 1.0) > 1e-12 or abs(off) > 1e-12:
+                    explicit_scale_norm[k] = (sc, off, unit)
+
+    select_parts: list[str] = []
+    scaled_arrays_meta: dict[str, dict[str, Any]] = {}
+    sys_cols = {"record_id", "dataset_id", "file_id", "file_row_id"}
+
+    for col, dtype in arr_schema:
+        q = sql_ident(col)
+        is_list = ("[]" in dtype) or ("LIST" in dtype.upper())
+        if col in sys_cols or not is_list:
+            select_parts.append(f"src.{q}")
+            continue
+
+        s_vals = list(raw_sent_map.get(col) or [])
+        sc_hit = explicit_scale_norm.get(col)
+        if sc_hit is None and eff_catalog is not None:
+            sc_hit = _get_catalog_col_scale_safe(eff_catalog, col, "l1_srs")
+
+        need_scale = sc_hit is not None and (abs(sc_hit[0] - 1.0) > 1e-12 or abs(sc_hit[1]) > 1e-12)
+        if not s_vals and not need_scale:
+            select_parts.append(f"src.{q}")
+            continue
+
+        lit_list = _format_sql_literal_list(s_vals) if s_vals else ""
+        if need_scale and sc_hit is not None:
+            sc, off, unit = sc_hit
+            scaled_arrays_meta[col] = {"scale": float(sc), "offset": float(off), "unit": str(unit)}
+            scaled_x = f"(CAST(x AS DOUBLE) + {off!r}) * {sc!r}" if abs(off) > 1e-12 else f"(CAST(x AS DOUBLE) * {sc!r})"
+            idempotent_guard = abs(sc) < 1e-3 and abs(off) <= 1e-12
+            whens: list[str] = []
+            if s_vals:
+                whens.append(f"WHEN x IS NULL OR x IN ({lit_list}) THEN NULL")
+            else:
+                whens.append("WHEN x IS NULL THEN NULL")
+            if idempotent_guard:
+                whens.append("WHEN ABS(CAST(x AS DOUBLE)) <= 1.0 THEN CAST(x AS DOUBLE)")
+            whens.append(f"ELSE {scaled_x}")
+            body = "CASE " + " ".join(whens) + " END"
+        else:
+            body = f"CASE WHEN x IN ({lit_list}) THEN NULL ELSE x END"
+
+        select_parts.append(f"list_transform(src.{q}, lambda x: {body}) AS {q}")
+
+    sql = (
+        f"SELECT {', '.join(select_parts)} "
+        f"FROM read_parquet({aplist}, union_by_name=true) AS src"
+    )
+    return sql, scaled_arrays_meta
+
+
 @contextmanager
 def open_session_duckdb(
     db: MetadataDB,
@@ -125,11 +1397,13 @@ def open_session_duckdb(
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
     catalog_sentinels: dict[str, list[int | float]] | None = None,
+    catalog: Any | None = None,
+    scale_offset_map: dict[str, tuple[float, float] | tuple[float, float, str]] | None = None,
     threads: int = 2,
     memory_limit: str = "2GB",
     defer_views: bool = False,
 ) -> Iterator[tuple[duckdb.DuckDBPyConnection, dict[str, Any]]]:
-    """构建独立 `:memory:` DuckDB 实例并动态挂载 v_l1_srs_valid / v_l1_srs_raw / v_audit_rows（及可选 L2 537）。"""
+    """构建独立 `:memory:` DuckDB 实例并动态挂载多物理粒度安全视图家族（含时间四元组、哨兵+缩放与防稀释视图）。"""
     l1_main_paths: list[str] = []
     l1_arr_paths: list[str] = []
     l2_main_paths: list[str] = []
@@ -186,6 +1460,10 @@ def open_session_duckdb(
             "has_l1_arrays": bool(l1_arr_paths),
             "has_l2": bool(l2_main_paths),
             "file_map": file_map,
+            "auto_detected_sentinels": {},
+            "active_vector_dims": {},
+            "scaled_columns": {},
+            "available_views": [],
             "_view_recipes": {},
         }
 
@@ -226,28 +1504,74 @@ def open_session_duckdb(
                         """
                     )
                     has_ambr_join = True
-                except Exception:
+                except Exception as exc:
+                    if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+                        raise
                     has_ambr_join = False
 
         if l1_main_paths:
-            cols = _get_unified_columns(con, l1_main_paths)
+            l1_schema = _get_unified_schema(con, l1_main_paths)
+            cols = [c for c, _ in l1_schema]
             cols_set = set(cols)
-            meta["l1_columns"] = list(cols) + (["ambr"] if has_ambr_join else [])
             plist = _parquet_list_sql(l1_main_paths)
             read_src_sql = (
                 f"read_parquet({plist})" if len(l1_main_paths) == 1 else f"read_parquet({plist}, union_by_name=true)"
             )
             scope_where = _build_scope_where(scope, cols_set)
 
-            # 合并字典哨兵与会话级 exclude_values（仅对命中列生成 CASE WHEN，避免 400 列全拼）
-            merged_sentinels: dict[str, list[Any]] = {}
-            for col, vals in (catalog_sentinels or {}).items():
-                if col in cols_set and vals:
-                    merged_sentinels[col] = list(vals)
-            if scope and scope.exclude_values:
-                for col, vals in scope.exclude_values.items():
-                    if col in cols_set and vals:
-                        merged_sentinels[col] = list(set(merged_sentinels.get(col, [])) | set(vals))
+            # 1) 合并字典哨兵（含 CODE_AGENT & array_families）、会话排除值与 scale/offset 映射
+            merged_sentinels, col_scales, raw_sent_map = _resolve_sentinels_and_scales(
+                cols,
+                source_type="l1_srs",
+                catalog=catalog,
+                catalog_sentinels=catalog_sentinels,
+                scale_offset_map=scale_offset_map,
+                scope=scope,
+            )
+
+            # 2) 残余 UNMAPPED_FIELD >=16-bit 硬件边界极值自动哨兵探测（绝不误杀 -1 / 255）
+            auto_sentinels = _detect_unmapped_auto_sentinels(
+                con,
+                l1_main_paths,
+                l1_schema,
+                read_src_sql=read_src_sql,
+                existing_sentinels=merged_sentinels,
+                catalog=catalog,
+                cancel_token=cancel_token,
+            )
+            meta["auto_detected_sentinels"] = auto_sentinels
+            for col_a, info_a in auto_sentinels.items():
+                s_list = list(info_a.get("sentinels") or [])
+                if s_list:
+                    existing = list(merged_sentinels.get(col_a, []))
+                    for sv in s_list:
+                        if sv not in existing:
+                            existing.append(sv)
+                    merged_sentinels[col_a] = existing
+
+            for col_s, (sc, off, unit) in col_scales.items():
+                meta["scaled_columns"][col_s] = {"scale": float(sc), "offset": float(off), "unit": str(unit)}
+
+            # 3) 动态活跃空间流维数 [0..K-1] 探测与跨流极差列
+            active_vec_dims, active_bf_cols = _detect_active_vector_dims(
+                con,
+                l1_main_paths,
+                cols,
+                read_src_sql=read_src_sql,
+                merged_sentinels=merged_sentinels,
+                l1_arr_paths=l1_arr_paths,
+                cancel_token=cancel_token,
+            )
+            meta["active_vector_dims"] = active_vec_dims
+            bf_spread_expr, bf_min_expr = _build_bfgain_spread_exprs(
+                active_bf_cols,
+                merged_sentinels=merged_sentinels,
+                scale_offset_map=col_scales,
+            )
+            l1_derived_map = {
+                "bfgain_stream_spread_db": bf_spread_expr,
+                "bfgain_min_stream_val": bf_min_expr,
+            }
 
             ue_layer_cond = "AND (src.ueLayerNum IN (1, 2, 4, 8) OR src.ueLayerNum IS NULL)" if "ueLayerNum" in cols_set else ""
             l1_crnti_col = next((c for c in cols if c.lower() == "crnti"), "crnti")
@@ -257,71 +1581,125 @@ def open_session_duckdb(
                 else ""
             )
 
-            l1_full_cols = ["role_arm", "alias_label"] + (["ambr"] if has_ambr_join else []) + list(cols)
-            meta["_view_recipes"]["v_l1_srs_valid"] = {
+            valid_where_sql = f"src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where})"
+            tq_extra_l1 = [c for c in _TIME_QUAD_COLS if c not in cols_set]
+            spread_extra_l1 = [c for c in _L1_STREAM_SPREAD_COLS if c not in cols_set]
+
+            meta["l1_columns"] = list(cols) + (["ambr"] if has_ambr_join else []) + tq_extra_l1 + spread_extra_l1
+
+            l1_valid_full_cols = (
+                ["role_arm", "alias_label"]
+                + (["ambr"] if has_ambr_join else [])
+                + tq_extra_l1
+                + spread_extra_l1
+                + list(cols)
+            )
+            l1_raw_full_cols = (
+                ["role_arm", "alias_label"]
+                + (["ambr"] if has_ambr_join else [])
+                + tq_extra_l1
+                + list(cols)
+            )
+
+            l1_valid_recipe = {
                 "read_src_sql": read_src_sql,
-                "columns": l1_full_cols,
+                "columns": l1_valid_full_cols,
+                "raw_columns": list(cols),
                 "has_ambr_join": has_ambr_join,
                 "ambr_join_sql": ambr_join_sql,
                 "merged_sentinels": merged_sentinels,
-                "where_sql": f"src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where})",
+                "scale_offset_map": col_scales,
+                "derived_sql_map": l1_derived_map,
+                "time_quad_ctx": {"cols_set": list(cols_set), "is_l2": False},
+                "where_sql": valid_where_sql,
             }
+            meta["_view_recipes"]["v_l1_srs_valid"] = l1_valid_recipe
+            meta["_view_recipes"]["v_l1_srs_resource"] = dict(l1_valid_recipe)
             meta["_view_recipes"]["v_l1_srs_raw"] = {
                 "read_src_sql": read_src_sql,
-                "columns": l1_full_cols,
+                "columns": l1_raw_full_cols,
+                "raw_columns": list(cols),
                 "has_ambr_join": has_ambr_join,
                 "ambr_join_sql": ambr_join_sql,
                 "merged_sentinels": {},
+                "scale_offset_map": {},
+                "derived_sql_map": {},
+                "time_quad_ctx": {"cols_set": list(cols_set), "is_l2": False},
                 "where_sql": scope_where,
             }
             meta["_view_recipes"]["v_audit_rows"] = {
                 "read_src_sql": read_src_sql,
                 "columns": ["role_arm", "alias_label"] + list(cols),
+                "raw_columns": list(cols),
                 "has_ambr_join": False,
                 "ambr_join_sql": "",
                 "merged_sentinels": {},
+                "scale_offset_map": {},
+                "derived_sql_map": {},
+                "time_quad_ctx": None,
                 "where_sql": "src.flow_status != 'VALID_FLOW' OR src.csv_structure_status != 'COMPLETE'",
             }
 
+            sr_sql, sr_cols = _build_l1_sounding_round_sql(
+                read_src_sql=read_src_sql,
+                cols=cols,
+                where_sql=valid_where_sql,
+                has_ambr_join=has_ambr_join,
+                ambr_join_sql=ambr_join_sql,
+                merged_sentinels=merged_sentinels,
+                scale_offset_map=col_scales,
+                active_bf_cols=active_bf_cols,
+            )
+            meta["_view_recipes"]["v_l1_ue_sounding_round"] = {
+                "read_src_sql": read_src_sql,
+                "columns": sr_cols,
+                "full_select_sql": sr_sql,
+                "has_ambr_join": has_ambr_join,
+                "ambr_join_sql": ambr_join_sql,
+                "merged_sentinels": {},
+                "where_sql": valid_where_sql,
+            }
+
+            tf_sql, tf_cols = _build_l1_timefreq_ni_sql(
+                read_src_sql=read_src_sql,
+                cols=cols,
+                where_sql=valid_where_sql,
+                merged_sentinels=merged_sentinels,
+                scale_offset_map=col_scales,
+            )
+            meta["_view_recipes"]["v_l1_timefreq_ni"] = {
+                "read_src_sql": read_src_sql,
+                "columns": tf_cols,
+                "full_select_sql": tf_sql,
+                "has_ambr_join": False,
+                "ambr_join_sql": "",
+                "merged_sentinels": {},
+                "where_sql": valid_where_sql,
+            }
+
+            meta["available_views"].extend(
+                [
+                    "v_l1_srs_valid",
+                    "v_l1_srs_resource",
+                    "v_l1_srs_raw",
+                    "v_l1_ue_sounding_round",
+                    "v_l1_timefreq_ni",
+                    "v_audit_rows",
+                ]
+            )
+            if l1_arr_paths:
+                meta["available_views"].append("v_l1_srs_arrays")
+
             if not defer_views:
-                valid_selects = ["m.role_arm", "m.alias_label"]
-                if has_ambr_join:
-                    valid_selects.append("am.ambr_val AS ambr")
-                for c in cols:
-                    q = sql_ident(c)
-                    if c in merged_sentinels:
-                        s_vals = merged_sentinels[c]
-                        lit_list = ", ".join(
-                            ("'" + str(v).replace("'", "''") + "'") if isinstance(v, str) else str(v)
-                            for v in s_vals
-                        )
-                        valid_selects.append(f"CASE WHEN src.{q} IN ({lit_list}) THEN NULL ELSE src.{q} END AS {q}")
-                    else:
-                        valid_selects.append(f"src.{q}")
+                raw_view_sql = build_narrow_recipe_select_sql(meta["_view_recipes"]["v_l1_srs_raw"], None)
+                con.execute(f"CREATE TEMP VIEW v_l1_srs_raw AS {raw_view_sql};")
 
-                raw_ambr_sel = "am.ambr_val AS ambr, " if has_ambr_join else ""
+                valid_view_sql = build_narrow_recipe_select_sql(meta["_view_recipes"]["v_l1_srs_valid"], None)
+                con.execute(f"CREATE TEMP VIEW v_l1_srs_valid AS {valid_view_sql};")
+                con.execute("CREATE TEMP VIEW v_l1_srs_resource AS SELECT * FROM v_l1_srs_valid;")
 
-                con.execute(
-                    f"""
-                    CREATE TEMP VIEW v_l1_srs_raw AS
-                    SELECT m.role_arm, m.alias_label, {raw_ambr_sel}src.*
-                    FROM {read_src_sql} AS src
-                    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
-                    {ambr_join_sql}
-                    WHERE {scope_where};
-                    """
-                )
-
-                con.execute(
-                    f"""
-                    CREATE TEMP VIEW v_l1_srs_valid AS
-                    SELECT {", ".join(valid_selects)}
-                    FROM {read_src_sql} AS src
-                    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
-                    {ambr_join_sql}
-                    WHERE src.flow_status = 'VALID_FLOW' {ue_layer_cond} AND ({scope_where});
-                    """
-                )
+                con.execute(f"CREATE TEMP VIEW v_l1_ue_sounding_round AS {sr_sql};")
+                con.execute(f"CREATE TEMP VIEW v_l1_timefreq_ni AS {tf_sql};")
 
                 con.execute(
                     f"""
@@ -350,41 +1728,62 @@ def open_session_duckdb(
                         pass
 
                 if l1_arr_paths:
-                    aplist = _parquet_list_sql(l1_arr_paths)
-                    con.execute(
-                        f"""
-                        CREATE TEMP VIEW v_l1_srs_arrays AS
-                        SELECT * FROM read_parquet({aplist}, union_by_name=true);
-                        """
+                    arr_view_sql, scaled_arr_meta = _build_arrays_view_sql(
+                        con,
+                        l1_arr_paths,
+                        catalog=catalog,
+                        raw_sent_map=raw_sent_map,
+                        scale_offset_map=scale_offset_map,
                     )
+                    meta["scaled_columns"].update(scaled_arr_meta)
+                    con.execute(f"CREATE TEMP VIEW v_l1_srs_arrays AS {arr_view_sql};")
 
         if l2_main_paths:
             l2_cols = l2_cols_pre or _get_unified_columns(con, l2_main_paths)
             l2_cols_set = set(l2_cols)
-            meta["l2_columns"] = l2_cols
             l2_plist = _parquet_list_sql(l2_main_paths)
             l2_read_src_sql = (
                 f"read_parquet({l2_plist})" if len(l2_main_paths) == 1 else f"read_parquet({l2_plist}, union_by_name=true)"
             )
             l2_scope_where = _build_scope_where(scope, l2_cols_set)
-            meta["_view_recipes"]["v_l2_537_valid"] = {
+
+            l2_sentinels, l2_scales, _ = _resolve_sentinels_and_scales(
+                l2_cols,
+                source_type="l2_537",
+                catalog=catalog,
+                catalog_sentinels=None,
+                scale_offset_map=None,
+                scope=scope,
+            )
+            for col_s, (sc, off, unit) in l2_scales.items():
+                meta["scaled_columns"][col_s] = {"scale": float(sc), "offset": float(off), "unit": str(unit)}
+
+            l2_derived_map = _build_l2_derived_exprs(l2_cols)
+            tq_extra_l2 = [c for c in _TIME_QUAD_COLS if c not in l2_cols_set]
+            der_extra_l2 = [c for c in _L2_DERIVED_COLS if c not in l2_cols_set]
+            meta["l2_columns"] = list(l2_cols) + tq_extra_l2 + der_extra_l2
+
+            l2_full_cols = ["role_arm", "alias_label"] + tq_extra_l2 + der_extra_l2 + list(l2_cols)
+            l2_recipe = {
                 "read_src_sql": l2_read_src_sql,
-                "columns": ["role_arm", "alias_label"] + list(l2_cols),
+                "columns": l2_full_cols,
+                "raw_columns": list(l2_cols),
                 "has_ambr_join": False,
                 "ambr_join_sql": "",
-                "merged_sentinels": {},
+                "merged_sentinels": l2_sentinels,
+                "scale_offset_map": l2_scales,
+                "derived_sql_map": l2_derived_map,
+                "time_quad_ctx": {"cols_set": list(l2_cols_set), "is_l2": True},
                 "where_sql": l2_scope_where,
             }
+            meta["_view_recipes"]["v_l2_537_valid"] = l2_recipe
+            meta["_view_recipes"]["v_l2_537_tti"] = dict(l2_recipe)
+            meta["available_views"].extend(["v_l2_537_valid", "v_l2_537_tti"])
+
             if not defer_views:
-                con.execute(
-                    f"""
-                    CREATE TEMP VIEW v_l2_537_valid AS
-                    SELECT m.role_arm, m.alias_label, src.*
-                    FROM {l2_read_src_sql} AS src
-                    LEFT JOIN __ds_mounts m ON src.dataset_id = m.dataset_id
-                    WHERE {l2_scope_where};
-                    """
-                )
+                l2_view_sql = build_narrow_recipe_select_sql(l2_recipe, None)
+                con.execute(f"CREATE TEMP VIEW v_l2_537_valid AS {l2_view_sql};")
+                con.execute("CREATE TEMP VIEW v_l2_537_tti AS SELECT * FROM v_l2_537_valid;")
                 if not l1_main_paths and "uwTime" in l2_cols_set:
                     try:
                         tr_l2 = con.execute(
@@ -399,6 +1798,9 @@ def open_session_duckdb(
                             meta["actual_time_range"] = [str(tr_l2[0]), str(tr_l2[1])]
                     except Exception:
                         pass
+
+        if l1_main_paths and l2_main_paths:
+            meta["available_views"].append("v_segment_window")
 
         if not defer_views and l1_main_paths and l2_main_paths:
             # 跨源 ASOF JOIN：将每次 L2 537 调度关联至同 (dataset_id, cell_key, crnti) 前序最近一次有效 L1 SRS 测量
@@ -429,6 +1831,8 @@ def open_session_duckdb(
                 """
             )
 
+        if cancel_token is not None:
+            cancel_token.check()
         yield con, meta
     except Exception as exc:
         if cancel_token is not None and cancel_token.is_interrupt_exception(exc):

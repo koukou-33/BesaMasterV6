@@ -904,15 +904,17 @@ def compute_l1_srs_user_summary_and_series(
         if r[10] is not None:
             ni_vals.append(float(r[10]))
 
-        # 4) 4.2 cheReliaRho[0]/32767, cheReliaRho[1]/32767
+        # 4) 4.2 cheReliaRho[0]/32767, cheReliaRho[1]/32767（v_l1_srs_valid 已按 v1.yaml 缩放到 [0,1] 时防二次除法）
         if r[11] is not None:
-            v0 = round(float(r[11]) / 32767.0, 5)
+            raw_v0 = float(r[11])
+            v0 = round(raw_v0 / 32767.0 if abs(raw_v0) > 1.5 else raw_v0, 5)
             rho0_vals.append(v0)
             pt = [x_ms, v0]
             rho0_pts.append(pt)
             cb["rho0"].append(pt)
         if r[12] is not None:
-            v1 = round(float(r[12]) / 32767.0, 5)
+            raw_v1 = float(r[12])
+            v1 = round(raw_v1 / 32767.0 if abs(raw_v1) > 1.5 else raw_v1, 5)
             rho1_vals.append(v1)
             pt = [x_ms, v1]
             rho1_pts.append(pt)

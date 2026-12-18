@@ -327,3 +327,376 @@ def compute_coordinates_and_continuity_fill(
         )
     )
     return out_coords, len(cells_seen), len(domains_seen), len(segments_seen), filled_counts
+
+
+def compute_sounding_round_ids(
+    row_ids: list[int],
+    flow_statuses: list[str],
+    cell_keys: list[str],
+    dom_ids: list[str],
+    r_slots: list[int | None],
+    crntis: list[Any],
+    resource_ids: list[Any],
+    *,
+    srs_period_slots: int = 80,
+) -> list[int]:
+    """按 `(cell_key, crnti)` 以 `(COALESCE(radio_slot, file_row_id), file_row_id)` 顺序物化 UE 轮发周期 `sounding_round_id` (BIGINT)。
+
+    分簇规则：
+    - 仅对 `VALID_FLOW` 行按 UE 分簇（非 `VALID_FLOW` 行记为 0）；
+    - 同簇内一旦 `resourceId` 重复出现、跨 `domain_id` 切换、或相邻时隙间隔超过 `srs_period_slots`（默认 80 slot），
+      即开启新轮发周期（`sounding_round_id += 1`）；
+    - 缺失 `resourceId` 时按 `radio_slot` 变化切分轮发；
+    - 保证 `1T4R`（4 资源/轮 × 50 轮 = 200 行）与 `2T4R`（2 资源/轮 × 50 轮 = 100 行）均精确产出 50 个独立 `sounding_round_id`。
+    """
+    n = len(row_ids)
+    out: list[int] = [0] * n
+    if n == 0:
+        return out
+
+    # 保持 domain 首次出现顺序，避免字符串排序把 d10 排到 d2 前
+    dom_order: dict[str, int] = {}
+    for d in dom_ids:
+        if d not in dom_order:
+            dom_order[d] = len(dom_order)
+
+    ue_groups: dict[tuple[str, int | None], list[int]] = collections.defaultdict(list)
+    for idx in range(n):
+        if flow_statuses[idx] != "VALID_FLOW":
+            out[idx] = 0
+            continue
+        raw_c = crntis[idx]
+        c_key = int(raw_c) if raw_c is not None else None
+        ue_groups[(cell_keys[idx], c_key)].append(idx)
+
+    max_span_slots = max(1, int(srs_period_slots)) * 2
+    period_lim = max(1, int(srs_period_slots))
+
+    for idxs in ue_groups.values():
+        idxs_sorted = sorted(
+            idxs,
+            key=lambda i: (
+                dom_order.get(dom_ids[i], 0),
+                r_slots[i] if r_slots[i] is not None else row_ids[i],
+                row_ids[i],
+            ),
+        )
+        round_id = 0
+        active_res: set[int] = set()
+        prev_dom: str | None = None
+        prev_slot: int | None = None
+        cluster_start_slot: int | None = None
+
+        for i in idxs_sorted:
+            dom = dom_ids[i]
+            slot = r_slots[i]
+            raw_res = resource_ids[i]
+            res_i = int(raw_res) if raw_res is not None else None
+
+            start_new = False
+            if round_id == 0:
+                start_new = True
+            elif dom != prev_dom:
+                start_new = True
+            elif res_i is not None:
+                if res_i in active_res:
+                    start_new = True
+                elif slot is not None and prev_slot is not None:
+                    if slot < prev_slot or (slot - prev_slot) > period_lim:
+                        start_new = True
+                    elif cluster_start_slot is not None and (slot - cluster_start_slot) > max_span_slots:
+                        start_new = True
+                elif slot is None and prev_slot is not None:
+                    start_new = True
+            else:
+                if slot is None or prev_slot is None or slot != prev_slot:
+                    start_new = True
+
+            if start_new:
+                round_id += 1
+                active_res = {res_i} if res_i is not None else set()
+                cluster_start_slot = slot
+            else:
+                if res_i is not None:
+                    active_res.add(res_i)
+
+            out[i] = round_id
+            prev_dom = dom
+            prev_slot = slot
+
+    return out
+
+
+def build_time_quadruple_cte_sql(
+    read_src_sql: str,
+    cols_set: set[str],
+    *,
+    where_sql: str = "TRUE",
+    is_l2: bool = False,
+    cte_name: str = "__tq",
+) -> tuple[str, list[str]]:
+    """构造标准时间四元组（ts_epoch_ms / ts_rel_sec / wall_time_hms / radio_time_label）的窄列 DuckDB CTE SQL。
+
+    返回 `(cte_sql, join_key_cols)`，其中 `cte_sql` 不含前导 `WITH`，可直接嵌入 `WITH ... SELECT ...`；
+    `join_key_cols` 为 1:1 连接主键列列表（优先 `['dataset_id', 'record_id']`）。
+    """
+    from .header_norm import sql_ident
+
+    cols_ci = {c.lower(): c for c in cols_set}
+
+    def _col(name: str) -> str | None:
+        return cols_ci.get(name.lower())
+
+    def _q(name: str | None) -> str:
+        return f"src.{sql_ident(name)}" if name else "NULL"
+
+    ds_c = _col("dataset_id")
+    rec_c = _col("record_id")
+    fid_c = _col("file_id")
+    frid_c = _col("file_row_id")
+    dom_c = _col("domain_id")
+    rslot_c = _col("radio_slot")
+    scs_c = _col("scs_khz")
+    date_c = _col("uwDate")
+    time_c = _col("uwTime")
+    frm_c = _col("frmNum")
+    subf_c = _col("subFrmNum")
+    slotid_c = _col("slotId")
+    slotno_c = _col("slotNo")
+    slot_in_f_c = _col("slot_in_frame")
+    tti_c = _col("tti") or _col("uwTtiCnt1")
+
+    join_keys: list[str] = []
+    if ds_c and rec_c:
+        join_keys = [ds_c, rec_c]
+    elif ds_c and fid_c and frid_c:
+        join_keys = [ds_c, fid_c, frid_c]
+    elif rec_c:
+        join_keys = [rec_c]
+    elif frid_c:
+        join_keys = [frid_c]
+
+    key_selects = ", ".join(f"src.{sql_ident(k)} AS {sql_ident(k)}" for k in join_keys)
+    key_names = ", ".join(sql_ident(k) for k in join_keys)
+    key_prefix = (key_selects + ", ") if key_selects else ""
+    key_pass = (key_names + ", ") if key_names else ""
+
+    if frid_c:
+        ord_expr = f"TRY_CAST(src.{sql_ident(frid_c)} AS BIGINT)"
+    elif rec_c:
+        ord_expr = f"TRY_CAST(src.{sql_ident(rec_c)} AS BIGINT)"
+    else:
+        ord_expr = "ROW_NUMBER() OVER ()"
+
+    if ds_c and fid_c:
+        file_part_expr = f"COALESCE(CAST(src.{sql_ident(ds_c)} AS VARCHAR), '') || '|' || COALESCE(CAST(src.{sql_ident(fid_c)} AS VARCHAR), '')"
+    elif ds_c:
+        file_part_expr = f"COALESCE(CAST(src.{sql_ident(ds_c)} AS VARCHAR), '')"
+    elif fid_c:
+        file_part_expr = f"COALESCE(CAST(src.{sql_ident(fid_c)} AS VARCHAR), '')"
+    else:
+        file_part_expr = "'0'"
+
+    dom_expr = f"COALESCE(CAST(src.{sql_ident(dom_c)} AS VARCHAR), {file_part_expr})" if dom_c else file_part_expr
+    rslot_expr = f"TRY_CAST(src.{sql_ident(rslot_c)} AS DOUBLE)" if rslot_c else "CAST(NULL AS DOUBLE)"
+
+    if scs_c:
+        slot_ms_expr = (
+            f"CASE WHEN TRY_CAST(src.{sql_ident(scs_c)} AS DOUBLE) > 0 "
+            f"THEN 15.0 / TRY_CAST(src.{sql_ident(scs_c)} AS DOUBLE) ELSE 0.5 END"
+        )
+        slots_per_subf_expr = (
+            f"GREATEST(1, CAST(COALESCE(TRY_CAST(src.{sql_ident(scs_c)} AS BIGINT), 30) / 15 AS BIGINT))"
+        )
+    else:
+        slot_ms_expr = "0.5"
+        slots_per_subf_expr = "2"
+
+    if time_c:
+        tq = f"TRIM(CAST(src.{sql_ident(time_c)} AS VARCHAR))"
+        t_clean_expr = (
+            f"CASE WHEN NULLIF({tq}, '') IS NOT NULL THEN "
+            f"CASE WHEN CONTAINS({tq}, ' ') THEN SPLIT_PART({tq}, ' ', 2) ELSE {tq} END "
+            f"ELSE NULL END"
+        )
+    else:
+        t_clean_expr = "CAST(NULL AS VARCHAR)"
+
+    if date_c:
+        dq = f"REPLACE(TRIM(CAST(src.{sql_ident(date_c)} AS VARCHAR)), '/', '-')"
+        date_ms_expr = (
+            f"COALESCE("
+            f"CAST(EPOCH(TRY_CAST({dq} AS DATE)) AS DOUBLE) * 1000.0, "
+            f"CAST(EPOCH(TRY_STRPTIME({dq}, '%Y-%m-%d')) AS DOUBLE) * 1000.0, "
+            f"0.0)"
+        )
+    else:
+        date_ms_expr = "0.0"
+
+    frm_expr = f"TRY_CAST(src.{sql_ident(frm_c)} AS BIGINT)" if frm_c else "CAST(NULL AS BIGINT)"
+    if slot_in_f_c:
+        slot_disp_expr = f"TRY_CAST(src.{sql_ident(slot_in_f_c)} AS BIGINT)"
+    elif slotno_c:
+        slot_disp_expr = f"TRY_CAST(src.{sql_ident(slotno_c)} AS BIGINT)"
+    elif subf_c and slotid_c:
+        slot_disp_expr = (
+            f"CASE WHEN TRY_CAST(src.{sql_ident(subf_c)} AS BIGINT) IS NOT NULL "
+            f"AND TRY_CAST(src.{sql_ident(slotid_c)} AS BIGINT) IS NOT NULL "
+            f"THEN TRY_CAST(src.{sql_ident(subf_c)} AS BIGINT) * ({slots_per_subf_expr}) "
+            f"+ TRY_CAST(src.{sql_ident(slotid_c)} AS BIGINT) "
+            f"ELSE TRY_CAST(src.{sql_ident(slotid_c)} AS BIGINT) END"
+        )
+    elif slotid_c:
+        slot_disp_expr = f"TRY_CAST(src.{sql_ident(slotid_c)} AS BIGINT)"
+    elif rslot_c:
+        slot_disp_expr = f"(TRY_CAST(src.{sql_ident(rslot_c)} AS BIGINT) % (10 * ({slots_per_subf_expr})))"
+    else:
+        slot_disp_expr = "CAST(NULL AS BIGINT)"
+
+    tti_expr = f"TRY_CAST(src.{sql_ident(tti_c)} AS BIGINT)" if tti_c else "CAST(NULL AS BIGINT)"
+
+    if is_l2:
+        # L2 537 若采用模 1024 SFN 展开（未跨 10.24s 解绕），利用墙钟差自动解绕 10240ms 周期，同时保留秒内单调性
+        l2_cycle_adj = """
+            + CASE
+                WHEN __dom_max_slot < (10240.0 / __slot_ms)
+                 AND __unwrapped_wall_ms IS NOT NULL
+                 AND ABS((__unwrapped_wall_ms - __dom_anchor_ms) - (__rslot - __dom_anchor_slot) * __slot_ms) > 5120.0
+                THEN ROUND(((__unwrapped_wall_ms - __dom_anchor_ms) - (__rslot - __dom_anchor_slot) * __slot_ms) / 10240.0) * 10240.0
+                ELSE 0.0
+              END
+        """
+    else:
+        l2_cycle_adj = ""
+
+    radio_label_expr = """
+        CASE
+            WHEN wall_time_hms IS NOT NULL AND __frm IS NOT NULL AND __slot_disp IS NOT NULL
+                THEN wall_time_hms || ' (SFN ' || CAST(__frm AS VARCHAR) || ', Slot ' || CAST(__slot_disp AS VARCHAR) || ')'
+            WHEN wall_time_hms IS NOT NULL AND __frm IS NOT NULL
+                THEN wall_time_hms || ' (SFN ' || CAST(__frm AS VARCHAR) || ')'
+            WHEN wall_time_hms IS NOT NULL AND __tti IS NOT NULL
+                THEN wall_time_hms || ' (TTI ' || CAST(__tti AS VARCHAR) || ')'
+            WHEN wall_time_hms IS NOT NULL AND __rslot IS NOT NULL
+                THEN wall_time_hms || ' (Slot ' || CAST(CAST(__rslot AS BIGINT) AS VARCHAR) || ')'
+            WHEN wall_time_hms IS NOT NULL
+                THEN wall_time_hms
+            WHEN __frm IS NOT NULL AND __slot_disp IS NOT NULL
+                THEN 'SFN ' || CAST(__frm AS VARCHAR) || ', Slot ' || CAST(__slot_disp AS VARCHAR)
+            WHEN __tti IS NOT NULL
+                THEN 'TTI ' || CAST(__tti AS VARCHAR)
+            WHEN __rslot IS NOT NULL
+                THEN 'Slot ' || CAST(CAST(__rslot AS BIGINT) AS VARCHAR)
+            ELSE NULL
+        END
+    """
+
+    p = cte_name
+    cte_sql = f"""
+    {p}_t0 AS (
+        SELECT
+            {key_prefix}
+            {ord_expr} AS __ord,
+            {file_part_expr} AS __fpart,
+            {dom_expr} AS __dom,
+            {rslot_expr} AS __rslot,
+            {slot_ms_expr} AS __slot_ms,
+            {t_clean_expr} AS __t_clean,
+            {date_ms_expr} AS __date_ms,
+            {frm_expr} AS __frm,
+            {slot_disp_expr} AS __slot_disp,
+            {tti_expr} AS __tti
+        FROM {read_src_sql} AS src
+        WHERE {where_sql}
+    ),
+    {p}_t1 AS (
+        SELECT
+            {key_pass}
+            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
+            CASE
+                WHEN __t_clean IS NOT NULL AND NULLIF(SPLIT_PART(__t_clean, '.', 1), '') IS NOT NULL
+                THEN LPAD(SPLIT_PART(__t_clean, '.', 1), 8, '0')
+                ELSE NULL
+            END AS wall_time_hms,
+            CASE
+                WHEN __t_clean IS NOT NULL
+                 AND TRY_CAST(SPLIT_PART(SPLIT_PART(__t_clean, '.', 1), ':', 1) AS DOUBLE) IS NOT NULL
+                THEN __date_ms
+                   + TRY_CAST(SPLIT_PART(SPLIT_PART(__t_clean, '.', 1), ':', 1) AS DOUBLE) * 3600000.0
+                   + COALESCE(TRY_CAST(SPLIT_PART(SPLIT_PART(__t_clean, '.', 1), ':', 2) AS DOUBLE), 0.0) * 60000.0
+                   + COALESCE(TRY_CAST(SPLIT_PART(SPLIT_PART(__t_clean, '.', 1), ':', 3) AS DOUBLE), 0.0) * 1000.0
+                   + CASE
+                       WHEN CONTAINS(__t_clean, '.') AND LENGTH(SPLIT_PART(__t_clean, '.', 2)) > 0
+                       THEN COALESCE(TRY_CAST('0.' || SPLIT_PART(__t_clean, '.', 2) AS DOUBLE), 0.0) * 1000.0
+                       ELSE 0.0
+                     END
+                ELSE NULL
+            END AS __raw_wall_ms
+        FROM {p}_t0
+    ),
+    {p}_t2 AS (
+        SELECT
+            {key_pass}
+            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
+            wall_time_hms, __raw_wall_ms,
+            CASE
+                WHEN __raw_wall_ms - LAG(__raw_wall_ms) OVER (PARTITION BY __fpart ORDER BY __ord) < -43200000.0
+                    THEN 86400000.0
+                WHEN __raw_wall_ms - LAG(__raw_wall_ms) OVER (PARTITION BY __fpart ORDER BY __ord) > 43200000.0
+                    THEN -86400000.0
+                ELSE 0.0
+            END AS __mid_step_ms
+        FROM {p}_t1
+    ),
+    {p}_t3 AS (
+        SELECT
+            {key_pass}
+            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
+            wall_time_hms,
+            __raw_wall_ms + SUM(__mid_step_ms) OVER (
+                PARTITION BY __fpart ORDER BY __ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            ) AS __unwrapped_wall_ms
+        FROM {p}_t2
+    ),
+    {p}_t4 AS (
+        SELECT
+            {key_pass}
+            __ord, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
+            wall_time_hms, __unwrapped_wall_ms,
+            FIRST_VALUE(__rslot) OVER (
+                PARTITION BY __dom ORDER BY __rslot ASC NULLS LAST, __ord ASC
+            ) AS __dom_anchor_slot,
+            FIRST_VALUE(__unwrapped_wall_ms IGNORE NULLS) OVER (
+                PARTITION BY __dom ORDER BY __rslot ASC NULLS LAST, __ord ASC
+            ) AS __dom_anchor_ms,
+            MAX(__rslot) OVER (PARTITION BY __dom) AS __dom_max_slot,
+            ROW_NUMBER() OVER (PARTITION BY __fpart, wall_time_hms ORDER BY __ord ASC) - 1 AS __same_sec_rn
+        FROM {p}_t3
+    ),
+    {p}_t5 AS (
+        SELECT
+            {key_pass}
+            wall_time_hms, __frm, __slot_disp, __tti, __rslot,
+            CASE
+                WHEN __rslot IS NOT NULL AND __dom_anchor_ms IS NOT NULL
+                    THEN __dom_anchor_ms + (__rslot - __dom_anchor_slot) * __slot_ms {l2_cycle_adj}
+                WHEN __rslot IS NOT NULL
+                    THEN __rslot * __slot_ms
+                WHEN __unwrapped_wall_ms IS NOT NULL
+                    THEN __unwrapped_wall_ms + CAST(__same_sec_rn AS DOUBLE) * 0.001
+                ELSE CAST(__ord AS DOUBLE) * __slot_ms
+            END AS ts_epoch_ms
+        FROM {p}_t4
+    ),
+    {p} AS (
+        SELECT
+            {key_pass}
+            ts_epoch_ms,
+            (ts_epoch_ms - MIN(ts_epoch_ms) OVER ()) / 1000.0 AS ts_rel_sec,
+            wall_time_hms,
+            {radio_label_expr} AS radio_time_label
+        FROM {p}_t5
+    )
+    """.strip()
+    return cte_sql, join_keys
+

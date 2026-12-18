@@ -40,7 +40,7 @@ from .input_resolver import (
     resolve_input_files,
 )
 from .metadata_db import MetadataDB
-from .time_align import compute_coordinates_and_continuity_fill
+from .time_align import compute_coordinates_and_continuity_fill, compute_sounding_round_ids
 
 
 @dataclass
@@ -186,7 +186,7 @@ _WIDE_COL_THRESHOLD = 500
 _SLIM_FASTPATH_MAX_MB = 32.0
 # UAT-06 / UX-07: 确保梳齿与时隙定位核心列不被稀疏裁剪误删
 _SRS_PRESERVE_WHITELIST: frozenset[str] = CORE_WHITELIST | frozenset(
-    {"ktcIdx", "combIdx", "ktcType", "slotId", "subFrmNum"}
+    {"ktcIdx", "combIdx", "ktcType", "slotId", "subFrmNum", "resourceId"}
 )
 
 
@@ -448,7 +448,10 @@ def ingest_single_srs_file(
                         q = sql_ident(c)
                         infer_parts.append(f"COUNT({q})")
                         infer_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
-                        infer_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
+                        infer_parts.append(
+                            f"COUNT(CASE WHEN NOT CONTAINS(TRIM({q}), '.') AND NOT CONTAINS(LOWER(TRIM({q})), 'e') "
+                            f"THEN TRY_CAST({q} AS BIGINT) END)"
+                        )
                     infer_row = con.execute(
                         f"SELECT {', '.join(infer_parts)} FROM {read_csv_expr}"
                     ).fetchone()
@@ -489,7 +492,10 @@ def ingest_single_srs_file(
                     for c in active_unmapped_main:
                         q = sql_ident(c)
                         infer_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
-                        infer_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
+                        infer_parts.append(
+                            f"COUNT(CASE WHEN NOT CONTAINS(TRIM({q}), '.') AND NOT CONTAINS(LOWER(TRIM({q})), 'e') "
+                            f"THEN TRY_CAST({q} AS BIGINT) END)"
+                        )
                     infer_row = con.execute(
                         f"SELECT {', '.join(infer_parts)} FROM {read_csv_expr}"
                     ).fetchone()
@@ -522,7 +528,10 @@ def ingest_single_srs_file(
                 for c in unmapped_candidates:
                     q = sql_ident(c)
                     select_parts.append(f"COUNT(TRY_CAST({q} AS DOUBLE))")
-                    select_parts.append(f"COUNT(TRY_CAST({q} AS BIGINT))")
+                    select_parts.append(
+                        f"COUNT(CASE WHEN NOT CONTAINS(TRIM({q}), '.') AND NOT CONTAINS(LOWER(TRIM({q})), 'e') "
+                        f"THEN TRY_CAST({q} AS BIGINT) END)"
+                    )
 
                 pass1_row = con.execute(f"SELECT {', '.join(select_parts)} FROM {read_csv_expr}").fetchone()
                 assert pass1_row is not None
@@ -691,7 +700,7 @@ def ingest_single_srs_file(
             def _opt_col(cname: str) -> str:
                 return f"f.{sql_ident(cname)}" if cname in main_cols else "NULL"
 
-            meta_rows = con.execute(
+            meta_rows_ext = con.execute(
                 f"""
                 SELECT
                     f.file_row_id, fl.flow_status,
@@ -699,7 +708,8 @@ def ingest_single_srs_file(
                     {_opt_col("frmNum")}, {_opt_col("subFrmNum")}, {_opt_col("slotId")},
                     {_opt_col("uwDate")}, {_opt_col("uwTime")}, {_opt_col("crnti")},
                     {_opt_col("compFlag")}, {_opt_col("srsSpfSwitch")},
-                    {_opt_col("spfPreSinrThd")}, {_opt_col("spfPreSinr3D4DThd")}
+                    {_opt_col("spfPreSinrThd")}, {_opt_col("spfPreSinr3D4DThd")},
+                    {_opt_col("resourceId")}
                 FROM stage_raw f
                 JOIN stage_flow_meta fl ON f.file_row_id = fl.file_row_id
                 ORDER BY f.file_row_id
@@ -707,13 +717,29 @@ def ingest_single_srs_file(
             ).fetchall()
             _check_cancel()
 
-            coords_rows, cell_cnt, dom_cnt, seg_cnt, filled_counts = compute_coordinates_and_continuity_fill(
+            meta_rows = [r[:14] for r in meta_rows_ext]
+            resource_ids_col = [r[14] for r in meta_rows_ext]
+
+            coords_rows_base, cell_cnt, dom_cnt, seg_cnt, filled_counts = compute_coordinates_and_continuity_fill(
                 meta_rows,
                 dataset_id=dataset_id,
                 file_id=file_id,
                 file_seq=file_seq,
                 scs_khz=scs_khz,
             )
+            _check_cancel()
+
+            sounding_round_ids = compute_sounding_round_ids(
+                row_ids=[c[0] for c in coords_rows_base],
+                flow_statuses=[str(r[1]) for r in meta_rows],
+                cell_keys=[c[4] for c in coords_rows_base],
+                dom_ids=[c[2] for c in coords_rows_base],
+                r_slots=[c[3] for c in coords_rows_base],
+                crntis=[r[9] for r in meta_rows],
+                resource_ids=resource_ids_col,
+                srs_period_slots=80,
+            )
+            coords_rows = [(*c, sr_id) for c, sr_id in zip(coords_rows_base, sounding_round_ids)]
             _check_cancel()
 
             _bulk_load_temp_table_via_csv(
@@ -732,6 +758,7 @@ def ingest_single_srs_file(
                     ("spfPreSinrThd_is_filled", "BOOLEAN"),
                     ("__thd34_filled_val", "DOUBLE"),
                     ("spfPreSinr3D4DThd_is_filled", "BOOLEAN"),
+                    ("sounding_round_id", "BIGINT"),
                 ),
                 coords_rows,
                 temp_dir,
@@ -754,6 +781,8 @@ def ingest_single_srs_file(
             }
             final_col_selects: list[str] = []
             for col in main_cols:
+                if col == "sounding_round_id":
+                    continue
                 q = sql_ident(col)
                 if col in fill_override_map:
                     val_expr, flag_expr = fill_override_map[col]
@@ -778,6 +807,7 @@ def ingest_single_srs_file(
                         c.radio_slot,
                         c.cell_key,
                         c.segment_id,
+                        c.sounding_round_id,
                         {int(scs_khz)} AS scs_khz,
                         fl.csv_structure_status,
                         fl.flow_status,

@@ -79,6 +79,7 @@ _SYSTEM_COORD_COLS_LOWER: frozenset[str] = frozenset(
         "radio_slot",
         "cell_key",
         "segment_id",
+        "scs_khz",
     }
 )
 
@@ -371,7 +372,8 @@ def ingest_l2_537_file(
                                 '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
                                 {slot_calc} AS radio_slot,
                                 {cell_key_expr} AS cell_key,
-                                '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id{proj_sql}
+                                '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id,
+                                {int(scs_khz)} AS scs_khz{proj_sql}
                             FROM base
                         ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
                         """

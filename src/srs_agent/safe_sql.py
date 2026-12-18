@@ -32,9 +32,13 @@ from .schemas import sanitize_json_value
 ALLOWED_VIEWS: frozenset[str] = frozenset(
     {
         "v_l1_srs_valid",
+        "v_l1_srs_resource",
+        "v_l1_ue_sounding_round",
+        "v_l1_timefreq_ni",
         "v_l1_srs_raw",
         "v_audit_rows",
         "v_l2_537_valid",
+        "v_l2_537_tti",
         "v_segment_window",
     }
 )
@@ -177,8 +181,21 @@ _NON_DBM_EXPLICIT_UNITS: frozenset[str] = frozenset(
 _AST_PARSER_TLS = threading.local()
 
 
+UWTIME_TIMESTAMP_GUARD_MSG: str = (
+    "视图已预置后台连续数值轴 ts_epoch_ms、相对秒 ts_rel_sec 与原生整秒墙钟列 "
+    "wall_time_hms ('HH:MM:SS')，请直接使用它们排序或过滤，无需将无日期的 uwTime 转为 TIMESTAMP。"
+)
+
+
 class UnsafeSqlError(ValueError):
     """SQL 安全沙箱拦截异常。"""
+
+
+SafeSqlError = UnsafeSqlError
+
+
+class SafeSqlUwTimeError(SafeSqlError):
+    """无日期 uwTime 时间戳转换护栏异常（不计入 SQL 连续错误熔断）。"""
 
 
 @dataclass(frozen=True)
@@ -458,13 +475,59 @@ def _extract_unwrapped_columns_for_avg(expr: Any) -> list[str]:
     return []
 
 
+def _expr_references_uwtime(expr: Any) -> bool:
+    """递归检测表达式子树中是否引用了无日期墙钟列 uwTime（不跨入子查询）。"""
+    if isinstance(expr, list):
+        return any(_expr_references_uwtime(item) for item in expr)
+    if not isinstance(expr, dict):
+        return False
+    node_cls = expr.get("class")
+    node_type = expr.get("type")
+    if node_cls == "SUBQUERY" or node_type in ("SUBQUERY", "SELECT_NODE", "SET_OPERATION_NODE", "RECURSIVE_CTE_NODE"):
+        return False
+    if node_cls == "COLUMN_REF" or node_type == "COLUMN_REF":
+        names = expr.get("column_names") or []
+        if names and str(names[-1]).strip().lower() == "uwtime":
+            return True
+    for val in expr.values():
+        if isinstance(val, (dict, list)) and _expr_references_uwtime(val):
+            return True
+    return False
+
+
+def _is_timestamp_cast_type(node: dict[str, Any]) -> bool:
+    """判断 CAST/TRY_CAST 节点的转换目标类型是否为 TIMESTAMP / TIMESTAMPTZ / DATETIME。"""
+    candidates: list[str] = []
+    type_expr = node.get("type_expr")
+    if isinstance(type_expr, dict):
+        tname = str(type_expr.get("type_name") or "").strip()
+        if tname:
+            candidates.append(tname)
+        qpath = (type_expr.get("qualified_name") or {}).get("path") or []
+        for p in qpath:
+            ps = str(p or "").strip()
+            if ps:
+                candidates.append(ps)
+    cast_type = node.get("cast_type")
+    if isinstance(cast_type, dict):
+        for k in ("id", "name", "type_name"):
+            v = str(cast_type.get(k) or "").strip()
+            if v:
+                candidates.append(v)
+    for cand in candidates:
+        cu = cand.upper()
+        if cu.startswith("TIMESTAMP") or cu == "DATETIME":
+            return True
+    return False
+
+
 def _check_function_node(
     node: dict[str, Any],
     *,
     catalog: Any | None = None,
     enforce_dbm_guard: bool = True,
 ) -> None:
-    """校验 AST 中任意 FUNCTION/WINDOW 节点：严禁 schema/catalog 限定、系统/外部文件函数与 dBm 裸 AVG/MEAN。"""
+    """校验 AST 中任意 FUNCTION/WINDOW 节点：严禁 schema/catalog 限定、系统/外部文件函数、无日期 uwTime 解析与 dBm 裸 AVG/MEAN。"""
     schema = str(node.get("schema") or "").strip()
     catalog_name = str(node.get("catalog") or "").strip()
     qpath = (node.get("qualified_name") or {}).get("path") or []
@@ -477,6 +540,11 @@ def _check_function_node(
 
     if fn_low in _BLOCKED_FUNCTION_NAMES or any(fn_low.startswith(p) for p in _BLOCKED_FUNCTION_PREFIXES):
         raise UnsafeSqlError(f"拦截外部文件/系统函数调用: {fn_raw}()")
+
+    if fn_low in ("strptime", "try_strptime", "date_trunc", "datetrunc", "to_timestamp"):
+        args = node.get("arguments") or node.get("children") or []
+        if any(_expr_references_uwtime(arg) for arg in args):
+            raise SafeSqlUwTimeError(UWTIME_TIMESTAMP_GUARD_MSG)
 
     if enforce_dbm_guard and fn_low in ("avg", "mean"):
         args = node.get("arguments") or node.get("children") or []
@@ -610,6 +678,10 @@ def _walk_expr(
                             idx_txt = str(lit.get("text") or "").strip()
                             if idx_txt.isdigit():
                                 state["referenced_columns"].add(f"{base}[{idx_txt}]")
+
+    if node_cls == "CAST" or node_type == "OPERATOR_CAST":
+        if _is_timestamp_cast_type(obj) and _expr_references_uwtime(obj.get("child")):
+            raise SafeSqlUwTimeError(UWTIME_TIMESTAMP_GUARD_MSG)
 
     if node_cls in ("FUNCTION", "WINDOW") or node_type in ("FUNCTION", "WINDOW", "WINDOW_AGGREGATE"):
         _check_function_node(obj, catalog=catalog, enforce_dbm_guard=enforce_dbm_guard)
@@ -1108,6 +1180,12 @@ def run_sandboxed_sql(
         except Exception:
             pass
 
+    from .cancel import get_active_cancel_token
+
+    active_cancel = get_active_cancel_token()
+    if active_cancel is not None:
+        active_cancel.check()
+
     timer = threading.Timer(timeout_seconds, _interrupt_on_timeout)
     timer.daemon = True
     timer.start()
@@ -1118,6 +1196,10 @@ def run_sandboxed_sql(
     except Exception as exc:
         if timed_out.is_set():
             raise TimeoutError(f"SQL 执行超过 {timeout_seconds}s 预算已被强制中断") from exc
+        if active_cancel is not None and active_cancel.is_interrupt_exception(exc):
+            from .cancel import OperationCancelledError
+
+            raise OperationCancelledError(active_cancel.reason) from exc
         raise
     finally:
         timer.cancel()
