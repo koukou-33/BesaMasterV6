@@ -17,7 +17,7 @@
 | :--- | :--- | :--- |
 | **问题 1** | **架构两极失衡** | `v6.2` 将上层推理绑死在 9 套固定剧本（未见泛化题 `G2~G5` 通过率 `0/4`）；`v7.0` 放开 SQL 却切除了成熟波形分析与原生套图直出链路，导致 UDT 时序、SPF 生效率、时频干扰分布、SRS+537 联合四大看家场景全线退化（耗时从 `5~7s` 恶化至 `15~23s`，成套图表归零或残缺）。 |
 | **问题 2** | **多物理粒度混算稀释与粗分桶** | `investigator.py:113,403` 提示词要求 `GROUP BY to keep rows <= 15`，诱导模型捏造毫无外场意义的 `30s 桶` / `tti_bucket 50~61` 拍扁毫秒级跳变；4 路 `resourceId` 中 `2,3` 停发暴跌 `-37.5 dB`（`-83 → -120.5 dBm`）被全局 `rf_dbm_mean` 稀释为 `-3.0 dB` 漏检；默认只看 `[0..1]` 流漏掉 `[2..3]` 流塌陷；`1T4R`（4 行/轮）与 `2T4R`（2 行/轮）按物理行计数导致权重失真 2~4 倍。 |
-| **问题 3** | **时间轴报错与哨兵污染报告** | 外场 `uwTime` 混杂 `'01:33:52.123'` 与 `'01:33:53'` 无日期字符串，模型手写 `STRPTIME / CAST` 频繁报 SQL 错耗尽预算；未入白名单的长尾列残留 `65535` 哨兵（`BT-07`），首步未清洗算出的污染均值 `5264.68` 未从证据池作废，与后续净值 `23.78` 一并混入终稿。 |
+| **问题 3** | **无日期 `uwTime` 解析报错、同秒叠点与哨兵污染报告** | 原始 CSV `uwTime` 为无日期纯整秒 `'HH:MM:SS'`（`uwDate` 为斜杠 `'YYYY/MM/DD'`），模型手写 `CAST(uwTime AS TIMESTAMP)` / `STRPTIME` 频繁报类型转换错耗尽预算，且单按整秒 `uwTime` 会致同秒多帧叠点；未入白名单的长尾列残留 `65535` 哨兵（`BT-07`），首步未清洗污染均值 `5264.68` 未从证据池作废，与后续净值 `23.78` 一并混入终稿。 |
 | **问题 4** | **50 行残图与领域套图损毁** | `render_chart.py:625-750` 的 `run_emit_chart` 复用仅供 LLM 预览的 `sample_rows[:50]`，双小区 96 点序列画完 `101_1`（48 点）后 `302_2` 仅剩 2 个点（丢失 96% 时间轴）；不支持 `instBfSinrGain[0..3]` 4 流同图；`stat_tools.py:3321` 包装层丢弃 `chart_arts` 并将 60+ 指标截断为 12 项，致 15 张跨层图与 2D 时频热力图丢失。 |
 | **问题 5** | **缺乏宏观→微观深挖与 4 步烂尾** | `v70_max_steps_standard = 4` 硬上限叠加缺乏“锁定变点时间窗 → 子实体分裂拆解 → 4,186 列伴随跳变扫描”的高维探针，模型靠盲猜列名写平铺 SQL，刚摸清表象即撞上步数上限掉入 `_synthesize_fallback_proposal` 强制收口（`BT-03/06/09`、`OM-03/15/20`）。 |
 | **问题 6** | **基带字段与 5G 机理脱节及二选一陷阱** | `_concepts.yaml` 仅 6 条零散提示，4,186 列私有基带字段未区分“主动配置开关”与“门限触发被动运行态”，更缺乏跨维物理一致性不变量；面对*“RSRP 变化是开关变化还是外界环境影响？”*（实为两路 Resource 独立掉底、开关 0 翻转、底噪平稳），`v6.2` 与 `v7.0` 均顺着错误选项硬选“外界环境”。 |
@@ -74,7 +74,7 @@ flowchart TB
     end
 
     subgraph L0["Layer 0: 确定性多物理粒度数据与卫生底座 (data/duckdb_session.py)"]
-        D_Time["统一时间轴四元组 (L1/L2 同坐标系一次性固化)\nts_epoch_ms · ts_rel_sec · wall_time_str · radio_time_label"]
+        D_Time["标准时间轴四元组 (后台连续对齐 · 报告原生整秒不拼假毫秒)\nts_epoch_ms(后台内部) · ts_rel_sec · wall_time_hms(HH:MM:SS) · radio_time_label"]
         D_Grain["多物理粒度防稀释视图家族\n• v_l1_ue_sounding_round (每轮发严格 1 行 + usrRsrp_res_spread_db 极差报警列)\n• v_l1_srs_resource (动态 [0..K-1] 全流 + bfgain_stream_spread_db 极差报警列)\n• v_l1_timefreq_ni (Slot×Sym×Ktc×RB) · v_l2_537_tti (L2 TTI 调度粒度)"]
         D_Clean["双层基带哨兵隔离 + 证据池 SUPERSEDED_TAINTED 作废\n字典白名单 + 入库长尾列定点极值(65535/32767/-32768/255)双峰断层自动掩码"]
     end
@@ -101,13 +101,13 @@ sequenceDiagram
     User->>Mem: Turn 1: "拉网测试途中下行速率下降，看看是什么原因"
     Mem->>Inv: BoundaryMode=STRICT_OBSERVABLE_ONLY (默认不越界)
     Inv->>Eng: 1. anchor_anomaly_window(dl_throughput) + decompose_window_contrast(537)
-    Eng-->>Inv: 锁定 ContrastAnchor(01:33:52.120~01:34:18.500, SFN 198~832) + 吞吐波形图\n实测拆解: PRB与时隙密度未降，schRank=3 不变，单码字 dlMcs 24.1→13.4 (贡献91%跌幅)，Rank=3 误码率 34%
+    Eng-->>Inv: 锁定 ContrastAnchor(01:33:52~01:34:18, SFN 198~832) + 吞吐波形图\n实测拆解: PRB与时隙密度未降，schRank=3 不变，单码字 dlMcs 24.1→13.4 (贡献91%跌幅)，Rank=3 误码率 34%
     Note over Inv: 若仅挂 537: 到此严守边界收口，零猜测 L1!\n若挂了 537+SRS: 给出 L2 实证结论，并基于已探测到的 L1 同窗跳变生成精准下钻芯片
     Inv->>Ver: 自然中文直写结论 + 分段下钻建议芯片
     Ver-->>User: 6~8s 返回无幻觉中文报告 + 吞吐/MCS/Rank 时序图 + 下钻芯片
 
     User->>Mem: Turn 2: "接着看那一段 L1 的 bfgain 和 rsrp 是怎么变的，有没有参数变化？"
-    Mem->>Inv: 自动继承 ContrastAnchor(01:33:52.120~01:34:18.500) + 目标 crnti (零全表盲查)
+    Mem->>Inv: 自动继承 ContrastAnchor(01:33:52~01:34:18, SFN 198~832) + 目标 crnti (零全表盲查)
     Inv->>Eng: 2. decompose_window_contrast(L1_streams_and_resources) + scan_t0_switches_and_comutations(t0)
     Eng-->>Inv: • 4流同图直出: instBfSinrGain[0..1] 稳在 8.2 dB，[2..3] 从 7.5→-1.2 dB\n• 分Resource拆解: resourceId=0,1 稳在 -83 dBm，resourceId=2,3 暴跌 -37.5 dB 至 -120.5 dBm；NI 稳在 -112 dBm\n• t0 参数审计: bwpId / freqUserRbNum / srsSpfSwitch 全部 0 翻转\n• 4186列伴随提取: portFreqRsrpUser[2..3]、cheReliaRho[2..3] 同步掉底，同小区其余用户正常
     Inv->>Ver: 自然中文完整呈现表内所有已实证异常与零翻转参数 (不主动编造表外故事)
@@ -125,19 +125,19 @@ sequenceDiagram
 
 ## 第 2 章 Layer 0：确定性多物理粒度数据与卫生底座详设
 
-### 2.1 标准时间坐标四元组一次性固化（根治 `uwTime` SQL 解析报错）
+### 2.1 标准时间坐标四元组一次性固化（后台连续对齐 · 报告原生整秒不拼假毫秒）
 
-真实外场 CSV 中 `uwTime` 常见无日期、带毫秒与整秒混杂格式（如 `'01:33:52.123'` 与 `'01:33:53'`），且存在跨午夜翻页。在 ETL 入库（`data/time_align.py` / `data/etl_l2_537.py`）与连接挂载层（`data/duckdb_session.py`）统一生成 **4 个标准时间坐标列**（在所有 `L1` 与 `L2` 视图中同名同类型对齐）：
+基带原始 `L1 SRS` 与 `L2 537` CSV 中，`uwTime` 为**无日期纯整秒字符串 `'HH:MM:SS'`**（`uwDate` 为斜杠日期 `'YYYY/MM/DD'`），秒内精度由空口帧/子帧/时隙（`frmNum / subFrmNum / slotId` 或 `tti`）承载。大模型直接手写 `CAST(uwTime AS TIMESTAMP)` 会因缺日期报错，而单按整秒 `uwTime` 排序/画图又会导致同一秒内数十条记录叠点。为此，在入库与连接挂载层（`data/duckdb_session.py`）建立**“后台内部连续数值轴 vs 对外原生整秒双坐标”**严格职责分离的 4 个标准列：
 
-| 标准列名 | DuckDB 类型 | 计算与归一化语义 | 用途契约 |
+| 标准列名 | DuckDB 类型 | 计算与归一化语义 | 职责边界（后台内部 vs 报告对外） |
 | :--- | :--- | :--- | :--- |
-| **`ts_epoch_ms`** | `DOUBLE` | 单调连续毫秒时间戳：解析 `uwDate`（若有）+ `uwTime`（缺失毫秒自动补 `.000`，处理 `23:59:59 → 00:00:00` 跨午夜 `+86400000ms` 展开）；若多条记录同秒无毫秒，则结合解绕后的 `radio_slot * slot_duration_ms` 注入亚毫秒单调偏移 | **时序排序、窗口切分（`BETWEEN t1 AND t2`）、跨层 `ASOF JOIN` 与 ECharts 连续时间轴的唯一标准数值键** |
-| **`ts_rel_sec`** | `DOUBLE` | `(ts_epoch_ms - min_dataset_ts_epoch_ms) / 1000.0`，起点归零的连续相对秒数（`0.000 ~ T`） | 持续时长计算、前后半段均分、变化率（`/s`）计算 |
-| **`wall_time_str`** | `VARCHAR` | 严格格式化为固定 12 字符 `'HH:MM:SS.mmm'`（如 `'01:33:53.000'`、`'01:33:52.123'`），字典序与时间序严格一致 | 墙钟字符串相等/区间过滤（`wall_time_str BETWEEN '01:33:50.000' AND '01:34:10.000'`）及报告精确时刻引用 |
-| **`radio_time_label`** | `VARCHAR` | 拼接墙钟与空口帧时隙双坐标：`'01:33:52.120 (SFN 198.04)'` | 报告突变点展示、图表 Tooltip 双坐标悬停定位 |
+| **`ts_epoch_ms`** | `DOUBLE` | **仅限后台内部使用**：解析 `uwDate` + 整秒 `uwTime`（兼容跨午夜 `+86400000ms` 展开），并结合同秒内解绕后的 `(radio_slot - sec_first_slot) * slot_ms`（或 `tti`）生成严格单调递增的连续毫秒轴 | **仅用于后台时序保序、窗口切分（`BETWEEN t1 AND t2`）、跨层 `ASOF JOIN` 与 ECharts 防同秒叠点展开，不在报告正文中拼出假 `.mmm` 毫秒** |
+| **`ts_rel_sec`** | `DOUBLE` | `(ts_epoch_ms - min_dataset_ts_epoch_ms) / 1000.0`，起点归零的连续相对秒数 | 后台持续时长计算、前后半段均分、变化率计算 |
+| **`wall_time_hms`** | `VARCHAR` | 规范化 8 字符整秒墙钟 `'HH:MM:SS'`（如 `'01:33:52'`、`'10:11:21'`，对单数字小时补零保字典序，**100% 忠实于原始 CSV `uwTime`，不拼 `.mmm`**） | **墙钟字符串区间过滤及报告/摘要中的标准时刻表达（确保工程师回查 CSV 原表 100% 精确命中）** |
+| **`radio_time_label`** | `VARCHAR` | 原生整秒墙钟 + 空口帧/时隙（或 TTI）双坐标：`'01:33:52 (SFN 198, Slot 4)'` | **报告突变点精确亚秒定位展示（用真实 `SFN/Slot` 表达秒内位置，不拼假毫秒）** |
 
 **沙箱防错护栏（`safe_sql.py` / `drilldown_and_sql.py`）**：
-- 在 SQL AST 预检中若检测到对 `uwTime` 调用 `CAST(... AS TIMESTAMP)`、`TRY_CAST(... AS TIMESTAMP)`、`STRPTIME(...)` 或 `DATE_TRUNC(..., uwTime)`，**不计入连续错误熔断次数**，直接返回确定性改写指令：`"视图已预置标准数值毫秒列 ts_epoch_ms、连续秒列 ts_rel_sec 与规范字符串列 wall_time_str ('HH:MM:SS.mmm')，请直接使用它们排序或过滤，无需解析 uwTime。"`
+- 在 SQL AST 预检中若检测到对 `uwTime` 调用 `CAST(... AS TIMESTAMP)`、`TRY_CAST(... AS TIMESTAMP)`、`STRPTIME(...)` 或 `DATE_TRUNC(..., uwTime)`，**不计入连续错误熔断次数**，直接返回确定性改写指令：`"视图已预置后台连续数值轴 ts_epoch_ms、相对秒 ts_rel_sec 与原生整秒墙钟列 wall_time_hms ('HH:MM:SS')，请直接使用它们排序或过滤，无需将无日期的 uwTime 转为 TIMESTAMP。"`
 
 ---
 
@@ -204,9 +204,9 @@ sequenceDiagram
    - 支持 `dual_panel_metrics` 构建共享 `ts_epoch_ms` X 轴（联动 DataZoom 缩放）的上下双面板联动图（例如上面板画 `537 dlMcs + schRank`，下面板画 `L1 instBfSinrGain[0..3]` 或 `resourceId=0..3 usrRsrp`）。
 
 #### Channel B：Tool $\rightarrow$ LLM 紧凑体制分段认知摘要通道（`< 400 Tokens`）
-- 绘图或时序算子返回给大模型的 JSON 回执不塞原始点阵，而是自动生成**自适应稳态/突变分段摘要（Regime Digest）**：
-  - 每条子曲线的总点数、完整起止双坐标（`wall_time_str` + `SFN`）、整体 P50 / 线性均值 / 极值点精确发生时刻；
-  - 自动切出的 `1~4` 个物理体制段落（如：`段1 [01:33:10.000~01:33:52.100, SFN 12~197]: 流2 BFGain P50=7.5 dB` $\rightarrow$ `段2 [01:33:52.120~01:34:18.500, SFN 198~832]: 流2 BFGain P50=-1.2 dB (Δ=-8.7 dB)`），既省 Token 又让模型一眼看穿精确突变帧！
+- 绘图或时序算子返回给大模型的 JSON 回执不塞原始点阵，而是自动生成**自适应稳态/突变分段摘要（Regime Digest，报告端不拼假毫秒）**：
+  - 每条子曲线的总点数、完整起止原生双坐标（`wall_time_hms` `'HH:MM:SS'` + `SFN/Slot`）、整体 P50 / 线性均值 / 极值点精确发生时刻；
+  - 自动切出的 `1~4` 个物理体制段落（如：`段1 [01:33:10~01:33:52, SFN 12~197]: 流2 BFGain P50=7.5 dB` $\rightarrow$ `段2 [01:33:52~01:34:18, SFN 198~832]: 流2 BFGain P50=-1.2 dB (Δ=-8.7 dB)`），既省 Token 又让模型直接报出与原始 CSV 100% 吻合的整秒墙钟与无线帧号！
 
 ---
 
@@ -231,18 +231,18 @@ class ContrastAnchor(BaseModel):
     cell_keys: list[str] = []
     crntis: list[int] = []
     ambrs: list[str] = []
-    ref_ts_ms: tuple[float, float]          # 正常基线窗 [t_ref_start, t_ref_end]
-    anom_ts_ms: tuple[float, float]         # 异常劣化窗 [t_anom_start, t_anom_end]
-    changepoint_ts_ms: float | None = None  # 精确突变时刻 t0
-    changepoint_wall_str: str | None = None # 如 "01:33:52.120"
-    changepoint_sfn_slot: str | None = None # 如 "SFN 198.04"
+    ref_ts_ms: tuple[float, float]          # 后台内部正常基线窗 [t_ref_start_ms, t_ref_end_ms]
+    anom_ts_ms: tuple[float, float]         # 后台内部异常劣化窗 [t_anom_start_ms, t_anom_end_ms]
+    changepoint_ts_ms: float | None = None  # 后台内部精确突变毫秒坐标 t0
+    changepoint_wall_hms: str | None = None # 对外报告原生整秒墙钟，如 "01:33:52"（不拼假 .mmm）
+    changepoint_sfn_slot: str | None = None # 对外报告原生空口帧时隙，如 "SFN 198, Slot 4"
     trigger_metric: str | None = None
 ```
 
 #### （2）三大协同深挖算子
 1. **`op="anchor_anomaly_window"`（现象定锚算子）**：
    - 输入目标观测列（如 `se_byte_per_rb`、`dlMcs`、`bler_pct`、`preSinr`、`instBfSinrGain[2]`、`taValue`）；
-   - 自动在连续时间轴 `ts_epoch_ms` 上执行稳健 PELT/CUSUM 变点与极值段检测，返回 `ContrastAnchor`（精确到毫秒与 `SFN.Slot`）并自动附带一张标记了 `[W_ref | t0 | W_anom]` 阴影带的高保真时序图。
+   - 后台在连续时间轴 `ts_epoch_ms` 上执行稳健 PELT/CUSUM 变点与极值段检测，对外返回原生 `wall_time_hms ('HH:MM:SS')` + `SFN, Slot` 标识的 `ContrastAnchor`，并自动附带一张标记了 `[W_ref | t0 | W_anom]` 阴影带的高保真时序图。
 2. **`op="decompose_window_contrast"`（同锚点跨层与多子维无稀释拆解算子）**：
    - 输入 `ContrastAnchor`，在 **严格对齐的 `[W_ref vs W_anom]`** 窗口内一次性完成：
      - **L2 537 层拆解**（当挂载 `l2_537` 时）：吞吐率、调度时隙密度、`allocRbNum`、`schRank`、`suRank`、`dlMcs`、`bler_pct`、`weightTypeDlsch`（SRS/PMI/开环占比）的前后对比与吞吐变化贡献度分解 + **按 `schRank=1/2/3/4` 分层的 `dlMcs & bler_pct` 交叉矩阵**（直接抓出“`schRank=3` 不变条件下的单码字 MCS 暴跌与高误码”）；
@@ -319,7 +319,7 @@ class ContrastAnchor(BaseModel):
    - **第一道：黑名单脏值一票否决（`ForbiddenTaintedValues`）**
      - 凡命中本轮被标记为 `SUPERSEDED_TAINTED` 的未过滤哨兵污染值（如 `5264.68`）或被禁用的算术 dBm 平均错误值，立即判定违规拦截。
    - **第二道：查询结果集实体与坐标白名单放行（`QueriedEntityWhitelist`）**
-     - 在 `drilldown_and_sql.py` 与 `stat_tools.py` 执行工具查询时，引擎自动提取本次返回结果集中真实出现的标识与坐标值——包括 **`crnti`（如 `10001, 10002, 10003`）、`cell_key` / `logicCellId`、`ambr`、`resourceId`、`bwpId`、`symIdx`、`ktcIdx`、`wall_time_str`（如 `01:30:45`、`01:33:52.120`）、`frmNum (SFN)`、`radio_slot`、`file_row_id`**——写入本轮 `QueriedEntityWhitelist`；
+     - 在 `drilldown_and_sql.py` 与 `stat_tools.py` 执行工具查询时，引擎自动提取本次返回结果集中真实出现的标识与坐标值——包括 **`crnti`（如 `10001, 10002, 10003`）、`cell_key` / `logicCellId`、`ambr`、`resourceId`、`bwpId`、`symIdx`、`ktcIdx`、`wall_time_hms` / `uwTime`（原生整秒如 `01:30:45`、`01:33:52`）、`frmNum (SFN)`、`radio_slot`、`tti`、`file_row_id`**——写入本轮 `QueriedEntityWhitelist`；
      - 当这些数值在报告中作为实体标识或时间/帧坐标出现（非后接 `dB / dBm / % / pp / Mbps` 等统计测量单位）时，**100% 合法放行，零误杀、零删除**；反之，任何**未出现在结果集白名单与用户原问句中**的捏造 `crnti`（如凭空编出 `10099`）仍会被精准拦截！
    - **第三道：活跃统计真值账本与极性对齐（`ActiveStatLedger`）**
      - 凡携带统计量纲（`dB`, `dBm`, `%`, `pp`, `Mbps`, `Byte/RB`, `Ts`, `μs`, `ms`, `s`, `倍`）或位于统计断言位置（均值、中位数、差值、占比、样本条数、翻转次数、相关性、效应量）的数值，必须在 `ActiveStatLedger` 中存在精确或标准四舍五入容差匹配项（沿用 `BUG-12` 量纲自适应容差：`<0.1 → max(1e-4, 5%)`，`<1.0 → max(0.006, 2%)`，`>=1.0 → max(0.06, 0.5%)`），且通过 `_check_directional_polarity()` 正负号与增减方向极性校验！
@@ -338,6 +338,6 @@ class ContrastAnchor(BaseModel):
 
 | 波次 | 目标模块与文件清单 | 核心交付物 |
 | :--- | :--- | :--- |
-| **Wave 1：<br>多粒度防稀释底座与无损数图双通道** | • `src/srs_agent/data/duckdb_session.py`<br>• `src/srs_agent/data/time_align.py` / `etl_l2_537.py` / `etl_srs.py`<br>• `src/srs_agent/tools/render_chart.py`<br>• `src/srs_agent/tools/stat_tools.py`<br>• `src/srs_agent/safe_sql.py` | 1. 统一时间四元组（`ts_epoch_ms` / `wall_time_str` / `radio_time_label`）及 `uwTime` 解析友好改写提示；<br>2. 长尾列定点哨兵双峰自动掩码；<br>3. `v_l1_ue_sounding_round`（防行膨胀 + `usrRsrp_res_spread_db` 极差列）与 `[0..K-1]` 动态全流感知；<br>4. `emit_chart` 每序列独立 `2,500` 点保极值直出 + 4 流同图叠加（破除 50 行截断）；<br>5. `domain_workflow` 100% 透传 SPF / 2D 时频热力图 / 15 图 L1+L2 套图。 |
+| **Wave 1：<br>多粒度防稀释底座与无损数图双通道** | • `src/srs_agent/data/duckdb_session.py`<br>• `src/srs_agent/data/time_align.py` / `etl_l2_537.py` / `etl_srs.py`<br>• `src/srs_agent/tools/render_chart.py`<br>• `src/srs_agent/tools/stat_tools.py`<br>• `src/srs_agent/safe_sql.py` | 1. 标准时间四元组（后台 `ts_epoch_ms` 连续对齐 + 对外原生整秒 `wall_time_hms` `'HH:MM:SS'` + `radio_time_label`，报告不拼假毫秒）及 `uwTime` 解析友好改写提示；<br>2. 长尾列定点哨兵双峰自动掩码；<br>3. `v_l1_ue_sounding_round`（防行膨胀 + `usrRsrp_res_spread_db` 极差列）与 `[0..K-1]` 动态全流感知；<br>4. `emit_chart` 每序列独立 `2,500` 点保极值直出 + 4 流同图叠加（破除 50 行截断）；<br>5. `domain_workflow` 100% 透传 SPF / 2D 时频热力图 / 15 图 L1+L2 套图。 |
 | **Wave 2：<br>`Verifier 3.0` 无感双账本与脏证据作废** | • `src/srs_agent/schemas.py`<br>• `src/srs_agent/tools/registry.py`<br>• `src/srs_agent/tools/drilldown_and_sql.py`<br>• `src/srs_agent/verifier.py`<br>• `src/srs_agent/agent/synthesizer.py` | 1. 证据池 `SUPERSEDED_TAINTED` 脏统计自动作废与黑名单；<br>2. `QueriedEntityWhitelist` 自动采集真实查出的 `crnti`、时间戳、`SFN`、小区号；<br>3. 合成器切换为自然中文直写 + 后台 `<5ms` 双账本静默对齐核验；<br>4. 保底摘要与表格 100% 中文化（清零英文 SQL `purpose`）。 |
 | **Wave 3：<br>分段因果深挖探针、双模边界门控与 `FocusState 2.5`** | • `src/srs_agent/tools/causal_probes.py` *(新增)*<br>• `knowledge_assets/field_catalog/signal_chain_ontology.yaml` *(新增)*<br>• `src/srs_agent/agent/memory.py`<br>• `src/srs_agent/agent/investigator.py`<br>• `src/srs_agent/agent/critic_gate.py`<br>• `src/srs_agent/agent/harness_nodes.py` | 1. `ContrastAnchor` 与三大同锚点探针（现象定锚、跨层/子维拆解、$t_0$ 参数开关剥离 + 4,186 列伴随跳变全提取）；<br>2. `signal_chain_ontology.yaml` 与 `BoundaryMode` 双模门控（默认严守可见边界零猜测 vs 用户设问触发物理证伪与 `BOTH_REFUTED` 双证伪）；<br>3. `FocusState 2.5` 跨轮锚点/双臂硬锁继承、弹性 `4→7` 步软着陆与表内实测线索驱动的 `next_mining_leads`。 |
