@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
+import inspect
 import json
+import math
+import re
 import time
 import uuid
 from pathlib import Path
@@ -11,14 +15,25 @@ from typing import Any, Literal
 
 from ..data.duckdb_session import bind_primary_metric_view, open_session_duckdb
 from ..data.header_norm import sql_ident
+from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM, is_linear_power_field
 from ..reporting.chart_html import render_chart_html
 from ..reporting.chart_spec import (
+    GLOBAL_MAX_POINTS,
+    MAX_POINTS_PER_SERIES,
+    _normalize_dual_panel_metrics,
     build_causal_coupling_chart_spec,
     build_cdf_chart_spec,
     build_custom_chart_spec,
     build_heatmap_chart_spec,
     build_pie_or_bar_chart_spec,
     build_scatter_chart_spec,
+    expand_vector_y_cols,
+)
+from ..safe_sql import (
+    ALLOWED_VIEWS,
+    UnsafeSqlError,
+    analyze_and_validate_readonly_sql,
+    run_sandboxed_sql,
 )
 from ..schemas import (
     CHART_TYPE_TO_EVIDENCE,
@@ -30,9 +45,52 @@ from ..schemas import (
     SessionDatasetMount,
     ToolArtifact,
     safe_json_dumps,
+    sanitize_json_value,
 )
-from .drilldown_and_sql import run_safe_sql_tool
+from .drilldown_and_sql import (
+    _AUTO_CLAIM_MAX_ROWS,
+    _AUTO_CLAIM_SKIP_COLS_LOWER,
+    _RATIO_COL_RE,
+    _SAMPLE_SIZE_COL_NAMES,
+    _WIDE_VIEW_COL_THRESHOLD,
+    _WIDE_VIEW_STAR_MAX_LIMIT,
+    _build_narrow_recipe_select_sql,
+    _extract_row_sample_size,
+    _is_aggregated_sql,
+    _resolve_sql_memory_limit,
+)
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+
+_EMIT_CHART_SQL_MAX_ROWS: int = 200_000
+
+
+def _open_session_duckdb_compat(
+    rt: Any,
+    *,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None = None,
+    scope: ScopeFilter | None = None,
+    sentinels_map: dict[str, list[Any]] | None = None,
+    memory_limit: str | None = None,
+    defer_views: bool = False,
+) -> Any:
+    """兼容调用 open_session_duckdb，若底层支持 catalog 参数则自动透传 rt.catalog。"""
+    kwargs: dict[str, Any] = {
+        "dataset_ids": dataset_ids,
+        "mounts": mounts,
+        "scope": scope,
+        "catalog_sentinels": sentinels_map,
+        "threads": getattr(getattr(rt, "settings", None), "duckdb_threads", 2),
+        "memory_limit": memory_limit or getattr(getattr(rt, "settings", None), "duckdb_memory_limit", "512MB"),
+        "defer_views": defer_views,
+    }
+    try:
+        sig_params = inspect.signature(open_session_duckdb).parameters
+        if "catalog" in sig_params and getattr(rt, "catalog", None) is not None:
+            kwargs["catalog"] = rt.catalog
+    except Exception:
+        pass
+    return open_session_duckdb(rt.db, **kwargs)
 
 
 def render_causal_coupling_chart(
@@ -200,14 +258,12 @@ def run_render_chart(
     ext_cfg = field_meta.get("extreme_bounds")
     ext_bounds = (float(ext_cfg["low"]), float(ext_cfg["high"])) if isinstance(ext_cfg, dict) else None
 
-    with open_session_duckdb(
-        rt.db,
+    with _open_session_duckdb_compat(
+        rt,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
-        catalog_sentinels=sentinels_map,
-        threads=rt.settings.duckdb_threads,
-        memory_limit=rt.settings.duckdb_memory_limit,
+        sentinels_map=sentinels_map,
     ) as (con, meta):
         has_l1 = bool(meta.get("has_l1"))
         active_src, avail = bind_primary_metric_view(con, meta, [metric] if metric else [])
@@ -683,6 +739,681 @@ def _persist_merged_chart_spec_json(
     chart_spec_path.write_text(safe_json_dumps(merged, indent=2), encoding="utf-8")
 
 
+_SQL_WILDCARD_COL_RE = re.compile(r'"?([A-Za-z_][A-Za-z0-9_]*)\[\*\]"?')
+_WALL_HMS_STRICT_RE = re.compile(r"^\s*(\d{1,2}):(\d{2}):(\d{2})(?:\.\d+)?\s*$")
+_SFN_PAREN_RE = re.compile(r"\((SFN[^)]+)\)")
+
+
+def _extract_sql_from_artifact(art_obj: Any) -> str | None:
+    """从前序产物中提取底层可执行 SQL（优先 executed_sql -> sql -> clean_sql）。"""
+    if art_obj is None:
+        return None
+    if isinstance(art_obj, dict):
+        sd = art_obj.get("summary_dict") if isinstance(art_obj.get("summary_dict"), dict) else {}
+        for cand in (sd.get("executed_sql"), sd.get("sql"), sd.get("clean_sql"), art_obj.get("executed_sql")):
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip()
+        return None
+    raw_sd = getattr(art_obj, "summary_dict", None)
+    sd = raw_sd if isinstance(raw_sd, dict) else {}
+    for cand in (sd.get("executed_sql"), sd.get("sql"), sd.get("clean_sql")):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return None
+
+
+def _expand_sql_vector_wildcards(
+    sql_text: str,
+    available_cols: list[str],
+    active_vector_dims: dict[str, int] | None = None,
+) -> str:
+    """将 SQL 中的 `base[*]` 向量通配符展开为 `"base[0]", "base[1]", ...`（跳过单引号字符串内部）。"""
+    if "[*]" not in sql_text:
+        return sql_text
+
+    def _replace_outside_quotes(text: str) -> str:
+        out_parts: list[str] = []
+        i = 0
+        n = len(text)
+        buf_start = 0
+        while i < n:
+            ch = text[i]
+            if ch == "'":
+                # 先处理引号前的普通 SQL 片段
+                if i > buf_start:
+                    out_parts.append(_expand_segment(text[buf_start:i]))
+                j = i + 1
+                while j < n:
+                    if text[j] == "'":
+                        if j + 1 < n and text[j + 1] == "'":
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                out_parts.append(text[i:j])
+                i = j
+                buf_start = j
+            else:
+                i += 1
+        if buf_start < n:
+            out_parts.append(_expand_segment(text[buf_start:]))
+        return "".join(out_parts)
+
+    def _expand_segment(seg: str) -> str:
+        def _sub(m: re.Match[str]) -> str:
+            base = m.group(1)
+            cols = expand_vector_y_cols([f"{base}[*]"], available_cols, active_vector_dims=active_vector_dims)
+            if cols and not any(c.endswith("[*]") for c in cols):
+                return ", ".join(sql_ident(c) for c in cols)
+            return m.group(0)
+
+        return _SQL_WILDCARD_COL_RE.sub(_sub, seg)
+
+    return _replace_outside_quotes(sql_text)
+
+
+def _execute_chart_sql_direct(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    sql: str,
+    mounts: list[SessionDatasetMount] | None = None,
+    scope: ScopeFilter | None = None,
+    max_rows: int = _EMIT_CHART_SQL_MAX_ROWS,
+) -> tuple[list[dict[str, Any]], str, int, dict[str, int], list[str]]:
+    """Channel A 直连只读 DuckDB 执行绘图 SQL（经 safe_sql AST 校验与按需列裁剪物化，彻底绕开 50/500 行截断）。"""
+    sentinels_map = rt.catalog.get_sentinels_map("l1_srs") if getattr(rt, "catalog", None) is not None else {}
+    eff_mem_limit = _resolve_sql_memory_limit(
+        getattr(getattr(rt, "settings", None), "duckdb_memory_limit", "512MB"), cap_mb=512
+    )
+    timeout_s = float(getattr(getattr(rt, "settings", None), "sql_timeout_s", 15.0))
+    audit_row_cnt = 0
+    active_vector_dims: dict[str, int] = {}
+    all_avail_cols: list[str] = []
+
+    with _open_session_duckdb_compat(
+        rt,
+        dataset_ids=dataset_ids,
+        mounts=mounts,
+        scope=scope,
+        sentinels_map=sentinels_map,
+        memory_limit=eff_mem_limit,
+        defer_views=False,
+    ) as (con, meta):
+        recipes: dict[str, dict[str, Any]] = meta.get("_view_recipes") or {}
+        if isinstance(meta.get("active_vector_dims"), dict):
+            active_vector_dims = dict(meta["active_vector_dims"])
+        seen_c: set[str] = set()
+        for clist in (meta.get("l1_columns") or [], meta.get("l2_columns") or []):
+            for cn in clist:
+                cs = str(cn)
+                if cs not in seen_c:
+                    seen_c.add(cs)
+                    all_avail_cols.append(cs)
+
+        eff_sql = _expand_sql_vector_wildcards(sql, all_avail_cols, active_vector_dims)
+        plan = analyze_and_validate_readonly_sql(
+            eff_sql,
+            allowed_views=ALLOWED_VIEWS,
+            catalog=getattr(rt, "catalog", None),
+        )
+
+        # 检查流控/结构异常行数（用于 coverage_status 标注）
+        if meta.get("has_l1"):
+            try:
+                aud_recipe = recipes.get("v_audit_rows")
+                if aud_recipe:
+                    aud_row = con.execute(
+                        f"SELECT COUNT(*) FROM {aud_recipe['read_src_sql']} AS src WHERE {aud_recipe['where_sql']}"
+                    ).fetchone()
+                else:
+                    aud_row = con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()
+                audit_row_cnt = int(aud_row[0] or 0) if aud_row else 0
+            except Exception:
+                audit_row_cnt = 0
+
+        # 收集当前会话实际已创建的视图集合
+        existing_views: set[str] = set()
+        try:
+            v_rows = con.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall()
+            existing_views = {str(r[0]) for r in v_rows if r and r[0]}
+        except Exception:
+            for cand_v in ALLOWED_VIEWS:
+                try:
+                    con.execute(f"DESCRIBE {cand_v}")
+                    existing_views.add(cand_v)
+                except Exception:
+                    pass
+
+        missing_views = [v for v in sorted(plan.referenced_views) if v not in existing_views and v not in recipes]
+        if missing_views:
+            raise ValueError(
+                f"当前会话未挂载视图 {missing_views}；当前可用视图: {sorted(existing_views)}"
+            )
+
+        from ..data import duckdb_session as _ds_mod
+
+        narrow_builder = getattr(_ds_mod, "build_narrow_recipe_select_sql", None)
+
+        # 按需列裁剪物化，确保 lock_external_access=True 下可读、保留 scale/时间四元组/派生列且宽表零 OOM
+        for vname in sorted(plan.referenced_views):
+            recipe = recipes.get(vname)
+            if vname in existing_views:
+                actual_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {vname}").fetchall()]
+                # 若 duckdb_session 提供新版 build_narrow_recipe_select_sql 则走零视图绑定配方；否则直接裁剪投影已建视图
+                use_recipe = bool(recipe is not None and callable(narrow_builder))
+            elif recipe is not None:
+                actual_cols = list(recipe.get("columns") or [])
+                use_recipe = True
+            else:
+                actual_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {vname}").fetchall()]
+                use_recipe = False
+
+            eff_builder = narrow_builder if callable(narrow_builder) else _build_narrow_recipe_select_sql
+
+            for cn in actual_cols:
+                if cn not in seen_c:
+                    seen_c.add(cn)
+                    all_avail_cols.append(cn)
+
+            actual_by_lower = {c.lower(): c for c in actual_cols}
+            view_has_star = vname in plan.star_views
+
+            if view_has_star:
+                if len(actual_cols) > _WIDE_VIEW_COL_THRESHOLD and (
+                    plan.top_limit is None or plan.top_limit > _WIDE_VIEW_STAR_MAX_LIMIT
+                ):
+                    raise UnsafeSqlError(
+                        f"宽表视图 '{vname}' 包含 {len(actual_cols)} 列（>{_WIDE_VIEW_COL_THRESHOLD} 列），"
+                        f"禁止无小 LIMIT 的 SELECT *，请显式指定绘图所需列。"
+                    )
+                if len(actual_cols) > _WIDE_VIEW_COL_THRESHOLD:
+                    mat_lim = max(1, min(_WIDE_VIEW_STAR_MAX_LIMIT, int(plan.top_limit or _WIDE_VIEW_STAR_MAX_LIMIT)))
+                    if use_recipe and recipe is not None:
+                        mat_sql = eff_builder(recipe, None, star_limit=mat_lim)
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
+                    else:
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname} LIMIT {mat_lim};")
+                else:
+                    if use_recipe and recipe is not None:
+                        mat_sql = eff_builder(recipe, None)
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
+                    else:
+                        con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname};")
+            else:
+                needed_cols: list[str] = []
+                seen_low: set[str] = set()
+                for rc in sorted(plan.referenced_columns):
+                    rc_low = rc.lower()
+                    real_c = actual_by_lower.get(rc_low)
+                    if real_c is not None and rc_low not in seen_low:
+                        needed_cols.append(real_c)
+                        seen_low.add(rc_low)
+                if not needed_cols:
+                    fallback_col = actual_by_lower.get("dataset_id") or (actual_cols[0] if actual_cols else None)
+                    if fallback_col is not None:
+                        needed_cols = [fallback_col]
+                if use_recipe and recipe is not None:
+                    mat_sql = eff_builder(recipe, needed_cols)
+                    con.execute(f"CREATE TEMP TABLE __mat_{vname} AS {mat_sql};")
+                else:
+                    proj_sql = ", ".join(sql_ident(c) for c in needed_cols) if needed_cols else "1 AS __dummy"
+                    con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT {proj_sql} FROM {vname};")
+
+        # 卸载原始视图后重命名物化临时表，避免任何外部文件访问
+        for v_drop in sorted(existing_views):
+            try:
+                con.execute(f"DROP VIEW IF EXISTS {sql_ident(v_drop)};")
+            except Exception:
+                pass
+        for vname in sorted(plan.referenced_views):
+            con.execute(f"ALTER TABLE __mat_{vname} RENAME TO {vname};")
+
+        rows = run_sandboxed_sql(
+            con,
+            plan.clean_sql,
+            timeout_seconds=timeout_s,
+            max_rows=max_rows,
+            lock_external_access=True,
+            allowed_views=ALLOWED_VIEWS,
+            catalog=getattr(rt, "catalog", None),
+            enforce_dbm_guard=True,
+        )
+
+    return rows, plan.clean_sql, audit_row_cnt, active_vector_dims, all_avail_cols
+
+
+def _format_native_hms(val: Any) -> str | None:
+    """将时间字段严格规范为原生整秒 `HH:MM:SS`（不拼假 `.mmm`）。"""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        fv = float(val)
+        # Unix epoch_ms (year >= 1973) -> UTC HH:MM:SS（不拼假毫秒）
+        if fv >= 1e11:
+            d = dt.datetime.fromtimestamp(fv / 1000.0, tz=dt.timezone.utc)
+            return d.strftime("%H:%M:%S")
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    # 处理带日期前缀的时间串，如 '2026/10/11 01:33:52'
+    if " " in s:
+        s = s.split(" ")[-1].strip()
+    s = s.split(".")[0].strip()
+    m = _WALL_HMS_STRICT_RE.match(s)
+    if m:
+        return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}:{int(m.group(3)):02d}"
+    return None
+
+
+def _extract_native_time_coord(row: dict[str, Any], x_col: str) -> tuple[str, str | None]:
+    """从单行记录提取 `(native_wall_time_hms_or_x, sfn_slot_or_none)`，绝不拼假 `.mmm`。"""
+    wall_hms: str | None = None
+    for tk in ("wall_time_hms", "uwTime", "uwtime"):
+        if tk in row and row[tk] is not None:
+            wall_hms = _format_native_hms(row[tk])
+            if wall_hms:
+                break
+    if wall_hms is None and x_col:
+        raw_x = row.get(x_col)
+        if raw_x is None:
+            xl = x_col.lower()
+            for k, v in row.items():
+                if str(k).lower() == xl:
+                    raw_x = v
+                    break
+        wall_hms = _format_native_hms(raw_x)
+        if wall_hms is None and raw_x is not None:
+            if isinstance(raw_x, float) and math.isfinite(raw_x):
+                wall_hms = str(int(round(raw_x))) if abs(raw_x - round(raw_x)) < 1e-6 else f"{raw_x:.3f}"
+            else:
+                wall_hms = str(raw_x).strip()[:24]
+
+    sfn_slot: str | None = None
+    frm = row.get("frmNum") if "frmNum" in row else row.get("frmnum")
+    sl = row.get("slotId") if "slotId" in row else (row.get("slotIdx") if "slotIdx" in row else row.get("slotid"))
+    if frm is not None and not isinstance(frm, bool):
+        try:
+            frm_i = int(float(frm))
+            if sl is not None and not isinstance(sl, bool):
+                sfn_slot = f"SFN {frm_i}, Slot {int(float(sl))}"
+            else:
+                sfn_slot = f"SFN {frm_i}"
+        except (TypeError, ValueError):
+            pass
+    if sfn_slot is None:
+        rtl = row.get("radio_time_label")
+        if isinstance(rtl, str) and rtl.strip():
+            m_sfn = _SFN_PAREN_RE.search(rtl)
+            if m_sfn:
+                sfn_slot = m_sfn.group(1)
+    if sfn_slot is None:
+        rslot = row.get("radio_slot")
+        if rslot is not None and not isinstance(rslot, bool):
+            try:
+                sfn_slot = f"slot {int(float(rslot))}"
+            except (TypeError, ValueError):
+                pass
+    return (wall_hms or ""), sfn_slot
+
+
+def _linear_dbm_mean_safe(vals: list[float]) -> float | None:
+    valid = [v for v in vals if math.isfinite(v) and LINEAR_POWER_MIN_DBM <= v <= LINEAR_POWER_MAX_DBM]
+    if not valid:
+        return None
+    avg_lin = sum(10.0 ** (v / 10.0) for v in valid) / len(valid)
+    if avg_lin <= 0.0 or not math.isfinite(avg_lin):
+        return None
+    return 10.0 * math.log10(avg_lin)
+
+
+def _quantile_p50(vals: list[float]) -> float:
+    sv = sorted(vals)
+    n = len(sv)
+    mid = n // 2
+    if n % 2 == 1:
+        return sv[mid]
+    return 0.5 * (sv[mid - 1] + sv[mid])
+
+
+def _segment_piecewise_regimes(
+    vals: list[float],
+    times: list[str],
+    sfns: list[str | None],
+    *,
+    max_segments: int = 4,
+    is_dbm: bool = False,
+) -> list[dict[str, Any]]:
+    """使用 O(n) 前缀和贪心方差最小化切分 1~4 个稳态/突变物理体制段落（纯 Python <1ms）。"""
+    n = len(vals)
+    if n == 0:
+        return []
+
+    def _fmt_coord(t_hms: str, sfn_s: str | None) -> str:
+        if t_hms and sfn_s:
+            return f"{t_hms} ({sfn_s})"
+        return t_hms or (sfn_s or "")
+
+    def _pack_seg(seg_idx: int, lo: int, hi: int, prev_p50: float | None) -> dict[str, Any]:
+        sub = vals[lo:hi]
+        p50_v = round(_quantile_p50(sub), 3)
+        mean_raw = _linear_dbm_mean_safe(sub) if is_dbm else (sum(sub) / len(sub))
+        mean_v = round(mean_raw, 3) if mean_raw is not None else p50_v
+        span = f"{times[lo]}~{times[hi - 1]}" if (times[lo] or times[hi - 1]) else ""
+        entry: dict[str, Any] = {
+            "seg": seg_idx,
+            "n": hi - lo,
+            "span": span,
+            "p50": p50_v,
+        }
+        if abs(mean_v - p50_v) > 0.05:
+            entry["mean"] = mean_v
+        if sfns[lo] or sfns[hi - 1]:
+            entry["sfn"] = f"{sfns[lo] or ''}~{sfns[hi - 1] or ''}".strip("~")
+        if prev_p50 is not None:
+            entry["delta"] = round(p50_v - prev_p50, 3)
+        return entry
+
+    if n < 8 or max_segments <= 1:
+        return [_pack_seg(1, 0, n, None)]
+
+    # O(n) 前缀和加速任意区间 SSE 计算
+    ps = [0.0] * (n + 1)
+    ps2 = [0.0] * (n + 1)
+    for i, v in enumerate(vals):
+        ps[i + 1] = ps[i] + v
+        ps2[i + 1] = ps2[i] + v * v
+
+    def _seg_sse(lo: int, hi: int) -> float:
+        cnt = hi - lo
+        if cnt <= 1:
+            return 0.0
+        s = ps[hi] - ps[lo]
+        s2 = ps2[hi] - ps2[lo]
+        return max(0.0, s2 - (s * s) / cnt)
+
+    total_sse = _seg_sse(0, n)
+    global_std = math.sqrt(total_sse / n) if n > 0 else 0.0
+    if global_std < 1e-6:
+        return [_pack_seg(1, 0, n, None)]
+
+    min_seg = max(4, n // 12)
+    min_jump = max(0.5, 0.35 * global_std)
+    segments: list[tuple[int, int]] = [(0, n)]
+
+    while len(segments) < max_segments:
+        best_gain = 0.0
+        best_choice: tuple[int, int] | None = None
+        for s_idx, (lo, hi) in enumerate(segments):
+            if hi - lo < 2 * min_seg:
+                continue
+            parent_sse = _seg_sse(lo, hi)
+            if parent_sse <= 1e-9:
+                continue
+            # 大序列采用步长采样候选切分点（最多评估 ~200 个切分点，<0.3ms）
+            step = max(1, (hi - lo - 2 * min_seg) // 200)
+            for k in range(lo + min_seg, hi - min_seg + 1, step):
+                gain = parent_sse - (_seg_sse(lo, k) + _seg_sse(k, hi))
+                if gain <= best_gain:
+                    continue
+                if gain / parent_sse < 0.20:
+                    continue
+                m_left = (ps[k] - ps[lo]) / (k - lo)
+                m_right = (ps[hi] - ps[k]) / (hi - k)
+                if abs(m_right - m_left) < min_jump:
+                    continue
+                best_gain = gain
+                best_choice = (s_idx, k)
+        if best_choice is None:
+            break
+        s_idx, split_k = best_choice
+        lo, hi = segments[s_idx]
+        segments[s_idx : s_idx + 1] = [(lo, split_k), (split_k, hi)]
+
+    out: list[dict[str, Any]] = []
+    prev_p50: float | None = None
+    for idx, (lo, hi) in enumerate(segments, start=1):
+        seg_d = _pack_seg(idx, lo, hi, prev_p50)
+        prev_p50 = float(seg_d["p50"])
+        out.append(seg_d)
+    return out
+
+
+def _build_regime_digest(
+    rows: list[dict[str, Any]],
+    *,
+    x_col: str,
+    y_cols: list[str],
+    facet_col: str | None = None,
+    dual_panel_metrics: Any | None = None,
+    catalog: Any | None = None,
+    max_series: int = 6,
+    max_regimes: int = 4,
+) -> dict[str, Any]:
+    """Channel B：构建紧凑体制分段认知摘要（严格 <400 Tokens，原生整秒 HH:MM:SS + SFN/Slot，绝不拼假 .mmm）。"""
+    if not rows:
+        return {"series_count": 0, "series": [], "summary_line": ""}
+
+    target_y_cols: list[str] = list(y_cols)
+    dp_norm = _normalize_dual_panel_metrics(dual_panel_metrics, default_facet_col=facet_col)
+    if dp_norm:
+        seen_yc: set[str] = {c.lower() for c in target_y_cols}
+        for pc in dp_norm:
+            for c in pc["y_cols"]:
+                if c.lower() not in seen_yc:
+                    seen_yc.add(c.lower())
+                    target_y_cols.append(c)
+
+    if not target_y_cols:
+        return {"series_count": 0, "series": [], "summary_line": ""}
+
+    def _row_val(r: dict[str, Any], col: str) -> Any:
+        if col in r:
+            return r[col]
+        cl = col.lower()
+        for k, v in r.items():
+            if str(k).lower() == cl:
+                return v
+        return None
+
+    def _fmt_coord(t_hms: str, sfn_s: str | None) -> str:
+        if t_hms and sfn_s:
+            return f"{t_hms} ({sfn_s})"
+        return t_hms or (sfn_s or "")
+
+    use_facet = bool(facet_col and any(_row_val(r, facet_col) is not None for r in rows[:50]))
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    if use_facet and facet_col:
+        for r in rows:
+            fv = _row_val(r, facet_col)
+            gk = str(fv).strip() if fv is not None and str(fv).strip() else "未分组"
+            grouped.setdefault(gk, []).append(r)
+        group_keys = sorted(grouped.keys())
+    else:
+        grouped["__all__"] = rows
+        group_keys = ["__all__"]
+
+    est_series = len(group_keys) * len(target_y_cols)
+    eff_max_regimes = max_regimes if est_series <= 2 else (2 if est_series <= 4 else 1)
+
+    series_digests: list[dict[str, Any]] = []
+    compact_parts: list[str] = []
+
+    for gk in group_keys:
+        g_rows = grouped[gk]
+        for yc in target_y_cols:
+            if len(series_digests) >= max_series:
+                break
+            vals: list[float] = []
+            times: list[str] = []
+            sfns: list[str | None] = []
+            for r in g_rows:
+                raw_y = _row_val(r, yc)
+                if raw_y is None or isinstance(raw_y, bool):
+                    continue
+                try:
+                    fv = float(raw_y)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(fv):
+                    continue
+                t_hms, sfn_s = _extract_native_time_coord(r, x_col)
+                vals.append(fv)
+                times.append(t_hms)
+                sfns.append(sfn_s)
+            if not vals:
+                continue
+
+            is_dbm = is_linear_power_field(yc)
+            if not is_dbm and catalog is not None and hasattr(catalog, "get_field_unit"):
+                try:
+                    u_str = str(catalog.get_field_unit(yc, "l1_srs") or "").strip().lower()
+                    if u_str == "dbm":
+                        is_dbm = True
+                except Exception:
+                    pass
+
+            p50_v = round(_quantile_p50(vals), 3)
+            mean_raw = _linear_dbm_mean_safe(vals) if is_dbm else (sum(vals) / len(vals))
+            mean_v = round(mean_raw, 3) if mean_raw is not None else p50_v
+
+            min_i = 0
+            max_i = 0
+            for idx, v in enumerate(vals):
+                if v < vals[min_i]:
+                    min_i = idx
+                if v > vals[max_i]:
+                    max_i = idx
+
+            regimes = _segment_piecewise_regimes(vals, times, sfns, max_segments=eff_max_regimes, is_dbm=is_dbm)
+            s_label = (f"{gk}·{yc}" if len(target_y_cols) > 1 else gk) if use_facet else yc
+
+            series_entry: dict[str, Any] = {
+                "series": s_label,
+                "point_count": len(vals),
+                "start": _fmt_coord(times[0], sfns[0]),
+                "end": _fmt_coord(times[-1], sfns[-1]),
+                "p50": p50_v,
+                "mean": mean_v,
+                "min": {"value": round(vals[min_i], 3), "time": _fmt_coord(times[min_i], sfns[min_i])},
+                "max": {"value": round(vals[max_i], 3), "time": _fmt_coord(times[max_i], sfns[max_i])},
+                "regimes": regimes,
+            }
+            if is_dbm:
+                series_entry["mean_kind"] = "linear_dbm"
+            series_digests.append(series_entry)
+
+            if len(compact_parts) < 4:
+                span_txt = f"[{times[0]}~{times[-1]}]" if (times[0] and times[-1]) else ""
+                compact_parts.append(
+                    f"{s_label}(N={len(vals)}{span_txt}, P50={p50_v}, min={round(vals[min_i], 2)}, max={round(vals[max_i], 2)}, {len(regimes)}段)"
+                )
+
+    return sanitize_json_value(
+        {
+            "series_count": len(series_digests),
+            "series": series_digests,
+            "summary_line": "; ".join(compact_parts),
+        }
+    )
+
+
+def _build_inline_sql_claims(
+    rows: list[dict[str, Any]],
+    *,
+    clean_sql: str,
+    title: str,
+    audit_row_cnt: int,
+    regime_digest: dict[str, Any],
+) -> dict[str, ClaimableMetric]:
+    """为 inline_sql 绘图结果构建 Provenance 2.0 `sandbox_sql` Claim（小表按行、长序列按体制摘要）。"""
+    claims: dict[str, ClaimableMetric] = {}
+    sql_digest = clean_sql[:220]
+    cm_fields = set(getattr(ClaimableMetric, "model_fields", {}).keys())
+    has_prov_fields = {"provenance_kind", "sql_or_op_digest", "sample_size"}.issubset(cm_fields)
+
+    if len(rows) <= _AUTO_CLAIM_MAX_ROWS:
+        sql_is_agg = _is_aggregated_sql(clean_sql)
+        for i, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            grp_lbl = ""
+            for gk in ("role_arm", "rank_group", "group_label", "cell_key", "bucket", "grp"):
+                if gk in row and row[gk] is not None:
+                    grp_lbl = f"[{row[gk]}] "
+                    break
+            row_n = _extract_row_sample_size(row, len(rows), is_aggregated=sql_is_agg)
+            for col_k, val in row.items():
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    continue
+                col_low = str(col_k).lower()
+                if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER:
+                    continue
+                fval = float(val)
+                if not math.isfinite(fval):
+                    continue
+                if col_low.endswith("_pct") or "pct" in col_low:
+                    unit_s = "ratio" if (isinstance(val, float) and 0.0 < abs(fval) <= 1.0) else "%"
+                elif col_low.endswith("_ratio") or "ratio" in col_low or col_low.endswith("_rate"):
+                    unit_s = "ratio"
+                elif col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES:
+                    unit_s = "条"
+                else:
+                    unit_s = ""
+                rval = round(fval, 4) if isinstance(val, float) else int(val)
+                is_partial_ratio = bool(audit_row_cnt > 0 and _RATIO_COL_RE.search(col_k))
+                cm_kwargs: dict[str, Any] = {
+                    "metric_path": f"$.sql_rows[{i}].{col_k}",
+                    "value": rval,
+                    "unit": unit_s,
+                    "label": f"{title} {grp_lbl}{col_k}".strip(),
+                    "is_exact_ratio": is_partial_ratio,
+                    "coverage_status": "partial" if is_partial_ratio else "complete",
+                }
+                if has_prov_fields:
+                    cm_kwargs["provenance_kind"] = "sandbox_sql"
+                    cm_kwargs["sql_or_op_digest"] = sql_digest
+                    cm_kwargs["sample_size"] = row_n
+                claims[f"$.sql_rows[{i}].{col_k}"] = ClaimableMetric(**cm_kwargs)
+        return claims
+
+    # 长序列：从 regime_digest 提炼紧凑每序列统计 Claim（全部带 provenance_kind='sandbox_sql'）
+    for idx, sd in enumerate((regime_digest.get("series") or [])[:8]):
+        s_name = str(sd.get("series") or f"s{idx}")
+        pt_n = int(sd.get("point_count") or 0)
+        for field_k, val_raw, lbl_sfx in (
+            ("p50", sd.get("p50"), "P50"),
+            ("mean", sd.get("mean"), "均值"),
+            ("min", (sd.get("min") or {}).get("value"), "最小值"),
+            ("max", (sd.get("max") or {}).get("value"), "最大值"),
+        ):
+            if val_raw is None or isinstance(val_raw, bool):
+                continue
+            try:
+                fv = float(val_raw)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fv):
+                continue
+            mpath = f"$.regime_digest.series[{idx}].{field_k}"
+            cm_kwargs = {
+                "metric_path": mpath,
+                "value": round(fv, 4),
+                "unit": "dBm" if sd.get("mean_kind") == "linear_dbm" else "",
+                "label": f"{title} [{s_name}] {lbl_sfx}",
+                "is_exact_ratio": False,
+                "coverage_status": "partial" if audit_row_cnt > 0 else "complete",
+            }
+            if has_prov_fields:
+                cm_kwargs["provenance_kind"] = "sandbox_sql"
+                cm_kwargs["sql_or_op_digest"] = sql_digest
+                cm_kwargs["sample_size"] = pt_n
+            claims[mpath] = ClaimableMetric(**cm_kwargs)
+    return claims
+
+
 def run_emit_chart(
     rt: ToolRuntime,
     *,
@@ -695,21 +1426,29 @@ def run_emit_chart(
     inline_sql: str | None = None,
     facet_col: str | None = None,
     subtitle: str = "",
+    dual_panel_metrics: Any | None = None,
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
     prior_artifacts: list[Any] | None = None,
 ) -> ToolArtifact:
-    """BesaMaster v7.0-Lean 通用动态图表原语（`emit_chart`）。
+    """BesaMaster v7.1 高保真数图双通道原语（`emit_chart`）。
 
-    数据源解析优先级：
-    a) 若提供 `source_artifact_id`，从 `prior_artifacts` / `rt.artifact_store` / `rt.load_artifact` 定位产物并提取行数据；
-    b) 否则若提供 `inline_sql`，委托 `run_safe_sql_tool(...)` 在只读沙箱中执行查询，完整保留 SQL 安全防线与 Provenance 2.0 断言；
-    c) 若两者均无有效行，返回优雅的空图/诊断 `ToolArtifact` 而绝不崩溃。
+    Channel A（DuckDB -> ECharts 保极值直出，彻底破除 50 行截断）：
+    a) 若提供 `source_artifact_id`，优先提取来源产物中的 `executed_sql`/`sql`/`clean_sql` 直连只读 DuckDB
+       全量拉取绘图序列（每序列独立 2,500 点配额、全局 12,000 点上限、四元组保极值降采样）；
+       仅在无可执行 SQL 时回退读取来源产物 `summary_dict["rows"]` / `sample_rows`；
+    b) 否则若提供 `inline_sql`，经 `safe_sql` AST 安全校验后直连只读 DuckDB 拉取全量绘图序列并继承
+       `sandbox_sql` Provenance 2.0 断言；
+    c) 支持 `y_cols` 多流向量通配符（如 `"instBfSinrGain[*]"`）自动展开与可选 `dual_panel_metrics` 上下双面板联动；
+
+    Channel B（Tool -> LLM 紧凑体制分段摘要 `<400 Tokens`）：
+    - 在 `summary_dict["regime_digest"]` 附带每序列点数、原生整秒 `wall_time_hms` + `SFN/Slot`、P50/线性均值/极值
+      及 1~4 段自动切分体制摘要。
     """
     t0 = time.perf_counter()
     ct_norm = str(chart_type or "").strip().lower()
     req_ct = ChartType(ct_norm)
-    y_cols_list = [str(c).strip() for c in (y_cols or []) if str(c or "").strip()]
+    y_cols_input = [str(c).strip() for c in (y_cols or []) if str(c or "").strip()]
     ds_list = list(dataset_ids or [])
 
     rows: list[dict[str, Any]] = []
@@ -718,6 +1457,10 @@ def run_emit_chart(
     eff_source_id: str | None = str(source_artifact_id).strip() if source_artifact_id else None
     source_mode = "empty"
     inherited_coverage: Literal["complete", "partial", "assumed_complete", "unknown"] = "complete"
+    executed_sql_clean: str | None = None
+    audit_row_cnt = 0
+    active_vector_dims: dict[str, int] = {}
+    sql_available_cols: list[str] = []
 
     if eff_source_id:
         source_mode = "source_artifact"
@@ -725,7 +1468,24 @@ def run_emit_chart(
         if src_art is None:
             limitations.append(f"未找到指定来源产物 '{eff_source_id}'，已生成空数据诊断占位图。")
         else:
-            rows = _extract_rows_from_artifact(src_art, x_col=x_col, y_cols=y_cols_list)
+            src_sql = _extract_sql_from_artifact(src_art)
+            if src_sql and ds_list and getattr(rt, "db", None) is not None:
+                try:
+                    rows, executed_sql_clean, audit_row_cnt, active_vector_dims, sql_available_cols = (
+                        _execute_chart_sql_direct(
+                            rt,
+                            dataset_ids=ds_list,
+                            sql=src_sql,
+                            mounts=mounts,
+                            scope=scope,
+                        )
+                    )
+                    source_mode = "source_artifact_sql"
+                except Exception:
+                    rows = _extract_rows_from_artifact(src_art, x_col=x_col, y_cols=y_cols_input)
+            else:
+                rows = _extract_rows_from_artifact(src_art, x_col=x_col, y_cols=y_cols_input)
+
             if not rows:
                 limitations.append(f"来源产物 '{eff_source_id}' 未包含可绘制的行数据，已生成空数据诊断占位图。")
             src_cov = (
@@ -735,28 +1495,42 @@ def run_emit_chart(
             )
             if src_cov in ("complete", "partial", "assumed_complete", "unknown"):
                 inherited_coverage = src_cov
+            elif audit_row_cnt > 0:
+                inherited_coverage = "partial"
     elif inline_sql and str(inline_sql).strip():
         source_mode = "inline_sql"
-        # 严格复用 run_safe_sql_tool，完整保留 AST 安全校验、列裁剪物化、dBm 护栏与 Provenance 2.0 Claim
-        sql_art = run_safe_sql_tool(
+        rows, executed_sql_clean, audit_row_cnt, active_vector_dims, sql_available_cols = _execute_chart_sql_direct(
             rt,
             dataset_ids=ds_list,
             sql=str(inline_sql),
-            purpose=f"emit_chart:{title}",
             mounts=mounts,
             scope=scope,
         )
-        eff_source_id = sql_art.artifact_id
-        rows = _extract_rows_from_artifact(sql_art, x_col=x_col, y_cols=y_cols_list)
-        if sql_art.claimable_metrics:
-            inherited_claims = dict(sql_art.claimable_metrics)
-        if sql_art.limitations:
-            limitations.extend(sql_art.limitations)
-        inherited_coverage = sql_art.coverage_status
+        if audit_row_cnt > 0:
+            inherited_coverage = "partial"
+            limitations.append(
+                f"检测到 v_audit_rows 存在 {audit_row_cnt} 条流控截断或结构异常行，图表标注 coverage_status='partial'。"
+            )
         if not rows:
             limitations.append("inline_sql 查询返回 0 行结果，已生成空数据诊断占位图。")
     else:
         limitations.append("未提供 source_artifact_id 或 inline_sql 数据源，已生成空数据诊断占位图。")
+
+    # 结合查询结果列与会话活跃向量维数展开多流通配符（如 instBfSinrGain[*] -> [0..3]）
+    row_cols_for_expand: list[str] = list(sql_available_cols)
+    seen_ec: set[str] = {c.lower() for c in row_cols_for_expand}
+    for r in rows[:20]:
+        if isinstance(r, dict):
+            for rk in r.keys():
+                ks = str(rk)
+                if ks.lower() not in seen_ec:
+                    seen_ec.add(ks.lower())
+                    row_cols_for_expand.append(ks)
+    y_cols_list = expand_vector_y_cols(
+        y_cols_input,
+        row_cols_for_expand,
+        active_vector_dims=active_vector_dims,
+    )
 
     eff_subtitle = str(subtitle or "").strip()
     if not rows and not eff_subtitle:
@@ -770,7 +1544,30 @@ def run_emit_chart(
         y_cols=y_cols_list,
         facet_col=facet_col,
         subtitle=eff_subtitle,
+        max_points_per_series=MAX_POINTS_PER_SERIES,
+        global_max_points=GLOBAL_MAX_POINTS,
+        active_vector_dims=active_vector_dims,
+        dual_panel_metrics=dual_panel_metrics,
     )
+
+    # Channel B：构建紧凑体制分段认知摘要（<400 Tokens）
+    regime_digest = _build_regime_digest(
+        rows,
+        x_col=x_col,
+        y_cols=y_cols_list,
+        facet_col=facet_col,
+        dual_panel_metrics=dual_panel_metrics,
+        catalog=getattr(rt, "catalog", None),
+    )
+
+    if source_mode == "inline_sql" and executed_sql_clean and rows:
+        inherited_claims = _build_inline_sql_claims(
+            rows,
+            clean_sql=executed_sql_clean,
+            title=title,
+            audit_row_cnt=audit_row_cnt,
+            regime_digest=regime_digest,
+        )
 
     eff_coverage: Literal["complete", "partial", "assumed_complete", "unknown"] = (
         "partial" if (not rows or custom_spec.get("meta", {}).get("empty")) else inherited_coverage
@@ -798,10 +1595,13 @@ def run_emit_chart(
     if not rows or meta_info.get("empty"):
         hl = f"动态图表 `{title}` ({req_ct.value}) 无有效可绘制数据（已生成诊断占位图）"
     else:
-        ds_note = "，已触发保极值降采样" if downsampled else ""
+        ds_note = "，已触发四元组保极值降采样" if downsampled else ""
+        dp_note = "，双面板联动" if meta_info.get("dual_panel") else ""
+        digest_tail = f" | 体制摘要: {regime_digest['summary_line']}" if regime_digest.get("summary_line") else ""
         hl = (
             f"已生成动态 {req_ct.value.upper()} 图 `{title}`"
-            f"（来源={source_mode}，{len(rows)} 行输入，{series_cnt} 条序列，共 {pts_after} 绘制点{ds_note}）"
+            f"（来源={source_mode}，{len(rows)} 行输入，{series_cnt} 条序列，共 {pts_after} 绘制点{dp_note}{ds_note}）"
+            f"{digest_tail}"
         )
 
     rows_digest = hashlib.sha256(safe_json_dumps(rows[:50], sort_keys=True).encode("utf-8")).hexdigest()[:12]
@@ -815,6 +1615,7 @@ def run_emit_chart(
             "x_col": x_col,
             "y_cols": y_cols_list,
             "facet_col": facet_col,
+            "dual_panel_metrics": dual_panel_metrics,
             "source_artifact_id": eff_source_id,
             "inline_sql": inline_sql,
             "rows_digest": rows_digest,
@@ -841,14 +1642,17 @@ def run_emit_chart(
         "x_col": x_col,
         "y_cols": y_cols_list,
         "facet_col": facet_col,
+        "dual_panel": bool(meta_info.get("dual_panel")),
         "source_mode": source_mode,
         "source_artifact_id": eff_source_id,
         "inline_sql": inline_sql,
+        "executed_sql": executed_sql_clean,
         "row_count": len(rows),
         "series_count": series_cnt,
         "points_after": pts_after,
         "downsampled": downsampled,
         "empty": bool(meta_info.get("empty")),
+        "regime_digest": regime_digest,
         "chart_spec": custom_spec,
         "chart_path": None,
         "chart_spec_path": None,

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import collections
+import inspect
 import math
 import random
 import re
@@ -37,6 +38,11 @@ from ..data.metrics import (
 )
 from ..data.waveform import scan_changepoints, scan_co_moving_metrics
 from ..knowledge.causal_graph import find_causal_graph_for_metric
+from ..reporting.chart_spec import (
+    build_heatmap_chart_spec,
+    build_pie_or_bar_chart_spec,
+    build_scatter_chart_spec,
+)
 from ..safe_sql import (
     ALLOWED_VIEWS,
     UnsafeSqlError,
@@ -45,7 +51,11 @@ from ..safe_sql import (
     validate_readonly_sql,
 )
 from ..schemas import (
+    CHART_TYPE_TO_EVIDENCE,
     AnalyzeSeriesOp,
+    ArtifactRef,
+    ChartSpec,
+    ChartType,
     ClaimableMetric,
     ComputeStatsOp,
     DrillLevel,
@@ -60,6 +70,7 @@ from .analyze_series import run_analyze_series
 from .compute_stats import _detect_tdd_remote_cli_decay, run_compute_stats
 from .joint_analysis import run_joint_ambr_analysis
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+from .render_chart import render_causal_coupling_chart, run_render_chart
 
 STAT_TOOL_OPS: tuple[str, ...] = (
     "compare_groups",
@@ -71,6 +82,32 @@ STAT_TOOL_OPS: tuple[str, ...] = (
 )
 
 MAX_STAT_CLAIMS: int = 24
+MAX_DOMAIN_WORKFLOW_CLAIMS: int = 200
+
+
+def _open_session_duckdb_compat(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None = None,
+    scope: ScopeFilter | None = None,
+    catalog_sentinels: dict[str, list[Any]] | None = None,
+) -> Any:
+    """兼容调用 open_session_duckdb：若底层支持 catalog 参数则自动透传 rt.catalog，确保 scale/CODE_AGENT 哨兵/arrays list_transform 生效。"""
+    kwargs: dict[str, Any] = {
+        "dataset_ids": dataset_ids,
+        "mounts": mounts,
+        "scope": scope,
+        "catalog_sentinels": catalog_sentinels,
+        "threads": rt.settings.duckdb_threads,
+        "memory_limit": rt.settings.duckdb_memory_limit,
+    }
+    try:
+        if "catalog" in inspect.signature(open_session_duckdb).parameters and getattr(rt, "catalog", None) is not None:
+            kwargs["catalog"] = rt.catalog
+    except Exception:
+        pass
+    return open_session_duckdb(rt.db, **kwargs)
 
 _SQRT_2: float = math.sqrt(2.0)
 _SQRT_2PI: float = math.sqrt(2.0 * math.pi)
@@ -619,6 +656,9 @@ def validate_where_fragment(where_sql: str, view: str = "v_l1_srs_valid") -> str
     return raw
 
 
+validate_safe_where_fragment = validate_where_fragment
+
+
 def _normalize_mounts(mounts: Any) -> list[SessionDatasetMount] | None:
     if mounts is None:
         return None
@@ -841,14 +881,12 @@ def _exec_compare_groups(
     limitations: list[str] = []
     claims: dict[str, ClaimableMetric] = {}
 
-    with open_session_duckdb(
-        rt.db,
+    with _open_session_duckdb_compat(
+        rt,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
         catalog_sentinels=sentinels_map,
-        threads=rt.settings.duckdb_threads,
-        memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
@@ -1206,14 +1244,12 @@ def _exec_audit_confounders(
     limitations: list[str] = []
     claims: dict[str, ClaimableMetric] = {}
 
-    with open_session_duckdb(
-        rt.db,
+    with _open_session_duckdb_compat(
+        rt,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
         catalog_sentinels=sentinels_map,
-        threads=rt.settings.duckdb_threads,
-        memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
@@ -1762,14 +1798,12 @@ def _exec_decision_stump_scan(
     limitations: list[str] = []
     claims: dict[str, ClaimableMetric] = {}
 
-    with open_session_duckdb(
-        rt.db,
+    with _open_session_duckdb_compat(
+        rt,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
         catalog_sentinels=sentinels_map,
-        threads=rt.settings.duckdb_threads,
-        memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
@@ -2226,14 +2260,12 @@ def _exec_co_moving_causal_scan(
     claims: dict[str, ClaimableMetric] = {}
     excluded_coords: list[str] = []
 
-    with open_session_duckdb(
-        rt.db,
+    with _open_session_duckdb_compat(
+        rt,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
         catalog_sentinels=sentinels_map,
-        threads=rt.settings.duckdb_threads,
-        memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
@@ -2587,14 +2619,30 @@ def _exec_array_channel_stats(
         lambda: collections.defaultdict(list)
     )
 
-    with open_session_duckdb(
-        rt.db,
+    def _safe_arr_float(raw_el: Any) -> float | None:
+        if raw_el is None or isinstance(raw_el, bool):
+            return None
+        try:
+            fv = float(raw_el)
+        except (TypeError, ValueError):
+            return None
+        return fv if math.isfinite(fv) else None
+
+    def _safe_trim_int(raw_tv: Any) -> int | None:
+        if raw_tv is None or isinstance(raw_tv, bool):
+            return None
+        try:
+            iv = int(raw_tv)
+        except (TypeError, ValueError):
+            return None
+        return iv if iv > 0 else None
+
+    with _open_session_duckdb_compat(
+        rt,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
         catalog_sentinels=sentinels_map,
-        threads=rt.settings.duckdb_threads,
-        memory_limit=rt.settings.duckdb_memory_limit,
     ) as (con, meta):
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
@@ -2603,6 +2651,10 @@ def _exec_array_channel_stats(
         has_arr = _view_exists(con, "v_l1_srs_arrays")
         l1_types = _describe_view_cols(con, "v_l1_srs_valid") if has_l1 else {}
         arr_types = _describe_view_cols(con, "v_l1_srs_arrays") if has_arr else {}
+
+        scaled_meta = meta.get("scaled_columns") if isinstance(meta.get("scaled_columns"), dict) else {}
+        arr_scaled_meta = meta.get("array_scaled_columns") if isinstance(meta.get("array_scaled_columns"), dict) else {}
+        scaled_cols_low = {str(k).lower() for k in scaled_meta.keys()} | {str(k).lower() for k in arr_scaled_meta.keys()}
 
         real_arr_col = _resolve_col_name(array_col_raw, arr_types) if has_arr else None
         if group_by_raw:
@@ -2620,8 +2672,10 @@ def _exec_array_channel_stats(
             t_in_arr = t_in_l1 = None
 
         if real_arr_col is not None:
-            # 流式读取 v_l1_srs_arrays（严禁物化整张宽数组表）
+            # 流式读取 v_l1_srs_arrays（严禁物化整张宽数组表；兼容 list_transform 已掩码/缩放的 NULL 与 DOUBLE 元素）
             aq = sql_ident(real_arr_col)
+            view_already_scaled = real_arr_col.lower() in scaled_cols_low
+            eff_extra_sent = set() if view_already_scaled else extra_sent
             if has_l1 and "record_id" in arr_types and "record_id" in l1_types:
                 trim_expr = (
                     f"TRY_CAST(a.{sql_ident(t_in_arr)} AS INTEGER)"
@@ -2670,31 +2724,30 @@ def _exec_array_channel_stats(
                     rows_scanned += 1
                     arr_len = len(arr_val)
                     eff_len = arr_len
-                    if trim_val is not None and int(trim_val) > 0:
-                        tv_int = int(trim_val)
-                        if arr_len > tv_int:
-                            # 天线数组或显式指定 trim_col 时严格按 rxAntNum 截断；
-                            # freq* 子带数组若尾部全为合法非哨兵值且未显式强截断，则保留全部子带（兼顾 OM-08 与 OM-09）
-                            if trim_col_explicit or is_ant_array:
+                    tv_int = _safe_trim_int(trim_val)
+                    if tv_int is not None and arr_len > tv_int:
+                        # 天线数组或显式指定 trim_col 时严格按 rxAntNum 截断；
+                        # freq* 子带数组若尾部全为合法非哨兵值且未显式强截断，则保留全部子带（兼顾 OM-08 与 OM-09）
+                        if trim_col_explicit or is_ant_array:
+                            eff_len = tv_int
+                        else:
+                            tail_sample = arr_val[tv_int : min(arr_len, tv_int + 16)]
+                            has_tail_sentinel = False
+                            for x in tail_sample:
+                                fx = _safe_arr_float(x)
+                                if fx is None or _is_array_sentinel(fx, extra_sentinels=eff_extra_sent, is_dbm=is_dbm):
+                                    has_tail_sentinel = True
+                                    break
+                            if has_tail_sentinel:
                                 eff_len = tv_int
-                            else:
-                                tail_sample = arr_val[tv_int : min(arr_len, tv_int + 16)]
-                                has_tail_sentinel = any(
-                                    x is None
-                                    or _is_array_sentinel(float(x), extra_sentinels=extra_sent, is_dbm=is_dbm)
-                                    for x in tail_sample
-                                )
-                                if has_tail_sentinel:
-                                    eff_len = tv_int
                     if eff_len > max_effective_len:
                         max_effective_len = eff_len
                     g_key = str(grp_val) if grp_val is not None else "ALL"
                     for idx in range(eff_len):
-                        raw_el = arr_val[idx]
-                        if raw_el is None:
+                        fv = _safe_arr_float(arr_val[idx])
+                        if fv is None:
                             continue
-                        fv = float(raw_el)
-                        if _is_array_sentinel(fv, extra_sentinels=extra_sent, is_dbm=is_dbm):
+                        if _is_array_sentinel(fv, extra_sentinels=eff_extra_sent, is_dbm=is_dbm):
                             continue
                         all_buckets[idx].append(fv)
                         if real_group_col:
@@ -2714,6 +2767,10 @@ def _exec_array_channel_stats(
                     f"长数组列 {array_col_raw!r} 既不存在于 v_l1_srs_arrays，也无扁平展开列于 v_l1_srs_valid"
                 )
             real_arr_col = array_col_raw
+            view_already_scaled = target_low in scaled_cols_low or any(
+                cn.lower() in scaled_cols_low for _, cn in flat_members
+            )
+            eff_extra_sent = set() if view_already_scaled else extra_sent
             trim_sel = f"TRY_CAST({sql_ident(t_in_l1)} AS INTEGER)" if t_in_l1 else "NULL"
             grp_sel = f"CAST({sql_ident(real_group_col)} AS VARCHAR)" if real_group_col else "NULL"
             cols_sql = ", ".join(f"TRY_CAST({sql_ident(cn)} AS DOUBLE)" for _, cn in flat_members)
@@ -2727,18 +2784,17 @@ def _exec_array_channel_stats(
                 for row in batch:
                     rows_scanned += 1
                     trim_val, grp_val = row[0], row[1]
-                    tv_int = int(trim_val) if (trim_val is not None and int(trim_val) > 0) else None
+                    tv_int = _safe_trim_int(trim_val)
                     g_key = str(grp_val) if grp_val is not None else "ALL"
                     for pos, (arr_idx, _) in enumerate(flat_members):
                         if tv_int is not None and arr_idx >= tv_int and (
                             trim_col_explicit or target_low in _ANTENNA_INDEXED_ARRAY_LOWER
                         ):
                             continue
-                        raw_el = row[pos + 2]
-                        if raw_el is None:
+                        fv = _safe_arr_float(row[pos + 2])
+                        if fv is None:
                             continue
-                        fv = float(raw_el)
-                        if _is_array_sentinel(fv, extra_sentinels=extra_sent, is_dbm=is_dbm):
+                        if _is_array_sentinel(fv, extra_sentinels=eff_extra_sent, is_dbm=is_dbm):
                             continue
                         all_buckets[arr_idx].append(fv)
                         if real_group_col:
@@ -2918,9 +2974,9 @@ def _select_top_claims(
     digest: str,
     default_sample_size: int | None,
     priority_keywords: tuple[str, ...] = (),
-    max_claims: int = MAX_STAT_CLAIMS,
+    max_claims: int = MAX_DOMAIN_WORKFLOW_CLAIMS,
 ) -> dict[str, ClaimableMetric]:
-    """将底层领域工具产物 Claim 规范化为 Provenance 2.0 stat_tool Claim 并控量 <= 24 条。"""
+    """将底层领域工具产物 Claim 规范化为 Provenance 2.0 stat_tool Claim（默认支持最多 200 条，破除 12/24 条截断）。"""
 
     def _priority(item: tuple[str, ClaimableMetric]) -> tuple[int, str]:
         k = item[0].lower()
@@ -2940,6 +2996,302 @@ def _select_top_claims(
             }
         )
     return out
+
+
+def _pack_child_chart_refs(chart_arts: Sequence[ToolArtifact]) -> tuple[list[dict[str, Any]], list[str]]:
+    """将工作流产出的所有子图表 ToolArtifact 去重序列化为 ArtifactRef dict 列表与 ID 列表，供 harness 无损透传。"""
+    refs: list[dict[str, Any]] = []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for ca in chart_arts:
+        if ca is None:
+            continue
+        aid = str(getattr(ca, "artifact_id", "") or "")
+        if not aid or aid in seen:
+            continue
+        seen.add(aid)
+        ref = ArtifactRef.model_validate(ca.model_dump())
+        refs.append(ref.model_dump(mode="json"))
+        ids.append(aid)
+    return refs, ids
+
+
+def _register_workflow_chart_spec(
+    rt: ToolRuntime,
+    *,
+    spec: ChartSpec,
+    dataset_ids: list[str],
+    metrics: list[str],
+    drill_level: DrillLevel,
+    row_count: int,
+    brief_highlights: str,
+    scope: ScopeFilter | None,
+    op: str,
+    qfp_payload: dict[str, Any],
+    extra_summary: dict[str, Any] | None = None,
+) -> ToolArtifact:
+    """将工作流内部直接构建的 ChartSpec 注册为标准 ToolArtifact（落盘 chart_spec.json + chart.html）。"""
+    qfp_c = compute_query_fingerprint(qfp_payload)
+    if (cached := rt.get_cached(qfp_c)) is not None:
+        return cached
+    final_ev = CHART_TYPE_TO_EVIDENCE[spec.chart_type]
+    sd = {
+        "chart_type": spec.chart_type.value,
+        "metric": metrics[0] if metrics else "",
+        "series_count": len(spec.series),
+        "mark_lines_count": len(spec.mark_lines),
+        "title": spec.title,
+        **(extra_summary or {}),
+    }
+    return rt.register_artifact(
+        tool_name="render_chart",
+        op=op,
+        evidence_type=final_ev,
+        grain=drill_level,
+        coverage_status=spec.coverage_status,
+        query_fingerprint=qfp_c,
+        semantic_fingerprint=compute_semantic_fingerprint(
+            tool_name="render_chart",
+            op=op,
+            dataset_ids=dataset_ids,
+            metrics=metrics,
+            evidence_type=final_ev,
+            drill_level=drill_level,
+            scope=scope,
+        ),
+        row_count=row_count,
+        brief_highlights=brief_highlights,
+        summary_dict=sd,
+        chart_spec=spec,
+        latency_ms=0.0,
+    )
+
+
+def _check_spf_core_columns(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    flag_field: str,
+    where_sql: str,
+    mounts: list[SessionDatasetMount] | None,
+    scope: ScopeFilter | None,
+) -> dict[str, Any]:
+    """REG-P1-04 缺列/全空护栏：检查 SPF 核心列（codeUsrSpfFlag / srsSpfSwitch）是否存在且有非空观测值。"""
+    sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+    with _open_session_duckdb_compat(
+        rt,
+        dataset_ids=dataset_ids,
+        mounts=mounts,
+        scope=scope,
+        catalog_sentinels=sentinels_map,
+    ) as (con, meta):
+        has_l1 = _view_exists(con, "v_l1_srs_valid")
+        if not has_l1:
+            return {
+                "has_l1": False,
+                "spf_columns_available": False,
+                "flag_col_present": False,
+                "flag_non_null_cnt": 0,
+                "switch_col_present": False,
+                "switch_non_null_cnt": 0,
+                "scanned_rows": 0,
+                "missing_spf_columns": [flag_field, "srsSpfSwitch"],
+            }
+        avail = set(_describe_view_cols(con, "v_l1_srs_valid").keys())
+        tot_row = con.execute(f"SELECT COUNT(*) FROM v_l1_srs_valid WHERE ({where_sql})").fetchone()
+        scanned_rows = int(tot_row[0] or 0) if tot_row else 0
+
+        flag_present = flag_field in avail
+        flag_non_null = 0
+        if flag_present:
+            r_f = con.execute(
+                f"SELECT COUNT({sql_ident(flag_field)}) FROM v_l1_srs_valid WHERE ({where_sql})"
+            ).fetchone()
+            flag_non_null = int(r_f[0] or 0) if r_f else 0
+
+        sw_present = "srsSpfSwitch" in avail
+        sw_non_null = 0
+        if sw_present:
+            r_s = con.execute(
+                f'SELECT COUNT("srsSpfSwitch") FROM v_l1_srs_valid WHERE ({where_sql})'
+            ).fetchone()
+            sw_non_null = int(r_s[0] or 0) if r_s else 0
+
+        missing_cols: list[str] = []
+        if not flag_present or flag_non_null == 0:
+            missing_cols.append(flag_field)
+        if not sw_present or sw_non_null == 0:
+            missing_cols.append("srsSpfSwitch")
+
+        # 只要核心生效状态列（codeUsrSpfFlag）缺失或 100% NULL，即无法计算 SPF 生效率
+        available = bool(flag_present and flag_non_null > 0)
+        return {
+            "has_l1": True,
+            "spf_columns_available": available,
+            "flag_col_present": flag_present,
+            "flag_non_null_cnt": flag_non_null,
+            "switch_col_present": sw_present,
+            "switch_non_null_cnt": sw_non_null,
+            "scanned_rows": scanned_rows,
+            "missing_spf_columns": missing_cols,
+        }
+
+
+def _apply_where_to_scope_best_effort(
+    scope: ScopeFilter | None,
+    clean_where: str,
+) -> tuple[ScopeFilter | None, list[str] | None]:
+    """将 where_sql 中常见的 cell_key / crnti / ambr 过滤条件平滑映射到 ScopeFilter 与 target_ambrs。"""
+    if not clean_where or clean_where.strip().upper() in ("TRUE", "1=1"):
+        return scope, None
+    eff_scope = scope.model_copy(deep=True) if scope is not None else ScopeFilter()
+    touched = False
+    target_ambrs: list[str] | None = None
+
+    m_cell = re.findall(r"\bcell_key\s*=\s*'([^']+)'", clean_where, re.IGNORECASE)
+    if m_cell:
+        eff_scope.cell_keys = list(dict.fromkeys([*(eff_scope.cell_keys or []), *m_cell]))
+        touched = True
+
+    m_crnti = re.findall(r"\bcrnti\s*=\s*(\d+)", clean_where, re.IGNORECASE)
+    if m_crnti:
+        eff_scope.crntis = list(dict.fromkeys([*(eff_scope.crntis or []), *(int(x) for x in m_crnti)]))
+        touched = True
+
+    m_ambr = re.findall(r"\bambr\s*=\s*'([^']+)'", clean_where, re.IGNORECASE)
+    if m_ambr:
+        target_ambrs = list(dict.fromkeys(m_ambr))
+
+    return (eff_scope if touched else scope), target_ambrs
+
+
+def _build_spf_charts_from_activation(
+    rt: ToolRuntime,
+    *,
+    activation_per_ds: dict[str, Any],
+    flag_field: str,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None,
+    scope: ScopeFilter | None,
+    where_sql: str,
+    cov_status: str,
+) -> list[ToolArtifact]:
+    """从自定义 where_sql 切片下的 SPF 统计结果构建 2 张原生图表（生效状态饼图 + 5 条件 OFF 漏斗柱状图）。"""
+    labels = rt.get_dataset_labels(dataset_ids, mounts)
+    on_c = off_c = null_c = other_c = dtx_c = 0
+    off_tot = 0
+    reason_accum: dict[str, dict[str, Any]] = {}
+    res_off_sum = 0
+    unk_off_sum = 0
+
+    for ar in (activation_per_ds or {}).values():
+        if not isinstance(ar, dict):
+            continue
+        fn = ar.get("funnel") or {}
+        on_c += int(fn.get("flag_on_cnt") or 0)
+        off_c += int(fn.get("flag_off_cnt") or 0)
+        null_c += int(fn.get("flag_null_cnt") or 0)
+        other_c += int(fn.get("flag_other_cnt") or 0)
+        dtx_c += int(fn.get("dtx_excluded_rows") or 0)
+        ob = ar.get("off_breakdown") or {}
+        off_tot += int(ob.get("off_total") or 0)
+        res_off_sum += int(ob.get("residual_off_cnt") or 0)
+        unk_off_sum += int(ob.get("unfilled_off_unknown_cnt") or 0)
+        for r_item in ob.get("reasons") or []:
+            if not r_item.get("available"):
+                continue
+            cid = str(r_item.get("condition_id") or r_item.get("short_label") or "")
+            if cid not in reason_accum:
+                reason_accum[cid] = {"name": str(r_item.get("short_label") or cid), "value": 0}
+            reason_accum[cid]["value"] += int(r_item.get("cnt") or 0)
+
+    pie_cats: list[dict[str, Any]] = []
+    for lbl, cnt in (
+        ("生效 (ON=1)", on_c),
+        ("未生效 (OFF=0)", off_c),
+        ("标志位为空 (NULL)", null_c),
+        ("DTX 排除 (resourceDtxStatus≠0)", dtx_c),
+        ("其他异常值", other_c),
+    ):
+        if cnt > 0:
+            pie_cats.append({"name": lbl, "value": cnt})
+    pie_tot = sum(int(c["value"]) for c in pie_cats)
+    if pie_tot > 0:
+        for c in pie_cats:
+            c["pct"] = round(int(c["value"]) / pie_tot * 100.0, 2)
+
+    pie_spec = build_pie_or_bar_chart_spec(
+        artifact_id="pending",
+        title=f"{flag_field} (SPF 生效状态) 构成统计",
+        categories=pie_cats,
+        dataset_labels=labels,
+        drill_level=DrillLevel.RECORD,
+        mutually_exclusive=True,
+        force_bar=False,
+        coverage_status=cov_status,
+    )
+    pie_art = _register_workflow_chart_spec(
+        rt,
+        spec=pie_spec,
+        dataset_ids=dataset_ids,
+        metrics=[flag_field],
+        drill_level=DrillLevel.RECORD,
+        row_count=pie_tot,
+        brief_highlights=f"已生成 {flag_field} SPF 生效状态环形图（where={where_sql}，样本={pie_tot}）",
+        scope=scope,
+        op="spf_pie",
+        qfp_payload={"tool": "wf_chart", "wf": "spf_pie", "ds": sorted(dataset_ids), "where": where_sql, "flag": flag_field},
+    )
+
+    bar_cats: list[dict[str, Any]] = []
+    for item in reason_accum.values():
+        v = int(item["value"])
+        bar_cats.append(
+            {
+                "name": item["name"],
+                "value": v,
+                "pct": round((v / off_tot) * 100.0, 2) if off_tot > 0 else 0.0,
+            }
+        )
+    if res_off_sum > 0:
+        bar_cats.append(
+            {
+                "name": "残余待查 (5条件全满足)",
+                "value": res_off_sum,
+                "pct": round((res_off_sum / off_tot) * 100.0, 2) if off_tot > 0 else 0.0,
+            }
+        )
+    if unk_off_sum > 0:
+        bar_cats.append(
+            {
+                "name": "条件列缺失/为空未明",
+                "value": unk_off_sum,
+                "pct": round((unk_off_sum / off_tot) * 100.0, 2) if off_tot > 0 else 0.0,
+            }
+        )
+    bar_spec = build_pie_or_bar_chart_spec(
+        artifact_id="pending",
+        title=f"SPF 未生效原因非互斥拆解（OFF 总计 {off_tot} 条）",
+        categories=bar_cats,
+        dataset_labels=labels,
+        drill_level=DrillLevel.RECORD,
+        mutually_exclusive=False,
+        force_bar=True,
+        coverage_status=cov_status,
+    )
+    bar_art = _register_workflow_chart_spec(
+        rt,
+        spec=bar_spec,
+        dataset_ids=dataset_ids,
+        metrics=[flag_field],
+        drill_level=DrillLevel.RECORD,
+        row_count=off_tot,
+        brief_highlights=f"已生成 SPF 未生效 5 条件漏斗柱状图（where={where_sql}，OFF={off_tot}）",
+        scope=scope,
+        op="spf_off_funnel_bar",
+        qfp_payload={"tool": "wf_chart", "wf": "spf_bar", "ds": sorted(dataset_ids), "where": where_sql, "flag": flag_field},
+    )
+    return [pie_art, bar_art]
 
 
 def _extract_spf_residual_metrics(activation_per_ds: dict[str, Any]) -> tuple[float, float, float | None, float | None]:
@@ -2993,10 +3345,86 @@ def _exec_domain_workflow(
 
     where_raw = params.get("where_sql")
     is_custom_where = bool(where_raw and str(where_raw).strip().upper() not in ("TRUE", "1=1"))
-    clean_where = validate_where_fragment(str(where_raw), view="v_l1_srs_valid") if where_raw else "TRUE"
+    clean_where = validate_safe_where_fragment(str(where_raw), view="v_l1_srs_valid") if where_raw else "TRUE"
 
     if workflow == "spf_audit":
         flag_field = str(params.get("flag_field") or "codeUsrSpfFlag")
+
+        # REG-P1-04：前置检查 SPF 核心状态列是否存在且非全空（严禁缺列/全 NULL 误报 0% 或“主开关关闭/SINR不达标”）
+        spf_col_check = _check_spf_core_columns(
+            rt,
+            dataset_ids=dataset_ids,
+            flag_field=flag_field,
+            where_sql=clean_where,
+            mounts=mounts,
+            scope=scope,
+        )
+        if not spf_col_check["spf_columns_available"]:
+            boundary_note = "当前日志未采集/未携带 SPF 核心状态列，无法计算生效率"
+            scanned_n = int(spf_col_check.get("scanned_rows") or 0)
+            missing_cols = list(spf_col_check.get("missing_spf_columns") or [flag_field, "srsSpfSwitch"])
+            claims_missing: dict[str, ClaimableMetric] = {
+                "$.scanned_rows": _make_claim(
+                    path="$.scanned_rows",
+                    value=scanned_n,
+                    unit="条",
+                    label="已扫描有效 L1 SRS 记录数（缺 SPF 核心状态列）",
+                    digest=digest,
+                    sample_size=scanned_n,
+                    coverage_status="partial",
+                )
+            }
+            norm_summary_missing: dict[str, Any] = {
+                "op": "domain_workflow",
+                "workflow": "spf_audit",
+                "where_sql": clean_where,
+                "flag_field": flag_field,
+                "spf_columns_available": False,
+                "missing_spf_columns": missing_cols,
+                "flag_col_present": bool(spf_col_check.get("flag_col_present")),
+                "flag_non_null_cnt": int(spf_col_check.get("flag_non_null_cnt") or 0),
+                "switch_col_present": bool(spf_col_check.get("switch_col_present")),
+                "switch_non_null_cnt": int(spf_col_check.get("switch_non_null_cnt") or 0),
+                "scanned_rows": scanned_n,
+                "boundary_note": boundary_note,
+                "sounding_round_on_ratio": None,
+                "record_on_ratio": None,
+                "residual_off_ratio": None,
+                "residual_off_of_evaluated_ratio": None,
+                "child_chart_refs": [],
+                "child_chart_artifact_ids": [],
+                "chart_artifact_ids": [],
+            }
+            return rt.register_artifact(
+                tool_name="stat_tool",
+                op="domain_workflow:spf_audit",
+                evidence_type=EvidenceType.ACTIVATION_RATIO,
+                grain=DrillLevel.SOUNDING_ROUND,
+                coverage_status="partial",
+                query_fingerprint=qfp,
+                semantic_fingerprint=compute_semantic_fingerprint(
+                    tool_name="stat_tool",
+                    op="domain_workflow:spf_audit",
+                    dataset_ids=dataset_ids,
+                    metrics=[flag_field],
+                    evidence_type=EvidenceType.ACTIVATION_RATIO,
+                    drill_level=DrillLevel.SOUNDING_ROUND,
+                    scope=scope,
+                ),
+                row_count=scanned_n,
+                brief_highlights=(
+                    f"{boundary_note}（缺失/全空列: {', '.join(missing_cols)}，共扫描 {scanned_n} 条记录；"
+                    "严禁据此推断 0% 生效、主开关关闭或 SINR 不达标）"
+                ),
+                summary_dict=norm_summary_missing,
+                claimable_metrics=claims_missing,
+                limitations=[
+                    f"{boundary_note}（缺失/全空列: {', '.join(missing_cols)}）。"
+                    "严禁将缺列或全 NULL 误判为 0% 生效、主开关关闭或 SINR 不达标。"
+                ],
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
         if not is_custom_where:
             delegated = run_compute_stats(
                 rt,
@@ -3008,15 +3436,56 @@ def _exec_domain_workflow(
             )
             act_map = delegated.summary_dict.get("activation") or {}
             res_ratio, res_eval_ratio, sr_on, rc_on = _extract_spf_residual_metrics(act_map)
+
+            # REG-P1-01：无损产出 SPF 生效状态饼图 + 5 条件 OFF 漏斗柱状图 (>=2 张原生 ChartSpec)
+            spf_chart_arts: list[ToolArtifact] = []
+            try:
+                spf_chart_arts.append(
+                    run_render_chart(
+                        rt,
+                        chart_type=ChartType.PIE,
+                        dataset_ids=dataset_ids,
+                        metric=flag_field,
+                        category_field=flag_field,
+                        drill_level=DrillLevel.RECORD,
+                        mounts=mounts,
+                        scope=scope,
+                    )
+                )
+            except Exception:
+                pass
+            try:
+                spf_chart_arts.append(
+                    run_render_chart(
+                        rt,
+                        chart_type=ChartType.BAR,
+                        dataset_ids=dataset_ids,
+                        metric=flag_field,
+                        category_field="spf_off_reasons",
+                        mutually_exclusive=False,
+                        drill_level=DrillLevel.RECORD,
+                        mounts=mounts,
+                        scope=scope,
+                    )
+                )
+            except Exception:
+                pass
+            child_refs, child_ids = _pack_child_chart_refs(spf_chart_arts)
+
             norm_summary = dict(delegated.summary_dict)
             norm_summary["op"] = "domain_workflow"
             norm_summary["workflow"] = "spf_audit"
             norm_summary["where_sql"] = clean_where
+            norm_summary["spf_columns_available"] = True
             norm_summary["delegated_artifact_id"] = delegated.artifact_id
             norm_summary["residual_off_ratio"] = res_ratio
             norm_summary["residual_off_of_evaluated_ratio"] = res_eval_ratio
             norm_summary["sounding_round_on_ratio"] = sr_on
             norm_summary["record_on_ratio"] = rc_on
+            norm_summary["child_chart_refs"] = child_refs
+            norm_summary["child_chart_artifact_ids"] = child_ids
+            norm_summary["chart_artifact_ids"] = child_ids
+
             norm_claims = _select_top_claims(
                 delegated.claimable_metrics,
                 digest=digest,
@@ -3034,8 +3503,11 @@ def _exec_domain_workflow(
                     "flag_off_cnt",
                     "reasons[0]",
                     "reasons[1]",
+                    "reasons[2]",
+                    "reasons[3]",
+                    "reasons[4]",
                 ),
-                max_claims=MAX_STAT_CLAIMS - 1,
+                max_claims=MAX_DOMAIN_WORKFLOW_CLAIMS - 1,
             )
             norm_claims["$.residual_off_ratio"] = _make_claim(
                 path="$.residual_off_ratio",
@@ -3064,28 +3536,29 @@ def _exec_domain_workflow(
                     scope=scope,
                 ),
                 row_count=delegated.row_count,
-                brief_highlights=f"{delegated.brief_highlights} | residual_off_ratio={res_ratio:.4f}",
+                brief_highlights=(
+                    f"{delegated.brief_highlights} | residual_off_ratio={res_ratio:.4f}"
+                    f" | 已产出 {len(child_ids)} 张套图"
+                ),
                 summary_dict=norm_summary,
                 claimable_metrics=norm_claims,
                 limitations=list(delegated.limitations),
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        # 自定义 where_sql 切片下的零拷贝视图过滤 SPF 审计
+        # 自定义 where_sql 切片下的零拷贝视图过滤 SPF 审计（同步产出 2 张原生图表）
         sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
         per_ds: dict[str, Any] = {}
         claims: dict[str, ClaimableMetric] = {}
         limitations: list[str] = []
         row_count = 0
         cov_status: Literal["complete", "partial"] = "complete"
-        with open_session_duckdb(
-            rt.db,
+        with _open_session_duckdb_compat(
+            rt,
             dataset_ids=dataset_ids,
             mounts=mounts,
             scope=scope,
             catalog_sentinels=sentinels_map,
-            threads=rt.settings.duckdb_threads,
-            memory_limit=rt.settings.duckdb_memory_limit,
         ) as (con, meta):
             if _check_audit_row_count(con, meta) > 0:
                 cov_status = "partial"
@@ -3100,6 +3573,18 @@ def _exec_domain_workflow(
                 if ar.get("available"):
                     row_count += int(ar["record"]["total"])
         res_ratio, res_eval_ratio, sr_on, rc_on = _extract_spf_residual_metrics(per_ds)
+        spf_where_charts = _build_spf_charts_from_activation(
+            rt,
+            activation_per_ds=per_ds,
+            flag_field=flag_field,
+            dataset_ids=dataset_ids,
+            mounts=mounts,
+            scope=scope,
+            where_sql=clean_where,
+            cov_status=cov_status,
+        )
+        child_refs, child_ids = _pack_child_chart_refs(spf_where_charts)
+
         claims["$.residual_off_ratio"] = _make_claim(
             path="$.residual_off_ratio",
             value=res_ratio,
@@ -3137,11 +3622,15 @@ def _exec_domain_workflow(
             "workflow": "spf_audit",
             "where_sql": clean_where,
             "flag_field": flag_field,
+            "spf_columns_available": True,
             "activation": per_ds,
             "residual_off_ratio": res_ratio,
             "residual_off_of_evaluated_ratio": res_eval_ratio,
             "sounding_round_on_ratio": sr_on,
             "record_on_ratio": rc_on,
+            "child_chart_refs": child_refs,
+            "child_chart_artifact_ids": child_ids,
+            "chart_artifact_ids": child_ids,
         }
         return rt.register_artifact(
             tool_name="stat_tool",
@@ -3162,7 +3651,7 @@ def _exec_domain_workflow(
             row_count=row_count,
             brief_highlights=(
                 f"spf_audit(where={clean_where}): N={row_count}, 轮发去重占比={sr_on}, "
-                f"记录级占比={rc_on}, residual_off_ratio={res_ratio:.4f}"
+                f"记录级占比={rc_on}, residual_off_ratio={res_ratio:.4f} | 已产出 {len(child_ids)} 张套图"
             ),
             summary_dict=norm_summary,
             claimable_metrics=claims,
@@ -3182,11 +3671,38 @@ def _exec_domain_workflow(
                 mounts=mounts,
                 scope=scope,
             )
+            cp_charts: list[ToolArtifact] = []
+            cp_scan = delegated.summary_dict.get("changepoint_scan") if isinstance(delegated.summary_dict, dict) else {}
+            cp_markers = (
+                cp_scan.get("clustered_events") or cp_scan.get("changepoints") or []
+                if isinstance(cp_scan, dict)
+                else []
+            )
+            try:
+                cp_charts.append(
+                    run_render_chart(
+                        rt,
+                        chart_type=ChartType.SCATTER,
+                        dataset_ids=dataset_ids,
+                        metric=metrics_list[0],
+                        drill_level=DrillLevel.RESOURCE,
+                        changepoint_markers=cp_markers if isinstance(cp_markers, list) else None,
+                        mounts=mounts,
+                        scope=scope,
+                    )
+                )
+            except Exception:
+                pass
+            child_refs, child_ids = _pack_child_chart_refs(cp_charts)
+
             norm_summary = dict(delegated.summary_dict)
             norm_summary["op"] = "domain_workflow"
             norm_summary["workflow"] = "changepoint"
             norm_summary["where_sql"] = clean_where
             norm_summary["delegated_artifact_id"] = delegated.artifact_id
+            norm_summary["child_chart_refs"] = child_refs
+            norm_summary["child_chart_artifact_ids"] = child_ids
+            norm_summary["chart_artifact_ids"] = child_ids
             norm_claims = _select_top_claims(
                 delegated.claimable_metrics,
                 digest=digest,
@@ -3201,6 +3717,7 @@ def _exec_domain_workflow(
                     "clustered_events[1]",
                     "cross_cell_divergences[0]",
                 ),
+                max_claims=MAX_DOMAIN_WORKFLOW_CLAIMS,
             )
             return rt.register_artifact(
                 tool_name="stat_tool",
@@ -3227,20 +3744,24 @@ def _exec_domain_workflow(
             )
 
         sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
-        with open_session_duckdb(
-            rt.db,
+        cp_where_charts: list[ToolArtifact] = []
+        with _open_session_duckdb_compat(
+            rt,
             dataset_ids=dataset_ids,
             mounts=mounts,
             scope=scope,
             catalog_sentinels=sentinels_map,
-            threads=rt.settings.duckdb_threads,
-            memory_limit=rt.settings.duckdb_memory_limit,
         ) as (con, meta):
             cov_status = "partial" if _check_audit_row_count(con, meta) > 0 else "complete"
             con.execute("ALTER VIEW v_l1_srs_valid RENAME TO __base_v_l1_srs_valid;")
             con.execute(
                 f"CREATE TEMP VIEW v_l1_srs_valid AS SELECT * FROM __base_v_l1_srs_valid WHERE ({clean_where});"
             )
+            if _view_exists(con, "v_l1_srs_raw"):
+                con.execute("ALTER VIEW v_l1_srs_raw RENAME TO __base_v_l1_srs_raw;")
+                con.execute(
+                    f"CREATE TEMP VIEW v_l1_srs_raw AS SELECT * FROM __base_v_l1_srs_raw WHERE ({clean_where});"
+                )
             avail = set(_describe_view_cols(con, "v_l1_srs_valid").keys())
             m0 = next((x for x in metrics_list if x in avail), metrics_list[0])
             cp = scan_changepoints(
@@ -3250,6 +3771,35 @@ def _exec_domain_workflow(
                 available_cols=avail,
                 actual_time_range=meta.get("actual_time_range"),
             )
+            if m0 in avail and "radio_slot" in avail:
+                try:
+                    sc_spec = build_scatter_chart_spec(
+                        con,
+                        artifact_id="pending",
+                        metric=m0,
+                        dataset_labels=rt.get_dataset_labels(dataset_ids, mounts),
+                        available_cols=avail,
+                        sentinels=sentinels_map.get(m0),
+                        drill_level=DrillLevel.RESOURCE,
+                        changepoint_markers=cp.get("clustered_events") or cp.get("changepoints") or None,
+                    )
+                    cp_where_charts.append(
+                        _register_workflow_chart_spec(
+                            rt,
+                            spec=sc_spec,
+                            dataset_ids=dataset_ids,
+                            metrics=[m0],
+                            drill_level=DrillLevel.RESOURCE,
+                            row_count=sum(len(s.data) for s in sc_spec.series),
+                            brief_highlights=f"已生成 {m0} 变点散点图（where={clean_where}）",
+                            scope=scope,
+                            op="changepoint_scatter",
+                            qfp_payload={"tool": "wf_chart", "wf": "cp_sc", "ds": sorted(dataset_ids), "m": m0, "where": clean_where},
+                        )
+                    )
+                except Exception:
+                    pass
+        child_refs, child_ids = _pack_child_chart_refs(cp_where_charts)
         ep_cnt = int(cp.get("event_cluster_count") or 0)
         tot_samples = int(cp.get("total_samples") or 0)
         claims = {
@@ -3295,6 +3845,9 @@ def _exec_domain_workflow(
                 "workflow": "changepoint",
                 "where_sql": clean_where,
                 "changepoint_scan": cp,
+                "child_chart_refs": child_refs,
+                "child_chart_artifact_ids": child_ids,
+                "chart_artifact_ids": child_ids,
             },
             claimable_metrics=claims,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -3304,21 +3857,27 @@ def _exec_domain_workflow(
         flag_field = str(params.get("feature_flag_field") or params.get("flag_field") or "codeUsrSpfFlag")
         target_ambrs = params.get("target_ambrs")
         focus_mode = str(params.get("focus_mode") or "full")
+        eff_scope, where_ambrs = _apply_where_to_scope_best_effort(scope, clean_where)
+        eff_target_ambrs = list(target_ambrs) if target_ambrs else where_ambrs
         delegated, chart_arts = run_joint_ambr_analysis(
             rt,
             dataset_ids=dataset_ids,
             feature_flag_field=flag_field,
-            target_ambrs=list(target_ambrs) if target_ambrs else None,
+            target_ambrs=eff_target_ambrs,
             mounts=mounts,
-            scope=scope,
+            scope=eff_scope,
             focus_mode=focus_mode,
         )
+        # REG-P1-03：无损透传全部 15 张跨层联动图 ArtifactRef 及完整 60+ 核心指标 Claim
+        child_refs, child_ids = _pack_child_chart_refs(chart_arts)
         norm_summary = dict(delegated.summary_dict)
         norm_summary["op"] = "domain_workflow"
         norm_summary["workflow"] = "joint_l1_l2"
         norm_summary["where_sql"] = clean_where
         norm_summary["delegated_artifact_id"] = delegated.artifact_id
-        norm_summary["chart_artifact_ids"] = [ca.artifact_id for ca in chart_arts]
+        norm_summary["child_chart_refs"] = child_refs
+        norm_summary["child_chart_artifact_ids"] = child_ids
+        norm_summary["chart_artifact_ids"] = child_ids
         norm_claims = _select_top_claims(
             delegated.claimable_metrics,
             digest=digest,
@@ -3331,6 +3890,7 @@ def _exec_domain_workflow(
                 "on_ratio",
                 "total_ambr_count",
             ),
+            max_claims=max(MAX_DOMAIN_WORKFLOW_CLAIMS, len(delegated.claimable_metrics)),
         )
         return rt.register_artifact(
             tool_name="stat_tool",
@@ -3346,10 +3906,10 @@ def _exec_domain_workflow(
                 metrics=["ambr", "spectral_efficiency"],
                 evidence_type=EvidenceType.JOINT_L1_L2_ANALYSIS,
                 drill_level=DrillLevel.SEGMENT,
-                scope=scope,
+                scope=eff_scope,
             ),
             row_count=delegated.row_count,
-            brief_highlights=delegated.brief_highlights,
+            brief_highlights=f"{delegated.brief_highlights} | 已无损透传 {len(child_ids)} 张跨层联动图",
             summary_dict=norm_summary,
             claimable_metrics=norm_claims,
             limitations=list(delegated.limitations),
@@ -3369,11 +3929,47 @@ def _exec_domain_workflow(
                 mounts=mounts,
                 scope=scope,
             )
+            # REG-P1-02：无损产出 NI 时序散点图 + Slot×Sym×Ktc×RB 二维时频热力图 (>=2 张原生 ChartSpec)
+            cli_charts: list[ToolArtifact] = []
+            try:
+                cli_charts.append(
+                    run_render_chart(
+                        rt,
+                        chart_type=ChartType.SCATTER,
+                        dataset_ids=dataset_ids,
+                        metric=metric,
+                        drill_level=DrillLevel.RESOURCE,
+                        mounts=mounts,
+                        scope=scope,
+                    )
+                )
+            except Exception:
+                pass
+            try:
+                cli_charts.append(
+                    run_render_chart(
+                        rt,
+                        chart_type=ChartType.HEATMAP,
+                        dataset_ids=dataset_ids,
+                        metric=metric,
+                        drill_level=DrillLevel.SYM_RB,
+                        agg_func="p50",
+                        mounts=mounts,
+                        scope=scope,
+                    )
+                )
+            except Exception:
+                pass
+            child_refs, child_ids = _pack_child_chart_refs(cli_charts)
+
             norm_summary = dict(delegated.summary_dict)
             norm_summary["op"] = "domain_workflow"
             norm_summary["workflow"] = "tdd_cli"
             norm_summary["where_sql"] = clean_where
             norm_summary["delegated_artifact_id"] = delegated.artifact_id
+            norm_summary["child_chart_refs"] = child_refs
+            norm_summary["child_chart_artifact_ids"] = child_ids
+            norm_summary["chart_artifact_ids"] = child_ids
             norm_claims = _select_top_claims(
                 delegated.claimable_metrics,
                 digest=digest,
@@ -3385,6 +3981,7 @@ def _exec_domain_workflow(
                     "subgroups[0]",
                     "subgroups[1]",
                 ),
+                max_claims=MAX_DOMAIN_WORKFLOW_CLAIMS,
             )
             return rt.register_artifact(
                 tool_name="stat_tool",
@@ -3403,26 +4000,35 @@ def _exec_domain_workflow(
                     scope=scope,
                 ),
                 row_count=delegated.row_count,
-                brief_highlights=delegated.brief_highlights,
+                brief_highlights=f"{delegated.brief_highlights} | 已产出 {len(child_ids)} 张时频干扰套图",
                 summary_dict=norm_summary,
                 claimable_metrics=norm_claims,
                 limitations=list(delegated.limitations),
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        # 带自定义 where_sql 切片的 TDD CLI 符号衰减扫描
+        # 带自定义 where_sql 切片的 TDD CLI 符号衰减扫描（同步产出 NI 散点 + 2D Slot×Sym×Ktc×RB 热力图）
         sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
-        with open_session_duckdb(
-            rt.db,
+        cli_where_charts: list[ToolArtifact] = []
+        with _open_session_duckdb_compat(
+            rt,
             dataset_ids=dataset_ids,
             mounts=mounts,
             scope=scope,
             catalog_sentinels=sentinels_map,
-            threads=rt.settings.duckdb_threads,
-            memory_limit=rt.settings.duckdb_memory_limit,
         ) as (con, meta):
             cov_status = "partial" if _check_audit_row_count(con, meta) > 0 else "complete"
+            con.execute("ALTER VIEW v_l1_srs_valid RENAME TO __base_v_l1_srs_valid;")
+            con.execute(
+                f"CREATE TEMP VIEW v_l1_srs_valid AS SELECT * FROM __base_v_l1_srs_valid WHERE ({clean_where});"
+            )
+            if _view_exists(con, "v_l1_srs_raw"):
+                con.execute("ALTER VIEW v_l1_srs_raw RENAME TO __base_v_l1_srs_raw;")
+                con.execute(
+                    f"CREATE TEMP VIEW v_l1_srs_raw AS SELECT * FROM __base_v_l1_srs_raw WHERE ({clean_where});"
+                )
             col_types = _describe_view_cols(con, "v_l1_srs_valid")
+            avail = set(col_types.keys())
             rm = _resolve_col_name(metric, col_types) or metric
             mq = sql_ident(rm)
             rows_sym = con.execute(
@@ -3431,11 +4037,69 @@ def _exec_domain_workflow(
                        QUANTILE_CONT(TRY_CAST({mq} AS DOUBLE), 0.50) AS p50,
                        COUNT({mq}) AS n
                 FROM v_l1_srs_valid
-                WHERE ({clean_where}) AND symIdx IS NOT NULL AND {mq} IS NOT NULL
+                WHERE symIdx IS NOT NULL AND {mq} IS NOT NULL
                 GROUP BY 1
                 ORDER BY 1
                 """
             ).fetchall()
+            labels_cli = rt.get_dataset_labels(dataset_ids, mounts)
+            if rm in avail and "radio_slot" in avail:
+                try:
+                    sc_spec = build_scatter_chart_spec(
+                        con,
+                        artifact_id="pending",
+                        metric=rm,
+                        dataset_labels=labels_cli,
+                        available_cols=avail,
+                        sentinels=sentinels_map.get(rm),
+                        drill_level=DrillLevel.RESOURCE,
+                    )
+                    cli_where_charts.append(
+                        _register_workflow_chart_spec(
+                            rt,
+                            spec=sc_spec,
+                            dataset_ids=dataset_ids,
+                            metrics=[rm],
+                            drill_level=DrillLevel.RESOURCE,
+                            row_count=sum(len(s.data) for s in sc_spec.series),
+                            brief_highlights=f"已生成 {rm} 时序散点图（where={clean_where}）",
+                            scope=scope,
+                            op="tdd_cli_scatter",
+                            qfp_payload={"tool": "wf_chart", "wf": "cli_sc", "ds": sorted(dataset_ids), "m": rm, "where": clean_where},
+                        )
+                    )
+                except Exception:
+                    pass
+                try:
+                    m_unit = rt.catalog.get_field_unit(rm, "l1_srs") or ""
+                    hm_spec = build_heatmap_chart_spec(
+                        con,
+                        artifact_id="pending",
+                        metric=rm,
+                        dataset_labels=labels_cli,
+                        available_cols=avail,
+                        drill_level=DrillLevel.SYM_RB,
+                        agg_func="p50",
+                        metric_unit=m_unit,
+                    )
+                    cli_where_charts.append(
+                        _register_workflow_chart_spec(
+                            rt,
+                            spec=hm_spec,
+                            dataset_ids=dataset_ids,
+                            metrics=[rm],
+                            drill_level=DrillLevel.SYM_RB,
+                            row_count=sum(len(s.data) for s in hm_spec.series),
+                            brief_highlights=f"已生成 {rm} Slot×Sym×Ktc×RB 2D 时频热力图（where={clean_where}）",
+                            scope=scope,
+                            op="tdd_cli_heatmap",
+                            qfp_payload={"tool": "wf_chart", "wf": "cli_hm", "ds": sorted(dataset_ids), "m": rm, "where": clean_where},
+                        )
+                    )
+                except Exception:
+                    pass
+
+        child_refs, child_ids = _pack_child_chart_refs(cli_where_charts)
         sym_list = [(int(r[0]), float(r[1]), int(r[2])) for r in rows_sym if r[0] is not None and r[1] is not None]
         n_tot = sum(x[2] for x in sym_list)
         det = _detect_tdd_remote_cli_decay(sym_list)
@@ -3474,6 +4138,7 @@ def _exec_domain_workflow(
                     if det
                     else "未检出明显前序到后序符号衰减指纹"
                 )
+                + f" | 已产出 {len(child_ids)} 张时频干扰套图"
             ),
             summary_dict={
                 "op": "domain_workflow",
@@ -3481,6 +4146,9 @@ def _exec_domain_workflow(
                 "where_sql": clean_where,
                 "tdd_remote_cli_fingerprint": det or {"detected": False},
                 "rows": [{"symIdx": s, "p50": round(p, 4), "n": n} for s, p, n in sym_list],
+                "child_chart_refs": child_refs,
+                "child_chart_artifact_ids": child_ids,
+                "chart_artifact_ids": child_ids,
             },
             claimable_metrics=claims,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -3491,27 +4159,66 @@ def _exec_domain_workflow(
     event_anchor = params.get("event_anchor")
     peer_cell = params.get("peer_cell")
     scan_all = bool(params.get("scan_all", True))
+    eff_scope, _ = _apply_where_to_scope_best_effort(scope, clean_where)
     delegated = run_analyze_series(
         rt,
         op=AnalyzeSeriesOp.COUPLING,
         dataset_ids=dataset_ids,
         metrics=[metric],
         mounts=mounts,
-        scope=scope,
+        scope=eff_scope,
         event_anchor=event_anchor,
         scan_all=scan_all,
         peer_cell=peer_cell,
     )
+    ta_charts: list[ToolArtifact] = []
+    sd_del = delegated.summary_dict if isinstance(delegated.summary_dict, dict) else {}
+    sb = sd_del.get("series_bundle") or sd_del.get("coupling_series_bundle")
+    if isinstance(sb, dict) and sb.get("primary_series"):
+        try:
+            ta_charts.append(
+                render_causal_coupling_chart(
+                    rt,
+                    series_bundle=sb,
+                    dataset_ids=dataset_ids,
+                    drill_level=DrillLevel.CELL,
+                    mounts=mounts,
+                    scope=eff_scope,
+                )
+            )
+        except Exception:
+            pass
+    if not ta_charts:
+        try:
+            ta_charts.append(
+                run_render_chart(
+                    rt,
+                    chart_type=ChartType.SCATTER,
+                    dataset_ids=dataset_ids,
+                    metric=metric,
+                    drill_level=DrillLevel.RESOURCE,
+                    mounts=mounts,
+                    scope=eff_scope,
+                )
+            )
+        except Exception:
+            pass
+    child_refs, child_ids = _pack_child_chart_refs(ta_charts)
+
     norm_summary = dict(delegated.summary_dict)
     norm_summary["op"] = "domain_workflow"
     norm_summary["workflow"] = "ta_causal"
     norm_summary["where_sql"] = clean_where
     norm_summary["delegated_artifact_id"] = delegated.artifact_id
+    norm_summary["child_chart_refs"] = child_refs
+    norm_summary["child_chart_artifact_ids"] = child_ids
+    norm_summary["chart_artifact_ids"] = child_ids
     norm_claims = _select_top_claims(
         delegated.claimable_metrics,
         digest=digest,
         default_sample_size=delegated.row_count,
         priority_keywords=("causal", "did", "co_moving", "spearman", "lag", "flip"),
+        max_claims=MAX_DOMAIN_WORKFLOW_CLAIMS,
     )
     return rt.register_artifact(
         tool_name="stat_tool",
@@ -3527,7 +4234,7 @@ def _exec_domain_workflow(
             metrics=[metric],
             evidence_type=EvidenceType.METRIC_COUPLING,
             drill_level=DrillLevel.RESOURCE,
-            scope=scope,
+            scope=eff_scope,
         ),
         row_count=delegated.row_count,
         brief_highlights=delegated.brief_highlights,
@@ -3650,6 +4357,7 @@ __all__ = [
     "ks_2samp_test",
     "bootstrap_diff_ci",
     "validate_where_fragment",
+    "validate_safe_where_fragment",
     "rf_linear_power_mean",
     "quantile_linear",
     "pearson_corr",
