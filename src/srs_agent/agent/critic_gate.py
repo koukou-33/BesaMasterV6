@@ -101,7 +101,7 @@ _DBM_FIELD_RE = re.compile(
 )
 
 _RELATIVE_DIFF_RE = re.compile(
-    r"(?:delta|diff|gain|gap|std|iqr|ratio|pct|rate|skew|corr|p_value|z_score|cliffs|ks_)",
+    r"(?:delta|diff|gain|gap|spread|range|std|stddev|var|mad|iqr|ratio|pct|rate|skew|corr|p_value|z_score|cliffs|ks_)",
     re.IGNORECASE,
 )
 

@@ -137,17 +137,22 @@ _BINDER_COL_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 
 class SqlColumnNotFoundError(ValueError):
-    """DuckDB BinderException 缺列异常，携带基于真实活跃视图列与字典别名排序的 Top-5 候选列。"""
+    """DuckDB BinderException 缺列异常，携带基于目标视图真实列排序的 Top-5 候选列及跨视图跳转提示。"""
 
     def __init__(
         self,
         missing_col: str,
         suggestions: list[dict[str, Any]],
         message: str = "",
+        *,
+        referenced_views: Iterable[str] | None = None,
+        other_views_with_col: list[str] | None = None,
     ) -> None:
         self.missing_col = missing_col
         self.suggestions = list(suggestions)
         self.candidate_columns = [str(s.get("column") or "") for s in self.suggestions if s.get("column")]
+        self.referenced_views = [str(v) for v in (referenced_views or []) if str(v).strip()]
+        self.other_views_with_col = [str(v) for v in (other_views_with_col or []) if str(v).strip()]
         if not message:
             parts: list[str] = []
             for s in self.suggestions:
@@ -162,15 +167,29 @@ class SqlColumnNotFoundError(ValueError):
                     parts.append(f"{col}({unit})")
                 elif col:
                     parts.append(col)
+            view_ctx = f"（目标视图: {', '.join(self.referenced_views)}）" if self.referenced_views else ""
+            cross_view_hint = (
+                f"提示：列 '{missing_col}' 存在于其他活跃视图 ({', '.join(self.other_views_with_col)})，"
+                f"如需查询该原始列请改查对应视图。"
+                if self.other_views_with_col
+                else ""
+            )
             if parts:
                 message = (
-                    f"SQL 列名不存在: '{missing_col}'。"
-                    f"活跃视图中最相似的 Top-{len(parts)} 候选列: {', '.join(parts)}。"
+                    f"SQL 列名不存在: '{missing_col}'{view_ctx}。"
+                    f"该视图中最相似的 Top-{len(parts)} 候选列: {', '.join(parts)}。"
+                    f"{cross_view_hint}"
                     "请核对真实列名后改写 SQL（含方括号的数组展开列请使用双引号，如 \"postSinrPerUe[0]\"）。"
+                )
+            elif cross_view_hint:
+                message = (
+                    f"SQL 列名不存在: '{missing_col}'{view_ctx}。{cross_view_hint}"
+                    "或调用 discover_workspace 检索当前视图真实列名。"
                 )
             else:
                 message = (
-                    f"SQL 列名不存在: '{missing_col}'。请先调用 discover_workspace 检索真实列名后再重写 SQL。"
+                    f"SQL 列名不存在: '{missing_col}'{view_ctx}。该列在当前数据集中可能不存在，"
+                    "请先调用 discover_workspace 检索真实列名后再重写 SQL。"
                 )
         super().__init__(message)
 
@@ -859,21 +878,53 @@ def run_safe_sql_tool(
         except duckdb.BinderException as exc:
             missing_col = parse_missing_column_from_binder_error(str(exc))
             if missing_col:
-                all_active_cols: list[str] = []
-                for cols_list in real_view_cols_by_view.values():
-                    all_active_cols.extend(cols_list)
-                suggestions = rank_similar_columns(missing_col, all_active_cols, catalog=rt.catalog, top_k=5)
+                ref_views_sorted = sorted(plan.referenced_views)
+                missing_low = missing_col.lower()
+                scoped_cols: list[str] = []
+                if ref_views_sorted:
+                    for vname in ref_views_sorted:
+                        for c_name in real_view_cols_by_view.get(vname) or []:
+                            if str(c_name).lower() != missing_low:
+                                scoped_cols.append(c_name)
+                if not scoped_cols:
+                    for cols_list in real_view_cols_by_view.values():
+                        for c_name in cols_list:
+                            if str(c_name).lower() != missing_low:
+                                scoped_cols.append(c_name)
+                other_views_set: set[str] = set()
+                for vname, cols_list in real_view_cols_by_view.items():
+                    if vname not in plan.referenced_views and any(
+                        str(c_name).lower() == missing_low for c_name in cols_list
+                    ):
+                        other_views_set.add(vname)
+                for vname, rec in recipes.items():
+                    if (
+                        vname not in plan.referenced_views
+                        and view_enabled.get(vname, False)
+                        and isinstance(rec, dict)
+                        and any(str(c_name).lower() == missing_low for c_name in (rec.get("columns") or []))
+                    ):
+                        other_views_set.add(vname)
+                other_views_with_col = sorted(other_views_set)
+                suggestions = rank_similar_columns(missing_col, scoped_cols, catalog=rt.catalog, top_k=5)
                 rt.logger.emit(
                     "tool_exec",
                     "sql_column_not_found",
                     {
                         "sql": sql,
                         "missing_col": missing_col,
+                        "referenced_views": ref_views_sorted,
+                        "other_views_with_col": other_views_with_col,
                         "suggestions": [s["column"] for s in suggestions],
                     },
                     level="WARNING",
                 )
-                raise SqlColumnNotFoundError(missing_col=missing_col, suggestions=suggestions) from exc
+                raise SqlColumnNotFoundError(
+                    missing_col=missing_col,
+                    suggestions=suggestions,
+                    referenced_views=ref_views_sorted,
+                    other_views_with_col=other_views_with_col,
+                ) from exc
             raise
         except Exception as exc:
             if is_uwtime_guard_error(exc):

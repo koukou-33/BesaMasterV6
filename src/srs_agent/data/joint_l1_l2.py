@@ -687,10 +687,8 @@ def compute_l1_srs_user_summary_and_series(
     dtx_c = _ci_col(l1_cols, "resourceDtxStatus")
     flag_c = _ci_col(l1_cols, feature_flag_field) if feature_flag_field else None
 
-    rho0_c = _resolve_array_col(l1_cols, "cheReliaRho", 0)
-    rho1_c = _resolve_array_col(l1_cols, "cheReliaRho", 1)
-    bf0_c = _resolve_array_col(l1_cols, "instBfSinrGain", 0)
-    bf1_c = _resolve_array_col(l1_cols, "instBfSinrGain", 1)
+    rho_cs = [_resolve_array_col(l1_cols, "cheReliaRho", i) for i in range(4)]
+    bf_cs = [_resolve_array_col(l1_cols, "instBfSinrGain", i) for i in range(4)]
     port_cs = [_resolve_array_col(l1_cols, "portFreqRsrpUser", i) for i in range(4)]
 
     def _num(c: str | None) -> str:
@@ -722,16 +720,20 @@ def compute_l1_srs_user_summary_and_series(
             {_num(rsrp_c)} AS usr_rsrp,
             {_num(sinr_c)} AS pre_sinr,
             {_num(ni_c)} AS srs_ni,
-            {_num(rho0_c)} AS rho0,
-            {_num(rho1_c)} AS rho1,
-            {_num(bf0_c)} AS bf0,
-            {_num(bf1_c)} AS bf1,
+            {_num(rho_cs[0])} AS rho0,
+            {_num(rho_cs[1])} AS rho1,
+            {_num(bf_cs[0])} AS bf0,
+            {_num(bf_cs[1])} AS bf1,
             {_num(port_cs[0])} AS port0,
             {_num(port_cs[1])} AS port1,
             {_num(port_cs[2])} AS port2,
             {_num(port_cs[3])} AS port3,
             {cell_expr} AS cell_k,
-            file_row_id
+            file_row_id,
+            {_num(rho_cs[2])} AS rho2,
+            {_num(rho_cs[3])} AS rho3,
+            {_num(bf_cs[2])} AS bf2,
+            {_num(bf_cs[3])} AS bf3
         FROM v_l1_srs_valid
         WHERE dataset_id = '{ds_lit}'
           AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})
@@ -779,14 +781,12 @@ def compute_l1_srs_user_summary_and_series(
         aud_cnt = 0
     cov_status = "partial" if aud_cnt > 0 else "complete"
 
-    # 聚合指标容器
+    # 聚合指标容器（支持 2 流与 4 流自适应）
     rsrp_vals: list[float] = []
     sinr_vals: list[float] = []
     ni_vals: list[float] = []
-    rho0_vals: list[float] = []
-    rho1_vals: list[float] = []
-    bf0_vals: list[float] = []
-    bf1_vals: list[float] = []
+    rho_vals: list[list[float]] = [[], [], [], []]
+    bf_vals: list[list[float]] = [[], [], [], []]
     port_vals: list[list[float]] = [[], [], [], []]
 
     flag_on = 0
@@ -796,10 +796,8 @@ def compute_l1_srs_user_summary_and_series(
     dtx_excl = 0
 
     # 全局与分小区时序点容器
-    rho0_pts: list[list[Any]] = []
-    rho1_pts: list[list[Any]] = []
-    bf0_pts: list[list[Any]] = []
-    bf1_pts: list[list[Any]] = []
+    rho_pts: list[list[list[Any]]] = [[], [], [], []]
+    bf_pts: list[list[list[Any]]] = [[], [], [], []]
     port_pts: list[list[list[Any]]] = [[], [], [], []]
     flag_pts: list[list[Any]] = []
 
@@ -809,10 +807,8 @@ def compute_l1_srs_user_summary_and_series(
         b = cell_buckets.get(cell_k)
         if b is None:
             b = {
-                "rho0": [],
-                "rho1": [],
-                "bf0": [],
-                "bf1": [],
+                "rhos": [[], [], [], []],
+                "bfs": [[], [], [], []],
                 "ports": [[], [], [], []],
                 "flag": [],
                 "bwp_marks": [],
@@ -904,35 +900,24 @@ def compute_l1_srs_user_summary_and_series(
         if r[10] is not None:
             ni_vals.append(float(r[10]))
 
-        # 4) 4.2 cheReliaRho[0]/32767, cheReliaRho[1]/32767（v_l1_srs_valid 已按 v1.yaml 缩放到 [0,1] 时防二次除法）
-        if r[11] is not None:
-            raw_v0 = float(r[11])
-            v0 = round(raw_v0 / 32767.0 if abs(raw_v0) > 1.5 else raw_v0, 5)
-            rho0_vals.append(v0)
-            pt = [x_ms, v0]
-            rho0_pts.append(pt)
-            cb["rho0"].append(pt)
-        if r[12] is not None:
-            raw_v1 = float(r[12])
-            v1 = round(raw_v1 / 32767.0 if abs(raw_v1) > 1.5 else raw_v1, 5)
-            rho1_vals.append(v1)
-            pt = [x_ms, v1]
-            rho1_pts.append(pt)
-            cb["rho1"].append(pt)
+        # 4) 4.2 cheReliaRho[0..3]（v_l1_srs_valid 已按 v1.yaml 缩放到 [0,1] 时防二次除法）
+        for s_idx, raw_rho in ((0, r[11]), (1, r[12]), (2, r[21]), (3, r[22])):
+            if raw_rho is not None:
+                raw_v = float(raw_rho)
+                v_norm = round(raw_v / 32767.0 if abs(raw_v) > 1.5 else raw_v, 5)
+                rho_vals[s_idx].append(v_norm)
+                pt = [x_ms, v_norm]
+                rho_pts[s_idx].append(pt)
+                cb["rhos"][s_idx].append(pt)
 
-        # 5) 4.3 instBfSinrGain[0], instBfSinrGain[1]
-        if r[13] is not None:
-            g0 = round(float(r[13]), 4)
-            bf0_vals.append(g0)
-            pt = [x_ms, g0]
-            bf0_pts.append(pt)
-            cb["bf0"].append(pt)
-        if r[14] is not None:
-            g1 = round(float(r[14]), 4)
-            bf1_vals.append(g1)
-            pt = [x_ms, g1]
-            bf1_pts.append(pt)
-            cb["bf1"].append(pt)
+        # 5) 4.3 instBfSinrGain[0..3]
+        for s_idx, raw_bf in ((0, r[13]), (1, r[14]), (2, r[23]), (3, r[24])):
+            if raw_bf is not None:
+                g_v = round(float(raw_bf), 4)
+                bf_vals[s_idx].append(g_v)
+                pt = [x_ms, g_v]
+                bf_pts[s_idx].append(pt)
+                cb["bfs"][s_idx].append(pt)
 
         # 6) 4.4 portFreqRsrpUser[0..3]
         for p_idx in range(4):
@@ -991,8 +976,10 @@ def compute_l1_srs_user_summary_and_series(
         l1_unmatched_reason = None
 
     cells_sorted = sorted(cell_buckets.keys())
+    rho_active_k = 4 if (rho_vals[2] or rho_vals[3]) else 2
+    bf_active_k = 4 if (bf_vals[2] or bf_vals[3]) else 2
 
-    summary = {
+    summary: dict[str, Any] = {
         "matched_srs_rows": matched_rows,
         "raw_crnti_srs_rows": raw_crnti_srs_rows,
         "time_window_filtered_rows": time_window_filtered_rows,
@@ -1018,18 +1005,26 @@ def compute_l1_srs_user_summary_and_series(
         "mean_preSinr": _mean(sinr_vals),
         "mean_srsUeNiDb": _mean(ni_vals),
         "linear_mean_srsUeNiDb": _lin_mean_db(ni_vals),
-        "mean_cheReliaRho_0_norm": _mean(rho0_vals),
-        "mean_cheReliaRho_1_norm": _mean(rho1_vals),
-        "mean_instBfSinrGain_0": _mean(bf0_vals),
-        "mean_instBfSinrGain_1": _mean(bf1_vals),
+        "mean_cheReliaRho_0_norm": _mean(rho_vals[0]),
+        "mean_cheReliaRho_1_norm": _mean(rho_vals[1]),
+        "mean_instBfSinrGain_0": _mean(bf_vals[0]),
+        "mean_instBfSinrGain_1": _mean(bf_vals[1]),
         "mean_portFreqRsrpUser_0": _mean(port_vals[0]),
         "mean_portFreqRsrpUser_1": _mean(port_vals[1]),
         "mean_portFreqRsrpUser_2": _mean(port_vals[2]),
         "mean_portFreqRsrpUser_3": _mean(port_vals[3]),
+        "cheReliaRho_active_streams": rho_active_k,
+        "instBfSinrGain_active_streams": bf_active_k,
         "bwp_switch_count": bwp_switch_cnt,
         "bwp_reconfig_count": bwp_reconfig_cnt,
         "bwp_values": sorted(bwp_seen_vals),
     }
+    if rho_active_k > 2:
+        summary["mean_cheReliaRho_2_norm"] = _mean(rho_vals[2])
+        summary["mean_cheReliaRho_3_norm"] = _mean(rho_vals[3])
+    if bf_active_k > 2:
+        summary["mean_instBfSinrGain_2"] = _mean(bf_vals[2])
+        summary["mean_instBfSinrGain_3"] = _mean(bf_vals[3])
 
     flag_ds = _sort_and_downsample(flag_pts, max_points) if flag_pts else []
     series_by_cell: dict[str, Any] = {}
@@ -1037,17 +1032,19 @@ def compute_l1_srs_user_summary_and_series(
     for cell_k in cells_sorted:
         cb = cell_buckets[cell_k]
         c_flag_ds = _sort_and_downsample(cb["flag"], max_points) if cb["flag"] else []
+        c_rho_map: dict[str, Any] = {
+            f"cheReliaRho[{i}]": _sort_and_downsample(cb["rhos"][i], max_points)
+            for i in range(rho_active_k)
+        }
+        c_rho_map["feature_flag"] = c_flag_ds
+        c_bf_map: dict[str, Any] = {
+            f"instBfSinrGain[{i}]": _sort_and_downsample(cb["bfs"][i], max_points)
+            for i in range(bf_active_k)
+        }
+        c_bf_map["feature_flag"] = c_flag_ds
         series_by_cell[cell_k] = {
-            "cheReliaRho_norm": {
-                "cheReliaRho[0]/32767": _sort_and_downsample(cb["rho0"], max_points),
-                "cheReliaRho[1]/32767": _sort_and_downsample(cb["rho1"], max_points),
-                "feature_flag": c_flag_ds,
-            },
-            "instBfSinrGain": {
-                "instBfSinrGain[0]": _sort_and_downsample(cb["bf0"], max_points),
-                "instBfSinrGain[1]": _sort_and_downsample(cb["bf1"], max_points),
-                "feature_flag": c_flag_ds,
-            },
+            "cheReliaRho_norm": c_rho_map,
+            "instBfSinrGain": c_bf_map,
             "portFreqRsrpUser": {
                 "portFreqRsrpUser[0]": _sort_and_downsample(cb["ports"][0], max_points),
                 "portFreqRsrpUser[1]": _sort_and_downsample(cb["ports"][1], max_points),
@@ -1058,6 +1055,17 @@ def compute_l1_srs_user_summary_and_series(
         }
         bwp_marks_by_cell[cell_k] = sorted(cb["bwp_marks"], key=lambda m: m["x_ms"])[:40]
 
+    g_rho_map: dict[str, Any] = {
+        f"cheReliaRho[{i}]": _sort_and_downsample(rho_pts[i], max_points)
+        for i in range(rho_active_k)
+    }
+    g_rho_map["feature_flag"] = flag_ds
+    g_bf_map: dict[str, Any] = {
+        f"instBfSinrGain[{i}]": _sort_and_downsample(bf_pts[i], max_points)
+        for i in range(bf_active_k)
+    }
+    g_bf_map["feature_flag"] = flag_ds
+
     return {
         "available": True,
         "cells": cells_sorted,
@@ -1065,16 +1073,8 @@ def compute_l1_srs_user_summary_and_series(
         "bwp_mark_lines": sorted(bwp_mark_lines, key=lambda m: m["x_ms"])[:40],
         "bwp_mark_lines_by_cell": bwp_marks_by_cell,
         "series": {
-            "cheReliaRho_norm": {
-                "cheReliaRho[0]/32767": _sort_and_downsample(rho0_pts, max_points),
-                "cheReliaRho[1]/32767": _sort_and_downsample(rho1_pts, max_points),
-                "feature_flag": flag_ds,
-            },
-            "instBfSinrGain": {
-                "instBfSinrGain[0]": _sort_and_downsample(bf0_pts, max_points),
-                "instBfSinrGain[1]": _sort_and_downsample(bf1_pts, max_points),
-                "feature_flag": flag_ds,
-            },
+            "cheReliaRho_norm": g_rho_map,
+            "instBfSinrGain": g_bf_map,
             "portFreqRsrpUser": {
                 "portFreqRsrpUser[0]": _sort_and_downsample(port_pts[0], max_points),
                 "portFreqRsrpUser[1]": _sort_and_downsample(port_pts[1], max_points),
@@ -1130,8 +1130,8 @@ def compare_joint_ambr_ab(
         ("mean_usrRsrp", "均值 usrRsrp (dBm)"),
         ("mean_preSinr", "均值 preSinr (dB)"),
         ("mean_srsUeNiDb", "均值 srsUeNiDb (dBm)"),
-        ("mean_cheReliaRho_0_norm", "均值 cheReliaRho[0]/32767"),
-        ("mean_cheReliaRho_1_norm", "均值 cheReliaRho[1]/32767"),
+        ("mean_cheReliaRho_0_norm", "均值 cheReliaRho[0] (归一化)"),
+        ("mean_cheReliaRho_1_norm", "均值 cheReliaRho[1] (归一化)"),
         ("mean_instBfSinrGain_0", "均值 instBfSinrGain[0] (dB)"),
         ("mean_instBfSinrGain_1", "均值 instBfSinrGain[1] (dB)"),
         ("mean_portFreqRsrpUser_0", "均值 portFreqRsrpUser[0] (dBm)"),
@@ -1185,7 +1185,7 @@ def compare_joint_ambr_ab(
         if d_bf0 is not None and abs(d_bf0) >= 0.2:
             gain_notes.append(f"L1 第一流赋形增益 instBfSinrGain[0] 变化 {d_bf0:+.2f} dB")
         if d_rho0 is not None and abs(d_rho0) >= 0.01:
-            gain_notes.append(f"L1 信道可靠性 cheReliaRho[0]/32767 变化 {d_rho0:+.4f}")
+            gain_notes.append(f"L1 信道可靠性 cheReliaRho[0] (归一化) 变化 {d_rho0:+.4f}")
 
         per_ambr_cmp[ambr] = {
             "ambr": ambr,

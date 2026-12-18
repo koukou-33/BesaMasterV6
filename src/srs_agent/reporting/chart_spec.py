@@ -2294,9 +2294,9 @@ def _base_custom_option(
     has_sub = bool(str(subtitle or "").strip())
     legend_top = 56 if has_sub else 40
     if show_legend:
-        grid_top = 96 if has_sub else 78
+        grid_top = 114 if has_sub else 96
     else:
-        grid_top = 68 if has_sub else 56
+        grid_top = 74 if has_sub else 60
 
     option: dict[str, Any] = {
         "backgroundColor": "#0b1120",
@@ -2418,8 +2418,9 @@ def build_custom_chart_spec(
     spec_y_axes: list[dict[str, Any]] = []
     spec_facet_cells: list[str] = []
     series_point_counts: dict[str, dict[str, int]] = {}
-    x_axis_name = x_col_clean
+    x_axis_name = "时间 (HH:MM:SS)" if x_col_clean.lower() == "ts_epoch_ms" else x_col_clean
     is_dual_panel = False
+    deduped_identical_facets: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # 1. SCATTER (Single-Panel Multi-Stream/Facet OR Stacked Dual-Panel)
@@ -2439,6 +2440,22 @@ def build_custom_chart_spec(
                 if xc is not None and xc not in x_cat_index:
                     x_cat_index[xc] = len(x_categories)
                     x_categories.append(xc)
+
+        def _series_pts_identical(pts_a: list[list[Any]], pts_b: list[list[Any]]) -> bool:
+            if len(pts_a) != len(pts_b) or not pts_a:
+                return False
+            # Compare Y sequences directly (sorted by X when numeric) so UE-level columns
+            # broadcast across resourceId=0..3 with identical Y trajectories collapse cleanly.
+            if x_is_numeric:
+                sa = sorted(pts_a, key=lambda p: (float(p[0]), float(p[1])))
+                sb = sorted(pts_b, key=lambda p: (float(p[0]), float(p[1])))
+                for pa, pb in zip(sa, sb):
+                    if abs(float(pa[1]) - float(pb[1])) > 1e-6:
+                        return False
+                    if abs(float(pa[0]) - float(pb[0])) > 50.0:
+                        return False
+                return True
+            return pts_a == pts_b
 
         def _collect_panel_series(
             panel_y_cols: list[str],
@@ -2469,7 +2486,7 @@ def build_custom_chart_spec(
             else:
                 grps["__all__"] = clean_rows
 
-            collected: list[tuple[int, str, str, list[list[Any]], list[list[Any]]]] = []
+            by_facet_y: dict[tuple[str, str], tuple[list[list[Any]], list[list[Any]]]] = {}
             g_order = f_vals if use_f else ["__all__"]
             for g_key in g_order:
                 g_rows = grps.get(g_key, [])
@@ -2500,8 +2517,46 @@ def build_custom_chart_spec(
                                 continue
                             pts.append([xc, y_round])
                             s_pts.append([x_cat_index.get(xc, 0), y_round])
-                    if not pts:
+                    if pts:
+                        by_facet_y[(g_key, yc)] = (pts, s_pts)
+
+            # W1-BUG-05: 当多流向量列（如 instBfSinrGain[0..3]）按 resourceId 分面后各分面轨迹完全恒等时，
+            # 自动去重恒等分面，仅保留 K 条独立流曲线，避免 16 条重合图例冗余堆叠。
+            if use_f and panel_facet and len(f_vals) >= 2 and len(panel_y_cols) > 1:
+                all_yc_identical = True
+                any_non_empty = False
+                for yc in panel_y_cols:
+                    facet_pts_list = [by_facet_y[(gk, yc)][0] for gk in f_vals if (gk, yc) in by_facet_y]
+                    if len(facet_pts_list) < 2:
                         continue
+                    any_non_empty = True
+                    ref_pts = facet_pts_list[0]
+                    if not all(_series_pts_identical(ref_pts, other) for other in facet_pts_list[1:]):
+                        all_yc_identical = False
+                        break
+                if any_non_empty and all_yc_identical:
+                    dedup_collected: list[tuple[int, str, str, list[list[Any]], list[list[Any]]]] = []
+                    for yc in panel_y_cols:
+                        first_pair = next((by_facet_y[(gk, yc)] for gk in f_vals if (gk, yc) in by_facet_y), None)
+                        if first_pair is not None:
+                            dedup_collected.append((grid_idx, yc, yc, first_pair[0], first_pair[1]))
+                    deduped_identical_facets.append(
+                        {
+                            "grid_index": grid_idx,
+                            "facet_col": panel_facet,
+                            "collapsed_facet_count": len(f_vals),
+                            "retained_series_count": len(dedup_collected),
+                        }
+                    )
+                    return dedup_collected, []
+
+            collected: list[tuple[int, str, str, list[list[Any]], list[list[Any]]]] = []
+            for g_key in g_order:
+                for yc in panel_y_cols:
+                    pair = by_facet_y.get((g_key, yc))
+                    if pair is None:
+                        continue
+                    pts, s_pts = pair
                     if use_f:
                         s_name = f"{g_key} · {yc}" if len(panel_y_cols) > 1 else str(g_key)
                     else:
@@ -2515,9 +2570,9 @@ def build_custom_chart_spec(
                     "type": "time" if x_is_epoch_ms else "value",
                     "gridIndex": grid_idx,
                     "scale": True,
-                    "name": (x_col_clean if show_name else ""),
+                    "name": (x_axis_name if show_name else ""),
                     "nameLocation": "middle",
-                    "nameGap": 28,
+                    "nameGap": 26,
                     "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
                     "axisLine": {"lineStyle": {"color": "#334155"}},
                     "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
@@ -2530,7 +2585,7 @@ def build_custom_chart_spec(
                 "type": "category",
                 "gridIndex": grid_idx,
                 "data": x_categories,
-                "name": (x_col_clean if show_name else ""),
+                "name": (x_axis_name if show_name else ""),
                 "nameLocation": "middle",
                 "nameGap": 34 if len(x_categories) > 8 else 26,
                 "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
@@ -2552,6 +2607,13 @@ def build_custom_chart_spec(
                 raw_series_all.extend(p_col)
                 if p_idx == 0 and p_fv:
                     facet_values = p_fv
+
+            if deduped_identical_facets:
+                dedup_note = "；".join(
+                    f"已自动去重恒等 {d['facet_col']} 分面({d['collapsed_facet_count']}→1)，保留 {d['retained_series_count']} 条独立流曲线"
+                    for d in deduped_identical_facets
+                )
+                subtitle_str = f"{subtitle_str} · {dedup_note}" if subtitle_str else dedup_note
 
             n_series_tot = max(1, len(raw_series_all))
             eff_cap = cap if (n_series_tot * cap <= global_cap) else max(2, global_cap // n_series_tot)
@@ -2619,8 +2681,8 @@ def build_custom_chart_spec(
             }
             option["axisPointer"] = {"link": [{"xAxisIndex": "all"}]}
             option["grid"] = [
-                {"left": 74, "right": 28, "top": grid_top, "height": "33%"},
-                {"left": 74, "right": 28, "top": "56%", "height": "31%"},
+                {"left": 74, "right": 28, "top": grid_top, "height": "28%"},
+                {"left": 74, "right": 28, "top": "57%", "bottom": 82},
             ]
 
             x_axes_dp = [
@@ -2642,6 +2704,7 @@ def build_custom_chart_spec(
                     "gridIndex": p_idx,
                     "scale": True,
                     "name": p_lbl,
+                    "nameGap": 14,
                     "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
                     "axisLine": {"lineStyle": {"color": "#334155"}},
                     "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
@@ -2678,6 +2741,12 @@ def build_custom_chart_spec(
         else:
             eff_y_cols = list(y_cols_clean)
             raw_series_all, facet_values = _collect_panel_series(eff_y_cols, facet_clean, 0)
+            if deduped_identical_facets:
+                dedup_note = "；".join(
+                    f"已自动去重恒等 {d['facet_col']} 分面({d['collapsed_facet_count']}→1)，保留 {d['retained_series_count']} 条独立流曲线"
+                    for d in deduped_identical_facets
+                )
+                subtitle_str = f"{subtitle_str} · {dedup_note}" if subtitle_str else dedup_note
             n_series_tot = max(1, len(raw_series_all))
             eff_cap = cap if (n_series_tot * cap <= global_cap) else max(2, global_cap // n_series_tot)
 
@@ -2725,7 +2794,7 @@ def build_custom_chart_spec(
             )
             y_name = eff_y_cols[0] if len(eff_y_cols) == 1 else "数值"
             use_zoom = bool(x_is_numeric and points_after > 200)
-            grid_bottom = 66 if use_zoom else 48
+            grid_bottom = 84 if use_zoom else 52
             option["grid"] = {"left": 74, "right": 28, "top": grid_top, "bottom": grid_bottom}
 
             x_axis_opt = _make_scatter_x_axis(0, show_name=True)
@@ -2735,6 +2804,7 @@ def build_custom_chart_spec(
                 "type": "value",
                 "scale": True,
                 "name": y_name,
+                "nameGap": 14,
                 "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
                 "axisLine": {"lineStyle": {"color": "#334155"}},
                 "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
@@ -2751,7 +2821,7 @@ def build_custom_chart_spec(
                     {
                         "type": "slider",
                         "xAxisIndex": 0,
-                        "bottom": 10,
+                        "bottom": 8,
                         "height": 18,
                         "borderColor": "#334155",
                         "backgroundColor": "#111827",
@@ -3424,6 +3494,7 @@ def build_custom_chart_spec(
         "global_max_points": global_cap,
         "dual_panel": is_dual_panel,
         "panel_count": 2 if is_dual_panel else 1,
+        "deduped_identical_facets": deduped_identical_facets,
         "series_point_counts": series_point_counts,
         "downsampled": any_downsampled,
         "points_before": points_before,

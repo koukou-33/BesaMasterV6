@@ -1185,7 +1185,8 @@ def _oracle_bt07(con: duckdb.DuckDBPyConnection, meta: dict[str, Any]) -> Oracle
             QUANTILE_CONT(CAST(srsMaxTmDelay AS DOUBLE), 0.5) FILTER (WHERE srsMaxTmDelay != 65535) AS clean_p50,
             MAX(CAST(srsMaxTmDelay AS DOUBLE)) FILTER (WHERE srsMaxTmDelay != 65535) AS clean_max,
             100.0 * AVG(CASE WHEN srsMaxTmDelay = 65535 THEN 1.0 ELSE 0.0 END) AS sentinel_pct
-        FROM v_l1_srs_valid
+        FROM v_l1_srs_raw
+        WHERE flow_status = 'VALID_FLOW'
         """
     ).fetchone()
     raw_mean, clean_mean, clean_p50, clean_max, sent_pct = [round(float(x), 2) for x in row]

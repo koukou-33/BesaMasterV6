@@ -469,6 +469,20 @@ def _resolve_sentinels_and_scales(
     return col_sentinels, col_scales, raw_sent_map
 
 
+_AUTO_SENTINEL_SKIP_ROLES: frozenset[str] = frozenset(
+    {
+        "IDENTITY",
+        "TIME_COORD",
+        "FEATURE_SWITCH",
+        "FEATURE_FLAG",
+        "FREQ_RESOURCE",
+        "LAYER_COUNT",
+        "COUNT_ENUM",
+        "STATE_FLAG",
+    }
+)
+
+
 def _detect_unmapped_auto_sentinels(
     con: duckdb.DuckDBPyConnection,
     l1_main_paths: list[str],
@@ -479,7 +493,7 @@ def _detect_unmapped_auto_sentinels(
     catalog: Any | None,
     cancel_token: Any | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """对仍处于 UNMAPPED_FIELD 的残余数值列执行 >=16-bit 硬件边界极值自动哨兵探测（绝不误杀 -1 或 255）。"""
+    """对数值物理测量列（含 UNMAPPED_FIELD 与已标注但漏标某 16/32-bit 占位值的列）执行 >=16-bit 硬件边界极值补漏探测（绝不误杀 -1 或 255，且绝不重复报告 existing_sentinels）。"""
     eff_catalog = catalog if catalog is not None else _get_default_catalog()
     cols_set = {c for c, _ in schema}
     fields_map: dict[str, Any] = {}
@@ -489,9 +503,10 @@ def _detect_unmapped_auto_sentinels(
         arrays_map = (getattr(eff_catalog, "arrays_by_source", {}) or {}).get("l1_srs") or {}
 
     candidate_cols: list[str] = []
+    unchecked_by_col: dict[str, list[int]] = {}
+    existing_floats_by_col: dict[str, set[float]] = {}
+
     for col, dtype in schema:
-        if col in existing_sentinels:
-            continue
         if not _is_numeric_duckdb_type(dtype):
             continue
         c_low = col.lower()
@@ -505,20 +520,31 @@ def _detect_unmapped_auto_sentinels(
                     bname = m_a.group(1)
                     meta_f = fields_map.get(bname) or arrays_map.get(bname)
             if isinstance(meta_f, dict):
-                status = str(meta_f.get("status") or "UNMAPPED_FIELD").strip().upper()
-                if status != "UNMAPPED_FIELD":
-                    continue
                 role = str(meta_f.get("physical_role") or "").upper()
                 notes = str(meta_f.get("notes") or "").upper()
-                if "[NON_PHYSICAL_METADATA" in notes or role in {"IDENTITY", "TIME_COORD"}:
+                if "[NON_PHYSICAL_METADATA" in notes or role in _AUTO_SENTINEL_SKIP_ROLES:
                     continue
+        ex_set: set[float] = set()
+        for sv in existing_sentinels.get(col) or []:
+            if isinstance(sv, (int, float)) and math.isfinite(float(sv)):
+                ex_set.add(float(sv))
+        unchecked = [s for s in _AUTO_SENTINEL_CANDIDATES if float(s) not in ex_set]
+        if not unchecked:
+            continue
         candidate_cols.append(col)
+        unchecked_by_col[col] = unchecked
+        existing_floats_by_col[col] = ex_set
 
     if not candidate_cols:
         return {}
 
+    ex_sig = "|".join(
+        f"{c}:{sorted(existing_floats_by_col[c])}"
+        for c in sorted(candidate_cols)
+        if existing_floats_by_col[c]
+    )
     cache_key = hashlib.sha1(
-        (_paths_cache_key(l1_main_paths) + "|" + ",".join(sorted(candidate_cols))).encode("utf-8")
+        (_paths_cache_key(l1_main_paths) + "|" + ",".join(sorted(candidate_cols)) + "|" + ex_sig).encode("utf-8")
     ).hexdigest()[:20]
     cached = _AUTO_SENTINEL_CACHE.get(cache_key)
     if cached is not None:
@@ -581,7 +607,6 @@ def _detect_unmapped_auto_sentinels(
         return {}
 
     # Phase 2: 仅对命中边界候选的极少量列执行精确单趟统计
-    cand_in_sql = ", ".join(str(v) for v in _AUTO_SENTINEL_CANDIDATES)
     where_valid = "WHERE flow_status = 'VALID_FLOW'" if "flow_status" in cols_set else ""
     detected: dict[str, dict[str, Any]] = {}
     chunk_size = 48
@@ -594,15 +619,17 @@ def _detect_unmapped_auto_sentinels(
         for col in chunk:
             q = sql_ident(col)
             dq = f"TRY_CAST({q} AS DOUBLE)"
+            excl_vals = sorted(set(float(v) for v in _AUTO_SENTINEL_CANDIDATES) | existing_floats_by_col.get(col, set()))
+            excl_sql = ", ".join(repr(v) for v in excl_vals)
             exprs.append(f"COUNT({dq})")
             for s in _AUTO_SENTINEL_CANDIDATES:
                 exprs.append(f"SUM(CASE WHEN {dq} = {float(s)!r} THEN 1 ELSE 0 END)")
-            exprs.append(f"COUNT(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN 1 END)")
+            exprs.append(f"COUNT(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({excl_sql}) THEN 1 END)")
             exprs.append(
-                f"QUANTILE_CONT(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN ABS({dq}) END, 0.99)"
+                f"QUANTILE_CONT(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({excl_sql}) THEN ABS({dq}) END, 0.99)"
             )
-            exprs.append(f"MIN(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN {dq} END)")
-            exprs.append(f"MAX(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({cand_in_sql}) THEN {dq} END)")
+            exprs.append(f"MIN(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({excl_sql}) THEN {dq} END)")
+            exprs.append(f"MAX(CASE WHEN {dq} IS NOT NULL AND {dq} NOT IN ({excl_sql}) THEN {dq} END)")
 
         try:
             row = con.execute(f"SELECT {', '.join(exprs)} FROM {read_src_sql} {where_valid}").fetchone()
@@ -632,10 +659,11 @@ def _detect_unmapped_auto_sentinels(
                 continue
 
             threshold = max(1000.0, 10.0 * abs(p99_val))
+            allowed_new = set(unchecked_by_col.get(col) or [])
             hit_sentinels: list[int] = []
             hit_total = 0
             for s_val, h_cnt in zip(_AUTO_SENTINEL_CANDIDATES, cand_hits):
-                if h_cnt > 0 and abs(float(s_val)) >= threshold:
+                if s_val in allowed_new and h_cnt > 0 and abs(float(s_val)) >= threshold:
                     hit_sentinels.append(s_val)
                     hit_total += h_cnt
 
@@ -863,7 +891,13 @@ def _build_l1_sounding_round_sql(
     )"""
         sr_from = "__sr_ready"
 
-    state_specs: list[tuple[str, str]] = [
+    always_time_state_specs: list[tuple[str, str]] = [
+        ("domain_id", "CAST(NULL AS VARCHAR)"),
+        ("radio_slot", "CAST(NULL AS BIGINT)"),
+        ("frmNum", "CAST(NULL AS BIGINT)"),
+        ("slotId", "CAST(NULL AS BIGINT)"),
+    ]
+    optional_state_specs: list[tuple[str, str]] = [
         ("codeUsrSpfFlag", "CAST(NULL AS BIGINT)"),
         ("srsSpfSwitch", "CAST(NULL AS BIGINT)"),
         ("isAiranActInd", "CAST(NULL AS BIGINT)"),
@@ -873,10 +907,12 @@ def _build_l1_sounding_round_sql(
         ("freqUserRbNum", "CAST(NULL AS BIGINT)"),
         ("ueLayerNum", "CAST(NULL AS BIGINT)"),
         ("rxAntNum", "CAST(NULL AS BIGINT)"),
-        ("domain_id", "CAST(NULL AS VARCHAR)"),
-        ("radio_slot", "CAST(NULL AS BIGINT)"),
-        ("frmNum", "CAST(NULL AS BIGINT)"),
-        ("slotId", "CAST(NULL AS BIGINT)"),
+    ]
+    present_optional_state_specs = [(c, dt) for c, dt in optional_state_specs if c in cols_set]
+    present_optional_state_names = [c for c, _ in present_optional_state_specs]
+
+    optional_env_p50_cols: list[str] = [
+        c for c in ("kFactor", "srsMaxTmDelay", "userDopplerLevel") if c in cols_set
     ]
 
     base_selects: list[str] = [
@@ -890,6 +926,8 @@ def _build_l1_sounding_round_sql(
             "CAST(src.ambr AS VARCHAR) AS ambr" if "ambr" in cols_set else "CAST(NULL AS VARCHAR) AS ambr"
         ),
         f"{_clean('resourceId', 'CAST(NULL AS BIGINT)')} AS resourceId",
+        f"{_clean('bwpId', 'CAST(NULL AS BIGINT)')} AS __grp_bwp_id",
+        f"{_clean('freqUserRbNum', 'CAST(NULL AS BIGINT)')} AS __grp_rb_num",
         f"TRY_CAST({_clean('usrRsrp', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS usrRsrp",
         f"TRY_CAST({_clean('srsUeNiDb', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS srsUeNiDb",
         f"TRY_CAST({_clean('preSinr', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS preSinr",
@@ -900,24 +938,15 @@ def _build_l1_sounding_round_sql(
         "__sr_tq.wall_time_hms",
         "__sr_tq.radio_time_label",
     ]
-    for col_n, default_t in state_specs:
+    for col_n, default_t in always_time_state_specs:
         base_selects.append(f"{_clean(col_n, default_t)} AS {sql_ident(col_n)}")
+    for col_n, default_t in present_optional_state_specs:
+        base_selects.append(f"{_clean(col_n, default_t)} AS {sql_ident(col_n)}")
+    for col_e in optional_env_p50_cols:
+        base_selects.append(f"TRY_CAST({_clean(col_e, 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS {sql_ident(col_e)}")
 
     first_time_cols = ("domain_id", "radio_slot", "frmNum", "slotId", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label")
-    state_nonnull_cols = (
-        "role_arm",
-        "alias_label",
-        "codeUsrSpfFlag",
-        "srsSpfSwitch",
-        "isAiranActInd",
-        "codeUsrSpfSw",
-        "taValue",
-        "bwpId",
-        "freqUserRbNum",
-        "ueLayerNum",
-        "rxAntNum",
-        "ambr",
-    )
+    state_nonnull_cols = ["role_arm", "alias_label", *present_optional_state_names, "ambr"]
 
     agg_state_selects: list[str] = []
     for c in state_nonnull_cols:
@@ -925,11 +954,51 @@ def _build_l1_sounding_round_sql(
         agg_state_selects.append(
             f"ARG_MIN({q}, CASE WHEN {q} IS NULL THEN 1e30 ELSE COALESCE(ts_epoch_ms, 0.0) END) AS {q}"
         )
+    for col_e in optional_env_p50_cols:
+        q = sql_ident(col_e)
+        agg_state_selects.append(f"rf_p50({q}) AS {q}")
     for c in first_time_cols:
         q = sql_ident(c)
         agg_state_selects.append(f"ARG_MIN({q}, COALESCE(ts_epoch_ms, 0.0)) AS {q}")
 
     active_res_expr = "COUNT(DISTINCT resourceId)" if has_res_id else "COUNT(*)"
+
+    final_select_exprs: list[str] = [
+        "a.dataset_id",
+        "a.role_arm",
+        "a.alias_label",
+        "a.cell_key",
+        "a.crnti",
+        "a.sounding_round_id",
+        "a.usrRsrp_round_dbm",
+        "s.usrRsrp_res_max_dbm",
+        "s.usrRsrp_res_min_dbm",
+        "s.usrRsrp_res_spread_db",
+        "a.active_resource_cnt",
+        "a.srsUeNiDb_round_dbm",
+        "s.srsUeNiDb_res_spread_db",
+        "a.preSinr_round_p50",
+        "a.preSinr_res_min",
+        "a.bfgain_stream_spread_db",
+        "a.bfgain_min_stream_val",
+    ]
+    for c in present_optional_state_names:
+        final_select_exprs.append(f"a.{sql_ident(c)}")
+    for col_e in optional_env_p50_cols:
+        final_select_exprs.append(f"a.{sql_ident(col_e)}")
+    final_select_exprs.extend(
+        [
+            "a.ambr",
+            "a.domain_id",
+            "a.radio_slot",
+            "a.frmNum",
+            "a.slotId",
+            "a.ts_epoch_ms",
+            "a.ts_rel_sec",
+            "a.wall_time_hms",
+            "a.radio_time_label",
+        ]
+    )
 
     full_sql = f"""
     WITH {tq_cte},
@@ -949,7 +1018,7 @@ def _build_l1_sounding_round_sql(
             MAX(usrRsrp) - MIN(usrRsrp) AS __sub_rsrp_spread,
             MAX(srsUeNiDb) - MIN(srsUeNiDb) AS __sub_ni_spread
         FROM {sr_from}
-        GROUP BY dataset_id, cell_key, crnti, sounding_round_id, bwpId, freqUserRbNum
+        GROUP BY dataset_id, cell_key, crnti, sounding_round_id, __grp_bwp_id, __grp_rb_num
     ),
     __round_spread AS (
         SELECT
@@ -976,41 +1045,7 @@ def _build_l1_sounding_round_sql(
         GROUP BY dataset_id, cell_key, crnti, sounding_round_id
     )
     SELECT
-        a.dataset_id,
-        a.role_arm,
-        a.alias_label,
-        a.cell_key,
-        a.crnti,
-        a.sounding_round_id,
-        a.usrRsrp_round_dbm,
-        s.usrRsrp_res_max_dbm,
-        s.usrRsrp_res_min_dbm,
-        s.usrRsrp_res_spread_db,
-        a.active_resource_cnt,
-        a.srsUeNiDb_round_dbm,
-        s.srsUeNiDb_res_spread_db,
-        a.preSinr_round_p50,
-        a.preSinr_res_min,
-        a.bfgain_stream_spread_db,
-        a.bfgain_min_stream_val,
-        a.codeUsrSpfFlag,
-        a.srsSpfSwitch,
-        a.isAiranActInd,
-        a.codeUsrSpfSw,
-        a.taValue,
-        a.bwpId,
-        a.freqUserRbNum,
-        a.ueLayerNum,
-        a.rxAntNum,
-        a.ambr,
-        a.domain_id,
-        a.radio_slot,
-        a.frmNum,
-        a.slotId,
-        a.ts_epoch_ms,
-        a.ts_rel_sec,
-        a.wall_time_hms,
-        a.radio_time_label
+        {", ".join(final_select_exprs)}
     FROM __round_agg a
     LEFT JOIN __round_spread s
       ON a.dataset_id IS NOT DISTINCT FROM s.dataset_id
@@ -1037,15 +1072,8 @@ def _build_l1_sounding_round_sql(
         "preSinr_res_min",
         "bfgain_stream_spread_db",
         "bfgain_min_stream_val",
-        "codeUsrSpfFlag",
-        "srsSpfSwitch",
-        "isAiranActInd",
-        "codeUsrSpfSw",
-        "taValue",
-        "bwpId",
-        "freqUserRbNum",
-        "ueLayerNum",
-        "rxAntNum",
+        *present_optional_state_names,
+        *optional_env_p50_cols,
         "ambr",
         "domain_id",
         "radio_slot",

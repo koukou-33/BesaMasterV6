@@ -1215,6 +1215,12 @@ fields:
       source: HUMAN
       code_ref: null
       verified: true
+    - value: 65535
+      kind: UNMEASURABLE
+      meaning: 无符号 16-bit 测不到/无效定时估计占位值 (0xFFFF)
+      source: HUMAN
+      code_ref: null
+      verified: true
     notes: 待由 Code Agent 结合基带源码核实定点缩放系数 scale（区分 TA 命令步进、采样点 Ts 或微秒定点数）与完整哨兵集，详见 docs/04_CODE_AGENT_COLLAB_AND_CASE.md。
   preSinr:
     status: VERIFIED

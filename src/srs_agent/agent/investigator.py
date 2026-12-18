@@ -395,8 +395,11 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "## Mandatory RF Physics & Anti-Bias Redlines\n"
         "- **Schema Lookup Rule**: ALWAYS use the real column names listed in `Workspace Brief` below (or call `discover_workspace` for wide-table search). NEVER query `information_schema.columns`, `duckdb_columns()`, or `PRAGMA` (blocked by sandbox).\n"
         "- **Standard Time Quadruple & No Coarse Bucketing**: Every L1/L2 view exposes 4 standard time columns: "
-        "`ts_epoch_ms` (internal continuous numeric axis for ordering/windowing/plotting), `ts_rel_sec` (elapsed seconds from 0), "
+        "`ts_epoch_ms` (internal continuous numeric axis for ordering/windowing/plotting), `ts_rel_sec` (internal elapsed-second coordinate), "
         "`wall_time_hms` (native `'HH:MM:SS'` wall clock — never fabricate fake `.mmm`), and `radio_time_label` (`'HH:MM:SS (SFN ..., Slot ...)'`). "
+        "**Internal Coordinate Redline**: `ts_rel_sec` and `ts_epoch_ms` are INTERNAL alignment/plotting coordinates ONLY — "
+        "NEVER report raw `ts_rel_sec` values (e.g., `ts_rel_sec=80.0` or `0.0~59.625`) as timestamps in `summary_points` or conclusions; "
+        "ALWAYS report native `wall_time_hms` (`HH:MM:SS`) + `SFN/Slot` (durations may be stated as `持续约 XX 秒`). "
         "NEVER call `CAST(uwTime AS TIMESTAMP)`, `TRY_CAST(uwTime AS TIMESTAMP)`, `STRPTIME(..., uwTime)`, or `DATE_TRUNC(..., uwTime)` on date-less `uwTime`. "
         "NEVER fabricate artificial `30s` or `tti_bucket` coarse buckets that flatten millisecond/frame transitions.\n"
         "- **Multi-Grain Semantic Views & Anti-Dilution Rule**:\n"
@@ -454,7 +457,7 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "- Whenever the question involves time-series trends/changepoints (`taValue`/`usrRsrp`/`preSinr`/`srsUeNiDb`/`instBfSinrGain[*]` over time), "
         "multi-cell / A-B / AMBR / Rank / per-`resourceId` comparisons, or time-frequency interference distributions (`symIdx`/`slotIdx`/`ktcIdx`/RB), "
         "you MUST invoke `run_stat_tool(op='domain_workflow', ...)` or `emit_chart(...)` (e.g., `x_col='ts_epoch_ms'`, `y_cols=['instBfSinrGain[*]']`, `facet_col='cell_key'`) "
-        "to emit at least 1 interactive ECharts chart BEFORE calling `propose_conclusion` (you may call `emit_chart(inline_sql=...)` in parallel with `run_sql` to save rounds)."
+        "early (Step 1-2, in parallel with `run_sql`) to emit at least 1 interactive ECharts chart, and reserve the final investigation round strictly for `propose_conclusion` to avoid `PARTIAL_BUDGET`."
     )
 
 

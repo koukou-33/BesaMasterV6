@@ -3965,14 +3965,25 @@ def v70_tool_executor_node(
         critic_loopbacks=int(state.get("critic_loopbacks") or 0),
     )
     remaining_inv_rounds = max(0, eff_max_steps_now - inv_steps_now)
-    if remaining_inv_rounds <= 1:
-        round_budget_footer = (
-            "[剩余调查轮次: 最后 1 轮；请立即调用 propose_conclusion 收口，严禁继续发散查表！]"
+
+    def _build_round_budget_footer(has_chart_now: bool) -> str:
+        if remaining_inv_rounds <= 1:
+            return (
+                "[FINAL_STEP_CONVERGE_WARNING | 剩余调查轮次: 最后 1 轮；"
+                "严禁继续调用 run_sql 或 discover_workspace，否则将立即耗尽预算触发 PARTIAL_BUDGET！"
+                "请立即基于已登记的 ClaimableMetric 调用 propose_conclusion 正常收口。]"
+            )
+        if remaining_inv_rounds == 2 and not has_chart_now:
+            return (
+                "[剩余调查轮次: 2 轮；当前尚未产出任何交互图表！"
+                "若问句涉及趋势/对比/分布，请务必在本轮完成最后取数并并行调用 emit_chart（或 domain_workflow）出图，"
+                "将最后 1 轮专留给 propose_conclusion 正常收口，避免耗尽预算。]"
+            )
+        return (
+            f"[剩余调查轮次: {remaining_inv_rounds} 轮；"
+            "核心证据与所需图表已齐时请直接调用 propose_conclusion 收口]"
         )
-    else:
-        round_budget_footer = (
-            f"[剩余调查轮次: {remaining_inv_rounds} 轮；核心证据已齐时请直接调用 propose_conclusion 收口]"
-        )
+
     last_tc_idx = len(pending_calls) - 1
 
     for idx_tc, tc in enumerate(pending_calls):
@@ -4247,6 +4258,8 @@ def v70_tool_executor_node(
             error_payload = {
                 "error": "SqlColumnNotFoundError",
                 "missing_col": exc.missing_col,
+                "referenced_views": exc.referenced_views,
+                "other_views_with_col": exc.other_views_with_col,
                 "suggestions": exc.suggestions,
                 "candidate_columns": exc.candidate_columns,
                 "message": str(exc),
@@ -4295,9 +4308,10 @@ def v70_tool_executor_node(
                 }
 
         call_latency_ms = round((time.perf_counter() - t_call) * 1000.0, 2)
-        footer_for_msg = round_budget_footer if idx_tc == last_tc_idx else None
 
         if error_payload is not None:
+            has_chart_so_far = any(bool(getattr(r, "chart_spec_path", None)) for r in new_refs)
+            footer_for_msg = _build_round_budget_footer(has_chart_so_far) if idx_tc == last_tc_idx else None
             emit_turn_event(
                 "sql_or_tool_step",
                 state,
@@ -4408,10 +4422,10 @@ def v70_tool_executor_node(
                     cid_s = str(raw_cid or "").strip()
                     if not cid_s or cid_s in seen_child_local:
                         continue
-                    loaded_child = rt.load_artifact(cid_s)
-                    if loaded_child is not None:
+                    loaded_c = rt.load_artifact(cid_s)
+                    if loaded_c is not None:
                         seen_child_local.add(cid_s)
-                        child_ref_objs.append(ArtifactRef.model_validate(loaded_child.model_dump()))
+                        child_ref_objs.append(ArtifactRef.model_validate(loaded_c.model_dump()))
 
             for child_ref in child_ref_objs:
                 collected_child_chart_refs.append(child_ref.model_dump(mode="json"))
@@ -4515,6 +4529,8 @@ def v70_tool_executor_node(
                 tool_anti_dilution_warn = " ".join(warn_bits)
 
         if not is_shortcut_run:
+            has_chart_so_far = any(bool(getattr(r, "chart_spec_path", None)) for r in new_refs)
+            footer_for_msg = _build_round_budget_footer(has_chart_so_far) if idx_tc == last_tc_idx else None
             compact_payload = _build_compact_v70_tool_payload(
                 tool_name=tool_name,
                 op_label=op_label,

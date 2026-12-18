@@ -1094,3 +1094,31 @@
 
 
 
+---
+
+### V-60：`BesaMaster v7.1` Wave 1 现场实测 5 项缺陷一次性闭环（`W1-BUG-01 ~ W1-BUG-05`）
+
+- **来源**：`v71_wave1_verification_report.md`（基于 `origin/main @ 79362cd` 真实 `deepseek-chat` + 浏览器全量实测）。
+- **5 项根因修复摘要**：
+  1. **`W1-BUG-01`（P0 · 相对 dB 极差列误拦 `AVG()`）**：
+     - 在 [`safe_sql.py`](../src/srs_agent/safe_sql.py) `_DBM_HEURISTIC_EXCLUDE_TOKENS` 与 `_is_dbm_power_column`、[`metrics.py`](../src/srs_agent/data/metrics.py) `is_linear_power_field`、[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py) `_RELATIVE_DIFF_RE` 中统一豁免 `spread`/`range`/`iqr`/`std`/`stddev`/`var`/`mad` 与 `*_spread_db`/`*_diff_db`/`*_delta_db` 等相对 dB 差值/极差列，合法放行 `AVG(usrRsrp_res_spread_db)` 与 `AVG(srsUeNiDb_res_spread_db)`，同时继续严格拦截 `usrRsrp`、`usrRsrp_round_dbm`、`srsUeNiDb_round_dbm` 等绝对 dBm 功率列的裸 `AVG()`。
+  2. **`W1-BUG-02`（P0 · `v_l1_ue_sounding_round` 幽灵 NULL 列与跨视图缺列误导）**：
+     - 在 [`duckdb_session.py`](../src/srs_agent/data/duckdb_session.py) `_build_l1_ue_sounding_round_sql` 中改为按真实源表 `cols_set` 动态投影可选状态列（`codeUsrSpfFlag`/`srsSpfSwitch`/`isAiranActInd`/`codeUsrSpfSw`/`taValue`/`bwpId`/`freqUserRbNum`/`ueLayerNum`/`rxAntNum`），使用内部 `__grp_bwp_id`/`__grp_rb_num` 分组彻底消除无源幽灵 NULL 列；并按需通过 `rf_p50(...)` 投影高频无线环境列 `kFactor`、`srsMaxTmDelay`、`userDopplerLevel`；
+     - 在 [`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py) `BinderException` 处理与 `SqlColumnNotFoundError`、[`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py) 中，将缺列相似推荐严格限定在当前查询的 `plan.referenced_views` 真实列（严禁推荐 `missing_col` 本身），并扫描所有活跃视图配方生成跨视图跳转提示（`other_views_with_col`，如提示改查 `v_l1_srs_resource`/`v_l1_srs_valid`）。
+  3. **`W1-BUG-03`（P1 · 末轮预算耗尽 `PARTIAL_BUDGET` 与泄漏内部对齐列 `ts_rel_sec`）**：
+     - 在 [`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py) 新增图表感知动态预算尾注 `_build_round_budget_footer`：在倒数第 2 轮且尚无图表时提醒本轮并行 `emit_chart`/`domain_workflow` 并将最后 1 轮专留给 `propose_conclusion`；在最后 1 轮注入 `FINAL_STEP_CONVERGE_WARNING` 严禁发散查表；
+     - 在 [`investigator.py`](../src/srs_agent/agent/investigator.py) `build_static_system_prompt`（保持 100% 字节锁死）与 [`synthesizer.py`](../src/srs_agent/agent/synthesizer.py) `_build_v70_synth_prompts` 中新增铁律，严禁向用户输出内部对齐坐标 `ts_rel_sec`/`ts_epoch_ms`，强制以原生墙钟 `wall_time_hms`（`HH:MM:SS`）+ `SFN/Slot` 表述。
+  4. **`W1-BUG-04`（P1 · `taValue = 65535` 无符号 16-bit 哨兵污染均值与散点 Y 轴）**：
+     - 在 [`knowledge_assets/field_catalog/l1_srs/v1.yaml`](../knowledge_assets/field_catalog/l1_srs/v1.yaml) 为 `taValue.sentinels` 补齐 `65535`（`UNMEASURABLE`、`source: HUMAN`、`verified: true`）；
+     - 升级 [`duckdb_session.py`](../src/srs_agent/data/duckdb_session.py) `_detect_unmapped_auto_sentinels` 支持对所有数值物理测量列（含 `VERIFIED`/`CODE_VERIFIED`，仍严格跳过 `IDENTITY`/`TIME_COORD`/`FEATURE_SWITCH`/`FREQ_RESOURCE`/`LAYER_COUNT` 等角色及 `-1`/`255`）执行未登记 `>=16-bit` 硬件极值补漏探测（绝不重复报告 `existing_sentinels`，保持 `CAT-01` 100% 兼容）；同步将 [`evals/holdout_v70/cases.py`](../evals/holdout_v70/cases.py) `_oracle_bt07` 的污染对照基准改为读取 `v_l1_srs_raw`（因 `v_l1_srs_valid` 现已自动清洗 `srsMaxTmDelay=65535`）。
+  5. **`W1-BUG-05`（P2 · 4 流重复分面、`joint_l1_l2` 陈旧 `/32767` 标题与 ECharts 轴/图例重叠）**：
+     - 在 [`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py) 为多流散点分面新增恒等分面自动去重（将 `instBfSinrGain[*]` × 4 `resourceId` 恒等曲线由 16 条收敛为 4 条独立流并在 `subtitle` 与 `meta.deduped_identical_facets` 留痕；双面板中差异化面板如 `usrRsrp` 完整保留 4 条），将 `ts_epoch_ms` X 轴标题规范为 `"时间 (HH:MM:SS)"`，并上调图例 `grid.top` 与滑块 `grid.bottom` 及 `yAxis.nameGap` 消除重叠；
+     - 在 [`joint_l1_l2.py`](../src/srs_agent/data/joint_l1_l2.py) 与 [`joint_analysis.py`](../src/srs_agent/tools/joint_analysis.py) 中升级 `cheReliaRho` 与 `instBfSinrGain` 为 `[0..3]` 自适应 2/4 流展示并彻底移除图表标题、图例与轴名中陈旧的 `/32767` 后缀。
+- **全量离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_wave1_hotfixes.py`](../tests/test_v71_wave1_hotfixes.py)（**5/5 PASS**：完整覆盖 `W1-BUG-01 ~ W1-BUG-05`）；
+  - `srs-agent validate`：**100% PASS**；`src/srs_agent/` 零 `evals` Python 导入；
+  - 全量离线 `pytest -q -m "not live_deepseek"`（23/23 测试模块，分 Batch A 121 passed + Batch B 160 passed）：**281 passed, 0 failed**（含 `CAT-01~05` 5/5、`REG-P1~P4` 12/12、`test_real_data_e2e.py` 与 5 项新回归）；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`，`all_passed=true`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`stderr_bytes=0`）；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
+  - **下一步**：已推送 `origin/main`，待测试同学基于新版本复测 Wave 1 后再启动 Wave 2（`Verifier 3.0`）。

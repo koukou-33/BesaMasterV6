@@ -101,6 +101,13 @@ _DBM_HEURISTIC_EXCLUDE_TOKENS: frozenset[str] = frozenset(
         "offset",
         "gain",
         "ratio",
+        "spread",
+        "range",
+        "iqr",
+        "std",
+        "stddev",
+        "var",
+        "mad",
         "flag",
         "len",
         "cnt",
@@ -394,9 +401,13 @@ def _lookup_catalog_field_info(col: str, catalog: Any | None) -> tuple[str, str]
 
 
 def _is_dbm_power_column(col: str, catalog: Any | None = None) -> bool:
-    """判定列是否为 dBm 绝对功率/干扰字段（BIAS-01：严禁直接算术 AVG/MEAN，且不误伤 dB 相对增益/差值列）。"""
+    """判定列是否为 dBm 绝对功率/干扰字段（BIAS-01：严禁直接算术 AVG/MEAN，且不误伤 dB 相对增益/差值/极差列）。"""
     raw = str(col or "").strip()
     if not raw:
+        return False
+
+    raw_low = raw.lower()
+    if raw_low.endswith(("_spread_db", "_diff_db", "_delta_db", "_gap_db", "_range_db", "_iqr_db", "_std_db")):
         return False
 
     unit, role = _lookup_catalog_field_info(raw, catalog)

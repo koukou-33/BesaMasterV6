@@ -63,8 +63,19 @@ _LINEAR_POWER_PREFIXES: tuple[str, ...] = (
 )
 
 
+_RELATIVE_DB_SUFFIXES: tuple[str, ...] = (
+    "_spread_db",
+    "_diff_db",
+    "_delta_db",
+    "_gap_db",
+    "_range_db",
+    "_iqr_db",
+    "_std_db",
+)
+
+
 def is_linear_power_field(metric: str, *, unit: str | None = None) -> bool:
-    """判定字段是否为 dBm 绝对功率量纲（需走 10*log10(mean(10^(x/10))) 线性功率均值，严防误匹配 rsrpLen/userRsrpFlag）。"""
+    """判定字段是否为 dBm 绝对功率量纲（需走 10*log10(mean(10^(x/10))) 线性功率均值，严防误匹配 rsrpLen/userRsrpFlag/相对 dB 极差）。"""
     if unit is not None and str(unit).strip().lower() == "dbm":
         return True
     if not metric:
@@ -73,6 +84,8 @@ def is_linear_power_field(metric: str, *, unit: str | None = None) -> bool:
         return True
     base = _ARRAY_SUFFIX_RE.sub("", str(metric).strip())
     base = _TLV_DUP_PREFIX_RE.sub("", base).lower()
+    if any(base.endswith(sfx) for sfx in _RELATIVE_DB_SUFFIXES):
+        return False
     if base in _LINEAR_POWER_BASE_NAMES:
         return True
     return any(base.startswith(prefix) for prefix in _LINEAR_POWER_PREFIXES)

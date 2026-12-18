@@ -287,10 +287,14 @@ def run_joint_ambr_analysis(
                     ("mean_usrRsrp", "dBm", "均值 usrRsrp"),
                     ("mean_preSinr", "dB", "均值 preSinr"),
                     ("mean_srsUeNiDb", "dBm", "均值 srsUeNiDb"),
-                    ("mean_cheReliaRho_0_norm", "", "均值 cheReliaRho[0]/32767"),
-                    ("mean_cheReliaRho_1_norm", "", "均值 cheReliaRho[1]/32767"),
+                    ("mean_cheReliaRho_0_norm", "", "均值 cheReliaRho[0] (归一化)"),
+                    ("mean_cheReliaRho_1_norm", "", "均值 cheReliaRho[1] (归一化)"),
+                    ("mean_cheReliaRho_2_norm", "", "均值 cheReliaRho[2] (归一化)"),
+                    ("mean_cheReliaRho_3_norm", "", "均值 cheReliaRho[3] (归一化)"),
                     ("mean_instBfSinrGain_0", "dB", "均值 instBfSinrGain[0]"),
                     ("mean_instBfSinrGain_1", "dB", "均值 instBfSinrGain[1]"),
+                    ("mean_instBfSinrGain_2", "dB", "均值 instBfSinrGain[2]"),
+                    ("mean_instBfSinrGain_3", "dB", "均值 instBfSinrGain[3]"),
                 ):
                     if sa.get(mk) is not None:
                         claims[f"$.datasets.{did}.l1_summary.{ak}.{mk}"] = ClaimableMetric(
@@ -493,27 +497,53 @@ def run_joint_ambr_analysis(
             bwp_by_cell = l1_obj.get("bwp_mark_lines_by_cell") or {}
             flag_name = (l1_obj.get("summary") or {}).get("feature_flag_field") or feature_flag_field
 
+            max_rho_k = 2
+            max_bf_k = 2
+
             def _append_l1_facets(f_lbl: str, y_sfx: str, s_sfx: str, l1s_map: dict[str, Any], mls: list[dict[str, Any]]) -> None:
+                nonlocal max_rho_k, max_bf_k
                 rho_s = l1s_map.get("cheReliaRho_norm") or {}
+                rho_keys = [
+                    k for k in sorted(rho_s.keys())
+                    if k != "feature_flag" and (rho_s.get(k) or k in ("cheReliaRho[0]", "cheReliaRho[1]"))
+                ]
+                if not rho_keys:
+                    rho_keys = ["cheReliaRho[0]", "cheReliaRho[1]"]
+                max_rho_k = max(max_rho_k, len(rho_keys))
                 rho_list = [
-                    {"name": f"cheReliaRho[0]/32767{s_sfx}", "data": rho_s.get("cheReliaRho[0]/32767") or [], "role": "normal"},
-                    {"name": f"cheReliaRho[1]/32767{s_sfx}", "data": rho_s.get("cheReliaRho[1]/32767") or [], "role": "normal"},
+                    {
+                        "name": f"{rk.replace('/32767', '')}{s_sfx}",
+                        "data": rho_s.get(rk) or [],
+                        "role": "normal",
+                    }
+                    for rk in rho_keys
                 ]
                 if rho_s.get("feature_flag"):
                     rho_list.append({"name": f"{flag_name}{s_sfx}", "data": rho_s["feature_flag"], "role": "flag_overlay"})
                 facets_rho.append(
                     {
                         "facet_label": f_lbl,
-                        "y_axis_name": f"ρ/32767 ({y_sfx})",
+                        "y_axis_name": f"信道可靠性 ρ ({y_sfx})",
                         "series": rho_list,
                         "mark_lines": mls,
                     }
                 )
 
                 bf_s = l1s_map.get("instBfSinrGain") or {}
+                bf_keys = [
+                    k for k in sorted(bf_s.keys())
+                    if k != "feature_flag" and (bf_s.get(k) or k in ("instBfSinrGain[0]", "instBfSinrGain[1]"))
+                ]
+                if not bf_keys:
+                    bf_keys = ["instBfSinrGain[0]", "instBfSinrGain[1]"]
+                max_bf_k = max(max_bf_k, len(bf_keys))
                 bf_list = [
-                    {"name": f"instBfSinrGain[0]{s_sfx}", "data": bf_s.get("instBfSinrGain[0]") or [], "role": "normal"},
-                    {"name": f"instBfSinrGain[1]{s_sfx}", "data": bf_s.get("instBfSinrGain[1]") or [], "role": "normal"},
+                    {
+                        "name": f"{bk}{s_sfx}",
+                        "data": bf_s.get(bk) or [],
+                        "role": "normal",
+                    }
+                    for bk in bf_keys
                 ]
                 if bf_s.get("feature_flag"):
                     bf_list.append({"name": f"{flag_name}{s_sfx}", "data": bf_s["feature_flag"], "role": "flag_overlay"})
@@ -569,12 +599,14 @@ def run_joint_ambr_analysis(
                     bwp_mls,
                 )
 
+        rho_rng = f"0..{max(1, max_rho_k - 1)}"
+        bf_rng = f"0..{max(1, max_bf_k - 1)}"
         per_ambr_entries: list[dict[str, Any]] = []
         for tag, ttl, sub, fcs in (
             (f"l2_rank_{tag_suffix}", f"AMBR={ambr_key} L2 调度流数对比 (suRank / schRank)", f"537 跟踪 (schErrCode=0x0 & DRB · tti升序) · {arm_desc}", facets_rank),
             (f"l2_mcs_{tag_suffix}", f"AMBR={ambr_key} L2 调度 MCS 对比 (cw0SuMcs / tb0SchMcs)", f"537 跟踪 (schErrCode=0x0 & DRB · tti升序) · {arm_desc}", facets_mcs),
-            (f"l1_rho_{tag_suffix}", f"AMBR={ambr_key} L1 信道可靠性 (cheReliaRho[0..1]/32767)", f"SRS 跟踪 · 竖虚线=bwpId切换/bwpReConfigFlag=1 · {arm_desc}", facets_rho),
-            (f"l1_bfgain_{tag_suffix}", f"AMBR={ambr_key} L1 赋形增益 (instBfSinrGain[0..1])", f"SRS 跟踪 · 竖虚线=bwpId切换/bwpReConfigFlag=1 · {arm_desc}", facets_bf),
+            (f"l1_rho_{tag_suffix}", f"AMBR={ambr_key} L1 信道可靠性 (cheReliaRho[{rho_rng}])", f"SRS 跟踪 · 已归一化 [0,1] · 竖虚线=bwpId切换/bwpReConfigFlag=1 · {arm_desc}", facets_rho),
+            (f"l1_bfgain_{tag_suffix}", f"AMBR={ambr_key} L1 赋形增益 (instBfSinrGain[{bf_rng}])", f"SRS 跟踪 · 竖虚线=bwpId切换/bwpReConfigFlag=1 · {arm_desc}", facets_bf),
             (f"l1_port_rsrp_{tag_suffix}", f"AMBR={ambr_key} L1 分端口 RSRP (portFreqRsrpUser[0..3])", f"SRS 跟踪 · 竖虚线=bwpId切换/bwpReConfigFlag=1 · {arm_desc}", facets_port),
         ):
             ca = _register_joint_chart(chart_tag=tag, ambr_key=ambr_key, title=ttl, subtitle=sub, facets=fcs)
