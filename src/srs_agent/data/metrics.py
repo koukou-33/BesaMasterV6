@@ -156,7 +156,7 @@ def compute_metric_summary(
             f"""
             SELECT DISTINCT {q}
             FROM {view_name}
-            WHERE ({where_sql}) AND {q} IN (32767, -32768, 65535, 255)
+            WHERE ({where_sql}) AND {q} IN (32767, -32768, 65535)
             """
         ).fetchall()
         suspected_sentinels = [float(r[0]) for r in h_rows if r[0] is not None]

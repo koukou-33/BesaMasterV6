@@ -106,7 +106,7 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"命中\s*0\s*条(?:有效)?样本|产出\s*\d+\s*张(?:专向对比|拉齐对比|标准时序)?图|\d+\s*个历史归档调查计划"),
 ]
 
-_KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0, 255.0}
+_KNOWN_SENTINEL_CONSTANTS = {32767.0, -32768.0, 65535.0}
 _NUMBER_TOKEN_RE = re.compile(
     rf"(?<![A-Za-z0-9_])([+\-]?\d+(?:\.\d+)?)(%?)(?:(?={_STAT_UNIT_BODY}(?![A-Za-z0-9_]))|(?![A-Za-z0-9_]))",
     re.IGNORECASE,

@@ -14,6 +14,7 @@ Zero-full-table-scan workspace reconnaissance across 4,000+ columns:
 from __future__ import annotations
 
 import difflib
+import inspect
 import re
 import time
 from typing import Any
@@ -288,6 +289,61 @@ def _tokenize_query(query: str) -> tuple[list[str], list[str], set[str]]:
     return phrases, words, cjk_grams
 
 
+def _is_non_unit_scale(scale: Any, offset: Any = None) -> bool:
+    if scale is None or isinstance(scale, bool):
+        return False
+    try:
+        sf = float(scale)
+    except (TypeError, ValueError):
+        return False
+    of = 0.0
+    if offset is not None and not isinstance(offset, bool):
+        try:
+            of = float(offset)
+        except (TypeError, ValueError):
+            of = 0.0
+    return abs(sf - 1.0) > 1e-12 or abs(of) > 1e-12
+
+
+def _format_dual_caliber_hint(scale: Any, unit: str) -> str:
+    unit_disp = str(unit or "").strip() or "物理量"
+    return f"[已按 scale={scale} 换算为 {unit_disp}；若按 CSV 原始整数过滤请换算门限或对照 v_l1_srs_raw]"
+
+
+def _format_auto_sentinel_tag(entry: Any) -> str:
+    if isinstance(entry, dict):
+        vals = entry.get("sentinels")
+        if vals is None:
+            vals = entry.get("values")
+        if vals is None and entry.get("value") is not None:
+            vals = [entry.get("value")]
+        if isinstance(vals, (list, tuple, set)):
+            vals_list = list(vals)
+        elif vals is not None:
+            vals_list = [vals]
+        else:
+            vals_list = []
+        ratio_pct = entry.get("ratio_pct")
+        if ratio_pct is None and entry.get("ratio") is not None:
+            try:
+                ratio_pct = float(entry["ratio"]) * 100.0
+            except (TypeError, ValueError):
+                ratio_pct = None
+        if not vals_list:
+            return ""
+        vals_str = ", ".join(str(v) for v in vals_list)
+        if ratio_pct is not None:
+            try:
+                return f"[auto_sentinel_masked: {vals_str} ({float(ratio_pct):.1f}%)]"
+            except (TypeError, ValueError):
+                pass
+        return f"[auto_sentinel_masked: {vals_str}]"
+    if isinstance(entry, (list, tuple, set)) and entry:
+        vals_str = ", ".join(str(v) for v in entry)
+        return f"[auto_sentinel_masked: {vals_str}]"
+    return ""
+
+
 def _build_sql_hint(
     *,
     view: str,
@@ -295,6 +351,7 @@ def _build_sql_hint(
     unit: str,
     scale: Any,
     physical_role: str,
+    offset: Any = None,
 ) -> str:
     hints: list[str] = []
     q_col = sql_ident(col)
@@ -303,6 +360,8 @@ def _build_sql_hint(
         hints.append(
             f'长数组列禁止直接用 run_sql 查 v_l1_srs_arrays，请用 run_stat_tool(op="array_channel_stats", params={{"array_col": "{col}"}})'
         )
+        if _is_non_unit_scale(scale, offset):
+            hints.append(_format_dual_caliber_hint(scale, unit))
         return "; ".join(hints)
 
     is_power = is_linear_power_field(col, unit=unit) or physical_role in (
@@ -316,14 +375,13 @@ def _build_sql_hint(
     if not _PLAIN_IDENT_RE.fullmatch(col):
         hints.append(f"含特殊字符/下标，SQL 中必须双引号包裹: {q_col}")
 
-    base_low = _strip_col_base(col).lower()
-    if base_low == "chereliarho":
-        hints.append(f"归一化信道相关系数请使用 TRY_CAST({q_col} AS DOUBLE) / 32767.0")
+    if _is_non_unit_scale(scale, offset):
+        hints.append(_format_dual_caliber_hint(scale, unit))
     elif scale is None and str(unit).strip().lower() == "raw" and physical_role in (
         "PROPAGATION_DELAY",
         "CHANNEL_DISPERSION",
     ):
-        hints.append("定点原始值(scale=null)，严禁臆造物理换算系数")
+        hints.append("定点原始值(未标定物理换算)，严禁臆造物理换算系数")
 
     return "; ".join(hints)
 
@@ -377,11 +435,17 @@ def _lookup_column_metadata(
     unit = str(meta.get("unit") or "").strip()
     status = str(meta.get("status") or "UNMAPPED_FIELD").strip()
     scale = meta.get("scale")
+    offset = meta.get("offset")
 
     sentinels = [
         s.get("value")
         for s in (meta.get("sentinels") or [])
-        if isinstance(s, dict) and (s.get("source") == "HUMAN" or s.get("verified") is True)
+        if isinstance(s, dict)
+        and (
+            s.get("source") == "HUMAN"
+            or s.get("verified") is True
+            or (s.get("source") == "CODE_AGENT" and bool(str(s.get("code_ref") or "").strip()))
+        )
     ]
 
     aliases: list[str] = []
@@ -409,6 +473,7 @@ def _lookup_column_metadata(
         "notes": notes,
         "unit": unit,
         "scale": scale,
+        "offset": offset,
         "sentinels": sentinels,
         "physical_role": physical_role,
         "role_description": roles_desc_map.get(physical_role, ""),
@@ -745,7 +810,7 @@ def run_discover_workspace(
 
     labels = rt.get_dataset_labels(dataset_ids, norm_mounts)
     mount_by_id = {m.dataset_id: m for m in (norm_mounts or [])}
-    sentinels = rt.catalog.get_sentinels_map("l1_srs")
+    sentinels = rt.catalog.get_sentinels_map("l1_srs", include_array_families=True)
 
     concepts = rt.catalog.concepts or {}
     sys_coords_map = {
@@ -764,19 +829,33 @@ def run_discover_workspace(
     claims: dict[str, ClaimableMetric] = {}
     total_rows = 0
     any_partial = False
+    auto_detected_sentinels: dict[str, Any] = {}
+    scaled_columns_meta: dict[str, Any] = {}
 
-    with open_session_duckdb(
-        rt.db,
-        dataset_ids=dataset_ids,
-        mounts=norm_mounts,
-        scope=norm_scope,
-        catalog_sentinels=sentinels,
-        threads=rt.settings.duckdb_threads,
-        memory_limit=rt.settings.duckdb_memory_limit,
-    ) as (con, meta):
+    session_kwargs: dict[str, Any] = {
+        "dataset_ids": dataset_ids,
+        "mounts": norm_mounts,
+        "scope": norm_scope,
+        "catalog_sentinels": sentinels,
+        "threads": rt.settings.duckdb_threads,
+        "memory_limit": rt.settings.duckdb_memory_limit,
+    }
+    try:
+        if "catalog" in inspect.signature(open_session_duckdb).parameters:
+            session_kwargs["catalog"] = rt.catalog
+    except (TypeError, ValueError):
+        pass
+
+    with open_session_duckdb(rt.db, **session_kwargs) as (con, meta):
         has_l1 = bool(meta.get("has_l1"))
         has_l1_arrays = bool(meta.get("has_l1_arrays"))
         has_l2 = bool(meta.get("has_l2"))
+        raw_auto_sents = meta.get("auto_detected_sentinels")
+        if isinstance(raw_auto_sents, dict):
+            auto_detected_sentinels = dict(raw_auto_sents)
+        raw_scaled_cols = meta.get("scaled_columns")
+        if isinstance(raw_scaled_cols, dict):
+            scaled_columns_meta = dict(raw_scaled_cols)
 
         # Audit row counts (fast metadata/single-column count)
         total_audit_rows = 0
@@ -1025,31 +1104,62 @@ def run_discover_workspace(
                 col=col_name,
                 is_array_view=(view_name == "v_l1_srs_arrays"),
             )
+            sc_meta = scaled_columns_meta.get(col_name) if isinstance(scaled_columns_meta.get(col_name), dict) else {}
+            col_scale = info["scale"] if info["scale"] is not None else sc_meta.get("scale")
+            col_offset = info.get("offset") if info.get("offset") is not None else sc_meta.get("offset")
+            col_unit = info["unit"] or str(sc_meta.get("unit") or "")
+
             sql_hint = _build_sql_hint(
                 view=view_name,
                 col=col_name,
-                unit=info["unit"],
-                scale=info["scale"],
+                unit=col_unit,
+                scale=col_scale,
                 physical_role=info["physical_role"],
+                offset=col_offset,
             )
-            matched_columns.append(
-                {
-                    "view": view_name,
-                    "source_type": st,
-                    "column": col_name,
-                    "dtype": dtype_str,
-                    "unit": info["unit"],
-                    "scale": info["scale"],
-                    "sentinels": info["sentinels"],
-                    "physical_role": info["physical_role"],
-                    "status": info["status"],
-                    "description": info["description"],
-                    "aliases": info["aliases"],
-                    "notes": info["notes"],
-                    "samples": samples,
-                    "sql_hint": sql_hint,
-                }
-            )
+
+            col_desc = str(info["description"] or "").strip()
+            if _is_non_unit_scale(col_scale, col_offset):
+                dual_hint = _format_dual_caliber_hint(col_scale, col_unit)
+                if dual_hint not in col_desc:
+                    col_desc = f"{col_desc} {dual_hint}".strip()
+
+            auto_entry = auto_detected_sentinels.get(col_name)
+            if auto_entry is None:
+                base_col = _ARRAY_IDX_RE.sub("", col_name)
+                if base_col != col_name:
+                    auto_entry = auto_detected_sentinels.get(base_col)
+            auto_tag = _format_auto_sentinel_tag(auto_entry) if auto_entry is not None else ""
+            col_sentinels = list(info["sentinels"])
+            if auto_tag:
+                if auto_tag not in col_desc:
+                    col_desc = f"{col_desc} {auto_tag}".strip()
+                sql_hint = f"{sql_hint}; {auto_tag}".strip("; ") if sql_hint else auto_tag
+                if isinstance(auto_entry, dict):
+                    raw_vals = auto_entry.get("sentinels") or auto_entry.get("values") or []
+                    for sv in raw_vals:
+                        if sv not in col_sentinels:
+                            col_sentinels.append(sv)
+
+            col_record: dict[str, Any] = {
+                "view": view_name,
+                "source_type": st,
+                "column": col_name,
+                "dtype": dtype_str,
+                "unit": col_unit,
+                "scale": col_scale,
+                "sentinels": col_sentinels,
+                "physical_role": info["physical_role"],
+                "status": info["status"],
+                "description": col_desc,
+                "aliases": info["aliases"],
+                "notes": info["notes"],
+                "samples": samples,
+                "sql_hint": sql_hint,
+            }
+            if auto_entry is not None:
+                col_record["auto_detected_sentinels"] = sanitize_json_value(auto_entry)
+            matched_columns.append(col_record)
 
     cov_global = "partial" if any_partial else "complete"
     summary_dict = {
@@ -1060,6 +1170,8 @@ def run_discover_workspace(
         "datasets_summary": datasets_summary,
         "matched_columns": matched_columns,
         "matched_count": len(matched_columns),
+        "auto_detected_sentinels": sanitize_json_value(auto_detected_sentinels),
+        "scaled_columns": sanitize_json_value(scaled_columns_meta),
         "total_columns_indexed": sum(
             int(v.get("column_count") or 0)
             for vname, v in views_available.items()
@@ -1086,6 +1198,21 @@ def run_discover_workspace(
         hl_parts.append(f"检索命中 {len(matched_columns)} 列（Top: {top_col_preview or '无'}）")
     else:
         hl_parts.append(f"核心代表列 Top-{len(matched_columns)}: {top_col_preview or '无'}")
+    if auto_detected_sentinels:
+        auto_items = []
+        for a_col, a_ent in list(auto_detected_sentinels.items())[:6]:
+            tag = _format_auto_sentinel_tag(a_ent)
+            if tag:
+                auto_items.append(f"{a_col} {tag}")
+        if auto_items:
+            hl_parts.append("自动哨兵掩码: " + ", ".join(auto_items))
+    scaled_matched = [
+        f"{m['column']} {_format_dual_caliber_hint(m['scale'], m['unit'])}"
+        for m in matched_columns
+        if _is_non_unit_scale(m.get("scale"))
+    ][:4]
+    if scaled_matched:
+        hl_parts.append("物理换算口径: " + "; ".join(scaled_matched))
     highlights = "；".join(hl_parts)
 
     return rt.register_artifact(

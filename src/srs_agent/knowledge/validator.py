@@ -70,6 +70,32 @@ VALID_FIELD_DTYPES = frozenset(
     }
 )
 VALID_ARRAY_DTYPES = VALID_FIELD_DTYPES
+VALID_SENTINEL_KINDS = frozenset({"UNMEASURABLE", "INVALID_INIT", "NOT_APPLICABLE"})
+STRICT_VERIFIED_STATUSES = frozenset({"VERIFIED", "CODE_VERIFIED"})
+
+
+def _validate_sentinels(
+    label: str,
+    meta: dict[str, Any],
+    errors: list[str],
+) -> None:
+    sents = meta.get("sentinels")
+    if sents is None:
+        return
+    if not isinstance(sents, list):
+        errors.append(f"{label}: sentinels 必须为列表，当前={type(sents).__name__}")
+        return
+    for s_idx, s in enumerate(sents):
+        if not isinstance(s, dict):
+            errors.append(f"{label}: sentinels[{s_idx}] 必须为对象")
+            continue
+        if s.get("value") is None:
+            errors.append(f"{label}: sentinels[{s_idx}] 缺失 value")
+        kind = s.get("kind")
+        if kind not in VALID_SENTINEL_KINDS:
+            errors.append(
+                f"{label}: sentinels[{s_idx}] kind={kind!r} 不在白名单 {sorted(VALID_SENTINEL_KINDS)} 中"
+            )
 
 
 def _extract_frontmatter(md_path: Path) -> dict[str, Any]:
@@ -122,41 +148,65 @@ def validate_knowledge_assets(assets_root: Path) -> list[str]:
 
         for fname, meta in fields.items():
             meta = meta or {}
+            label = f"{cat_path}::{fname}"
             if "note" in meta:
-                errors.append(f"{cat_path}::{fname}: 请统一使用复数键名 `notes:`，勿用 `note:`")
+                errors.append(f"{label}: 请统一使用复数键名 `notes:`，勿用 `note:`")
             dl = meta.get("data_level")
             if dl not in valid_data_levels:
-                errors.append(f"{cat_path}::{fname}: data_level={dl!r} 不在全局 DataLevel 枚举中")
+                errors.append(f"{label}: data_level={dl!r} 不在全局 DataLevel 枚举中")
             f_dt = meta.get("dtype")
             if f_dt is not None and f_dt not in VALID_FIELD_DTYPES:
                 errors.append(
-                    f"{cat_path}::{fname}: 非法 dtype={f_dt!r}，允许白名单={sorted(VALID_FIELD_DTYPES)}"
+                    f"{label}: 非法 dtype={f_dt!r}，允许白名单={sorted(VALID_FIELD_DTYPES)}"
                 )
-            if meta.get("status") == "VERIFIED":
+            _validate_sentinels(label, meta, errors)
+
+            status = meta.get("status")
+            if status in STRICT_VERIFIED_STATUSES:
                 role = meta.get("physical_role")
-                if role not in valid_roles:
-                    errors.append(f"{cat_path}::{fname}: VERIFIED 字段 physical_role={role!r} 不在 _concepts.yaml 白名单中")
+                if not isinstance(role, str) or not role.strip() or role not in valid_roles:
+                    errors.append(
+                        f"{label}: {status} 字段 physical_role={role!r} 不在 _concepts.yaml 白名单中"
+                    )
+                if f_dt is None or f_dt == "unknown":
+                    errors.append(f"{label}: {status} 字段必须显式声明非 unknown 的合法 dtype，当前={f_dt!r}")
+                if dl == "unknown":
+                    errors.append(f"{label}: {status} 字段 data_level 不能为 unknown")
+                if status == "CODE_VERIFIED":
+                    code_ref = meta.get("code_ref")
+                    if not isinstance(code_ref, str) or not code_ref.strip():
+                        errors.append(f"{label}: CODE_VERIFIED 字段必须声明非空字符串 code_ref")
 
         for fam_name, meta in arrays.items():
             meta = meta or {}
+            label = f"{cat_path}::array_families.{fam_name}"
             if "note" in meta:
-                errors.append(f"{cat_path}::array_families.{fam_name}: 请统一使用复数键名 `notes:`，勿用 `note:`")
+                errors.append(f"{label}: 请统一使用复数键名 `notes:`，勿用 `note:`")
             dl = meta.get("data_level")
             if dl not in valid_data_levels:
-                errors.append(f"{cat_path}::array_families.{fam_name}: data_level={dl!r} 不在全局 DataLevel 枚举中")
+                errors.append(f"{label}: data_level={dl!r} 不在全局 DataLevel 枚举中")
             arr_dt = meta.get("dtype")
             if arr_dt not in VALID_ARRAY_DTYPES:
                 errors.append(
-                    f"{cat_path}::array_families.{fam_name}: 必须显式声明合法 dtype（如 uint8/uint16/uint32/int32/float32/unknown），当前={arr_dt!r}"
+                    f"{label}: 必须显式声明合法 dtype（如 uint8/uint16/uint32/int32/float32/unknown），当前={arr_dt!r}"
                 )
-            if meta.get("status") == "VERIFIED":
+            _validate_sentinels(label, meta, errors)
+
+            status = meta.get("status")
+            if status in STRICT_VERIFIED_STATUSES:
                 role = meta.get("physical_role")
-                if role not in valid_roles:
+                if not isinstance(role, str) or not role.strip() or role not in valid_roles:
                     errors.append(
-                        f"{cat_path}::array_families.{fam_name}: VERIFIED 数组族 physical_role={role!r} 不在 _concepts.yaml 白名单中"
+                        f"{label}: {status} 数组族 physical_role={role!r} 不在 _concepts.yaml 白名单中"
                     )
                 if arr_dt == "unknown":
-                    errors.append(f"{cat_path}::array_families.{fam_name}: VERIFIED 数组族 dtype 不能为 unknown")
+                    errors.append(f"{label}: {status} 数组族 dtype 不能为 unknown")
+                if dl == "unknown":
+                    errors.append(f"{label}: {status} 数组族 data_level 不能为 unknown")
+                if status == "CODE_VERIFIED":
+                    code_ref = meta.get("code_ref")
+                    if not isinstance(code_ref, str) or not code_ref.strip():
+                        errors.append(f"{label}: CODE_VERIFIED 数组族必须声明非空字符串 code_ref")
 
     # 2. 校验 playbooks 与 intent_matrix（双向核对 playbook_id 存在性与全工具 op 映射）
     valid_evidence = {e.value for e in EvidenceType}

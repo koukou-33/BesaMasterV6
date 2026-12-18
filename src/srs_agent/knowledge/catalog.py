@@ -44,43 +44,188 @@ class KnowledgeCatalog:
                 fid = str(fm.get("feature_id", feat_path.stem)).upper()
                 self.features[fid] = {"frontmatter": fm, "body": m.group(2).strip(), "path": str(feat_path)}
 
-    def get_sentinels_map(self, source_type: str = "l1_srs") -> dict[str, list[int | float]]:
-        """返回 {field_name: [sentinel_values]}（仅包含已生效的 HUMAN / verified CODE_AGENT 哨兵）。"""
+    @staticmethod
+    def _is_active_sentinel(entry: Any, *, trust_code_agent: bool = True) -> bool:
+        if not isinstance(entry, dict) or entry.get("value") is None:
+            return False
+        source = str(entry.get("source") or "").strip().upper()
+        if source == "HUMAN" or entry.get("verified") is True:
+            return True
+        if trust_code_agent and source == "CODE_AGENT" and bool(str(entry.get("code_ref") or "").strip()):
+            return True
+        return False
+
+    @staticmethod
+    def _extract_scale_offset(meta: dict[str, Any] | None) -> tuple[float, float, str] | None:
+        if not isinstance(meta, dict):
+            return None
+        raw_scale = meta.get("scale")
+        if raw_scale is None or isinstance(raw_scale, bool):
+            return None
+        try:
+            scale_f = float(raw_scale)
+        except (TypeError, ValueError):
+            return None
+        raw_offset = meta.get("offset")
+        if raw_offset is None or isinstance(raw_offset, bool):
+            offset_f = 0.0
+        else:
+            try:
+                offset_f = float(raw_offset)
+            except (TypeError, ValueError):
+                offset_f = 0.0
+        if abs(scale_f - 1.0) <= 1e-12 and abs(offset_f) <= 1e-12:
+            return None
+        return (scale_f, offset_f, str(meta.get("unit") or ""))
+
+    def get_sentinels_map(
+        self,
+        source_type: str = "l1_srs",
+        *,
+        trust_code_agent: bool = True,
+        include_array_families: bool = False,
+    ) -> dict[str, list[int | float]]:
+        """返回 {name: [sentinel_values]}（默认激活 HUMAN、verified=True 及携带非空 code_ref 的 CODE_AGENT 哨兵）。"""
         st = source_type.lower()
         out: dict[str, list[int | float]] = {}
-        for fname, meta in (self.fields_by_source.get(st) or {}).items():
-            vals = []
-            for s in (meta or {}).get("sentinels") or []:
-                if s.get("source") == "HUMAN" or s.get("verified") is True:
-                    vals.append(s["value"])
-            if vals:
-                out[fname] = vals
+
+        def _collect(entries: dict[str, dict[str, Any]]) -> None:
+            for fname, meta in entries.items():
+                vals: list[int | float] = []
+                for s in (meta or {}).get("sentinels") or []:
+                    if self._is_active_sentinel(s, trust_code_agent=trust_code_agent):
+                        val = s["value"]
+                        if val not in vals:
+                            vals.append(val)
+                if vals:
+                    if fname in out:
+                        for v in vals:
+                            if v not in out[fname]:
+                                out[fname].append(v)
+                    else:
+                        out[fname] = vals
+
+        _collect(self.fields_by_source.get(st) or {})
+        if include_array_families:
+            _collect(self.arrays_by_source.get(st) or {})
         return out
 
-    def get_field_unit(self, field_name: str, source_type: str = "l1_srs") -> str:
+    def get_scale_offset_map(
+        self,
+        source_type: str = "l1_srs",
+        *,
+        include_array_families: bool = True,
+    ) -> dict[str, tuple[float, float, str]]:
+        """返回需执行物理量纲换算的字段与数组族映射：{name: (scale, offset, unit)}。"""
         st = source_type.lower()
+        out: dict[str, tuple[float, float, str]] = {}
+        for fname, meta in (self.fields_by_source.get(st) or {}).items():
+            parsed = self._extract_scale_offset(meta)
+            if parsed is not None:
+                out[fname] = parsed
+        if include_array_families:
+            for fam_name, meta in (self.arrays_by_source.get(st) or {}).items():
+                if fam_name in out:
+                    continue
+                parsed = self._extract_scale_offset(meta)
+                if parsed is not None:
+                    out[fam_name] = parsed
+        return out
+
+    def get_column_scale_offset(
+        self,
+        col_name: str,
+        source_type: str = "l1_srs",
+    ) -> tuple[float, float, str] | None:
+        """解析单列（含 main_flat 展开列如 cheReliaRho[0]）的 (scale, offset, unit)；无需换算返回 None。"""
+        st = source_type.lower()
+        raw_name = str(col_name or "").strip()
+        if not raw_name:
+            return None
         fields = self.fields_by_source.get(st) or {}
-        meta = fields.get(field_name)
-        if meta:
-            return str(meta.get("unit") or "")
-        base = re.sub(r"\[\d+\]$", "", str(field_name or "").strip())
-        if base and base != field_name:
-            meta_base = fields.get(base)
-            if meta_base:
-                return str(meta_base.get("unit") or "")
+        if raw_name in fields:
+            return self._extract_scale_offset(fields.get(raw_name))
         arrays = self.arrays_by_source.get(st) or {}
-        arr_meta = arrays.get(base) or arrays.get(field_name)
-        if arr_meta:
-            return str(arr_meta.get("unit") or "")
+        base = re.sub(r"\[\d+\]$", "", raw_name)
+        if base and base != raw_name:
+            if base in fields:
+                return self._extract_scale_offset(fields.get(base))
+            if base in arrays:
+                return self._extract_scale_offset(arrays.get(base))
+        if raw_name in arrays:
+            return self._extract_scale_offset(arrays.get(raw_name))
         base_no_dup = re.sub(r"^tlv\d+_dup\d+_", "", base, flags=re.IGNORECASE)
         if base_no_dup and base_no_dup != base:
-            m2 = fields.get(base_no_dup) or arrays.get(base_no_dup)
-            if m2:
-                return str(m2.get("unit") or "")
+            if base_no_dup in fields:
+                return self._extract_scale_offset(fields.get(base_no_dup))
+            if base_no_dup in arrays:
+                return self._extract_scale_offset(arrays.get(base_no_dup))
+        return None
+
+    def get_array_family_meta(self, family_name: str, source_type: str = "l1_srs") -> dict[str, Any] | None:
+        """获取 array_families 元数据（支持传家族名或带下标列如 cheReliaRho[0]）。"""
+        st = source_type.lower()
+        raw_name = str(family_name or "").strip()
+        if not raw_name:
+            return None
+        arrays = self.arrays_by_source.get(st) or {}
+        meta = arrays.get(raw_name)
+        if isinstance(meta, dict):
+            return meta
+        base = re.sub(r"\[\d+\]$", "", raw_name)
+        if base and base != raw_name:
+            meta_base = arrays.get(base)
+            if isinstance(meta_base, dict):
+                return meta_base
+        base_no_dup = re.sub(r"^tlv\d+_dup\d+_", "", base, flags=re.IGNORECASE)
+        if base_no_dup and base_no_dup != base:
+            meta_nd = arrays.get(base_no_dup)
+            if isinstance(meta_nd, dict):
+                return meta_nd
+        return None
+
+    def get_field_unit(self, field_name: str, source_type: str = "l1_srs") -> str:
+        meta = self.get_field_meta(field_name, source_type)
+        if isinstance(meta, dict):
+            return str(meta.get("unit") or "")
         return ""
 
     def get_field_meta(self, field_name: str, source_type: str = "l1_srs") -> dict[str, Any] | None:
-        return (self.fields_by_source.get(source_type.lower()) or {}).get(field_name)
+        """获取字段元数据；若为数组展开列（如 cheReliaRho[0]）或数组族名，则自动继承 array_families 定义。"""
+        st = source_type.lower()
+        raw_name = str(field_name or "").strip()
+        if not raw_name:
+            return None
+        fields = self.fields_by_source.get(st) or {}
+        meta = fields.get(raw_name)
+        if isinstance(meta, dict):
+            return meta
+        arrays = self.arrays_by_source.get(st) or {}
+        base = re.sub(r"\[\d+\]$", "", raw_name)
+        if base and base != raw_name:
+            meta_base = fields.get(base)
+            if isinstance(meta_base, dict):
+                return meta_base
+            arr_base = arrays.get(base)
+            if isinstance(arr_base, dict):
+                return arr_base
+        arr_exact = arrays.get(raw_name)
+        if isinstance(arr_exact, dict):
+            return arr_exact
+        base_no_dup = re.sub(r"^tlv\d+_dup\d+_", "", base, flags=re.IGNORECASE)
+        if base_no_dup and base_no_dup != base:
+            m2 = fields.get(base_no_dup) or arrays.get(base_no_dup)
+            if isinstance(m2, dict):
+                return m2
+        return None
+
+    def get_field_status(self, field_name: str, source_type: str = "l1_srs") -> str:
+        """返回字段或数组族的核实状态（VERIFIED / CODE_VERIFIED / UNMAPPED_FIELD）。"""
+        meta = self.get_field_meta(field_name, source_type)
+        if not isinstance(meta, dict):
+            return "UNMAPPED_FIELD"
+        status = str(meta.get("status") or "").strip()
+        return status or "UNMAPPED_FIELD"
 
     def is_mapped_field(self, field_name: str, source_type: str = "l1_srs") -> bool:
         """VERIFIED 与 CODE_VERIFIED 均视为已核实映射字段。"""
@@ -104,7 +249,7 @@ class KnowledgeCatalog:
         return False
 
     def get_field_context(self, field_name: str, source_type: str = "l1_srs") -> dict[str, Any]:
-        """提取字段的权威语义上下文（zh_name / physical_role / unit / scale / notes / status）供报告与受控 LLM 通信推理消费。"""
+        """提取字段（或继承自 array_families 的数组展开列）的权威语义上下文供报告与受控 LLM 通信推理消费。"""
         meta = self.get_field_meta(field_name, source_type) or {}
         return {
             "field": field_name,
@@ -114,6 +259,7 @@ class KnowledgeCatalog:
             "data_level": str(meta.get("data_level") or ""),
             "unit": str(meta.get("unit") or ""),
             "scale": meta.get("scale"),
+            "offset": meta.get("offset"),
             "notes": str(meta.get("notes") or ""),
             "code_ref": meta.get("code_ref"),
         }

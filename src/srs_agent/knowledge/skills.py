@@ -155,13 +155,18 @@ def _summarize_field_anchor(
     if unit or role:
         parts.append(f"[{unit or '-'} / {role or '-'}]")
     if "scale" in meta and meta.get("scale") is None and unit == "raw":
-        parts.append("scale=null(禁臆造物理换算)")
+        parts.append("原始定点(未标定物理换算，禁臆造系数)")
     elif meta.get("scale") not in (None, 1, 1.0):
-        parts.append(f"scale={meta.get('scale')}")
+        parts.append(f"scale={meta.get('scale')}(视图已自动换算)")
     sentinels = [
         s.get("value")
         for s in (meta.get("sentinels") or [])
-        if isinstance(s, dict) and (s.get("source") == "HUMAN" or s.get("verified") is True)
+        if isinstance(s, dict)
+        and (
+            s.get("source") == "HUMAN"
+            or s.get("verified") is True
+            or (s.get("source") == "CODE_AGENT" and bool(str(s.get("code_ref") or "").strip()))
+        )
     ]
     if sentinels:
         parts.append(f"sentinels={sentinels}")
@@ -642,7 +647,7 @@ class SkillRegistry:
         }
 
         anti_bias: list[str] = [
-            "哨兵与量纲护栏：taValue=32767 为测不到哨兵（v_l1_srs_valid 已自动掩码为 NULL）；taValue/srsMaxTmDelay 的 scale=null，严禁臆造 ns/米 换算系数。",
+            "哨兵与量纲护栏：v_l1_srs_valid 已按 v1.yaml 动态掩码权威哨兵（如 taValue=32767 置 NULL）并自动应用已标定的定点 scale/offset 物理换算；具体字段单位与换算状态以 v1.yaml / discover_workspace 为准，未标定物理换算系数前严禁臆造 ns/米 换算。",
             "区分主动配置翻转 vs 被动运行态掉落：H4 仅认 bwpId/bwpReConfigFlag/freqUserRbNum/srsSpfSwitch/isAiranActInd 主动翻转；codeUsrSpfFlag 随 preSinr 跌破门限被动归零不是主动配置翻转。",
             "先做双小区 DiD 与 Lead-Lag 时序验证再定因：区分双小区共同衰落+初始预算缺口(H1: common_drift_threshold_gap) 与单小区独占跳变(H2/H3/H4/H5/H6: cell_exclusive_jump)。",
             "因果归因前核查混杂（INV-2）：提交 CAUSAL_ATTRIBUTION 前需完成混杂/对照审计，避免把移动拉远误判为突发硬件故障。",
@@ -752,7 +757,7 @@ class SkillRegistry:
             "AMBR 对齐铁律：双组对照必须按相同 ambr 拉齐同一终端；单侧独有 ambr 必须单列披露，严禁跨不同 ambr 强行对比。",
             "L2 谱效正确口径：必须先筛有效 DRB 调度（schErrCode=0 / '0x0' 且 schType='DRB'），并用总量比 SUM(tb0TbByteLength)/NULLIF(SUM(allocRbNum), 0)，严禁逐行比值求平均。",
             "跨层视图复用：会话同时挂载 L1+L2 时，v_l1_srs_valid 已自动通过 1:1 crnti->ambr 映射投影 ambr 列，可直接按 (role_arm, ambr) 汇总 L1 指标。",
-            "归一化与双引号：cheReliaRho 原始定点需除以 32767.0；带下标列如 \"instBfSinrGain[0]\" / \"portFreqRsrpUser[0]\" 在 SQL 中必须双引号包裹。",
+            "自动量纲换算与双引号：v_l1_srs_valid 已按 v1.yaml 自动应用定点 scale/offset 换算（如 cheReliaRho 已为 [0, 1] 物理归一化值，切勿重复缩放）；带下标列如 \"instBfSinrGain[0]\" / \"portFreqRsrpUser[0]\" 在 SQL 中必须双引号包裹。",
         ]
         for bc in pb.get("boundary_conditions") or []:
             anti_bias.append(f"边界约束：{bc}")
@@ -810,13 +815,13 @@ class SkillRegistry:
             },
             {
                 "name": "l1_by_projected_ambr",
-                "note": "利用 v_l1_srs_valid 自动投影的 ambr 列按 (role_arm, ambr) 聚合 L1 SRS 信号/底噪/信道可靠性",
+                "note": "利用 v_l1_srs_valid 自动投影的 ambr 列按 (role_arm, ambr) 聚合 L1 SRS 信号/底噪/信道可靠性（视图已按 v1.yaml scale 自动归一化 cheReliaRho 至 [0, 1]）",
                 "sql": (
                     "SELECT role_arm, ambr, COUNT(*) AS srs_cnt,"
                     " ROUND(rf_dbm_mean(usrRsrp), 3) AS rsrp_lin_mean,"
                     " ROUND(rf_p50(preSinr), 3) AS pre_sinr_p50,"
                     " ROUND(rf_dbm_mean(srsUeNiDb), 3) AS ni_lin_mean,"
-                    " ROUND(rf_p50(\"cheReliaRho[0]\") / 32767.0, 4) AS rho0_p50"
+                    " ROUND(rf_p50(\"cheReliaRho[0]\"), 4) AS rho0_p50"
                     " FROM v_l1_srs_valid WHERE ambr IS NOT NULL"
                     " GROUP BY role_arm, ambr ORDER BY ambr, role_arm"
                 ),
@@ -842,7 +847,7 @@ class SkillRegistry:
         anti_bias: list[str] = [
             "连续时钟域隔离：变点扫描与前后窗对比必须在同 (cell_key, domain_id) 内进行，严禁跨时钟重置断层拼接。",
             "先剥离已知配置跳变：排查突变时必须同步检查 bwpId 与 freqUserRbNum 带宽切换边界，避免将配置变更误报为射频劣化。",
-            "量纲与 scale 守卫：对 scale=null 的原始定点字段（如 taValue/srsMaxTmDelay/kFactor）仅比较相对方向与统计显著性，严禁臆造物理单位换算系数。",
+            "量纲与换算守卫：v_l1_srs_valid 已按 v1.yaml 动态应用定点 scale/offset 物理换算；对字典中尚未标定物理换算系数的原始定点字段（unit=raw），仅比较相对方向与统计显著性，严禁臆造物理单位换算系数。",
             "引入三角验证指标：双指标联动归因需引入第三指标（userNum/freqUserRbNum/usrRsrp/srsUeNiDb）并运行 audit_confounders 满足 INV-2。",
             "引擎直算前后差值：变点前/后窗口差值(delta)必须在 SQL SELECT 或 compare_groups 中直接生成，并核查样本量 N >= 10。",
         ]
