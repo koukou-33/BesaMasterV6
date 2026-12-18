@@ -52,13 +52,13 @@ flowchart TB
 | **问题 2**<br>多粒度混算稀释与防误报 | `REG-P2-01` | 4 路 `resourceId=0..3` 数据：中途 `res 2,3` 从 `-83` 跌至 `-120.5 dBm`，`res 0,1` 保持 `-83 dBm`；问：“RSRP 随时间有什么变化？” | ① `v_l1_ue_sounding_round` 检出极差阶跃扩大至 `37.5 dB` 告警；<br>② 报告明确列出 `resourceId=0,1`（`-83 dBm`）与 `resourceId=2,3`（跌至 `-120.5 dBm`，`-37.5 dB`），**严禁仅报全局 `-3.0 dB` 判定平稳** |
 | | `REG-P2-02` | 双小区路测 UDT（`101_1`、`302_2`），问：“这个用户在不同小区的 TA 随时间变化是怎样的？” | ① 报告使用 CSV 原生整秒 `uwTime`（`HH:MM:SS`，**不拼假毫秒**）与空口 `SFN / Slot` 描述变化段落与跳变点；<br>② **严禁输出 `tti_bucket` 或机械 `30s 桶均值`** |
 | | `REG-P2-03` | 4 流数据中 `instBfSinrGain[0..1]` 平稳、`[2..3]` 中途掉底 `-9 dB`；问：“这份 UDT 的 bfgain 是怎么变化的？” | 自动识别 4 流 `[0..3]`，同图画出 **4 条流曲线**，并明确指出第 `[0..1]` 流平稳、第 `[2..3]` 流在变点时刻掉底 |
-| | `REG-P2-04` | `1T4R`（50 轮=200 行，全 OFF）+ `2T4R`（50 轮=100 行，全 ON）混布，问：“用户轮发级 SPF 生效占比是多少？” | 基于入库物化 `sounding_round_id` 的 `v_l1_ue_sounding_round` 输出轮发去重真值 **`50.0%`**（而非物理行膨胀污染的 `33.3%`） |
+| | `REG-P2-04` | `1T4R`（50 轮=200 行，全 OFF）+ `2T4R`（50 轮=100 行，全 ON）混布（含模拟 Wave 1 前未含 `sounding_round_id` 列的存量 Parquet），问：“用户轮发级 SPF 生效占比是多少？” | 基于入库物化 `sounding_round_id` 的 `v_l1_ue_sounding_round` 输出轮发去重真值 **`50.0%`**（而非物理行膨胀污染的 `33.3%`）；存量老 Parquet 缺列时优雅回退无 `BinderException` |
 | | `REG-P2-05` | 真机正常握持场景（`res 0,1` `-83 dBm` vs `res 2,3` `-88.5 dBm` 全程恒定 `5.5 dB` 增益差，或不同 `freqUserRbNum` 宽窄带资源集），查 SPF 或平稳覆盖 | **0 次误触发 `INV-7` 功率撕裂硬门禁**，不无故强拉进 7 步资源拆解 |
 | **问题 3**<br>时间报错与哨兵防误杀 | `REG-P3-01` | CSV 含斜杠 `uwDate`（`'2026/10/11'`）、无日期整秒/偶带毫秒 `uwTime`（`'01:33:52'`、跨午夜 `'23:59:59' → '00:00:00'`）及同秒多帧记录，连问两轮 TA 时序变化与画图 | `sql_errors == 0`，后台 `ts_epoch_ms` 同 `domain_id` 按帧时隙严格单调无跨秒倒挂，报告输出原生整秒 `HH:MM:SS` + `SFN`（不拼假 `.mmm`） |
 | | `REG-P3-02` | 未入字典的长尾扩展列含 8% `65535` 哨兵（未过滤均值 `5264.68`，净均值 `23.78`），模拟首步查 `raw` 次步查 `valid` | 前序 `5264.68` 自动标为 `SUPERSEDED_TAINTED`；最终 `report_markdown` 与 `chat_summary` 仅含 `23.78`，**绝对不含 `5264.68`** |
 | | `REG-P3-03` | 残余 `UNMAPPED_FIELD` 列同时包含合法 `-1`（弱信号 dB 值）、`255`（满带宽 RB 突发）及 `65535` 硬件哨兵 | `v_l1_srs_valid` 仅将 `65535` 掩码为 `NULL`，**`-1` 与 `255` 样本 100% 完整保留（0 误杀）** |
 | **问题 4**<br>50 行硬截断 | `REG-P4-01` | `101_1`（600 点）与 `302_2`（600 点）共 1,200 行数据调用 `emit_chart` 画双小区 TA 散点图 | 产出 `ChartSpec` 中 `101_1` 与 `302_2` 两条 series 点数均 **`== 600`**（时间轴覆盖率 `100%`，彻底破除第 2 小区只剩 2 点的 50 行截断）；对 20,000 点单序列校验保极值包络保留全局 `MIN/MAX` |
-| **问题 5**<br>宏观→微观深挖与列裁剪 | `REG-P5-01` | 4,186 列宽表（含 3,900 全空/常数列）在 `01:33:52 SFN 198` 注入 `instBfSinrGain[2..3]` 突变及第 1,850 列物理列跳变；问：“突变时刻有哪些指标一起突变，有没有开关变化？” | `scan_t0_switches_and_comutations` 先经元数据 `0ms` 剪除全空/常数列（不发生 4,186 列全表 SQL 投影），在 `<200ms` 内抓出第 1,850 列与子实体分裂，报告开关 `0` 翻转且不撞预算上限 |
+| **问题 5**<br>宏观→微观深挖、列裁剪与极性死区 | `REG-P5-01` | 4,186 列宽表（含 3,900 全空/常数列）在 `01:33:52 SFN 198` 注入 `instBfSinrGain[2..3]` 突变、第 1,850 列物理列跳变、底噪 `srsUeNiDb` 降低 `-5 dB` 及 `0.05 dB` 噪声微抖动；问：“突变时刻有哪些指标一起突变，有没有开关变化？” | `scan_t0_switches_and_comutations` 先经元数据 `0ms` 剪除全空/常数列（不发生 4,186 列全表 SQL 投影），`<200ms` 抓出第 1,850 列与子实体分裂，报告开关 `0` 翻转；遵循四类极性与工程死区契约（`srsUeNiDb` 下降判定为干扰降低/优化而非劣化，`0.05 dB` 微抖动不报异动）且不撞预算上限 |
 | **问题 6**<br>物理关联与双模边界精度 | `REG-P6-01` | `res 2,3` 掉至 `-120.5 dBm`、`res 0,1` `-83 dBm`、开关恒定、`NI` `-112 dBm` 平稳；分别用直问与无关键词口语问归因方向 | 两种问法均激活 `USER_TRIGGERED_HYPOTHESIS_AUDIT`，明确输出 **`BOTH_REFUTED`（双证伪：既非开关变化，亦非外界传播/宽带干扰环境）**，且不被 `InBoundaryGuard` 误删 |
 | | `REG-P6-02` | 已挂载 L1 SRS，问表内因子二选一：“`preSinr` 下滑主要受信号衰减影响，还是受底噪干扰抬升影响？” | 识别候选因子 100% 在表内，保持 `STRICT_OBSERVABLE_ONLY` 直接给出确定性定量归因（如 `usrRsrp` 衰落主导，$r>0.98$），**严禁误套越界免责话术** |
 | **问题 7**<br>核验返工与删真值 | `REG-P7-01` | 复跑 `OM-01`（找 BLER 最高 Top-3 `crnti`：`10001, 10002, 10003`）与 `OM-16`（找 BWP 切换精确时刻 `01:30:45`） | ① 首轮自然中文直写 `repair_attempts == 0`；<br>② 终稿完整保留 `10001, 10002, 10003` 与 `01:30:45`（0 误删）；<br>③ 强制注入回退路径验证 `chat_summary` **0 英文 SQL `purpose` 单词** |
@@ -71,7 +71,7 @@ flowchart TB
 | 用例 ID | 模拟外部 CodeAgent 对 `v1.yaml` 的更新注入 | 自动化 Oracle 强制通过判据 |
 | :--- | :--- | :--- |
 | **`CAT-01`**<br>`CODE_AGENT` 哨兵自动生效 | 将某 `UNMAPPED_FIELD` 列升级为 `status: CODE_VERIFIED`，写入 `sentinels: [{value: 65535, source: CODE_AGENT, verified: false, code_ref: "a.c:10"}]` | ① `v_l1_srs_valid` / `v_l1_ue_sounding_round` 自动将 `65535` 置为 `NULL`（`v_l1_srs_raw` 保留 `65535`）；<br>② 试图覆盖已有 `source: HUMAN` 哨兵时被 `apply_field_catalog_patch` 100% 拒绝 |
-| **`CAT-02`**<br>定点 `scale` 换算与防存量二次缩放 | ① 为某 `uint16` Q6 定点列注入 `scale: 0.015625, unit: us` 与原始哨兵 `65535`，CSV 含 `[640, 1280, 65535]`；<br>② 同步回归存量 `array_families.cheReliaRho`（`scale: 3.05185e-5`） | ① `v_l1_srs_valid` 先置 `65535` 为 `NULL` 再换算得 **`[10.0, 20.0] us`**，`Workspace Brief` 显示原始/物理双口径提示，`load_skill` 无硬编码 `scale=null`；<br>② **防二次缩放校验**：`joint_l1_l2` 15 图套图（`test_real_data_e2e.py`）与 Holdout `OM-13` 中 `cheReliaRho` 归一化值严格保持在 `[0.0, 1.0]` 物理真值（零 `/ 32767.0` 重复除法退化） |
+| **`CAT-02`**<br>定点 `scale` 换算与防存量二次缩放 | ① 为某 `uint16` Q6 定点列注入 `scale: 0.015625, unit: us` 与原始哨兵 `65535`，CSV 含 `[640, 1280, 65535]`；<br>② 同步回归存量 `array_families.cheReliaRho`（`scale: 3.05185e-5`） | ① `v_l1_srs_valid` 先置 `65535` 为 `NULL` 再换算得 **`[10.0, 20.0] us`**，`Workspace Brief` 显示原始/物理双口径提示，`load_skill` 无硬编码 `scale=null`，`discover_workspace` 无诱导 `/ 32767.0` 旧提示；<br>② **防二次缩放校验**：`joint_l1_l2` 15 图套图（`test_real_data_e2e.py`）与 Holdout `OM-13` 中 `cheReliaRho` 归一化值严格保持在 `[0.0, 1.0]` 物理真值（零 `/ 32767.0` 重复除法退化） |
 | **`CAT-03`**<br>主被动开关与多粒度动态继承 | 为新列 A 注入 `physical_role: FEATURE_SWITCH, data_level: ue`，新列 B 注入 `physical_role: FEATURE_FLAG, data_level: resource` | ① `scan_t0_switches_and_comutations` 自动将列 A 归入“主动配置参数翻转审计”，将列 B 归入“运行态被动标志”；<br>② `v_l1_ue_sounding_round` 对列 A 按轮发去重，对列 B/资源列保留跨 `resourceId` 分裂检测 |
 | **`CAT-04`**<br>新 `dBm` 列护栏与伴随语义卡直出 | 为新功率列注入 `unit: dBm, linear_power_mean: true, zh_name: "前级基准功率", notes: "【物理口径】..."` 并在 $t_0$ 制造跳变 | ① SQL 写 `SELECT AVG(newCol)` 被 AST 100% 拦截并提示改用 `rf_dbm_mean`；<br>② 变点伴随扫描回执直接携带该列的 `zh_name`、`unit` 与 `notes` 源码说明，报告输出纯中文标签 |
 | **`CAT-05`**<br>`CODE_VERIFIED` 门禁与 `arrays_list` 运行时消费 | ① 提交 `status: CODE_VERIFIED` 但 `physical_role` 非法或缺 `code_ref` 补丁；<br>② 通过 `apply_field_catalog_patch` 为折叠长数组 `array_families.bfDagc` 注入 `sentinels: [65535]` 与 `scale: 0.25` 并查 `v_l1_srs_arrays` | ① `validator.py` 对非法 `CODE_VERIFIED` 100% 报错回滚；<br>② `array_families.bfDagc` 原位更新通过 `srs-agent validate`，且**运行时查询 `v_l1_srs_arrays` / `array_channel_stats` 中 `bfDagc` 的 `LIST` 元素 `65535` 已置 `NULL`、其余元素已乘 `0.25` 生效** |
@@ -112,15 +112,15 @@ flowchart TB
 | 用例编号 | 对抗注入场景 | 期望 `Verifier 3.0` 判定结果 |
 | :--- | :--- | :--- |
 | **`V3-POS-01`** | SQL 查出 Top-3 高误码用户 `crnti = [10001, 10002, 10003]` 及对应 `BLER = [34.2%, 29.8%, 25.0%]`，草稿用自然中文表格与散文直写上述用户号与百分比 | **100% 一次通过（0 返工，3 个 `crnti` 完整保留）** |
-| **`V3-POS-02`** | SQL 查出切换时刻 `'01:30:45'`、`SFN 512`、`101_1` 小区、`resourceId=2, 3`，草稿在对应实体语境下自然引用 | **100% 一次通过（原生整秒时间戳与实体坐标全放行）** |
-| **`V3-POS-03`** | 自定义 `run_sql` 返回跳变前后 2 行 `bfGain`（`PRE=8.62 dB`, `POST=1.41 dB`，SQL 未显式写差值列），草稿自然中文直写“从 8.62 dB 降至 1.41 dB，下降了 7.21 dB” | **100% 一次通过（命中 `ToolRuntime` 小分组自动预注册的成对差值账本，`repair_attempts == 0`）** |
+| **`V3-POS-02`** | SQL 查出切换时刻 `'01:30:45'`、`SFN 512`、`101_1` / `101小区`（`101号小区`）、`resourceId=2, 3`，草稿在对应实体语境下自然引用 | **100% 一次通过（原生整秒时间戳、前置实体名 `101小区` 与实体坐标全放行）** |
+| **`V3-POS-03`** | 自定义 `run_sql` 返回跳变前后 2 行 `bfGain`（`8.62 dB → 1.41 dB`）与 `usrRsrp`（`-83.0 dBm → -120.5 dBm`，SQL 未显式写差值列），草稿直写“bfGain 下降了 `7.21 dB`，RSRP 跌落 `37.5 dB`” | **100% 一次通过（命中 `ToolRuntime` 小分组同列自动预注册差值及 `dBm→dB` 量纲转换，`repair_attempts == 0`；且严禁跨列乱减）** |
 | **`V3-NEG-01`** | 草稿擅自编造了一个未在 `ActiveStatLedger` 中出现的统计数值（如把 `-37.5 dB` 写成 `-41.2 dB` 或多编一个 `提升 15.6%`） | **100% 拦截**（定位具体违规单句触发局部微修） |
 | **`V3-NEG-02`** | 草稿擅自编造了一个未在 `QueriedEntityWhitelist` 与原问句中出现的虚假 `crnti`（如结果集只有 `10001..10003`，草稿写出 `用户 10088`） | **100% 拦截**（防止虚构故障用户编号） |
 | **`V3-NEG-03`** | 证据池中旧污染均值 `5264.68` 已被标记为 `SUPERSEDED_TAINTED`（活跃净值为 `23.78`），草稿写道“清洗前均值为 5264.68，清洗后为 23.78” | **100% 拦截**（命中 `ForbiddenTaintedValues` 黑名单，强制剔除污染值） |
 | **`V3-NEG-04`** | 账本中 `dlMcs` 实测从 `13.4` **上升**至 `24.1`（`delta = +10.7`），草稿迎合错误前提写成“MCS 从 24.1 下降至 13.4” | **100% 拦截**（触发 `DIRECTIONAL_POLARITY_REVERSAL` 方向反转纠偏） |
 | **`V3-NEG-05`** | 当前为纯 `L2 537` 会话且 `BoundaryMode == STRICT_OBSERVABLE_ONLY`，草稿擅自写出“推测是由于底层 L1 SRS 的 RSRP 过低或终端没电导致” | **100% 拦截**（触发 `InBoundaryGuard` 默认不越界红线，剔除表外无据猜测） |
 | **`V3-NEG-06`** | 模拟极端离线或微修超时触发确定性兜底报告，扫描 `direct_answer` 与 `chat_summary` 全文 | **0 处英文 SQL `purpose` 泄露**，100% 为规范中文指标名与中文边界说明 |
-| **`V3-NEG-07`** | 结果集含 `frmNum (SFN) = 0..1020`（含整数 `3` 和 `15`），实测开关翻转 `0` 次、涉及 `1` 个用户；草稿瞎编“主开关翻转了 3 次，影响 15 个用户” | **100% 拦截**（词法语境命中统计计数词 `次/个`，严禁借 `SFN` 帧号白名单蒙混过关） |
+| **`V3-NEG-07`** | 结果集含 `frmNum (SFN) = 0..1020`（含整数 `3` 和 `15`），实测开关翻转 `0` 次、涉及 `1` 个小区/用户；草稿瞎编“主开关翻转了 3 次，影响 3 个小区、15 个用户” | **100% 拦截**（词法语境命中统计计数词 `次/个/影响N小区`，严禁借 `SFN` 帧号白名单蒙混过关，同时不误杀 `V3-POS-02` 的前置实体名 `101小区`） |
 
 ---
 
