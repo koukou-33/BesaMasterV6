@@ -131,9 +131,9 @@ sequenceDiagram
 
 | 标准列名 | DuckDB 类型 | 计算与归一化语义 | 职责边界（后台内部 vs 报告对外） |
 | :--- | :--- | :--- | :--- |
-| **`ts_epoch_ms`** | `DOUBLE` | **仅限后台内部使用**：解析 `uwDate` + 整秒 `uwTime`（兼容跨午夜 `+86400000ms` 展开），并结合同秒内解绕后的 `(radio_slot - sec_first_slot) * slot_ms`（或 `tti`）生成严格单调递增的连续毫秒轴 | **仅用于后台时序保序、窗口切分（`BETWEEN t1 AND t2`）、跨层 `ASOF JOIN` 与 ECharts 防同秒叠点展开，不在报告正文中拼出假 `.mmm` 毫秒** |
+| **`ts_epoch_ms`** | `DOUBLE` | **仅限后台内部使用**：解析 `uwDate` + `uwTime`（兼容跨午夜 `+86400000ms` 展开；若个别外场路测导出 `uwTime` 已带 `.mmm` 则先提取真实毫秒）；同 `domain_id` 连续无线时钟域内优先以首帧墙钟锚点叠加单调解绕 `(radio_slot - domain_anchor_slot) * slot_ms` 展开（彻底消除上位机整秒落盘缓冲抖动在跨秒边界造成的时间戳倒挂；`radio_slot IS NULL` 时回退 `uwTime` + 行序微偏移） | **仅用于后台时序保序、窗口切分（`BETWEEN t1 AND t2`）、跨层 `ASOF JOIN` 与 ECharts 防同秒叠点展开，不在报告正文中拼出假 `.mmm` 毫秒** |
 | **`ts_rel_sec`** | `DOUBLE` | `(ts_epoch_ms - min_dataset_ts_epoch_ms) / 1000.0`，起点归零的连续相对秒数 | 后台持续时长计算、前后半段均分、变化率计算 |
-| **`wall_time_hms`** | `VARCHAR` | 规范化 8 字符整秒墙钟 `'HH:MM:SS'`（如 `'01:33:52'`、`'10:11:21'`，对单数字小时补零保字典序，**100% 忠实于原始 CSV `uwTime`，不拼 `.mmm`**） | **墙钟字符串区间过滤及报告/摘要中的标准时刻表达（确保工程师回查 CSV 原表 100% 精确命中）** |
+| **`wall_time_hms`** | `VARCHAR` | 规范化 8 字符整秒墙钟 `'HH:MM:SS'`（取 `SPLIT_PART(uwTime, '.', 1)` 并对单数字小时补零保字典序，如 `'01:33:52'`、`'10:11:21'`，**100% 忠实于原始 CSV 整秒墙钟，不拼 `.mmm`**） | **墙钟字符串区间过滤及报告/摘要中的标准时刻表达（确保工程师回查 CSV 原表 100% 精确命中）** |
 | **`radio_time_label`** | `VARCHAR` | 原生整秒墙钟 + 空口帧/时隙（或 TTI）双坐标：`'01:33:52 (SFN 198, Slot 4)'` | **报告突变点精确亚秒定位展示（用真实 `SFN/Slot` 表达秒内位置，不拼假毫秒）** |
 
 **沙箱防错护栏（`safe_sql.py` / `drilldown_and_sql.py`）**：
@@ -146,18 +146,20 @@ sequenceDiagram
 在 `duckdb_session.py::open_session_duckdb` 中，废除“仅靠一张全扁平宽表混算一切”的做法，基于同一底层 Parquet 零内存拷贝暴露 **4 张语义明确的物理粒度视图**：
 
 #### （1）`v_l1_ue_sounding_round`（新增核心视图：UE 轮发周期粒度，每轮发严格 1 行）
-- **轮发周期主键定义**：
-  - 在 5G NR SRS 中，同一用户的单次天线轮发（如 `1T4R` 分 4 个 Resource/周期轮发完 4 发射端口，或同帧多 Resource 捆绑）在窄时间窗内共享同一轮发组 `sounding_round_key = (dataset_id, cell_key, crnti, sounding_round_id)`（按同用户连续 SRS 资源周期自动分簇，同簇内 `resourceId` 互不重复且槽位间隔 `<= srs_period_slots`）。
+- **轮发周期主键定义与入库一次性物化**：
+  - 在 5G NR SRS 中，同一用户的单次天线轮发（如 `1T4R` 分 4 个 Resource/周期轮发完 4 发射端口，或同帧多 Resource 捆绑）在窄时间窗内共享同一轮发组 `sounding_round_key = (dataset_id, cell_key, crnti, sounding_round_id)`（按同用户连续 SRS 资源周期自动分簇，同簇内 `resourceId` 互不重复且槽位间隔 `<= srs_period_slots`）；
+  - **性能契约**：`sounding_round_id`（`INT64`）在 `etl_srs.py` 入库阶段随 `radio_slot` / `segment_id` **一次性计算落盘写入 Parquet**，避免每次工具调用在 `:memory:` 临时视图中重复执行多窗口分簇 SQL。
 - **视图输出列契约（防行膨胀 + 防均值稀释双保险）**：
   1. **消除 `1T4R vs 2T4R` 样本行数膨胀**：每个 `sounding_round_key` 严格聚合为 **1 行**。对于 `taValue`、`codeUsrSpfFlag`、`srsSpfSwitch`、`ueLayerNum`、`rxAntNum`、`bwpId`、`freqUserRbNum` 等 UE/轮发级状态，取该轮发有效状态值——统计 SPF 生效率或天选形态占比时，`1T4R` 与 `2T4R` 权重严格 1:1 公平对齐！
-  2. **内置跨 Resource 防稀释极差警报列**：
+  2. **内置同带宽配置跨 Resource 防稀释极差警报列**：
      - `usrRsrp_round_dbm`: `rf_dbm_mean(usrRsrp)`（轮发线性平均功率）；
-     - `usrRsrp_res_max_dbm`: `MAX(usrRsrp)`（最强 Resource 功率）；
-     - `usrRsrp_res_min_dbm`: `MIN(usrRsrp)`（最弱 Resource 功率）；
-     - **`usrRsrp_res_spread_db`**: `MAX(usrRsrp) - MIN(usrRsrp)`（同轮发跨 Resource 极差！）；
+     - `usrRsrp_res_max_dbm` / `usrRsrp_res_min_dbm`: 同轮发内相同 `(bwpId, freqUserRbNum)` 资源间的最强 / 最弱 Resource 功率（隔离宽窄带不同 Resource Set 造成的天然功率谱密度差）；
+     - **`usrRsrp_res_spread_db`**: 同 `(bwpId, freqUserRbNum)` 下的 `MAX(usrRsrp) - MIN(usrRsrp)`（同轮发跨 Resource 极差！）；
      - `active_resource_cnt`: `COUNT(DISTINCT resourceId)`；
      - `srsUeNiDb_round_dbm`、`srsUeNiDb_res_spread_db`、`preSinr_round_p50`、`preSinr_res_min`。
-  - **防稀释硬门禁（Layer A `INV-7_SUBENTITY_DISPERSION_GUARD`）**：只要查询命中 `MAX(usrRsrp_res_spread_db) >= 6.0 dB`（或 `P90 >= 4.5 dB`），工具回执自动置顶醒目告警：`"【防稀释警报】检测到同轮发内不同 resourceId 间存在高达 {spread} dB 的严重功率分裂（全局均值已被稀释）！必须按 resourceId 分组查 v_l1_srs_resource 拆解各资源独立轨迹。"`
+  - **防稀释硬门禁与真机防误报收敛（Layer A `INV-7_SUBENTITY_DISPERSION_GUARD`）**：
+     - 外场手机/车载终端主辅天线在正常工况下常存在 `4~8 dB` 固定握持/天线增益差与单帧快衰落毛刺，因此**严禁按单点 `MAX >= 6.0 dB` 一刀切告警**；
+     - **精准触发准则**：仅当本轮查询涉及功率 / SINR / 赋形增益 / 调度秩或速率链路（不劫持无关的纯开关配置或纯 TA 盘点），且满足 **① 极差在变点前后发生阶跃扩大（`ΔP50(usrRsrp_res_spread_db) >= 6.0 dB`）** 或 **② 持续极端功率撕裂（`P90(usrRsrp_res_spread_db) >= 10.0 dB` 且弱侧跌近底噪 `preSinr_res_min < 0 dB`）** 时，工具回执自动置顶醒目告警：`"【防稀释警报】检测到同轮发内不同 resourceId 间出现严重功率撕裂（极差达 {spread} dB，全局均值已被稀释）！必须按 resourceId 分组查 v_l1_srs_resource 拆解各资源独立轨迹。"`
 
 #### （2）`v_l1_srs_resource`（Resource / 空间流向量粒度，向下兼容别名 `v_l1_srs_valid`）
 - **粒度主键**：`(dataset_id, cell_key, crnti, radio_slot, resourceId, symIdx)`。
@@ -171,11 +173,11 @@ sequenceDiagram
 
 ---
 
-### 2.3 长尾列通用基带哨兵自动探测与证据池 `SUPERSEDED_TAINTED` 作废协议（根治 问题三）
+### 2.3 残余 `UNMAPPED_FIELD` 硬件极值哨兵兜底与证据池 `SUPERSEDED_TAINTED` 作废协议（根治 问题三）
 
-1. **入库轻量 Profile 自动定点哨兵识别（覆盖未登记进字典的 4,186 长尾列）**：
-   - 在 Parquet 入库后置扫描（`etl_srs.py`）及 `duckdb_session.py` 首次加载 Schema 缓存时，对未显式配置 `HUMAN / VERIFIED` 哨兵的整型/浮点物理列执行一次极速 `MIN / P50 / P95 / P99 / MAX` 扫描（利用 Parquet RowGroup Metadata + 采样 `<30ms`）：
-   - **判定准则**：若某列存在取值精确命中常见基带 C 定点边界常量集 $\mathcal{S}_{\text{hw}} = \{255, 32767, -32768, 65535, -1, 2147483647, 4294967295\}$（如 `uint16` `0xFFFF = 65535`），且剔除该常量后的其余样本 `P99` 与该常量相差超过 `10×`（明显孤立断层双峰，且该列非常数枚举列），则自动将该值记入 `auto_detected_sentinels`：
+1. **入库轻量 Profile 自动定点哨兵识别（仅兜底残余 `UNMAPPED_FIELD` 列，严防误杀 `-1` 与 `255`）**：
+   - 在 Parquet 入库后置扫描（`etl_srs.py`）及 `duckdb_session.py` 首次加载 Schema 缓存时，**仅针对仍处于 `status == "UNMAPPED_FIELD"`（尚未配置 `HUMAN` 或 `CODE_AGENT` 哨兵）的残余长尾数值列**执行一次极速 `MIN / P50 / P95 / P99 / MAX` 扫描（利用 Parquet RowGroup Metadata + 采样 `<30ms`）：
+   - **判定准则（剔除 `-1` 与 `255`）**：候选硬件极值常量集**严格限定为 `>= 16-bit` C 定点边界极值** $\mathcal{S}_{\text{hw16+}} = \{32767, -32768, 65535, 2147483647, 4294967295\}$（**物理禁止对未核实列自动掩码 `-1` 与 `255`**，防止误删有符号 dB 列中的 `-1 dB` 真实弱信号样本及 100MHz 带宽下的 `255 RB` / `taValue=255` 满规格物理样本；`255` 与 `-1` 仅在 `v1.yaml` 经源码/人工确认为无符号枚举或索引哨兵后才予掩码）。若某残余列命中 $\mathcal{S}_{\text{hw16+}}$ 且剔除该常量后的其余样本 `|P99|` 与该常量相差超过 `10×`（明显孤立断层双峰，且该列非常数列），则自动记入 `auto_detected_sentinels`：
      - 在 `v_l1_srs_resource` / `v_l1_srs_valid` / `v_l1_ue_sounding_round` 中自动掩码为 `NULL`（同时在 `v_l1_srs_raw` 保留原始值供查询哨兵出现占比）；
      - 在 `discover_workspace` 与 `Workspace Brief` 中显式标注：`colName [auto_sentinel_masked: 65535 (8.0%)]`。
 2. **证据池污染统计自动作废协议（`ClaimStatus.SUPERSEDED_TAINTED`）**：
@@ -199,13 +201,17 @@ sequenceDiagram
 5. **宽表伴随扫描自动挂载源码语义卡**（`causal_probes.py` $\rightarrow$ `investigator.py`）：当 `scan_t0_switches_and_comutations` 从 4,186 列扫出 Top-20 伴随跳变列时，引擎自动拼接每列在 `v1.yaml` 中的 `{zh_name, physical_role, data_level, unit, notes, code_ref, status}` 一并回传，使大模型无需盲猜列名即可直接依据源码 `notes` 理解冷门指标机理；
 6. **纯中文报告合成与 `Verifier 3.0` 标签层**（`synthesizer.py` + `drilldown_and_sql.py`）：消费 `zh_name` 与 `unit` 生成中文指标名，彻底取代英文 SQL `purpose`。
 
-#### （2）根治现网 5 处“外部 CodeAgent 写进 `v1.yaml` 但运行时未吃透”的断头路
+#### （2）根治现网 5 处“外部 CodeAgent 写进 `v1.yaml` 但运行时未吃透”的断头路及 3 项防冲突铁律
 1. **打通 `CODE_VERIFIED` / `source: CODE_AGENT` 哨兵自动准入（改造 `knowledge/catalog.py::get_sentinels_map`）**：
    - **现网痛点**：外部 CodeAgent 合入补丁强制标记 `status: CODE_VERIFIED` 且新增哨兵为 `source: CODE_AGENT, verified: false`，而现网 `get_sentinels_map()` 仅读取 `source == "HUMAN" or verified is True`，导致批量刷完源码后哨兵未在视图生效；
    - **`v7.1` 契约**：默认配置 `trust_code_agent_sentinels = True`，凡携带非空 `code_ref` 的 `CODE_AGENT` 哨兵与 `HUMAN` 哨兵一并在 `v_*_valid` 生效（四级优先级保持 `SESSION_EXCLUDE_VALUES > HUMAN > CODE_AGENT > AUTO_HEURISTIC`，`HUMAN` 严禁被覆盖；2.3 节的启发式双峰探测仅兜底仍处于 `UNMAPPED_FIELD` 的残余列）。
-2. **打通视图层定点 `scale`（及可选 `offset`）自动物理换算 + 清除静态硬编码（改造 `duckdb_session.py` & `knowledge/skills.py`）**：
+2. **打通标量与数组视图定点 `scale`（及 `offset`）自动物理换算 + 严防存量二次缩放（改造 `duckdb_session.py`、`joint_l1_l2.py`、`stat_tools.py` & `skills.py`）**：
    - **现网痛点**：CodeAgent 写入 Q 格式缩放（如 `scale: 0.015625, unit: us`）后，现网 `v_l1_srs_valid` 仍输出未乘 `scale` 的原始整数，而 `get_field_unit()` 已返回 `'us'`，造成数值与物理单位错位；且 `skills.py` 硬编码了“`taValue/srsMaxTmDelay` 的 `scale=null`”静态文本；
-   - **`v7.1` 契约**：在 `v_l1_srs_valid` / `v_l1_srs_resource` / `v_l1_ue_sounding_round` 中，严格按 **“先对 CSV 原始值匹配 `sentinels` 置 `NULL` $\rightarrow$ 再对 `scale not in (None, 1, 1.0)` 的列执行 `(TRY_CAST(raw AS DOUBLE) + COALESCE(offset, 0.0)) * scale`”** 投影出真实物理量（`v_l1_srs_raw` 始终保留未缩放的原始定点整数供核对源码）；同时全面移除 `skills.py` 中写死的 `scale=null` 文案，改为运行时动态读取 `v1.yaml`。
+   - **`v7.1` 契约与三项防冲突铁律**：
+     1. **标量与 `main_flat` 短数组统一先掩码后缩放**：在 `v_l1_srs_valid` / `v_l1_srs_resource` / `v_l1_ue_sounding_round` 中，严格按 **“先对 CSV 原始值匹配 `sentinels` 置 `NULL` $\rightarrow$ 再对 `scale not in (None, 1, 1.0)` 的列（含继承自 `array_families` 的 `main_flat` 展开列）执行 `(TRY_CAST(raw AS DOUBLE) + COALESCE(offset, 0.0)) * scale`”** 投影出真实物理量（`v_l1_srs_raw` 始终保留未缩放的原始定点整数）；移除 `skills.py` 写死的 `scale=null` 文案；
+     2. **【P0 存量 `/ 32767.0` 二次缩放清查】**：现仓 `l1_srs/v1.yaml` 的 `array_families.cheReliaRho` 已配置 `scale: 3.051850947599719e-05`（`1/32767`），而现网 `data/joint_l1_l2.py:909,915` 及评测 `evals/holdout_v70/cases.py:693`（`OM-13`）读取 `v_l1_srs_valid` 后又手工除了 `32767.0`（且合成测试中偶有已归一浮点输入）。Wave 1 开启视图自动乘 `scale` 时，**必须全仓同步清除所有基于 `v_*_valid` 的手工 `/ 32767.0` 重复除法**（并在缩放表达式中兼容若原始输入已处于 `(0, 1.0]` 浮点区间则不重复缩小），确保 `cheReliaRho` 在 15 图联合套图与 `OM-13` 中保持 `[0, 1]` 正确量程；
+     3. **【`arrays_list` 折叠长数组运行时同步消费】**：对 `storage: arrays_list` 的高维数组族（如 `bfDagc`、`dfmIfDagc`、`isRsrp`、`taPdp`），在 `v_l1_srs_arrays` 视图（使用 DuckDB `list_transform(arr, x -> CASE WHEN x IN (...) THEN NULL ELSE (CAST(x AS DOUBLE) + offset) * scale END)`）及 `array_channel_stats` 算子中同步消费 `array_families` 的 `sentinels` 与 `scale/offset`；
+     4. **【原始 CSV 整数读数 vs 视图物理换算值双口径提示】**：对所有启用了 `scale != 1.0` 换算的列，在 `Workspace Brief` 与语义卡中自动标注 `[已按 scale={scale} 换算为 {unit}；若用户按 CSV 原始整数读数(如原始 TA 18→74)设条件过滤，请换算门限或对照 v_l1_srs_raw]`，防止直接拿原始整数过滤已缩放视图查出空集。
 3. **信号链本体 100% 绑定 `v1.yaml` 既有枚举白名单（零重复字典维护）**：
    - 第 4.1 节的 `signal_chain_ontology.yaml` 不另建字段名清单，而是直接绑定 `_concepts.yaml` / `v1.yaml` 已有的 16 种 `physical_role` 与 10 种 `data_level`——基带每升级一个版本、外部 CodeAgent 重刷一次 `v1.yaml`，`v7.1` **零改 Python 代码**即可自动继承全部新字段的粒度、量纲、哨兵与主被动开关角色。
 4. **静态门禁 `validator.py` 强化 `CODE_VERIFIED` 同等强校验**：
@@ -281,7 +287,7 @@ class ContrastAnchor(BaseModel):
 3. **`op="scan_t0_switches_and_comutations"`（变点 $t_0$ 参数开关剥离与 4,186 列伴随跳变全提取算子）**：
    - 输入 `ContrastAnchor`，在 DuckDB C++ 引擎内 `<150ms` 完成两遍扫描：
      - **Pass A — 控制面参数与测量口径翻转审计**：全量检查所有 `physical_role in ('FEATURE_SWITCH', 'THRESHOLD', 'FREQ_RESOURCE', 'LAYER_COUNT', 'SERVING_STATE')` 列（如 `bwpId`、`bwpReConfigFlag`、`freqUserRbNum`、`freqUserRbStart`、`srsSpfSwitch`、`codeUsrSpfSw`、`ueLayerNum`、`rxAntNum`、`compFlag`）在 $t_0$ 前后是否存在状态跳变（`flips_count`），并单独列出被动运行态标志（`FEATURE_FLAG` 如 `codeUsrSpfFlag`）的翻转情况，**直接定量回答“有没有开关或参数变化，是否由参数/带宽变化导致测量口径变化”**；
-     - **Pass B — 4,186 列全表真实伴随跳变指标提取**：自动剔除全空列、零方差常数列及非物理封装/计数列（复用 4 层 `_is_non_physical_column` 过滤器排除 `tlv*_len`、`record_id`、单调时钟计数器，**完整保留已映射物理列及表内真实采集的未映射诊断列如 `dbgAgcGain`、`bfDagc`、`almnetBaseDagc` 等**），计算所有活跃列在 `[W_ref vs W_anom]` 的标准化跳变效应量（Robust Z-shift / Cliff's $\delta$ / 离散状态翻转率），同时计算**同小区同时段其他 `crnti` 用户**的共现变化率，如实返回 Top-20 真实伴随跳变指标与关键恒定不变量清单！
+     - **Pass B — 4,186 列元数据预裁剪与全表真实伴随跳变指标提取（严防宽表全扫 OOM）**：**严禁在单条 DuckDB SQL 中直接投影全部 4,186 列击穿 Parquet 列裁剪（防 `SYS-01` 高内存与数秒卡顿）**；必须先读取入库阶段缓存的列级画像或 Parquet RowGroup Metadata（`num_values > 0 AND min != max`，`0ms` 零数据页 I/O）预先剪除 ~3,800+ 全空列、零方差常数列及非物理封装/计数列（复用 4 层 `_is_non_physical_column` 过滤器排除 `tlv*_len`、`record_id`、单调时钟计数器，**完整保留已映射物理列及表内真实采集的活跃诊断列如 `dbgAgcGain`、`bfDagc`、`almnetBaseDagc` 等**），DuckDB SQL 仅投影剩余的百余个真实活跃列计算 `[W_ref vs W_anom]` 标准化跳变效应量（Robust Z-shift / Cliff's $\delta$ / 离散状态翻转率）及**同小区同时段其他 `crnti` 用户**共现变化率，如实返回 Top-20 真实伴随跳变指标与关键恒定不变量清单！
 
 ---
 
@@ -307,14 +313,14 @@ class ContrastAnchor(BaseModel):
 
 ---
 
-### 4.2 双模态越界门控（`BoundaryMode`）——严格落实“默认不越界，用户设问才核证”
+### 4.2 双模态越界门控（`BoundaryMode`）——严格落实“默认不越界，用户设问才核证，兼容可变问法”
 
-在 `Node 1 (intake_guard)` 与 `Node 4 (critic_gate)` 联合运行确定性边界模式分类器 `classify_boundary_mode(question)`：
+在 `Node 1 (intake_guard)` 与 `Node 4 (critic_gate)` 联合运行边界模式判定器 `classify_boundary_mode(question, mounted_sources)`（**结合已挂载表能力范围与归因目标语义判定，严禁写成仅盯 `"还是/是不是"` 表面句式词的脆弱正则**）：
 
-| 门控模式 | 激活判据 | Investigator 与 Synthesizer 强制行为契约 |
+| 门控模式 | 激活判据（严格区分“表内对比选择”与“表外越界归因”） | Investigator 与 Synthesizer 强制行为契约 |
 | :--- | :--- | :--- |
-| **`STRICT_OBSERVABLE_ONLY`**<br>*(默认模式)* | 用户问句聚焦现象观察、变化趋势、指标拆解、伴随指标查找、Top-N 定位或常规原因拆解，**未在问句中显式引入表外模块或外部环境归因选项** | 1. **在已挂载表内挖到最深**：把表内可见的时间窗、子维度分裂（`resourceId` / `stream[0..3]` / `sym×RB` / `schRank` 分层）、$t_0$ 参数开关翻转审计结果及 4,186 列中同步跳变的已有指标全部提出来；<br>2. **绝对零越界猜测**：严禁猜测未挂载的数据表（如纯 537 下严禁猜 L1 BFGain/RSRP），严禁主动编造表外实体定性结论（如严禁主动写“终端低电量没电”、“基站前级 MARP 硬件损坏”、“建筑物转角遮挡”）。 |
-| **`USER_TRIGGERED_HYPOTHESIS_AUDIT`**<br>*(用户触发模式)* | 用户问句显式提出越界归因假设、外部模块怀疑或二选一/多选一设问（命中如 `是不是...环境/遮挡/干扰`、`还是...引起`、`会不会是...MARP/前端/硬件/天馈/终端/没电`、`能直接定性...负收益吗`） | 1. 自动调用 `scan_t0_switches_and_comutations` 与横向多用户/天线/多径/表内诊断列扫描；<br>2. **物理一致性证伪（支持 `BOTH_REFUTED` 双证伪）**：逐项检验用户提出的每个选项与表内实测是否矛盾。若二选一（如“开关变化 vs 外界环境”）均被表内实测推翻，**必须在首段明确宣布两项均被实测数据排除（严禁凑合选一）**；<br>3. **客观陈述表内佐证与观测终点**：如实列出表内哪些已有指标支持或不支持用户怀疑（如多径 `srsMaxTmDelay`、多用户共现度、分天线 `isRsrp`、相干性 `cheReliaRho`、表内已有 `Dagc` 列是否有变化），并对超出 `L1 SRS + L2 537` 字段范围的部分客观声明“当前数据表不含该模块的直接观测字段，不做越界定论”。 |
+| **`STRICT_OBSERVABLE_ONLY`**<br>*(默认模式，含纯表内因子二选一)* | 1. 用户问句聚焦现象观察、变化趋势、指标拆解、伴随指标查找、Top-N 定位或常规原因拆解，未引入表外模块/外部环境假设；<br>2. **表内可观测因子二选一防误判规则**：若用户虽使用 `是...还是...` 句式，但候选因子 **100% 属于当前已挂载表内可测物理量**（如已挂 L1 时问*“preSinr 下滑主要受信号 RSRP 衰减影响还是底噪干扰 NI 抬升影响？”*，或已挂 537 时问*“速率下降是因为 PRB 少了还是 MCS 掉了？”*），一律保持本模式直接给出**表内确定性主次定论**，严禁误套越界话术。 | 1. **在已挂载表内挖到最深**：把表内可见的时间窗、子维度分裂（`resourceId` / `stream[0..3]` / `sym×RB` / `schRank` 分层）、$t_0$ 参数开关翻转审计结果及 4,186 列中同步跳变的已有指标全部提出来；<br>2. **绝对零越界猜测**：严禁猜测未挂载的数据表（如纯 537 下严禁猜 L1 BFGain/RSRP），严禁主动编造表外实体定性结论（如严禁主动写“终端低电量没电”、“基站前级 MARP 硬件损坏”、“建筑物转角遮挡”）。 |
+| **`USER_TRIGGERED_HYPOTHESIS_AUDIT`**<br>*(用户触发越界核证模式)* | 用户问句（无论采用直白句式 `是不是...还是...` 还是口语变体如*“排除配置后倾向于是空口传播链路问题还是对端发过来的信号少了两路？”*、*“该拉终端侧还是射频前端 MARP 排查？”*、*“能直接定性负收益吗？”*）**语义上要求对【当前未挂载层（如纯 537 问 L1）】或【表外物理模块/外部传播环境（空口遮挡/大尺度环境、终端发射硬件/电量、独立 MARP/RRU 硬件）】做归因裁决或怀疑评估** | 1. 自动调用 `scan_t0_switches_and_comutations` 与横向多用户/天线/多径/表内诊断列扫描；<br>2. **物理一致性证伪（支持 `BOTH_REFUTED` 双证伪）**：逐项检验用户提出的每个选项与表内实测是否矛盾。若二选一（如“开关变化 vs 外界环境”）均被表内实测推翻，**必须在首段明确宣布两项均被实测数据排除（严禁凑合选一）**；<br>3. **客观陈述表内佐证与观测终点**：如实列出表内哪些已有指标支持或不支持用户怀疑（如多径 `srsMaxTmDelay`、多用户共现度、分天线 `isRsrp`、相干性 `cheReliaRho`、表内已有 `Dagc` 列是否有变化），并对超出 `L1 SRS + L2 537` 字段范围的部分客观声明“当前数据表不含该模块的直接观测字段，不做越界定论”（`InBoundaryGuard` 在本模式下放行上述受控核证与边界声明，严禁误删对用户设问的正面回应）。 |
 
 ---
 
@@ -327,7 +333,7 @@ class ContrastAnchor(BaseModel):
    - `verified_stage_ledger`: 记录前序分段已实证的层级结论摘要，实现分段递进不重查。
 2. **状态驱动弹性步数预算与软着陆收口（`investigator.py`）**：
    - 常规查询 / 单段交互基础预算 `base_steps = 4`（借助同锚点向量化探针，单段通常 `2~3` 步即可把可见层挖透，耗时 `5~10s`）；
-   - **有进展自动弹性扩容**：当本轮检测到① 跨层 `537 + SRS` 联动溯源、② 检出显著子实体分裂（`spread_db >= 6 dB`）需继续拆解、③ 多子问复合盘点尚未全部覆盖、或 ④ `audit_confounders` 检出混杂需分层验证，且本轮未出现重复查询指纹时，引擎自动将有效步数上限扩容至 **`7` 步**（`DEEP_DIVE` 模式上限 `12` 步）；
+   - **有进展自动弹性扩容**：当本轮检测到① 跨层 `537 + SRS` 联动溯源、② 检出显著子实体分裂（`ΔP50(spread_db) >= 6 dB` 或 `P90 >= 10 dB`）需继续拆解、③ 多子问复合盘点尚未全部覆盖、或 ④ `audit_confounders` 检出混杂需分层验证，且本轮未出现重复查询指纹时，引擎自动将有效步数上限扩容至 **`7` 步**（`DEEP_DIVE` 模式上限 `12` 步）；
    - **倒数第 1 步软着陆提示**：当 `steps_done == effective_max_steps - 1` 时，在工具回执末尾强制注入 `FINAL_STEP_CONVERGE_WARNING`，引导模型立即调用 `propose_conclusion` 结构化收口，彻底消灭无预警硬截断。
 
 ---
@@ -346,11 +352,12 @@ class ContrastAnchor(BaseModel):
    对草稿中的全部数字与断言执行四道 `< 5ms` 确定性扫描：
    - **第一道：黑名单脏值一票否决（`ForbiddenTaintedValues`）**
      - 凡命中本轮被标记为 `SUPERSEDED_TAINTED` 的未过滤哨兵污染值（如 `5264.68`）或被禁用的算术 dBm 平均错误值，立即判定违规拦截。
-   - **第二道：查询结果集实体与坐标白名单放行（`QueriedEntityWhitelist`）**
-     - 在 `drilldown_and_sql.py` 与 `stat_tools.py` 执行工具查询时，引擎自动提取本次返回结果集中真实出现的标识与坐标值——包括 **`crnti`（如 `10001, 10002, 10003`）、`cell_key` / `logicCellId`、`ambr`、`resourceId`、`bwpId`、`symIdx`、`ktcIdx`、`wall_time_hms` / `uwTime`（原生整秒如 `01:30:45`、`01:33:52`）、`frmNum (SFN)`、`radio_slot`、`tti`、`file_row_id`**——写入本轮 `QueriedEntityWhitelist`；
-     - 当这些数值在报告中作为实体标识或时间/帧坐标出现（非后接 `dB / dBm / % / pp / Mbps` 等统计测量单位）时，**100% 合法放行，零误杀、零删除**；反之，任何**未出现在结果集白名单与用户原问句中**的捏造 `crnti`（如凭空编出 `10099`）仍会被精准拦截！
-   - **第三道：活跃统计真值账本与极性对齐（`ActiveStatLedger`）**
-     - 凡携带统计量纲（`dB`, `dBm`, `%`, `pp`, `Mbps`, `Byte/RB`, `Ts`, `μs`, `ms`, `s`, `倍`）或位于统计断言位置（均值、中位数、差值、占比、样本条数、翻转次数、相关性、效应量）的数值，必须在 `ActiveStatLedger` 中存在精确或标准四舍五入容差匹配项（沿用 `BUG-12` 量纲自适应容差：`<0.1 → max(1e-4, 5%)`，`<1.0 → max(0.006, 2%)`，`>=1.0 → max(0.06, 0.5%)`），且通过 `_check_directional_polarity()` 正负号与增减方向极性校验！
+   - **第二道：绑定词法语境的查询实体与坐标白名单放行（`QueriedEntityWhitelist` · 防小整数掩护计数幻觉）**
+     - 在 `drilldown_and_sql.py` 与 `stat_tools.py` 执行工具查询时，引擎**按实体类型分桶**提取本次返回结果集中真实出现的标识与坐标值——`{crnti, cell_key/logicCellId, ambr, resourceId, bwpId, symIdx, ktcIdx, wall_time_hms/uwTime, frmNum(SFN), radio_slot, tti, file_row_id}`；
+     - **词法语境绑定放行铁律**：由于 `frmNum (0..1023)` 与 `file_row_id (1..N)` 几乎覆盖所有常见中小整数，**严禁构建无类型的扁平免检整数池**！白名单匹配必须校验该数字前后的实体词法上下文（如 `crnti` 邻近 `crnti/用户/UE/终端`，`SFN` 整数邻近 `SFN/帧/frmNum`，`resourceId` 邻近 `resourceId/资源/路/端口`，行号邻近 `行/row/#`，`HH:MM:SS` 墙钟格式天然自证）；**凡后接 `条 / 行 / 次 / 个 / 轮 / 户 / 用户 / 小区` 等统计计数词或测量单位的数字，一律禁止走实体白名单豁免，强制进入第三道 `ActiveStatLedger` 核验**（彻底堵死瞎编“主开关翻转了 3 次 / 涉及 15 个用户”借帧号白名单漏网，同时确保真实 `crnti=10001..10003` 与 `01:30:45` 100% 合法放行）；未出现在结果集与原问句中的捏造 `crnti`（如 `10099`）仍 100% 拦截！
+   - **第三道：活跃统计真值账本、小分组自动派生差值与极性对齐（`ActiveStatLedger`）**
+     - 凡携带统计量纲（`dB`, `dBm`, `%`, `pp`, `Mbps`, `Byte/RB`, `Ts`, `ns`, `μs`, `us`, `ms`, `s`, `倍`）或带统计计数词（`条/行/次/个/轮/用户/小区`）及处于统计断言位置的数值，必须在 `ActiveStatLedger` 中匹配（沿用 `BUG-12` 量纲自适应容差：`<0.1 → max(1e-4, 5%)`，`<1.0 → max(0.006, 2%)`，`>=1.0 → max(0.06, 0.5%)`），且通过 `_check_directional_polarity()` 正负号与增减方向极性校验；
+     - **小分组同指标差值自动预注册（保障自然中文直写零返工）**：当 `run_sql` 或统计探针返回小规模分组对比结果（行数 `<= 8` 行，如跳变前后 `PRE/POST` 两行、双臂 `A/B` 两行、`symIdx=10..13` 四行、4 流/4 资源四行）时，`ToolRuntime` 自动将同指标列跨组**成对有符号差值 `a - b` 与绝对差值 `|a - b|`** 一并注册入 `ActiveStatLedger`，确保大模型查出 `8.62 dB` 与 `1.41 dB` 后自然直写“下降了 `7.21 dB`”一次通过，不触发无效 `Verify-Repair`！
    - **第四道：默认模式越界猜测护栏（`InBoundaryGuard`）**
      - 当 `BoundaryMode == STRICT_OBSERVABLE_ONLY` 时，扫描是否存在越过当前挂载表范围的无依据猜测断言（例如纯 `537` 会话中擅自断言 `RSRP/BFGain/底噪` 变化，或默认模式下擅自定性“终端低电量/硬件损坏”），检出则触发定向剔除微修。
 
@@ -362,10 +369,10 @@ class ContrastAnchor(BaseModel):
 
 ## 第 6 章 分波次落地路线与代码改动清单
 
-采用**三波次平滑演进**，每波次独立可测、零破坏既有 259 项离线单测与安全沙箱防线：
+采用**三波次平滑演进**，**每一波次合入主干前均须同时通过既有 259+ 离线单测与真实在线 `deepseek-chat` 实网回归门禁（严禁仅凭离线 mock 跨波次堆叠代码）**：
 
 | 波次 | 目标模块与文件清单 | 核心交付物 |
 | :--- | :--- | :--- |
-| **Wave 1：<br>多粒度防稀释底座、`v1.yaml` 零断层消费与无损数图双通道** | • `src/srs_agent/data/duckdb_session.py`<br>• `src/srs_agent/data/time_align.py` / `etl_l2_537.py` / `etl_srs.py`<br>• `src/srs_agent/knowledge/{catalog,validator,crystallizer,skills}.py`<br>• `src/srs_agent/tools/render_chart.py`<br>• `src/srs_agent/tools/stat_tools.py`<br>• `src/srs_agent/safe_sql.py` | 1. 标准时间四元组（后台 `ts_epoch_ms` 连续对齐 + 对外原生整秒 `wall_time_hms` `'HH:MM:SS'` + `radio_time_label`，报告不拼假毫秒）及 `uwTime` 解析友好改写提示；<br>2. **`v1.yaml` 全链路动态消费**：默认激活 `CODE_AGENT`（带 `code_ref`）哨兵、`v_*_valid` 先掩码原始哨兵再自动执行 `(raw + offset) * scale` 量纲还原、清除 `skills.py` 硬编码 `scale=null`、`validator.py` 强检 `CODE_VERIFIED`、`crystallizer.py` 支持 `array_families` + `UNMAPPED_FIELD` 残余列双峰哨兵兜底；<br>3. `v_l1_ue_sounding_round`（防行膨胀 + `usrRsrp_res_spread_db` 极差列）与 `[0..K-1]` 动态全流感知；<br>4. `emit_chart` 每序列独立 `2,500` 点保极值直出 + 4 流同图叠加（破除 50 行截断）；<br>5. `domain_workflow` 100% 透传 SPF / 2D 时频热力图 / 15 图 L1+L2 套图。 |
-| **Wave 2：<br>`Verifier 3.0` 无感双账本与脏证据作废** | • `src/srs_agent/schemas.py`<br>• `src/srs_agent/tools/registry.py`<br>• `src/srs_agent/tools/drilldown_and_sql.py`<br>• `src/srs_agent/verifier.py`<br>• `src/srs_agent/agent/synthesizer.py` | 1. 证据池 `SUPERSEDED_TAINTED` 脏统计自动作废与黑名单；<br>2. `QueriedEntityWhitelist` 自动采集真实查出的 `crnti`、时间戳、`SFN`、小区号；<br>3. 合成器切换为自然中文直写 + 后台 `<5ms` 双账本静默对齐核验；<br>4. 保底摘要与表格 100% 中文化（清零英文 SQL `purpose`）。 |
-| **Wave 3：<br>分段因果深挖探针、双模边界门控与 `FocusState 2.5`** | • `src/srs_agent/tools/causal_probes.py` *(新增)*<br>• `knowledge_assets/field_catalog/signal_chain_ontology.yaml` *(新增)*<br>• `src/srs_agent/agent/memory.py`<br>• `src/srs_agent/agent/investigator.py`<br>• `src/srs_agent/agent/critic_gate.py`<br>• `src/srs_agent/agent/harness_nodes.py` | 1. `ContrastAnchor` 与三大同锚点探针（现象定锚、跨层/子维拆解、$t_0$ 参数开关剥离 + 4,186 列伴随跳变全提取）；<br>2. `signal_chain_ontology.yaml` 与 `BoundaryMode` 双模门控（默认严守可见边界零猜测 vs 用户设问触发物理证伪与 `BOTH_REFUTED` 双证伪）；<br>3. `FocusState 2.5` 跨轮锚点/双臂硬锁继承、弹性 `4→7` 步软着陆与表内实测线索驱动的 `next_mining_leads`。 |
+| **Wave 1：<br>多粒度防稀释底座、`v1.yaml` 零断层消费与无损数图双通道** | • `src/srs_agent/data/duckdb_session.py`<br>• `src/srs_agent/data/{time_align,etl_l2_537,etl_srs,joint_l1_l2}.py`<br>• `src/srs_agent/knowledge/{catalog,validator,crystallizer,skills}.py`<br>• `src/srs_agent/tools/{render_chart,stat_tools}.py`<br>• `src/srs_agent/safe_sql.py` | 1. 标准时间四元组（同 `domain_id` 帧时隙单调锚定 `ts_epoch_ms` + 对外原生整秒 `wall_time_hms` `'HH:MM:SS'` + `radio_time_label`，报告不拼假毫秒）及 `uwTime` 解析改写提示；<br>2. **`v1.yaml` 全链路零冲突动态消费**：默认激活带 `code_ref` 的 `CODE_AGENT` 哨兵、标量/`main_flat` 与 `v_l1_srs_arrays`（`list_transform`）统一先掩码原始哨兵再乘 `scale`、**全仓清理 `cheReliaRho / 32767.0` 存量二次缩放**、已缩放列标注原始/物理双口径提示、移除 `skills.py` 硬编码 `scale=null`、`validator.py` 强检 `CODE_VERIFIED`、`crystallizer.py` 支持 `array_families`、残余 `UNMAPPED_FIELD` 仅对 `>=16-bit` 极值（剔除 `-1/255`）做双峰哨兵兜底；<br>3. 入库物化 `sounding_round_id` + `v_l1_ue_sounding_round`（防行膨胀 + 同带宽 `INV-7` 极差突变防稀释告警）与 `[0..K-1]` 动态全流感知；<br>4. `emit_chart` 每序列独立 `2,500` 点保极值直出 + 4 流同图叠加（破除 50 行截断）；<br>5. `domain_workflow` 100% 透传 SPF / 2D 时频热力图 / 15 图 L1+L2 套图。 |
+| **Wave 2：<br>`Verifier 3.0` 无感双账本与脏证据作废** | • `src/srs_agent/schemas.py`<br>• `src/srs_agent/tools/registry.py`<br>• `src/srs_agent/tools/drilldown_and_sql.py`<br>• `src/srs_agent/verifier.py`<br>• `src/srs_agent/agent/synthesizer.py` | 1. 证据池 `SUPERSEDED_TAINTED` 脏统计自动作废与黑名单；<br>2. 绑定词法语境的 `QueriedEntityWhitelist`（保真实 `crnti`/时间戳零误删，防帧号整数掩护计数词幻觉）+ 小分组（`<=8` 行）同指标差值自动预注册；<br>3. 合成器切换为自然中文直写 + 后台 `<5ms` 双账本静默对齐核验；<br>4. 保底摘要与表格 100% 中文化（清零英文 SQL `purpose`）。 |
+| **Wave 3：<br>分段因果深挖探针、双模边界门控与 `FocusState 2.5`** | • `src/srs_agent/tools/causal_probes.py` *(新增)*<br>• `knowledge_assets/field_catalog/signal_chain_ontology.yaml` *(新增)*<br>• `src/srs_agent/agent/memory.py`<br>• `src/srs_agent/agent/investigator.py`<br>• `src/srs_agent/agent/critic_gate.py`<br>• `src/srs_agent/agent/harness_nodes.py` | 1. `ContrastAnchor` 与三大同锚点探针（现象定锚、跨层/子维拆解、$t_0$ 参数开关剥离 + 基于 Parquet 元数据预裁剪的 4,186 列伴随跳变提取）；<br>2. `signal_chain_ontology.yaml` 与语义感知 `BoundaryMode` 双模门控（区分表内因子二选一定论 vs 表外归因设问触发物理证伪与 `BOTH_REFUTED` 双证伪，兼容多样化口语问法）；<br>3. `FocusState 2.5` 跨轮锚点/双臂硬锁继承、弹性 `4→7` 步软着陆与表内实测线索驱动的 `next_mining_leads`。 |
