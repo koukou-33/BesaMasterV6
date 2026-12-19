@@ -3660,8 +3660,53 @@ def _exec_domain_workflow(
         )
 
     if workflow == "changepoint":
-        m_param = params.get("metrics") or params.get("metric") or params.get("metric_col") or "taValue"
-        metrics_list = list(m_param) if isinstance(m_param, (list, tuple)) else [str(m_param)]
+        raw_m_param = (
+            params.get("metrics")
+            or params.get("metric")
+            or params.get("metric_col")
+            or params.get("column")
+            or params.get("y_col")
+            or params.get("target_metric")
+            or params.get("metric_name")
+        )
+        explicit_metric_supplied = bool(raw_m_param)
+        m_param = raw_m_param or "taValue"
+        metrics_list = [str(x).strip() for x in m_param if str(x).strip()] if isinstance(m_param, (list, tuple)) else [str(m_param).strip()]
+        if not metrics_list:
+            metrics_list = ["taValue"]
+
+        # 将 bfgain / instBfSinrGain / instBfSinrGain[*] 自动展开为数据集中真实存在的全部活跃流列 instBfSinrGain[0..K-1]
+        is_bfgain_wildcard = any(
+            m.lower() in ("bfgain", "instbfsinrgain", "instbfsinrgain[*]") for m in metrics_list
+        )
+        if is_bfgain_wildcard:
+            with _open_session_duckdb_compat(rt, dataset_ids=dataset_ids, mounts=mounts) as (con, _meta):
+                cols_info = con.execute("DESCRIBE v_l1_srs_valid").fetchall()
+                bf_cols = sorted(
+                    [str(r[0]) for r in cols_info if re.fullmatch(r"instBfSinrGain\[\d+\]", str(r[0]))],
+                    key=lambda c: int(re.search(r"\[(\d+)\]", c).group(1)),  # type: ignore[union-attr]
+                )
+            if bf_cols:
+                metrics_list = bf_cols
+
+        if not explicit_metric_supplied:
+            # 若调用方未显式传 metric 且 taValue 为常数平坦列，严禁静默输出无关的平坦 taValue 散点图误判“整体平稳无阶跃”
+            try:
+                with _open_session_duckdb_compat(rt, dataset_ids=dataset_ids, mounts=mounts) as (con, _meta):
+                    ta_rng = con.execute(
+                        "SELECT MAX(CAST(taValue AS DOUBLE)) - MIN(CAST(taValue AS DOUBLE)) FROM v_l1_srs_valid WHERE taValue IS NOT NULL"
+                    ).fetchone()
+                    if ta_rng and ta_rng[0] is not None and float(ta_rng[0]) <= 1e-6:
+                        raise ValueError(
+                            "domain_workflow(workflow='changepoint') 未指定 metric 参数且默认列 taValue 全程恒定无波动；"
+                            "请显式传入目标指标参数，例如 params={'workflow': 'changepoint', 'metric': 'instBfSinrGain[*]'} "
+                            "或 params={'workflow': 'changepoint', 'metric': 'usrRsrp'}。"
+                        )
+            except ValueError:
+                raise
+            except Exception:
+                pass
+
         if not is_custom_where:
             delegated = run_analyze_series(
                 rt,
@@ -3679,18 +3724,35 @@ def _exec_domain_workflow(
                 else []
             )
             try:
-                cp_charts.append(
-                    run_render_chart(
-                        rt,
-                        chart_type=ChartType.SCATTER,
-                        dataset_ids=dataset_ids,
-                        metric=metrics_list[0],
-                        drill_level=DrillLevel.RESOURCE,
-                        changepoint_markers=cp_markers if isinstance(cp_markers, list) else None,
-                        mounts=mounts,
-                        scope=scope,
+                if len(metrics_list) >= 2 and all(re.fullmatch(r"instBfSinrGain\[\d+\]", m) for m in metrics_list):
+                    from .render_chart import run_emit_chart
+
+                    cp_charts.append(
+                        run_emit_chart(
+                            rt,
+                            dataset_ids=dataset_ids,
+                            chart_type="scatter",
+                            title="各空间流瞬时赋形增益 (instBfSinrGain[*]) 时序变化",
+                            x_col="ts_epoch_ms",
+                            y_cols=["instBfSinrGain[*]"],
+                            facet_col="cell_key",
+                            mounts=mounts,
+                            scope=scope,
+                        )
                     )
-                )
+                else:
+                    cp_charts.append(
+                        run_render_chart(
+                            rt,
+                            chart_type=ChartType.SCATTER,
+                            dataset_ids=dataset_ids,
+                            metric=metrics_list[0],
+                            drill_level=DrillLevel.RESOURCE,
+                            changepoint_markers=cp_markers if isinstance(cp_markers, list) else None,
+                            mounts=mounts,
+                            scope=scope,
+                        )
+                    )
             except Exception:
                 pass
             child_refs, child_ids = _pack_child_chart_refs(cp_charts)
@@ -3698,6 +3760,7 @@ def _exec_domain_workflow(
             norm_summary = dict(delegated.summary_dict)
             norm_summary["op"] = "domain_workflow"
             norm_summary["workflow"] = "changepoint"
+            norm_summary["metrics"] = metrics_list
             norm_summary["where_sql"] = clean_where
             norm_summary["delegated_artifact_id"] = delegated.artifact_id
             norm_summary["child_chart_refs"] = child_refs

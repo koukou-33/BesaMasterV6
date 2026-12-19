@@ -483,6 +483,14 @@ def _extract_unwrapped_columns_for_avg(expr: Any) -> list[str]:
             cols.extend(_extract_unwrapped_columns_for_avg(arg))
         return cols
 
+    if node_cls == "CASE" or node_type == "CASE_EXPR":
+        cols = []
+        for chk in expr.get("case_checks") or []:
+            if isinstance(chk, dict):
+                cols.extend(_extract_unwrapped_columns_for_avg(chk.get("then_expr")))
+        cols.extend(_extract_unwrapped_columns_for_avg(expr.get("else_expr")))
+        return cols
+
     return []
 
 
@@ -532,13 +540,28 @@ def _is_timestamp_cast_type(node: dict[str, Any]) -> bool:
     return False
 
 
+def _expr_contains_fn_call(expr: Any, fn_names: set[str]) -> bool:
+    if isinstance(expr, list):
+        return any(_expr_contains_fn_call(x, fn_names) for x in expr)
+    if not isinstance(expr, dict):
+        return False
+    if (expr.get("class") == "FUNCTION" or expr.get("type") == "FUNCTION") and str(
+        expr.get("function_name") or ""
+    ).lower() in fn_names:
+        return True
+    for v in expr.values():
+        if isinstance(v, (dict, list)) and _expr_contains_fn_call(v, fn_names):
+            return True
+    return False
+
+
 def _check_function_node(
     node: dict[str, Any],
     *,
     catalog: Any | None = None,
     enforce_dbm_guard: bool = True,
 ) -> None:
-    """校验 AST 中任意 FUNCTION/WINDOW 节点：严禁 schema/catalog 限定、系统/外部文件函数、无日期 uwTime 解析与 dBm 裸 AVG/MEAN。"""
+    """校验 AST 中任意 FUNCTION/WINDOW 节点：严禁 schema/catalog 限定、系统/外部文件函数、无日期 uwTime 解析与 dBm 裸 AVG/MEAN/SUM-div-COUNT。"""
     schema = str(node.get("schema") or "").strip()
     catalog_name = str(node.get("catalog") or "").strip()
     qpath = (node.get("qualified_name") or {}).get("path") or []
@@ -566,6 +589,26 @@ def _check_function_node(
                         f"物理量纲护栏拦截：绝对功率字段 '{col}' (dBm) 禁止直接调用算术 {fn_raw.upper()}()，"
                         f"请改用线性域功率均值宏 rf_dbm_mean({col}) 或分位数宏 rf_p50({col})。"
                     )
+
+    if enforce_dbm_guard and fn_low == "/":
+        args = node.get("arguments") or node.get("children") or []
+        if len(args) == 2 and isinstance(args[0], dict):
+            lhs = args[0].get("expression", args[0]) if isinstance(args[0].get("expression"), dict) else args[0]
+            rhs = args[1].get("expression", args[1]) if isinstance(args[1], dict) and isinstance(args[1].get("expression"), dict) else args[1]
+            if _expr_contains_fn_call(rhs, {"count", "count_star"}):
+                if lhs.get("class") == "CAST" or lhs.get("type") == "OPERATOR_CAST":
+                    lhs = lhs.get("child") or {}
+                if (lhs.get("class") == "FUNCTION" or lhs.get("type") == "FUNCTION") and str(
+                    lhs.get("function_name") or ""
+                ).lower() == "sum":
+                    for s_arg in lhs.get("arguments") or lhs.get("children") or []:
+                        s_expr = s_arg.get("expression", s_arg) if isinstance(s_arg, dict) and isinstance(s_arg.get("expression"), dict) else s_arg
+                        for col in _extract_unwrapped_columns_for_avg(s_expr):
+                            if _is_dbm_power_column(col, catalog=catalog):
+                                raise UnsafeSqlError(
+                                    f"物理量纲护栏拦截：绝对功率字段 '{col}' (dBm) 禁止通过 SUM()/COUNT() 变相做算术平均，"
+                                    f"请改用线性域功率均值宏 rf_dbm_mean({col}) 或分位数宏 rf_p50({col})。"
+                                )
 
 
 def _collect_direct_real_views(

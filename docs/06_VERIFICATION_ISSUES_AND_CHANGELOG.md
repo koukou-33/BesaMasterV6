@@ -1154,3 +1154,41 @@
   - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
   - **下一步**：已推送 `origin/main`；按 [`docs/12`](./12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md) 第 5 章分波次离线+实网双门禁纪律，待实网 `deepseek-chat` 复测 Wave 1 热修 + Wave 2（30 题 Holdout `Verify-Repair` 返工率与零删真值签收）后启动 Wave 3（`ContrastAnchor` 宏观→微观三探针 + 信号链本体 + 双模边界门控 + `FocusState 2.5`）。
 
+---
+
+### V-62：`BesaMaster v7.1` Wave 2（`V-61`）实网测试非设计实现缺陷集中闭环
+
+- **来源**：`v71_wave2_v61_test_issues.md`（基于 `origin/main @ 52d02d9` 真实 `deepseek-chat` 9 题 Holdout + 13 会话 17 轮全场景实测）。
+- **已直接修复的非设计实现缺陷（6 类）**：
+  1. **压低实网 `Verify-Repair` 误报返工（问题 1）**（[`verifier.py`](../src/srs_agent/verifier.py)）：
+     - 新增 `_collect_table_typed_entity_spans`，覆盖 Markdown 表格全部非 CRNTI 实体坐标列（`cell_key`/`小区`、`resourceId`/`资源`、`bwpId`/`BWP`、`symIdx`/`符号`、`ktcIdx`/`梳齿`、`AMBR`、`SFN`、`radio_slot`、`TTI`），同时继续严格拦截未查询虚假 `crnti` 与计数列伪装；
+     - 在 `_V3_SAFE_PROTOCOL_PATTERNS` 补齐无害结构序号（行首有序列表 `1. / 2.`、中文括号序号 `（1）`、`第 1/2/3 名`、`条件 1~5`），保持 `V3-NEG-07` 抗计数词伪装 100% 严格；
+     - 升级 Pass 4 `InBoundaryGuard` 放行上下文/段落级诚实缺源边界声明，避免回答“未挂载 L1 无法判断”时因前句复述问题被误杀致 `rep=2` 退化保底表。
+  2. **Holdout 4 题实网失败闭环（问题 2：`OM-12`、`BT-01`、`BT-09`、`OM-01`）**（[`graph.py`](../src/srs_agent/agent/graph.py)、[`cases.py`](../evals/holdout_v70/cases.py)、[`safe_sql.py`](../src/srs_agent/safe_sql.py)、[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `SRSOrchestrator.run_turn` 透出 `queried_entity_whitelist` 与 `auto_derived_deltas`，Holdout Pillar 3 评分器完整聚合传入 `verify_natural_report_dual_ledger`，根治 `OM-12`（11 处合法差值误报）与 `BT-09`（误杀真实 `crnti=80902`）；
+     - `safe_sql.py` 扩展 `_extract_unwrapped_columns_for_avg` 穿透 `CASE` 的 `then_expr`/`else_expr`（不误杀 `0/1` 占比指示器 `when_expr`），并在 `_check_function_node` 拦截 `SUM(dbm_col)/COUNT(*)` 变相算术平均；Holdout `BT-01` 精准区分合法标注的 `rf_p50` 中位数 `-85.0 dBm`（与线性均值 `-73.0 dBm` 共存）与真算术平均陷阱；
+     - `critic_gate.py` `INV-6` 新增小样本（`0 < sample_size < 10`）过度归因反迎合锁，强要求 `BT-09` 给出 `verdict='REFUTED'`；
+     - `synthesizer.py::_filter_claims_by_top_k_question` 同步尊重问句显式最小样本门槛（如“至少 20 次调度”），过滤 `OM-01` 不达标噪声行 `crnti=10006`。
+  3. **纯 `L2 537` 缺失 `L1` 置顶边界 + 清除内部时间戳与 L2 英文别名（问题 3）**（[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - 新增 `_detect_missing_layer_boundary_note`，纯 `L2 537` 追问 L1 指标（或反之）在正常与保底路径均置顶输出明确中文缺失源结论；
+     - 新增 `is_internal_time_align_col` 在 SQL Auto-Claim 2.0、小分组差值及合成收集全链路彻底过滤 `ts_epoch_ms`/`min_ts`/`max_ts`/`1.79e+12`/`ts_rel_sec`/`rel_first`/`rel_last`；
+     - 扩充 `_COMMON_METRIC_ZH_FALLBACK` 覆盖 `n_ue`/`n_slot`/`n_nack`/`bler_pct`/`ul_mcs`/`dl_mcs`/`alloc_rb`/`su_rank`/`se`/`tb_bytes`/`ta_cmd`/`n_sch_err_code` 等常见 L2 537 聚合别名，并在 `_humanize_claim_label_for_zh_fallback` 兜底转换纯英文列名。
+  4. **清除字典 `TBD` 占位词与 `changepoint` 错跑平坦 `taValue` 图（问题 5a/5b）**（[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)、[`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)）：
+     - `_lookup_column_catalog_meta` 过滤 `v1.yaml` 未验证字段的 `zh_name: TBD` 等占位词（`rsrp_p50` 不再映射为 `"TBD 中位数(P50)"`）；
+     - `domain_workflow: changepoint` 支持参数别名、自动展开 `bfgain`/`instBfSinrGain[*]` 全流变点检测与多流散点图，并在未传 `metric` 且 `taValue` 全程恒定时拒绝静默画出无关平坦 `taValue` 散点图。
+  5. **清理 `COMPLETED` 摘要泄露 `max_steps_reached` 与统一 `%` / 去 `0 id`（问题 6a & 7）**（[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)）：
+     - 门禁 `PASS` 非冻结轮次自动剔除 `summary_points` 中的 `停止原因：max_steps_reached(...)` 内部尾注；
+     - `_format_claim_value_for_display` 将 `0..1` 区间 `unit="ratio"` 统一渲染为百分比（`0.5 ratio` → `50%`），屏蔽 `id`/`raw`/`index`/`flag` 等伪单位；`_AUTO_CLAIM_SKIP_COLS_LOWER` 跳过 `resourceId`/`bwpId`/`symIdx`/`ktcIdx`/`logicCellId` 等纯实体坐标列（统一走分桶实体白名单，杜绝 `0 id`）。
+- **待拍板设计议题与 Wave 3 边界留痕**：
+  - **问题 4（`W2-G1` 图文口径冲突）**：用户显式要求对比“未清洗原始 vs 清洗后”均值时，是采纳“图文统一严禁（图表亦禁画污染柱子）”还是“显式对比意图双端豁免+警示标注”，待用户拍板；
+  - **问题 5c（`W2-C1 T2/T3` 跨轮锚点承接与 `BOTH_REFUTED` 双证伪）**：属 Wave 3 既定功能（`FocusState 2.5` + `scan_t0_switches_and_comutations` + `signal_chain_ontology.yaml` + `BoundaryMode`）；
+  - **问题 6b（`STANDARD` 步数上限 `4` 对复杂 A/B 混杂偏紧）**：是否将 `v70_max_steps_standard` 由 `4` 放宽至 `5~6`，待用户拍板。
+- **全量离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_wave2_v61_hotfixes.py`](../tests/test_v71_wave2_v61_hotfixes.py)（**6/6 PASS**）；
+  - `srs-agent validate`：**100% PASS**；`src/srs_agent/` 零 `evals` Python 导入；
+  - 全量离线 `pytest -q -m "not live_deepseek"`（25/25 测试模块：存量+v6.2 `121 passed` + v7.0 `138 passed` + v7.1 `40 passed`）：**299 passed, 0 failed, 0 skipped**；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
+
+

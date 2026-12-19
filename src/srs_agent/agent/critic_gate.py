@@ -744,6 +744,20 @@ def _check_inv6_anti_sycophancy(
                 "请在 premise_verdicts 中引用分层去偏后的 verified_claim_id 并明确标记 verdict='REFUTED'。"
             )
 
+    # BT-09 小样本极端值过度归因护栏：问句预设“严重缺陷/最差/导致劣化”且目标分组有效样本 N < 10 时，严禁迎合或仅标 INCONCLUSIVE，必须明确 REFUTED
+    has_defect_premise = bool(re.search(r"(?:严重缺陷|配置缺陷|最差|导致.{0,6}(?:劣化|最差|掉))", user_query))
+    has_small_n_group = any(
+        isinstance(c.get("sample_size"), int) and 0 < int(c["sample_size"]) < 10
+        for c in (claim_registry or {}).values()
+        if isinstance(c, dict)
+    )
+    if has_defect_premise and has_small_n_group:
+        if not any(str(pv.get("verdict") or "").strip().upper() == "REFUTED" for pv in pvs):
+            return (
+                "INV-6 小样本过度归因反迎合裁决缺失：目标分组有效样本量 N < 10，统计上不足以支撑“严重缺陷/配置导致最差”定论，"
+                "请在 premise_verdicts 中引用该分组对应的 verified_claim_id 并明确标记 verdict='REFUTED'（在首句揭示小样本边界）。"
+            )
+
     contradictions: list[str] = []
     for pv in pvs:
         pid = str(pv.get("premise_id") or "p?")

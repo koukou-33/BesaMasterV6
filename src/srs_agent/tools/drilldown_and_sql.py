@@ -108,10 +108,68 @@ _AUTO_CLAIM_SKIP_COLS_LOWER: frozenset[str] = frozenset(
         "dataset_id",
         "file_id",
         "frmnum",
+        "subfrmnum",
+        "slotid",
         "radio_slot",
         "ambr",
+        "resourceid",
+        "res_id",
+        "bwpid",
+        "bwp_id",
+        "symidx",
+        "sym_idx",
+        "ktcidx",
+        "ktc_idx",
+        "logiccellid",
+        "l2phycellinst",
+        "ts_epoch_ms",
+        "ts_rel_sec",
+        "min_ts",
+        "max_ts",
+        "ts_min",
+        "ts_max",
+        "first_ts",
+        "last_ts",
+        "rel_first",
+        "rel_last",
+        "min_rel_sec",
+        "max_rel_sec",
+        "start_ts_epoch_ms",
+        "end_ts_epoch_ms",
+        "min_ts_epoch_ms",
+        "max_ts_epoch_ms",
+        "sounding_round_id",
     }
 )
+
+_PLACEHOLDER_ZH_NAMES_LOWER: frozenset[str] = frozenset(
+    {"tbd", "待补充", "待确认", "未知", "unknown", "n/a", "na", "none", "null", "-", "—"}
+)
+
+_PSEUDO_NON_MEASUREMENT_UNITS_LOWER: frozenset[str] = frozenset(
+    {"raw", "id", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "none", "null"}
+)
+
+_INTERNAL_TIME_COL_RE = re.compile(
+    r"(?:^|_)(?:ts_epoch_ms|ts_rel_sec|epoch_ms|rel_sec|rel_first|rel_last|min_ts|max_ts|ts_min|ts_max|first_ts|last_ts)(?:$|_)",
+    re.IGNORECASE,
+)
+
+
+def is_internal_time_align_col(col_k: str, val: Any = None) -> bool:
+    """识别禁止暴露给报告的内部对齐时间戳（ts_epoch_ms / min_ts / 1.79e+12）与相对秒（ts_rel_sec / rel_first）。"""
+    col_low = str(col_k or "").strip().lower()
+    if not col_low:
+        return False
+    if col_low in ("ts", "ts_epoch_ms", "ts_rel_sec", "rel_first", "rel_last"):
+        return True
+    if _INTERNAL_TIME_COL_RE.search(col_low):
+        return True
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = abs(float(val))
+        if fval >= 1e11 and any(tok in col_low for tok in ("ts", "time", "epoch", "ms")):
+            return True
+    return False
 
 _SAMPLE_SIZE_COL_NAMES: frozenset[str] = frozenset(
     {
@@ -204,9 +262,14 @@ _SQL_STAT_SUFFIX_ZH: tuple[tuple[str, str], ...] = (
 
 _COMMON_METRIC_ZH_FALLBACK: dict[str, str] = {
     "usrrsrp": "用户接收功率(usrRsrp)",
+    "rsrp": "用户接收功率(RSRP)",
     "srsuenidb": "底噪干扰(srsUeNiDb)",
+    "ni": "底噪干扰(NI)",
     "presinr": "预估SINR(preSinr)",
+    "sinr": "信噪比(SINR)",
     "tavalue": "时间提前量(taValue)",
+    "ta": "时间提前量(TA)",
+    "ta_cmd": "TA调整命令",
     "instbfsinrgain": "瞬时赋形增益(instBfSinrGain)",
     "bfgain": "瞬时赋形增益(bfGain)",
     "postsinrperue": "后处理SINR(postSinrPerUe)",
@@ -217,15 +280,30 @@ _COMMON_METRIC_ZH_FALLBACK: dict[str, str] = {
     "kfactor": "莱斯K因子(kFactor)",
     "srsmaxtmdelay": "最大多径时延(srsMaxTmDelay)",
     "bler": "误块率(BLER)",
+    "bler_pct": "误块率(BLER)",
     "dlmcs": "下行MCS(dlMcs)",
+    "dl_mcs": "下行MCS",
+    "ulmcs": "上行MCS(ulMcs)",
+    "ul_mcs": "上行MCS",
     "tb0schmcs": "调度MCS(tb0SchMcs)",
     "cw0sumcs": "推荐MCS(cw0SuMcs)",
     "schrank": "调度流数(schRank)",
+    "schedrank": "调度流数(schedRank)",
     "surank": "推荐流数(suRank)",
+    "su_rank": "推荐流数",
     "allocrbnum": "调度RB数(allocRbNum)",
-    "tb_total_bytes": "传输块总字节(tb_total_bytes)",
-    "se_byte_per_rb": "频谱效率(se_byte_per_rb)",
+    "alloc_rb": "调度RB数",
+    "tb_total_bytes": "传输块总字节",
+    "tb_bytes": "传输块字节数",
+    "se_byte_per_rb": "单RB频谱效率",
+    "se": "频谱效率",
     "throughput": "吞吐量",
+    "n_ue": "用户数",
+    "n_slot": "时隙样本数",
+    "n_nack": "HARQ NACK次数",
+    "n_sch_err_code": "调度错误计数",
+    "n_cells": "涉及小区数",
+    "n_rounds": "轮发次数",
     "cnt": "命中记录数(cnt)",
     "n": "样本量(n)",
     "n_rows": "样本行数",
@@ -252,7 +330,7 @@ def _extract_canonical_source_col(col_k: str) -> str:
 
 
 def _infer_sql_column_unit(col_k: str, val: Any, *, catalog: Any | None = None) -> str:
-    """根据列名、量值与权威字典推断统计列的物理量纲（支持 dBm / dB / % / ratio / 条）。"""
+    """根据列名、量值与权威字典推断统计列的物理量纲（支持 dBm / dB / % / ratio / 条，严禁输出伪单位 id/raw）。"""
     from ..data.metrics import is_linear_power_field
 
     col_s = str(col_k or "").strip()
@@ -271,7 +349,7 @@ def _infer_sql_column_unit(col_k: str, val: Any, *, catalog: Any | None = None) 
         return "dB"
     if col_low.endswith("_dbm"):
         return "dBm"
-    if "byte_per_rb" in col_low or col_low.startswith("se_"):
+    if "byte_per_rb" in col_low or col_low.startswith("se_") or col_low == "se":
         return "Byte/RB"
     if "mbps" in col_low:
         return "Mbps"
@@ -285,7 +363,7 @@ def _infer_sql_column_unit(col_k: str, val: Any, *, catalog: Any | None = None) 
             u_norm = unit_c.strip()
             if u_norm.lower() == "dbm" and any(tok in col_low for tok in ("delta", "diff", "spread", "gap", "std", "iqr")):
                 return "dB"
-            if u_norm.lower() != "raw":
+            if u_norm.lower() not in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER:
                 return u_norm
 
     if is_linear_power_field(col_s) or (
@@ -452,9 +530,9 @@ def build_small_group_auto_deltas(
     rows: list[dict[str, Any]],
     *,
     catalog: Any | None = None,
-    max_group_rows: int = 8,
+    max_group_rows: int = 12,
 ) -> list[dict[str, Any]]:
-    """小分组（2..8 行）同列成对差值自动预注册（Verifier 3.0 Pass 3）：
+    """小分组（2..12 行）同列成对差值自动预注册（Verifier 3.0 Pass 3）：
     严格在同一数值指标列的不同分组行间计算 `a - b` 与 `|a - b|`（严禁跨列相减），
     原列量纲为 `dBm` 时差值量纲自动转为 `dB`，`%` 转为 `pp`。
     """
@@ -485,7 +563,7 @@ def build_small_group_auto_deltas(
     deltas: list[dict[str, Any]] = []
     for col_k in all_cols:
         col_low = col_k.lower()
-        if col_low in skip_lower or col_low.endswith(("_cnt", "_count", "_id", "_idx")):
+        if col_low in skip_lower or col_low.endswith(("_cnt", "_count", "_id", "_idx")) or is_internal_time_align_col(col_k):
             continue
         col_vals: list[tuple[int, float]] = []
         sample_raw: Any = None
@@ -493,7 +571,7 @@ def build_small_group_auto_deltas(
             v = r.get(col_k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 fv = float(v)
-                if fv == fv and abs(fv) < 1e15:  # finite guard
+                if fv == fv and abs(fv) < 1e15 and not is_internal_time_align_col(col_k, v):  # finite guard
                     col_vals.append((idx, fv))
                     if sample_raw is None:
                         sample_raw = v
@@ -599,7 +677,7 @@ def parse_missing_column_from_binder_error(err_msg: str) -> str | None:
 
 
 def _lookup_column_catalog_meta(col: str, catalog: Any | None) -> tuple[str, str, list[str]]:
-    """从 KnowledgeCatalog 提取指定列的 (zh_name, unit, aliases)。"""
+    """从 KnowledgeCatalog 提取指定列的 (zh_name, unit, aliases)，自动过滤 TBD 等占位词与 id/raw 伪单位。"""
     if catalog is None or not col:
         return "", "", []
     base = re.sub(r"\[\d+\]$", "", col.strip())
@@ -609,7 +687,11 @@ def _lookup_column_catalog_meta(col: str, catalog: Any | None) -> tuple[str, str
         meta = fields_map.get(col) or fields_map.get(base) or arrays_map.get(base)
         if isinstance(meta, dict):
             zh = str(meta.get("zh_name") or "").strip()
+            if zh.lower() in _PLACEHOLDER_ZH_NAMES_LOWER:
+                zh = ""
             unit = str(meta.get("unit") or "").strip()
+            if unit.lower() in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER:
+                unit = ""
             aliases = [str(a).strip() for a in (meta.get("aliases") or []) if str(a).strip()]
             return zh, unit, aliases
     return "", "", []
@@ -1377,7 +1459,7 @@ def run_safe_sql_tool(
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
             col_low = str(col_k).lower()
-            if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER:
+            if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER or is_internal_time_align_col(col_k, val):
                 continue
             fval = float(val)
             unit_s = _infer_sql_column_unit(col_k, val, catalog=rt.catalog)

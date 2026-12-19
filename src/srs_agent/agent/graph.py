@@ -1075,6 +1075,7 @@ class SRSOrchestrator:
             if causal_ctx.get("causal_chart_artifact_id"):
                 turn_meta["causal_chart_artifact_id"] = causal_ctx["causal_chart_artifact_id"]
 
+        assembled_out = final_state.get("assembled_context") if isinstance(final_state.get("assembled_context"), dict) else {}
         result_payload: dict[str, Any] = {
             "status": turn_status,
             "analysis_id": analysis_id,
@@ -1090,6 +1091,10 @@ class SRSOrchestrator:
             "execution_track": exec_track,
             "turn_metrics": metrics_payload,
         }
+        if isinstance(assembled_out.get("queried_entity_whitelist"), dict) and assembled_out["queried_entity_whitelist"]:
+            result_payload["queried_entity_whitelist"] = assembled_out["queried_entity_whitelist"]
+        if isinstance(assembled_out.get("auto_derived_deltas"), list) and assembled_out["auto_derived_deltas"]:
+            result_payload["auto_derived_deltas"] = assembled_out["auto_derived_deltas"]
         if turn_meta:
             result_payload["metadata"] = turn_meta
         self._prune_turn_checkpoints(session_id=session_id, completed_thread_id=f"{session_id}:{analysis_id}")

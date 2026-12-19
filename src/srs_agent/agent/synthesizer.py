@@ -990,6 +990,11 @@ def _extract_proposal_fields(
     return raw_verdicts, sanitize_next_mining_leads(raw_leads, max_items=4), summary_points, conclusion_kind
 
 
+_DISPLAY_PSEUDO_UNITS_LOWER: frozenset[str] = frozenset(
+    {"id", "raw", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd"}
+)
+
+
 def _format_claim_value_for_display(
     value: Any,
     unit: str = "",
@@ -998,12 +1003,18 @@ def _format_claim_value_for_display(
 ) -> str:
     if value is None:
         return "NULL（覆盖受限）"
+    u = str(unit or "").strip()
+    u_low = u.lower()
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        val_s = f"+{value:g}" if (force_plus_sign and float(value) > 0) else f"{value:g}"
+        fval = float(value)
+        if u_low == "ratio" and 0.0 <= abs(fval) <= 1.0:
+            pct = round(fval * 100.0, 2)
+            sign = "+" if (force_plus_sign and pct > 0) else ""
+            return f"{sign}{pct:g}%"
+        val_s = f"+{fval:g}" if (force_plus_sign and fval > 0) else f"{fval:g}"
     else:
         val_s = str(value)
-    u = str(unit or "").strip()
-    if not u:
+    if not u or u_low in _DISPLAY_PSEUDO_UNITS_LOWER:
         return val_s
     sep = "" if u in ("%", "pp", "x") else " "
     return f"{val_s}{sep}{u}"
@@ -1551,6 +1562,11 @@ def _collect_v70_claims_and_registry(
                 continue
             if cm.value is None:
                 continue
+            from ..tools.drilldown_and_sql import is_internal_time_align_col
+
+            raw_col_tail = str(cm.metric_path or "").rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+            if is_internal_time_align_col(raw_col_tail, cm.value):
+                continue
             if cid in seen_claim_ids:
                 continue
 
@@ -1572,13 +1588,17 @@ def _collect_v70_claims_and_registry(
             if norm_mp:
                 seen_scoped_paths.add(scoped_key)
 
-    # 补充仅存在于 artifacts 中而未在 claim_registry 出现的核验指标（按 artifact_id 严格隔离，物理跳过 SUPERSEDED_TAINTED）
+    # 补充仅存在于 artifacts 中而未在 claim_registry 出现的核验指标（按 artifact_id 严格隔离，物理跳过 SUPERSEDED_TAINTED 与内部时间戳）
+    from ..tools.drilldown_and_sql import is_internal_time_align_col
+
     for vc in art_claims:
         norm_vc = clone_or_normalize_verified_claim(vc)
         if str(getattr(norm_vc, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
             continue
         raw_mp = str(norm_vc.metric_path or "")
         inner_mp = raw_mp.split("::", 1)[1] if "::" in raw_mp else raw_mp
+        if is_internal_time_align_col(inner_mp.rsplit(".", 1)[-1], norm_vc.value):
+            continue
         scoped_key = (norm_vc.artifact_id, inner_mp)
         if inner_mp and scoped_key in seen_scoped_paths:
             continue
@@ -1686,18 +1706,22 @@ _EN_SQL_PURPOSE_PHRASE_RE = re.compile(
 
 
 def _humanize_claim_label_for_zh_fallback(claim: VerifiedClaim) -> str:
-    """将可能携带英文 SQL purpose 的指标标签净化为 100% 规范中文（V3-NEG-06 / REG-P7-01）。"""
+    """将可能携带英文 SQL purpose 或未翻译短英文别名的指标标签净化为 100% 规范中文（V3-NEG-06 / REG-P7-01）。"""
     raw = str(claim.claim_text or "").strip()
     mp = str(claim.metric_path or "").strip()
     col_tail = mp.rsplit(".", 1)[-1] if "." in mp else mp
     if "::" in col_tail:
         col_tail = col_tail.split("::", 1)[-1]
 
-    # 检测是否含连续英文 SQL purpose 短语（如 "Check if any records exist..." / "Query avg bler by crnti"）
+    # 检测是否含连续英文 SQL purpose 短语、TBD 占位词或纯英文列名（如 n_ue / n_slot / bler_pct）
     en_purpose_hits = _EN_SQL_PURPOSE_PHRASE_RE.findall(raw)
     has_zh = bool(re.search(r"[\u4e00-\u9fff]", raw))
+    has_tbd = bool(re.search(r"\bTBD\b", raw, re.IGNORECASE))
+    looks_like_raw_en_col = (not has_zh) and bool(re.fullmatch(r"(?:\[[^\]]+\]\s*)?[A-Za-z_][A-Za-z0-9_\[\]]*", raw))
     looks_like_english_purpose = (
-        (len(en_purpose_hits) >= 2)
+        has_tbd
+        or looks_like_raw_en_col
+        or (len(en_purpose_hits) >= 2)
         or (not has_zh and len(re.findall(r"[A-Za-z]{2,}", raw)) >= 2)
         or bool(re.match(r"^\s*(?:SQL|Check|Query|Analyze|Inspect|Count|Find|Compare|Compute|Get|Verify|List|Fetch)\b", raw, re.IGNORECASE))
     )
@@ -1714,6 +1738,23 @@ def _humanize_claim_label_for_zh_fallback(claim: VerifiedClaim) -> str:
     return cleaned or f"核验指标({claim.claim_id})"
 
 
+def _detect_missing_layer_boundary_note(question: str, mounted_sources: Sequence[str] | None) -> str | None:
+    """当用户显式追问未挂载物理层/调度层指标时（如仅挂载 L2 537 却追问 L1 RSRP/NI），生成置顶中文边界说明。"""
+    src_set = {str(s).strip().lower() for s in (mounted_sources or []) if str(s).strip()}
+    if not src_set:
+        return None
+    q = str(question or "")
+    has_l1 = "l1_srs" in src_set
+    has_l2 = "l2_537" in src_set
+    if has_l2 and not has_l1:
+        if re.search(r"(?:L1|SRS|usrRsrp|RSRP|srsUeNiDb|底噪|NI|preSinr|bfgain|instBfSinrGain|taValue|kFactor|cheReliaRho)", q, re.IGNORECASE):
+            return "观测边界：当前仅挂载 L2 537 调度数据，未挂载 L1 SRS 数据，无法直接观测或核实终端上行 RSRP、底噪 NI 等 L1 物理层指标。"
+    if has_l1 and not has_l2:
+        if re.search(r"(?:L2|537|BLER|HARQ|NACK|tb0SchMcs|allocRbNum|下行吞吐|调度误码|频谱效率)", q, re.IGNORECASE):
+            return "观测边界：当前仅挂载 L1 SRS 数据，未挂载 L2 537 调度数据，无法直接观测或核实下行 BLER、HARQ 或吞吐等 L2 调度层指标。"
+    return None
+
+
 def _build_deterministic_compact_chat_summary(
     *,
     claims: Sequence[VerifiedClaim],
@@ -1721,28 +1762,33 @@ def _build_deterministic_compact_chat_summary(
     chat_banner: str,
     max_bullets: int = 4,
 ) -> str:
-    """构建面向左侧对话栏的紧凑零幻觉纯中文摘要（<= 420 字，无破折号，0 英文 SQL purpose，首句必含 REFUTED 纠偏横幅）。"""
+    """构建面向左侧对话栏的紧凑零幻觉纯中文摘要（<= 420 字，无破折号，0 英文 SQL purpose，首句必含 REFUTED 纠偏横幅或缺失源边界）。"""
     lines: list[str] = []
+    # 若存在跨层缺源边界（如仅挂载 L2 537 问 L1 RSRP/NI），优先置顶呈现！
+    missing_layer_b = next((b for b in boundaries if str(b).startswith("观测边界：")), None)
+    if missing_layer_b:
+        lines.append(f"- {_redact_local_paths(missing_layer_b)}")
     ordered_claims = _prioritize_claims_for_display(claims)
     if ordered_claims:
-        if not chat_banner:
+        if not chat_banner and not missing_layer_b:
             lines.append("**核心核验指标摘要**：")
-        for c in ordered_claims[:max_bullets]:
+        for c in ordered_claims[: (max_bullets - 1 if missing_layer_b else max_bullets)]:
             val_disp = _format_claim_value_for_display(c.value, c.unit)
             n_tag = f"（N={c.sample_size}）" if isinstance(c.sample_size, int) and c.sample_size > 0 else ""
             zh_lbl = _humanize_claim_label_for_zh_fallback(c)
             lines.append(f"- {_escape_md_cell(zh_lbl)}：{val_disp}{n_tag}")
-    else:
+    elif not missing_layer_b:
         lines.append("当前未产生可引用的量化核验指标，详细数据覆盖与边界说明见右侧报告。")
 
-    if boundaries:
-        first_b = _redact_local_paths(boundaries[0])[:90]
+    non_missing_bounds = [b for b in boundaries if b != missing_layer_b]
+    if non_missing_bounds and not missing_layer_b:
+        first_b = _redact_local_paths(non_missing_bounds[0])[:90]
         lines.append(f"- 边界提示：{first_b}")
 
     body = sanitize_chat_summary_text("\n".join(lines))
     combined = _prepend_anti_sycophancy_banner(body, chat_banner, is_chat=True)
     if len(combined) > 420 and len(lines) > 2:
-        # 保底裁剪条目数，严守 banner 完整不被截断
+        # 保底裁剪条目数，严守 banner / 缺源边界完整不被截断
         trimmed_lines = lines[:2]
         body_trim = sanitize_chat_summary_text("\n".join(trimmed_lines))
         combined = _prepend_anti_sycophancy_banner(body_trim, chat_banner, is_chat=True)
@@ -1751,6 +1797,10 @@ def _build_deterministic_compact_chat_summary(
 
 _QUESTION_TOP_K_RE = re.compile(
     r"(?:前|Top[\-\s]?)\s*(\d{1,2})\s*(?:个|名|位|条|项|大|高|低|异常|跳变|小区|用户|crnti)",
+    re.IGNORECASE,
+)
+_QUESTION_MIN_N_RE = re.compile(
+    r"(?:至少|不少于|>=|≥|大于等于)\s*(\d{1,4})\s*(?:次|条|个|轮|样本|调度)",
     re.IGNORECASE,
 )
 _ROW_INDEX_PATH_RE = re.compile(r"(?:^|\.|::)rows\[(\d+)\](?:\.|$)", re.IGNORECASE)
@@ -1767,17 +1817,40 @@ def _extract_question_top_k(question: str) -> int | None:
         return None
 
 
+def _extract_question_min_sample_n(question: str) -> int | None:
+    m = _QUESTION_MIN_N_RE.search(str(question or ""))
+    if not m:
+        return None
+    try:
+        n = int(m.group(1))
+        return n if 2 <= n <= 10000 else None
+    except ValueError:
+        return None
+
+
 def _filter_claims_by_top_k_question(
     claims: list[VerifiedClaim],
     question: str,
 ) -> list[VerifiedClaim]:
-    """当用户问句显式指定 Top-K / 前 K 个时，剔除超出 K 行的末尾 rows[i] 断言，避免在保底表中泄露第 K+1 名无关实体。"""
+    """当用户问句显式指定 Top-K / 前 K 个或最小样本门槛（如“至少 20 次调度”）时，剔除超限或低于门槛的噪声断言（OM-01）。"""
+    out = list(claims)
+    min_n = _extract_question_min_sample_n(question)
+    if min_n is not None:
+        has_qual = any(isinstance(c.sample_size, int) and c.sample_size >= min_n for c in out)
+        has_below = any(isinstance(c.sample_size, int) and 0 < c.sample_size < min_n for c in out)
+        if has_qual and has_below:
+            out = [
+                c
+                for c in out
+                if not (isinstance(c.sample_size, int) and 0 < c.sample_size < min_n)
+            ]
+
     top_k = _extract_question_top_k(question)
     if top_k is None:
-        return claims
+        return out
     has_within_k = False
     has_over_k = False
-    for c in claims:
+    for c in out:
         m = _ROW_INDEX_PATH_RE.search(str(c.metric_path or ""))
         if m:
             idx = int(m.group(1))
@@ -1786,10 +1859,10 @@ def _filter_claims_by_top_k_question(
             else:
                 has_over_k = True
     if not (has_within_k and has_over_k):
-        return claims
+        return out
     return [
         c
-        for c in claims
+        for c in out
         if not (
             (m := _ROW_INDEX_PATH_RE.search(str(c.metric_path or ""))) is not None
             and int(m.group(1)) >= top_k
@@ -2299,12 +2372,28 @@ def synthesize_v70_report(
         artifacts=artifacts,
     )
     art_refs = _merge_state_artifact_refs(art_refs, state)
-    boundaries = list(dict.fromkeys([*collected_bounds, *_collect_state_boundaries(state)]))
+    missing_layer_note = _detect_missing_layer_boundary_note(question, mounted_sources)
+    boundaries = list(
+        dict.fromkeys(
+            [
+                *([missing_layer_note] if missing_layer_note else []),
+                *collected_bounds,
+                *_collect_state_boundaries(state),
+            ]
+        )
+    )
     active_facts = _extract_active_domain_facts_from_state(state)
 
     raw_verdicts, leads, summary_points, conclusion_kind = _extract_proposal_fields(
         conclusion_proposal, state
     )
+    # 若门禁 PASS 正常 COMPLETED（非 PARTIAL_BUDGET 冻结），剥离调查器内部机械尾注“停止原因：max_steps_reached(...)”
+    if not is_frozen:
+        summary_points = [
+            sp
+            for sp in summary_points
+            if not re.search(r"(?:停止原因[：:]\s*max_steps_reached|调查提前收口（max_steps_reached)", str(sp or ""))
+        ]
     validated_verdicts: list[PremiseVerdict] = []
     if raw_verdicts:
         validated_verdicts, pv_violations = validate_premise_verdicts(raw_verdicts, registry or claims)

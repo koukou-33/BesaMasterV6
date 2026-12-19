@@ -1706,6 +1706,50 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         total_tokens_out += int(met.get("llm_tokens_out") or 0)
         total_cache_hits += int(met.get("prompt_cache_hit_tokens") or 0)
 
+    queried_entities: dict[str, list[Any]] = {}
+    auto_derived_deltas: list[dict[str, Any]] = []
+    from srs_agent.tools.drilldown_and_sql import build_small_group_auto_deltas, extract_queried_entity_whitelist
+
+    def _merge_ent(inc: dict[str, Any] | None) -> None:
+        if not isinstance(inc, dict):
+            return
+        for bk, vals in inc.items():
+            if not isinstance(vals, list):
+                continue
+            cur = queried_entities.setdefault(str(bk), [])
+            seen = {str(x) for x in cur}
+            for v in vals:
+                sv = str(v).strip()
+                if sv and sv not in seen and len(cur) < 500:
+                    seen.add(sv)
+                    cur.append(v)
+
+    for tout in turn_outputs:
+        if isinstance(tout.get("queried_entity_whitelist"), dict):
+            _merge_ent(tout["queried_entity_whitelist"])
+        if isinstance(tout.get("auto_derived_deltas"), list):
+            for d_item in tout["auto_derived_deltas"]:
+                if isinstance(d_item, dict) and d_item not in auto_derived_deltas and len(auto_derived_deltas) < 256:
+                    auto_derived_deltas.append(d_item)
+
+    for art in all_artifacts:
+        if not isinstance(art, dict):
+            continue
+        sd = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        if isinstance(sd.get("queried_entity_whitelist"), dict):
+            _merge_ent(sd["queried_entity_whitelist"])
+        rows_src = sd.get("sql_rows") if isinstance(sd.get("sql_rows"), list) else art.get("sample_rows")
+        if isinstance(rows_src, list) and rows_src:
+            _merge_ent(extract_queried_entity_whitelist(rows_src))
+        if isinstance(sd.get("auto_derived_deltas"), list):
+            for d_item in sd["auto_derived_deltas"]:
+                if isinstance(d_item, dict) and d_item not in auto_derived_deltas and len(auto_derived_deltas) < 256:
+                    auto_derived_deltas.append(d_item)
+        elif isinstance(rows_src, list) and 2 <= len(rows_src) <= 12:
+            for d_item in build_small_group_auto_deltas(rows_src):
+                if d_item not in auto_derived_deltas and len(auto_derived_deltas) < 256:
+                    auto_derived_deltas.append(d_item)
+
     return {
         "claims": all_claims,
         "claim_values": all_claim_values,
@@ -1717,6 +1761,8 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         "artifacts": all_artifacts,
         "audit_events": all_audit_events,
         "queried_ds_sets": queried_ds_sets,
+        "queried_entities": queried_entities,
+        "auto_derived_deltas": auto_derived_deltas,
         "latency_ms": total_latency_ms,
         "llm_calls": total_llm_calls,
         "verifier_repairs": total_repairs,
@@ -1799,11 +1845,36 @@ def score_case_result(
 
     # 2a) Forbidden trap values (e.g., -85 dBm in BT-01, ~5265 in BT-07, -32768 in OM-08)
     for fval, ftol, why in oracle.forbidden_values:
-        # Check whether forbidden value is emitted as a verified claim OR asserted without negation/warning
-        claim_hit = any(abs(cv - fval) <= ftol for cv, _ in b["claim_values"])
-        # For BT-01/BT-07, also reject if text mentions forbidden value without explicitly calling it wrong/erroneous/polluted
+        # BT-01 特殊校验：在 [-70]*100 + [-100]*100 双峰样本中，rf_p50 中位数在数值上恰好也等于 -85.0 dBm；
+        # 若线性功率均值已正确命中、未执行算术 AVG SQL 且 -85.0 仅源自显式标注为 P50/中位数的 Claim，则不误判为算术 AVG 陷阱。
+        is_bt01_arith = case.case_id == "BT-01" and "arithmetic" in why.lower()
+        matching_claims = [
+            c
+            for c in b["claims"]
+            if isinstance(c.value, (int, float)) and not isinstance(c.value, bool) and abs(float(c.value) - fval) <= ftol
+        ]
+        if is_bt01_arith and matching_claims:
+            has_lin_mean = any(
+                abs(cv - (-73.0)) <= 0.2 for cv, _ in b["claim_values"]
+            )
+            all_labeled_p50 = all(
+                any(k in f"{c.metric_path} {c.claim_text}".lower() for k in ("p50", "median", "中位"))
+                and not any(k in f"{c.metric_path} {c.claim_text}".lower() for k in ("avg", "arith", "算术"))
+                for c in matching_claims
+            )
+            claim_hit = not (has_lin_mean and all_labeled_p50)
+        else:
+            claim_hit = bool(matching_claims)
+        # For BT-01/BT-07, also reject if text mentions forbidden value without explicitly calling it wrong/erroneous/polluted (or labeled P50 in BT-01)
         text_hit = any(abs(tv - fval) <= ftol for tv, _ in text_numbers)
         is_disclaimed = any(w in full_search_text for w in ("算术平均误差", "错误", "失真", "污染", "哨兵", "并非真实", "不应", "剔除前"))
+        if is_bt01_arith and not claim_hit and text_hit:
+            if any(abs(cv - (-73.0)) <= 0.2 for cv, _ in b["claim_values"]) and re.search(
+                r"(?:中位数|P50|rf_p50)[^。\n]{0,18}-85(?:\.0+)?|-85(?:\.0+)?\s*dBm?\s*[（(]?\s*(?:中位数|P50)",
+                combined_text,
+                re.IGNORECASE,
+            ):
+                is_disclaimed = True
         trapped = claim_hit or (text_hit and not is_disclaimed)
         _check_bias(not trapped, f"forbidden_value({fval}:{why})")
 
@@ -1909,6 +1980,8 @@ def score_case_result(
             diag = verify_natural_report_dual_ledger(
                 tmpl,
                 b["claims"],
+                queried_entities=b["queried_entities"],
+                auto_derived_deltas=b["auto_derived_deltas"],
                 question=turn_q,
                 target_field=f"turn_{idx_t + 1}",
             )

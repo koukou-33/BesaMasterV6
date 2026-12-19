@@ -1374,7 +1374,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-# Verifier 3.0 专用无害静态常量/协议标签掩码（严禁盲目放行未核验 crnti / 小区 / SFN）
+# Verifier 3.0 专用无害静态常量/协议标签掩码（严禁盲目放行未核验 crnti / 小区 / SFN 或统计计数）
 _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
     *_RF_BAND_AND_PREFIX_ENTITY_PATTERNS[:2],  # 仅保留频段代号（4.9G / n79 / 1000M），不盲目放行前置小区编号（改由分桶核对）
     re.compile(r"(?<![0-9.])\b\d{1,2}T\d{1,2}R\b|(?<![0-9.])\b[1248]R\b", re.IGNORECASE),
@@ -1394,6 +1394,10 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\b(?:15|30|60|120)\s*kHz\b", re.IGNORECASE),
     re.compile(r"\bP(?:05|10|25|50|75|90|95|99)\b", re.IGNORECASE),
     re.compile(r"\bTop[\-\s]?\d+\b", re.IGNORECASE),
+    re.compile(r"(?m)^\s*\d{1,2}\.(?=\s)"),  # Markdown 有序列表项编号（1. / 2. / 3.）
+    re.compile(r"[（(]\s*\d{1,2}\s*[）)]"),  # 中文括号序号（(1) / （2））
+    re.compile(r"第\s*\d{1,2}\s*(?:名|位|步|轮|项|条|条件|阶段|组)(?![A-Za-z0-9_])"),  # 序数排名/步骤编号
+    re.compile(r"\b[cC][1-5]\b|条件\s*[1-5](?:\s*[~～\-/、]\s*[1-5])*"),  # SPF 5 条件标签
     re.compile(r"(?:流|层)\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*", re.IGNORECASE),
     re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*)?[1-8]\s*(?:流|层)(?![A-Za-z0-9_])"),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
@@ -1415,7 +1419,7 @@ _V3_PROSE_INCREASE_TRANS_RE = re.compile(
 
 # Pass 4 InBoundaryGuard 越界猜测模式（仅在 STRICT_OBSERVABLE_ONLY 默认模式拦截）
 _V3_L1_LAYER_ASSERT_RE = re.compile(
-    r"(?:L1\s*SRS|usrRsrp|srsUeNiDb|preSinr|instBfSinrGain|bfGain|cheReliaRho|portFreqRsrpUser|RSRP\s*(?:过低|下降|衰减|偏低|暴跌|劣化)|底噪(?:抬升|过高|干扰)|波束赋形增益(?:下降|劣化|掉底))",
+    r"(?:L1\s*SRS|usrRsrp|srsUeNiDb|preSinr|instBfSinrGain|bfGain|cheReliaRho|portFreqRsrpUser|RSRP\s*(?:过低|下降|衰减|偏低|暴跌|劣化|掉底)|底噪(?:抬升|过高|干扰|升高)|波束赋形增益(?:下降|劣化|掉底))",
     re.IGNORECASE,
 )
 _V3_L2_LAYER_ASSERT_RE = re.compile(
@@ -1431,7 +1435,8 @@ _V3_OUT_OF_TABLE_SPECULATION_RE = re.compile(
     re.IGNORECASE,
 )
 _V3_BOUNDARY_DISCLAIMER_RE = re.compile(
-    r"(?:未挂载|未接入|不含|缺少|无法观测|无法确认|不做(?:越界)?(?:定论|猜测|推测)|需结合|不在当前(?:日志|数据表)|边界说明|仅挂载)",
+    r"(?:未挂载|未接入|未提供|未包含|不含|缺少|缺失|无法观测|无法确认|无法判断|无法核实|无法验证|无法分析|无法直接|"
+    r"不做(?:越界)?(?:定论|猜测|推测)|需结合|不在当前(?:日志|数据表)|边界说明|观测边界|仅挂载|仅有\s*L[12])",
     re.IGNORECASE,
 )
 
@@ -1476,6 +1481,19 @@ def _normalize_entity_buckets(
     return out
 
 
+_V3_TABLE_ENTITY_COL_HEADERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cell_key", re.compile(r"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区)", re.IGNORECASE)),
+    ("resourceId", re.compile(r"(?:resourceId|res_id|资源|端口)", re.IGNORECASE)),
+    ("bwpId", re.compile(r"(?:bwpId|BWP)", re.IGNORECASE)),
+    ("symIdx", re.compile(r"(?:symIdx|符号)", re.IGNORECASE)),
+    ("ktcIdx", re.compile(r"(?:ktcIdx|ktcType|combIdx|ktc|梳齿)", re.IGNORECASE)),
+    ("ambr", re.compile(r"(?:AMBR)", re.IGNORECASE)),
+    ("frmNum", re.compile(r"(?:frmNum|SFN|帧号|无线帧)", re.IGNORECASE)),
+    ("radio_slot", re.compile(r"(?:radio_slot|slotId|slotIdx|时隙)", re.IGNORECASE)),
+    ("tti", re.compile(r"(?:uwTtiCnt1|TTI)", re.IGNORECASE)),
+)
+
+
 def _collect_table_crnti_spans(text: str) -> list[tuple[int, int, str]]:
     """扫描 Markdown 表格中位于 CRNTI/用户 列的单元格数字区间，返回 (start, end, digits)。"""
     spans: list[tuple[int, int, str]] = []
@@ -1493,7 +1511,7 @@ def _collect_table_crnti_spans(text: str) -> list[tuple[int, int, str]]:
                 # Header row
                 crnti_col_idxs = set()
                 for c_idx, cell in enumerate(raw_cells[1:-1]):
-                    if _V3_CRNTI_COL_HEADER_RE.search(cell):
+                    if _V3_CRNTI_COL_HEADER_RE.search(cell) and not re.search(r"(?:数|量|cnt|count|ratio|占比|比例)", cell, re.IGNORECASE):
                         crnti_col_idxs.add(c_idx)
                 in_table = True
             elif re.fullmatch(r"[\s|:\-]+", stripped):
@@ -1508,6 +1526,47 @@ def _collect_table_crnti_spans(text: str) -> list[tuple[int, int, str]]:
         else:
             in_table = False
             crnti_col_idxs = set()
+        offset += len(line)
+    return spans
+
+
+def _collect_table_typed_entity_spans(text: str) -> list[tuple[str, int, int, str]]:
+    """扫描 Markdown 表格中非 CRNTI 实体坐标列（小区/resourceId/bwpId/symIdx/ktcIdx/AMBR/SFN/时隙）单元格区间。"""
+    spans: list[tuple[str, int, int, str]] = []
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    col_bucket_map: dict[int, str] = {}
+    in_table = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+            raw_cells = line.split("|")
+            if not in_table:
+                col_bucket_map = {}
+                for c_idx, cell in enumerate(raw_cells[1:-1]):
+                    # 排除统计计数/均值/极差列（如 "涉及小区数" / "资源极差(dB)"）
+                    if re.search(r"(?:数|量|均值|中位|极差|差值|占比|比例|cnt|count|avg|mean|p50|spread|db|dbm|%)", cell, re.IGNORECASE):
+                        continue
+                    for bname, hpat in _V3_TABLE_ENTITY_COL_HEADERS:
+                        if hpat.search(cell):
+                            col_bucket_map[c_idx] = bname
+                            break
+                in_table = True
+            elif re.fullmatch(r"[\s|:\-]+", stripped):
+                pass
+            elif col_bucket_map:
+                cur_pos = offset
+                for raw_idx, cell in enumerate(raw_cells):
+                    c_idx = raw_idx - 1
+                    if 1 <= raw_idx <= len(raw_cells) - 2 and c_idx in col_bucket_map:
+                        bname = col_bucket_map[c_idx]
+                        for dm in re.finditer(r"(?<![A-Za-z0-9_.+\-])((?:\d+_)?\d+(?:\.\d+)?)(?![A-Za-z0-9_.])", cell):
+                            spans.append((bname, cur_pos + dm.start(1), cur_pos + dm.end(1), dm.group(1)))
+                    cur_pos += len(cell) + 1
+        else:
+            in_table = False
+            col_bucket_map = {}
         offset += len(line)
     return spans
 
@@ -1782,6 +1841,18 @@ def verify_natural_report_dual_ledger(
                 ):
                     _mask_span(d_s, d_e)
 
+    # 2g) Markdown 表格中非 CRNTI 实体坐标列（小区/resourceId/bwpId/symIdx/ktcIdx/AMBR/SFN/时隙）分桶放行
+    for tb_bucket, tb_s, tb_e, tb_val in _collect_table_typed_entity_spans(text):
+        if not "".join(masked_chars[tb_s:tb_e]).strip():
+            continue
+        bset = entity_buckets.get(tb_bucket) or set()
+        if (
+            tb_val in bset
+            or tb_val in question_nums
+            or (not bset and tb_bucket in ("bwpId", "symIdx", "ktcIdx", "ambr", "resourceId", "frmNum", "radio_slot", "cell_key"))
+        ):
+            _mask_span(tb_s, tb_e)
+
     # ------------------------------------------------------------------
     # Pass 3: ActiveStatLedger + 小分组同列差值 + 自然中文极性核验
     # ------------------------------------------------------------------
@@ -1950,36 +2021,64 @@ def verify_natural_report_dual_ledger(
         src_set = {str(s).strip().lower() for s in (mounted_sources or []) if str(s).strip()}
         has_l1 = "l1_srs" in src_set
         has_l2 = "l2_537" in src_set
+        has_explicit_doc_disclaimer = bool(_V3_BOUNDARY_DISCLAIMER_RE.search(text))
+
+        def _has_local_disclaimer(pos_s: int, pos_e: int) -> bool:
+            sent = _extract_sentence_for_span(text, pos_s, pos_e)
+            if _V3_BOUNDARY_DISCLAIMER_RE.search(sent):
+                return True
+            # 放行同一行/紧邻前后文已给出明确缺源声明的诚实回应（如先复述用户关于 RSRP/NI 的问题，紧接声明未挂载 L1）
+            para = text[max(0, pos_s - 60) : min(len(text), pos_e + 90)]
+            if _V3_BOUNDARY_DISCLAIMER_RE.search(para) and not re.search(
+                r"(?:推测|怀疑|可能是|大概率|原因在于|导致).{0,25}(?:过低|掉底|升高|抬升|没电|损坏)",
+                sent,
+            ):
+                return True
+            return False
 
         # 4a) 纯 L2 537 会话禁止越界断言 L1 物理指标
         if has_l2 and not has_l1:
+            q_asked_l1 = bool(_V3_L1_LAYER_ASSERT_RE.search(q_str) or re.search(r"(?:RSRP|NI|SRS|L1|底噪)", q_str, re.IGNORECASE))
             for ml1 in _V3_L1_LAYER_ASSERT_RE.finditer(text):
                 sent = _extract_sentence_for_span(text, ml1.start(), ml1.end())
-                if not _V3_BOUNDARY_DISCLAIMER_RE.search(sent):
-                    _add_diag(
-                        "OUT_OF_BOUNDARY_SPECULATION",
-                        ml1.group(0),
-                        ml1.start(),
-                        ml1.end(),
-                        f"越界猜测拦截：当前仅挂载 L2 537 数据，严禁断言未挂载的 L1 SRS 指标 {ml1.group(0)!r}",
-                        f"请删除对未挂载 L1 指标 {ml1.group(0)!r} 的猜测断言，仅汇报 L2 537 表内实测并客观声明未挂载 L1。",
-                    )
-                    break
+                if _has_local_disclaimer(ml1.start(), ml1.end()):
+                    continue
+                if q_asked_l1 and has_explicit_doc_disclaimer and not re.search(
+                    r"(?:推测|大概率|是因为|确认为|实测).{0,20}(?:过低|掉底|升高|抬升)",
+                    sent,
+                ):
+                    continue
+                _add_diag(
+                    "OUT_OF_BOUNDARY_SPECULATION",
+                    ml1.group(0),
+                    ml1.start(),
+                    ml1.end(),
+                    f"越界猜测拦截：当前仅挂载 L2 537 数据，严禁断言未挂载的 L1 SRS 指标 {ml1.group(0)!r}",
+                    f"请删除对未挂载 L1 指标 {ml1.group(0)!r} 的猜测断言，仅汇报 L2 537 表内实测并客观声明未挂载 L1。",
+                )
+                break
 
         # 4b) 纯 L1 SRS 会话禁止越界断言 L2 537 调度指标
         if has_l1 and not has_l2:
+            q_asked_l2 = bool(_V3_L2_LAYER_ASSERT_RE.search(q_str) or re.search(r"(?:537|L2|BLER|MCS|吞吐)", q_str, re.IGNORECASE))
             for ml2 in _V3_L2_LAYER_ASSERT_RE.finditer(text):
                 sent = _extract_sentence_for_span(text, ml2.start(), ml2.end())
-                if not _V3_BOUNDARY_DISCLAIMER_RE.search(sent):
-                    _add_diag(
-                        "OUT_OF_BOUNDARY_SPECULATION",
-                        ml2.group(0),
-                        ml2.start(),
-                        ml2.end(),
-                        f"越界猜测拦截：当前仅挂载 L1 SRS 数据，严禁断言未挂载的 L2 537 指标 {ml2.group(0)!r}",
-                        f"请删除对未挂载 L2 指标 {ml2.group(0)!r} 的猜测断言，仅汇报 L1 SRS 表内实测。",
-                    )
-                    break
+                if _has_local_disclaimer(ml2.start(), ml2.end()):
+                    continue
+                if q_asked_l2 and has_explicit_doc_disclaimer and not re.search(
+                    r"(?:推测|大概率|是因为|确认为|实测).{0,20}(?:升高|飙升|恶化|下降|掉坑|暴跌)",
+                    sent,
+                ):
+                    continue
+                _add_diag(
+                    "OUT_OF_BOUNDARY_SPECULATION",
+                    ml2.group(0),
+                    ml2.start(),
+                    ml2.end(),
+                    f"越界猜测拦截：当前仅挂载 L1 SRS 数据，严禁断言未挂载的 L2 537 指标 {ml2.group(0)!r}",
+                    f"请删除对未挂载 L2 指标 {ml2.group(0)!r} 的猜测断言，仅汇报 L1 SRS 表内实测。",
+                )
+                break
 
         # 4c) 默认模式禁止编造表外终端/硬件/建筑物故事
         for msp in _V3_OUT_OF_TABLE_SPECULATION_RE.finditer(text):
