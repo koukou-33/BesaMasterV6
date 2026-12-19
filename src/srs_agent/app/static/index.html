@@ -1352,7 +1352,13 @@ function shortJointChartLabel(art, fallbackIdx) {
   }
   if (et === "cdf_chart") return "CDF 分布图";
   if (et === "pie_chart") return "构成占比图";
-  if (et === "bar_chart") return "原因拆解图";
+  if (et === "bar_chart") {
+    if (/(?:对比|均值|清洗|净值|compare|A\/B|窗口|前后)/i.test(hl)) return "对比柱状图";
+    if (/(?:未生效|漏斗|原因|condition|拆解|条件)/i.test(hl)) return "原因拆解图";
+    const cleanTitle = hl.replace(/[\r\n]+/g, " ").trim();
+    if (cleanTitle && cleanTitle.length <= 14) return cleanTitle;
+    return "柱状统计图";
+  }
   if (et === "scatter_chart") return `时序图 ${fallbackIdx + 1}`;
   return `${et} ${fallbackIdx + 1}`;
 }

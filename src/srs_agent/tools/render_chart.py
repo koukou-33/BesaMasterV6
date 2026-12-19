@@ -1532,6 +1532,33 @@ def run_emit_chart(
         active_vector_dims=active_vector_dims,
     )
 
+    eff_facet_col = facet_col
+    if (
+        eff_facet_col
+        and rows
+        and len(y_cols_list) >= 3
+        and str(eff_facet_col).strip().lower() not in ("cell_key", "role_arm", "alias_label", "logiccellid")
+    ):
+        fc_low = str(eff_facet_col).strip().lower()
+        distinct_facets: set[str] = set()
+        for r in rows[:400]:
+            if not isinstance(r, dict):
+                continue
+            fv = r.get(eff_facet_col)
+            if fv is None:
+                for rk, rv in r.items():
+                    if str(rk).lower() == fc_low:
+                        fv = rv
+                        break
+            if fv is not None and str(fv).strip():
+                distinct_facets.add(str(fv).strip())
+        if len(distinct_facets) >= 2 and len(distinct_facets) * len(y_cols_list) > 8:
+            limitations.append(
+                f"已自动合并冗余分面 facet_col={eff_facet_col!r}（避免 {len(distinct_facets)}×{len(y_cols_list)}={len(distinct_facets) * len(y_cols_list)} 条重叠图例），"
+                f"保留 {len(y_cols_list)} 条独立向量曲线。"
+            )
+            eff_facet_col = None
+
     eff_subtitle = str(subtitle or "").strip()
     if not rows and not eff_subtitle:
         eff_subtitle = limitations[0] if limitations else "暂无可绘制数据"
@@ -1542,7 +1569,7 @@ def run_emit_chart(
         title=title,
         x_col=x_col,
         y_cols=y_cols_list,
-        facet_col=facet_col,
+        facet_col=eff_facet_col,
         subtitle=eff_subtitle,
         max_points_per_series=MAX_POINTS_PER_SERIES,
         global_max_points=GLOBAL_MAX_POINTS,
@@ -1555,7 +1582,7 @@ def run_emit_chart(
         rows,
         x_col=x_col,
         y_cols=y_cols_list,
-        facet_col=facet_col,
+        facet_col=eff_facet_col,
         dual_panel_metrics=dual_panel_metrics,
         catalog=getattr(rt, "catalog", None),
     )
@@ -1641,7 +1668,7 @@ def run_emit_chart(
         "subtitle": eff_subtitle,
         "x_col": x_col,
         "y_cols": y_cols_list,
-        "facet_col": facet_col,
+        "facet_col": eff_facet_col,
         "dual_panel": bool(meta_info.get("dual_panel")),
         "source_mode": source_mode,
         "source_artifact_id": eff_source_id,

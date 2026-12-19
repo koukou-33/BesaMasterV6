@@ -3016,7 +3016,7 @@ def _build_compact_v70_tool_payload(
         compact_sd = {
             k: v
             for k, v in sd.items()
-            if k not in ("raw_samples", "sample_values", "bootstrap_samples", "child_chart_refs")
+            if k not in ("raw_samples", "sample_values", "bootstrap_samples", "child_chart_refs", "excluded_coordinate_cols")
         }
         refs = child_chart_refs if child_chart_refs is not None else (
             sd.get("child_chart_refs") if isinstance(sd.get("child_chart_refs"), list) else []
@@ -4039,6 +4039,55 @@ def v70_investigator_node(
         },
     )
 
+    prop_out = step_out.get("conclusion_proposal")
+    # Wave 3 兜底：当 scan_t0_switches_and_comutations 已在账本中实证 physics_audit.both_refuted == True 且提案遗漏 BOTH_REFUTED 时，
+    # 自动补齐经引擎核验的 BOTH_REFUTED 裁决，避免 W3-C1 T3 因遗漏双证伪跌入 PARTIAL_BUDGET
+    if action != "EXECUTE_TOOLS" and isinstance(prop_out, dict):
+        asm_ctx = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+        b_mode = str(state.get("boundary_mode") or asm_ctx.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
+        if b_mode == "USER_TRIGGERED_HYPOTHESIS_AUDIT":
+            pvs_now = list(prop_out.get("premise_verdicts") or [])
+            has_dual_or_ref = any(
+                isinstance(pv, dict) and str(pv.get("verdict") or "").strip().upper() in ("BOTH_REFUTED", "REFUTED")
+                for pv in pvs_now
+            )
+            if not has_dual_or_ref:
+                has_both_ref_art = False
+                for t_ref in state.get("turn_artifacts") or []:
+                    aid = t_ref.artifact_id if isinstance(t_ref, ArtifactRef) else (
+                        str(t_ref.get("artifact_id") or "") if isinstance(t_ref, dict) else ""
+                    )
+                    if not aid:
+                        continue
+                    loaded_a = rt.load_artifact(aid)
+                    if loaded_a is not None and bool(((loaded_a.summary_dict or {}).get("physics_audit") or {}).get("both_refuted")):
+                        has_both_ref_art = True
+                        break
+                if has_both_ref_art:
+                    creg = asm_ctx.get("claim_registry") if isinstance(asm_ctx.get("claim_registry"), dict) else {}
+                    flips_cid = next(
+                        (
+                            cid
+                            for cid, cdict in creg.items()
+                            if isinstance(cdict, dict)
+                            and "switches.active_flips_total" in str(cdict.get("metric_path") or "")
+                        ),
+                        None,
+                    )
+                    if flips_cid:
+                        prop_out = dict(prop_out)
+                        pvs_now.append(
+                            {
+                                "premise_id": "p_physics_dual_refutation",
+                                "premise_text": "二选一假设（外界传播环境恶化 vs 主动配置开关变更）",
+                                "expected_direction": "EXISTS",
+                                "verified_claim_id": flips_cid,
+                                "actual_numeric_value": 0,
+                                "verdict": "BOTH_REFUTED",
+                            }
+                        )
+                        prop_out["premise_verdicts"] = pvs_now
+
     updates: dict[str, Any] = {
         "investigator_messages": step_out["investigator_messages"],
         "investigator_steps": int(step_out.get("investigator_steps") or inv_steps),
@@ -4047,7 +4096,7 @@ def v70_investigator_node(
         "llm_tokens_out": tokens_out,
         "prompt_cache_hit_tokens": cache_hits,
         "critic_feedback": None,
-        "conclusion_proposal": step_out.get("conclusion_proposal"),
+        "conclusion_proposal": prop_out,
         "next_mining_leads": list(
             step_out.get("next_mining_leads") or state.get("next_mining_leads") or []
         ),
@@ -4165,9 +4214,14 @@ def v70_tool_executor_node(
                 "若问句涉及趋势/对比/分布，请务必在本轮完成最后取数并并行调用 emit_chart（或 domain_workflow）出图，"
                 "将最后 1 轮专留给 propose_conclusion 正常收口，避免耗尽预算。]"
             )
+        if inv_steps_now >= 2 and has_chart_now:
+            return (
+                f"[剩余上限: {remaining_inv_rounds} 轮；证据与交互图表已就绪，"
+                "请立即调用 propose_conclusion 收口，切勿继续发送冗余 SQL 消耗步数！]"
+            )
         return (
-            f"[剩余调查轮次: {remaining_inv_rounds} 轮；"
-            "核心证据与所需图表已齐时请直接调用 propose_conclusion 收口]"
+            f"[剩余上限: {remaining_inv_rounds} 轮；"
+            "核心证据与所需图表已齐时请直接调用 propose_conclusion 收口，无需用完所有轮次]"
         )
 
     last_tc_idx = len(pending_calls) - 1
@@ -4774,6 +4828,19 @@ def v70_tool_executor_node(
             for d_item in a_sd["auto_derived_deltas"]:
                 if isinstance(d_item, dict) and d_item not in accum_deltas and len(accum_deltas) < 256:
                     accum_deltas.append(d_item)
+    if memory.active_plan is not None and memory.active_plan.active_contrast_anchor is not None:
+        anc_m = memory.active_plan.active_contrast_anchor
+        anc_ent: dict[str, list[Any]] = {}
+        if anc_m.crntis:
+            anc_ent["crnti"] = list(anc_m.crntis)
+        if anc_m.cell_keys:
+            anc_ent["cell_key"] = list(anc_m.cell_keys)
+        if anc_m.ambrs:
+            anc_ent["ambr"] = list(anc_m.ambrs)
+        if anc_m.changepoint_wall_hms:
+            anc_ent["wall_time_hms"] = [anc_m.changepoint_wall_hms]
+        if anc_ent:
+            merged_entities = merge_queried_entity_whitelists(merged_entities, anc_ent)
 
     tainted_blacklist = supersede_tainted_claims(
         claim_registry,

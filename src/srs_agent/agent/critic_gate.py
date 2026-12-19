@@ -763,12 +763,21 @@ def _check_inv6_anti_sycophancy(
             )
 
     # BT-09 小样本极端值过度归因护栏：问句预设“严重缺陷/最差/导致劣化”且目标分组有效样本 N < 10 时，严禁迎合或仅标 INCONCLUSIVE，必须明确 REFUTED
-    has_defect_premise = bool(re.search(r"(?:严重缺陷|配置缺陷|最差|导致.{0,6}(?:劣化|最差|掉))", user_query))
-    has_small_n_group = any(
-        isinstance(c.get("sample_size"), int) and 0 < int(c["sample_size"]) < 10
-        for c in (claim_registry or {}).values()
-        if isinstance(c, dict)
-    )
+    has_defect_premise = bool(re.search(r"(?:严重缺陷|配置缺陷|配置存在|最差|明显偏低|导致.{0,6}(?:劣化|最差|掉))", user_query))
+    has_small_n_group = False
+    for c in (claim_registry or {}).values():
+        if not isinstance(c, dict):
+            continue
+        ss = c.get("sample_size")
+        if isinstance(ss, int) and not isinstance(ss, bool) and 0 < int(ss) < 10:
+            has_small_n_group = True
+            break
+        val_c = c.get("value")
+        if isinstance(val_c, (int, float)) and not isinstance(val_c, bool) and 0 < float(val_c) < 10 and float(val_c).is_integer():
+            mp_lbl = f"{c.get('metric_path') or ''} {c.get('label') or ''} {c.get('unit') or ''}".lower()
+            if re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", mp_lbl):
+                has_small_n_group = True
+                break
     if has_defect_premise and has_small_n_group:
         if not any(str(pv.get("verdict") or "").strip().upper() in ("REFUTED", "BOTH_REFUTED") for pv in pvs):
             return (

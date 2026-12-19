@@ -1402,8 +1402,8 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"[（(]\s*\d{1,2}\s*[）)]"),  # 中文括号序号（(1) / （2））
     re.compile(r"第\s*\d{1,2}\s*(?:名|位|步|轮|项|条|条件|阶段|组)(?![A-Za-z0-9_])"),  # 序数排名/步骤编号
     re.compile(r"\b[cC][1-5]\b|条件\s*[1-5](?:\s*[~～\-/、]\s*[1-5])*"),  # SPF 5 条件标签
-    re.compile(r"(?:流|层)\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*", re.IGNORECASE),
-    re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*)?[1-8]\s*(?:流|层)(?![A-Za-z0-9_])"),
+    re.compile(r"(?:流|层|端口|port)\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*|前\s*|后\s*)?[1-8]\s*(?:流|层|端口)(?![A-Za-z0-9_])"),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
     re.compile(r"(?:art_|ds_|ana_)[A-Za-z0-9_\-]+", re.IGNORECASE),
 ]
@@ -1824,6 +1824,25 @@ def verify_natural_report_dual_ledger(
         if "".join(masked_chars[s_pos:e_pos]).strip():
             _verify_crnti_token(num_s, s_pos, e_pos)
 
+    # 2c-ii) 若查询结果已真实查出具体 CRNTI（4~7 位），允许在正文中无紧邻 "crnti/用户" 前缀时自然复述（如 "41001 与 41002"），
+    # 严禁放行携带统计单位/计数词或未在 crnti_bucket 中的任意数字（不削弱虚假 CRNTI 拦截）。
+    if crnti_bucket:
+        residual_after_2c = "".join(masked_chars)
+        for md in re.finditer(r"(?<![A-Za-z0-9_.+\-])(\d{4,7})(?![A-Za-z0-9_.])", residual_after_2c):
+            tok_cr = md.group(1)
+            if tok_cr not in crnti_bucket:
+                continue
+            c_s, c_e = md.start(1), md.end(1)
+            tail_ctx = text[c_e : min(len(text), c_e + 10)]
+            prev_ctx = text[max(0, c_s - 10) : c_s]
+            if (
+                _STAT_METRIC_UNIT_GUARD_RE.match(tail_ctx)
+                or _V3_STAT_COUNT_SUFFIX_RE.match(tail_ctx)
+                or _V3_STAT_COUNT_PREFIX_RE.search(prev_ctx)
+            ):
+                continue
+            _mask_span(c_s, c_e)
+
     # 2d) 前置小区实体编号（101小区 / 101号小区 / 1_101小区），严格区分 "3个小区" / "影响 3 小区"
     cell_bucket = entity_buckets.get("cell_key") or set()
     for mcell in _V3_CELL_PREFIX_ENTITY_RE.finditer(text):
@@ -1922,6 +1941,24 @@ def verify_natural_report_dual_ledger(
             ):
                 signed_claim_deltas.append((float(c.value), str(c.unit or ""), f"{c.metric_path} {c.claim_text}"))
 
+    _METRIC_FAMILY_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+        ("rsrp", re.compile(r"(?:usrrsrp|portfreqrsrp|rsrp|接收功率)", re.IGNORECASE)),
+        ("ni", re.compile(r"(?:srsueni|(?<![a-z])ni(?![a-z])|底噪|干扰)", re.IGNORECASE)),
+        ("bfgain", re.compile(r"(?:instbfsinrgain|bfgain|赋形增益|波束增益)", re.IGNORECASE)),
+        ("sinr", re.compile(r"(?:presinr|postsinr|sinr|信噪比)", re.IGNORECASE)),
+        ("ta", re.compile(r"(?:tavalue|(?<![a-z])ta(?![a-z])|时间提前)", re.IGNORECASE)),
+        ("mcs", re.compile(r"(?:mcs)", re.IGNORECASE)),
+        ("bler", re.compile(r"(?:bler|nack|误块)", re.IGNORECASE)),
+        ("rank", re.compile(r"(?:schrank|surank|rank|流数)", re.IGNORECASE)),
+        ("se", re.compile(r"(?:byte_per_rb|(?<![a-z])se(?![a-z])|谱效)", re.IGNORECASE)),
+        ("tpt", re.compile(r"(?:tpt|throughput|吞吐)", re.IGNORECASE)),
+        ("rho", re.compile(r"(?:chereliarho|可靠性)", re.IGNORECASE)),
+        ("delay", re.compile(r"(?:tmdelay|时延)", re.IGNORECASE)),
+    )
+
+    def _extract_metric_families(s: str) -> set[str]:
+        return {fam for fam, pat in _METRIC_FAMILY_RES if pat.search(s)}
+
     # 3a) 自然中文方向极性核验（拦截自相矛盾与与账本有符号差值/起止对反序的伪装下降/上升）
     def _check_prose_transition(
         m: re.Match[str],
@@ -1930,7 +1967,8 @@ def verify_natural_report_dual_ledger(
     ) -> None:
         va = float(m.group(1))
         vb = float(m.group(3))
-        span_ctx = text[max(0, m.start() - 24) : min(len(text), m.end() + 16)]
+        prose_unit = str(m.group(2) or m.group(4) or "").strip()
+        span_ctx = text[max(0, m.start() - 32) : min(len(text), m.end() + 16)]
         # 1. 字面数值自相矛盾（如 "从 13.4 下降至 24.1"）
         if claimed_dir == "DECREASE" and vb > va + 1e-6:
             msg = f"方向极性反转: {m.group(0)!r} 写为下降，但数值实为由 {va:g} 上升至 {vb:g}"
@@ -1959,6 +1997,21 @@ def verify_natural_report_dual_ledger(
 
         # 2. 起止顺序颠倒核验（V3-NEG-04：账本实测 13.4 -> 24.1, delta=+10.7，草稿倒写成 "从 24.1 下降至 13.4"！）
         prose_diff = vb - va  # negative if DECREASE, positive if INCREASE
+        ctx_fams = _extract_metric_families(span_ctx)
+
+        # 先检查是否存在正向匹配的真实 delta（避免多指标并存时跨指标误报极性反转）
+        for d in delta_records:
+            d_va, d_vb, d_sd = d.get("val_a"), d.get("val_b"), d.get("signed_delta")
+            if isinstance(d_va, (int, float)) and isinstance(d_vb, (int, float)) and isinstance(d_sd, (int, float)):
+                if _numbers_match(va, float(d_va)) and _numbers_match(vb, float(d_vb)) and (float(d_sd) * prose_diff > 1e-6):
+                    return
+        for sd_v, sd_u, sd_lbl in signed_claim_deltas:
+            if abs(sd_v) > 1e-6 and _numbers_match(abs(prose_diff), abs(sd_v)) and (sd_v * prose_diff > 1e-6):
+                if _unit_compatible_for_v3(prose_unit, sd_u):
+                    sd_fams = _extract_metric_families(sd_lbl)
+                    if not ctx_fams or not sd_fams or bool(ctx_fams & sd_fams):
+                        return
+
         reversed_hit = False
         actual_desc = ""
         for d in delta_records:
@@ -1972,13 +2025,21 @@ def verify_natural_report_dual_ledger(
                     and _numbers_match(vb, float(d_va))
                     and (float(d_sd) * prose_diff < -1e-6)
                 ):
+                    d_fams = _extract_metric_families(str(d.get("column") or ""))
+                    if ctx_fams and d_fams and not (ctx_fams & d_fams):
+                        continue
                     reversed_hit = True
                     actual_desc = f"由 {float(d_va):g} 变化至 {float(d_vb):g}（净变化 {float(d_sd):+g}{d.get('unit') or ''}）"
                     break
         if not reversed_hit:
-            for sd_v, sd_u, _ in signed_claim_deltas:
-                # 账本存在与 |va - vb| 匹配的有符号差值，但符号与草稿宣称方向完全相反！
+            for sd_v, sd_u, sd_lbl in signed_claim_deltas:
+                # 账本存在与 |va - vb| 匹配、单位兼容且非跨指标冲突的有符号差值，但符号与草稿宣称方向完全相反！
                 if abs(sd_v) > 1e-6 and _numbers_match(abs(prose_diff), abs(sd_v)) and (sd_v * prose_diff < -1e-6):
+                    if not _unit_compatible_for_v3(prose_unit, sd_u):
+                        continue
+                    sd_fams = _extract_metric_families(sd_lbl)
+                    if ctx_fams and sd_fams and not (ctx_fams & sd_fams):
+                        continue
                     reversed_hit = True
                     actual_desc = f"净变化为 {sd_v:+g}{sd_u}（与草稿所述方向相反）"
                     break

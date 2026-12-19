@@ -234,7 +234,11 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "facet_col": {
                         "type": "string",
-                        "description": "Optional grouping/faceting column (e.g., role_arm, cell_key, resourceId, ambr).",
+                        "description": (
+                            "Optional grouping/faceting column (e.g., role_arm, cell_key, resourceId, ambr). "
+                            "Do NOT combine facet_col='resourceId' with multi-port/stream wildcard y_cols "
+                            "(e.g. portFreqRsrpUser[*], instBfSinrGain[*]) which creates 16 overlapping legends."
+                        ),
                     },
                     "dual_panel_metrics": {
                         "type": "array",
@@ -421,7 +425,11 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "- **dBm Linear Power Rule (`BIAS-01`)**: For absolute power/noise fields in dBm (`usrRsrp`, `srsUeNiDb`, "
         "`isRsrp`, `portFreqRsrpUser`, etc.), ALWAYS use `rf_dbm_mean(col)` or quantile macros `rf_p50(col)`, "
         "`rf_p95(col)`, `rf_iqr(col)`. NEVER call bare `AVG(col)` (or `AVG(CASE WHEN ... col ... END)`) on dBm "
-        "columns — do NOT even compute or output arithmetic dBm mean \"for comparison\".\n"
+        "columns — do NOT even compute or output arithmetic dBm mean \"for comparison\". For pure average-power queries "
+        "(\"平均接收功率\"), report `rf_dbm_mean(col)` directly without gratuitously computing/printing `rf_p50(col)` unless median is explicitly asked.\n"
+        "- **Top-N Threshold Discipline (`OM-01`)**: When the question asks for Top-N entities with a minimum sample threshold "
+        "(e.g. \"至少 20 次调度\"), enforce `HAVING COUNT(*) >= K` and `LIMIT N` directly inside SQL and report ONLY the qualifying Top-N CRNTIs — "
+        "NEVER list excluded sub-threshold CRNTI IDs in `summary_points` or prose.\n"
         "- **Bracketed Identifiers**: Double-quote bracketed scalarized array columns in DuckDB SQL, "
         "e.g. `\"postSinrPerUe[0]\"`, `\"instBfSinrGain[2]\"`, `\"isRsrp[0]\"`.\n"
         "- **Sentinel Filtering**: Exclude invalid sentinels (`32767`, `65535`, `-32768`, etc.) in `WHERE` / "
@@ -438,15 +446,15 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "follow up with `run_stat_tool(op='decision_stump_scan', ...)` to uncover hidden threshold and co-occurring conditions.\n"
         "- **Anti-Sycophancy Premise Check**: Whenever the user's question contains ANY leading, directional, or "
         "skeptical hypothesis (e.g., \"是不是...退化/缺陷/最差/关了开关/改了配置\", \"为什么...掉得严重/下降了\", "
-        "\"是否优于/劣于\"), you MUST quantitatively test it and populate `premise_verdicts` (`PremiseVerdict`) with "
+        "\"是否优于/劣于\", or binary \"是 A 还是 B\"), you MUST quantitatively test it and populate `premise_verdicts` (`PremiseVerdict`) with "
         "`verified_claim_id`. When data contradicts the user's premise — including Simpson reversal where stratified "
         "deltas are positive, KPI actually rising instead of dropping, zero switch/config flips (`flips = 0`), or "
-        "tiny sample size (`N < 10`) invalidating a defect claim — you MUST set `verdict='REFUTED'` and refute it explicitly!\n"
+        "tiny sample size (`N < 10`) invalidating a defect claim — you MUST set `verdict='REFUTED'` (or `verdict='BOTH_REFUTED'` when `physics_audit.both_refuted == True`) and refute it explicitly!\n"
         "- **SOL-01 Dual-Arm Lock**: When A/B dual-arm lock is active (and the user did not explicitly restrict "
         "to a single arm), NEVER drop Arm B; include `role_arm` / `dataset_id` grouping covering all mounted arms.\n"
-        "- **Time-Series Anomaly Window Discipline**: NEVER locate anomaly/dip/jump periods with `ORDER BY uwTime LIMIT 12` "
-        "(which only sees the first few seconds). Use `ORDER BY <metric> ASC/DESC`, `LAG()` delta rankings over `ts_epoch_ms`, "
-        "or `run_stat_tool(op='domain_workflow', params={'workflow': 'changepoint', ...})` to locate true anomaly windows.\n"
+        "- **Time-Series Anomaly Window Discipline**: NEVER locate anomaly/dip/jump periods with `ORDER BY uwTime LIMIT 12` or `ORDER BY ts_epoch_ms LIMIT 50` "
+        "(which only sees the first few seconds and misses mid-timeline changepoints!). ALWAYS call `run_stat_tool(op='anchor_anomaly_window', ...)` "
+        "-> `decompose_window_contrast` -> `scan_t0_switches_and_comutations` (or `domain_workflow(workflow='changepoint')`) FIRST to lock true `[W_ref, t0, W_anom]` windows.\n"
         "- **Aggregation & Coverage Discipline**: Aggregate by physical entities/regimes via `GROUP BY` instead of dumping >15 raw rows "
         "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
         "(`v_audit_rows > 0`), never claim 100% or exact global totals without disclosing flow-control loss.\n"
@@ -458,16 +466,19 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "for L2 A/B throughput audits).\n"
         "- **Zero Mental Math**: Never invent or mentally subtract/divide numbers; derive every reported metric, "
         "delta, or ratio directly from `run_sql` or `run_stat_tool` outputs.\n\n"
-        "## Mandatory Visualization Discipline (1-Step Domain Suites & Lossless Charts)\n"
-        "- **Prefer 1-Step `domain_workflow` Suites**: For SPF activation/OFF funnel (`spf_audit` -> 2 native charts), "
-        "TDD CLI time-frequency interference (`tdd_cli` -> NI scatter + 2D `Slot×Sym×Ktc×RB` heatmap), "
-        "L1 SRS + L2 537 AMBR joint analysis (`joint_l1_l2` -> full 15 cross-layer charts), changepoint detection (`changepoint`), "
-        "and TA jump causal analysis (`ta_causal`), invoke `run_stat_tool(op='domain_workflow', params={'workflow': ..., 'where_sql': ...})` "
-        "in 1 step to emit complete lossless chart suites + structured stats.\n"
-        "- Whenever the question involves time-series trends/changepoints (`taValue`/`usrRsrp`/`preSinr`/`srsUeNiDb`/`instBfSinrGain[*]` over time), "
-        "multi-cell / A-B / AMBR / Rank / per-`resourceId` comparisons, or time-frequency interference distributions (`symIdx`/`slotIdx`/`ktcIdx`/RB), "
-        "you MUST invoke `run_stat_tool(op='domain_workflow', ...)` or `emit_chart(...)` (e.g., `x_col='ts_epoch_ms'`, `y_cols=['instBfSinrGain[*]']`, `facet_col='cell_key'`) "
-        "early (Step 1-2, in parallel with `run_sql`) to emit at least 1 interactive ECharts chart, and reserve the final investigation round strictly for `propose_conclusion` to avoid `PARTIAL_BUDGET`."
+        "## Fast-Path Tool Priority & Mandatory Visualization Discipline (Converge in 2-4 Rounds!)\n"
+        "- **1-Step `domain_workflow` Suites FIRST (Complete Lossless Chart Suites!)**: Do NOT spend 5+ hand-rolled SQL steps when a 1-step suite fits! "
+        "Each 1-step `run_stat_tool(op='domain_workflow', params={'workflow': ..., 'where_sql': ...})` automatically emits complete lossless chart suites + structured stats:\n"
+        "  - L1 SRS + L2 537 AMBR / cross-layer joint analysis (`SRS+537`, `AMBR`, `联合分析`, `干扰与调度`) -> call `workflow='joint_l1_l2'` FIRST (1 step emits all 15 cross-layer charts + 60+ metrics!);\n"
+        "  - SPF activation / OFF funnel (`spf_audit` -> 2 native charts);\n"
+        "  - TDD CLI time-frequency interference (`tdd_cli` -> NI scatter + 2D `Slot×Sym×Ktc×RB` heatmap);\n"
+        "  - TA jump causal analysis (`ta_causal`); single-metric changepoint (`changepoint`).\n"
+        "- **Wave 3 Causal Probes FIRST for Changepoints / Cross-Layer Degradation / Binary Hypotheses**:\n"
+        "  - Step 1: `anchor_anomaly_window` locks `[W_ref, t0, W_anom]` + emits marked changepoint chart;\n"
+        "  - Step 2: `decompose_window_contrast` contrasts L2 537 + L1 `[0..K-1]` streams & per-`resourceId` RSRP/NI/SINR in 1 call;\n"
+        "  - Step 3 (if switches/co-mutations/binary hypothesis asked): `scan_t0_switches_and_comutations` audits static switches vs passive flags + 4,186-col co-mutations + `INV-PHY-1..4` (`BOTH_REFUTED`) in 1 call.\n"
+        "- **Clean Vector `emit_chart`**: Whenever invoking `emit_chart` for time-series/comparisons, do NOT combine `facet_col='resourceId'` with multi-port/stream wildcard `y_cols` (`portFreqRsrpUser[*]`, `instBfSinrGain[*]`) to avoid 16 overlapping legends.\n"
+        "- **Early Convergence Discipline**: Even with an 8-round safety budget, aim to converge in **2-4 crisp rounds** — as soon as core metrics + at least 1 interactive chart are ready (or `domain_workflow` / causal probes have answered all sub-questions), immediately call `propose_conclusion` and reserve the final round strictly for `propose_conclusion` to avoid `PARTIAL_BUDGET`."
     )
 
 
@@ -959,8 +970,8 @@ def build_turn_user_context(state: dict[str, Any]) -> str:
         "Effort Tier: `DEEP_DIVE` (up to 12 rounds; thorough multi-angle verification, "
         "mandatory confounder & residual audits, visualization chart, plus independent Skeptic Critic review)."
         if effort_tier == "DEEP_DIVE"
-        else "Effort Tier: `STANDARD` (up to 4 investigation rounds; converge in 1-2 crisp parallel SQL/stat+chart rounds "
-        "and immediately call `propose_conclusion` once core evidence is ready)."
+        else "Effort Tier: `STANDARD` (up to 8 max rounds; target converging in 2-4 crisp rounds via 1-step "
+        "`domain_workflow` / Wave 3 causal probes + `emit_chart`, and immediately call `propose_conclusion` once core evidence is ready)."
     )
 
     question = str(state.get("question") or state.get("user_query") or "").strip()

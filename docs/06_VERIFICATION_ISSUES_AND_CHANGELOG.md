@@ -1220,5 +1220,43 @@
   - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
   - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
 
+---
+
+### V-64：`BesaMaster v7.1` Wave 3 实网验证（V-63）8 项缺陷全量闭环热修
+
+- **实网来源与设计边界确认**：基于 `49366fd`（V-63）实网 `deepseek-chat` 验收报告（`v71_wave3_v63_test_issues.md`）逐项核查根因，**全部 8 项问题均为实现/Prompt/核验器/图表/字典缺陷，零新增待拍板设计分歧**（完整保留既有拍板：`v70_max_steps_standard=8` / `v70_max_llm_calls_standard=12`、`W2-G1` 方案 B、保底英文 5 列表头）。
+- **8 项根因修复清单**：
+  1. **调查快路径优先级、早收口与 `W3-A4` 15 张联合图恢复（问题 1、5、8）**（[`investigator.py`](../src/srs_agent/agent/investigator.py)、[`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)、[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)）：
+     - 在静态字节锁定的 `build_static_system_prompt()` 中恢复并强化 `Fast-Path Tool Priority & Early Convergence`：明确 `SRS+537` / `AMBR` 联合分析优先一步调用 `domain_workflow(workflow='joint_l1_l2')`（自动产出全部 15 张跨层图 + 60+ 核验指标），SPF/TDD CLI/TA 突变优先走一步 `domain_workflow`，时序突变与二选一假设优先走 Wave 3 探针 `anchor_anomaly_window` → `decompose_window_contrast` → `scan_t0_switches_and_comutations`；
+     - `build_turn_user_context` 更新为 `STANDARD (up to 8 max rounds; target converging in 2-4 crisp rounds)`，并在 `harness_nodes.py::_build_round_budget_footer` 中在 `inv_steps >= 2` 且图表已就绪时主动提示立即调用 `propose_conclusion` 收口，压降冗余 SQL 轮次与沙箱报错；
+     - `drilldown_and_sql.py::run_safe_sql_tool` 对非聚合 `LIMIT` 明细抽样查询追加截断警示，防止将前 50 行局部走势误外推为全时间窗结论（解决 `W3-C1 T2`）。
+  2. **Verifier 3.0 误报清零 + 合成器 `rep=0` 降级与超长摘要自愈（问题 2）**（[`verifier.py`](../src/srs_agent/verifier.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `verifier.py` Pass 2a 扩充结构化通道/端口/流切片标签（`4 端口`/`端口 0~3`/`前 2 流`/`后 2 流`，继续 100% 拦截 `V3-NEG-07` 计数伪装）；Pass 2c 支持 `crnti_bucket` 真实已查出的 4~7 位 CRNTI 在无紧邻前缀时自然复述（严禁放行未查出虚假 ID 或带单位/计数词数字）；Pass 3a `_check_prose_transition` 增加正向匹配优先与指标族/单位一致性校验，消除多指标并存时的跨指标极性反转误报；
+     - `synthesizer.py` 删除 `_build_v70_synth_prompts` 中重复序列化两份 140 行的 `evidence_ledger`（保留单份 `claim_table` 并按优先级精简至 72 行，削减约 70% 提示词体积）；当首轮 LLM 返回 `None` 时降载至 44 行紧凑重试一次而非直接 `rep=0` 跌落机械表；当真值已过审的 `chat_summary` 仅超 450 字时本地按行/句边界无损精简至 `<= 420` 字（零额外 LLM 微修轮）；当主报告过审而 `chat_summary` 缺失时从主报告提炼经双账本复核的自然中文要点（消除 `COMPLETED` 态下机械 `**核心核验指标摘要**`）；顺带修复 `extract_claims_and_boundaries` 透传 `status=cm.status`，补齐产物侧 `SUPERSEDED_TAINTED` 状态传递。
+  3. **Holdout 5 题实网失败闭环（问题 3：`OM-01`、`OM-16`、`BT-01`、`BT-09`、`BT-10`）**（[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)、[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)、[`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - **`OM-01`**：在调查与合成提示词中明确 `HAVING COUNT(*) >= K` + `LIMIT N`，正文仅列达标 Top-N CRNTI、禁止点名列举被阈值排除的具体 CRNTI；
+     - **`OM-16`**：在三大 Wave 3 探针（`anchor_anomaly_window` / `decompose_window_contrast` / `scan_t0_switches_and_comutations`）统一输出 `queried_entity_whitelist`（含同小区多用户 CRNTI、`cell_key`、`resourceId`、`wall_time_hms`、`frmNum`），并在 `harness_nodes.py` 合并 `ContrastAnchor` 实体白名单；
+     - **`BT-01`**：纯平均功率问法（“平均接收功率”）优先直出 `rf_dbm_mean(col)`，不无故附带与算术均值重合的双峰中位数（若附带则紧邻标注 `中位数(P50) 为 X dBm`）；
+     - **`BT-09`**：`critic_gate.py` `INV-6` 小样本护栏同时识别 `0 < sample_size < 10` 及计数类 Claim 值 `0 < value < 10`（覆盖非标准 `COUNT(*)` 别名）；
+     - **`BT-10`**：`stat_tools.py::_exec_co_moving_causal_scan` 为全部 `top_results` 注册 `spearman_r` 与 `pearson_r` 断言，且 `harness_nodes.py::_build_compact_v70_tool_payload` 从 LLM 工具回执中剥离原始 `excluded_coordinate_cols`（保留 `excluded_coordinate_count` 与 `summary_dict` 审计完整性），杜绝正文中泄露 `radio_slot`/`record_id`。
+  4. **`W3-C1` 五轮链路双证伪兜底与 4×4=16 重叠图例去重（问题 4）**（[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)、[`render_chart.py`](../src/srs_agent/tools/render_chart.py)）：
+     - `scan_t0_switches_and_comutations` 在 `physics_audit.both_refuted == True` 时输出 `[MANDATORY BOTH_REFUTED]` 明确指令；`v70_investigator_node` 在 `USER_TRIGGERED_HYPOTHESIS_AUDIT` 模式下若账本已实证 `both_refuted == True` 而提案遗漏 `BOTH_REFUTED`，自动补齐经核验的 `PremiseVerdict(..., verdict="BOTH_REFUTED")`；
+     - `render_chart.py::run_emit_chart` 自动拦截多向量列（`len(y_cols) >= 3`）叠加冗余非小区/非臂 `facet_col`（如 `resourceId` × `portFreqRsrpUser[0..3]` 导致的 16 条重叠图例），合并为 4 条清晰独立曲线并在 `limitations` 留痕。
+  5. **`【前提纠偏】` 横幅语义反常修复（问题 6：`W3-B2` & `W3-F1 T2`）**（[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `build_anti_sycophancy_banners` 严格区分有符号差值、离散度/波动指标（`std`/`iqr`/`spread`/`标准差`）与单臂绝对基线均值，仅对真实有符号增量加 `+` 号与“未下降、并未退化，反而上升”表述，离散度指标改为“实测波动幅度较大、并不稳定，与预设前提不符”，绝对基线均值改为“与预设前提不符（请以全口径对比结果为准）”。
+  6. **细节口径、字典与前端标签修复（问题 7）**（[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`v1.yaml`](../knowledge_assets/field_catalog/l1_srs/v1.yaml)、[`index.html`](../src/srs_agent/app/static/index.html)）：
+     - `is_internal_time_align_col` 无条件拦截任意 `[1e12, 3e12]` Unix 毫秒时间戳（即使 SQL 别名简写为 `e`/`s` 也不再泄露 `1.79229e+12`）；
+     - `_DISPLAY_PSEUDO_UNITS_LOWER` 新增 `"count"`，消除 `2 count`/`32 count` 英文伪单位；
+     - `knowledge_assets/field_catalog/l1_srs/v1.yaml` 为 `resourceDtxStatus` 补充明确 `notes`（`0=正常非DTX，1=DTX静默`），杜绝将 `0` 误判为触发 DTX；
+     - `index.html::shortJointChartLabel` 对 `bar_chart` 改为按图表标题智能命名（`对比柱状图`/`原因拆解图`/短标题/`柱状统计图`），不再硬编码“原因拆解图”。
+- **全量 Gate 1–7 离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_wave3_v63_hotfixes.py`](../tests/test_v71_wave3_v63_hotfixes.py)（**8/8 PASS**）；
+  - Gate 1：`PYTHONPATH=src python3 -m srs_agent.knowledge.validator knowledge_assets` **100% PASS**；`src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；
+  - 全量离线 `pytest`（27/27 测试模块：非 `v7*` 存量+v6.2 `121 passed` + `v70`+`v71` `205 passed`）：**326 passed, 0 failed, 0 skipped**；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
+
+
 
 

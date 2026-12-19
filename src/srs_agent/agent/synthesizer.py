@@ -149,6 +149,7 @@ def extract_claims_and_boundaries(
                     provenance_kind=cm.provenance_kind,
                     sql_or_op_digest=cm.sql_or_op_digest,
                     sample_size=cm.sample_size,
+                    status=cm.status,
                 )
             )
             claim_index[(a.artifact_id, mp)] = cid
@@ -991,7 +992,7 @@ def _extract_proposal_fields(
 
 
 _DISPLAY_PSEUDO_UNITS_LOWER: frozenset[str] = frozenset(
-    {"id", "raw", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd"}
+    {"id", "raw", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "count"}
 )
 
 
@@ -1078,6 +1079,24 @@ def _format_clean_banner_label(claim: VerifiedClaim | None, fallback_id: str) ->
     return fallback_id
 
 
+_BANNER_DISPERSION_RE = re.compile(
+    r"(?:std|stddev|iqr|spread|range|var|标准差|四分位距|极差|波动|离散|抖动)",
+    re.IGNORECASE,
+)
+_BANNER_SIGNED_DELTA_RE = re.compile(
+    r"(?:delta|diff|change|shift|jump|gain_pct|tpt_delta|变化|差值|净变|增幅|降幅|抬升|衰减)",
+    re.IGNORECASE,
+)
+_BANNER_LOWER_IS_BETTER_RE = re.compile(
+    r"(?:ni|bler|nack|delay|err|干扰|底噪|误块|时延|错包)",
+    re.IGNORECASE,
+)
+_BANNER_BASELINE_LEVEL_RE = re.compile(
+    r"(?:mean|avg|p50|median|p90|p95|min|max|均值|中位数|分位|样本量|记录数|cnt|count)",
+    re.IGNORECASE,
+)
+
+
 def build_anti_sycophancy_banners(
     premise_verdicts: Sequence[PremiseVerdict],
     claim_map: dict[str, VerifiedClaim],
@@ -1098,7 +1117,19 @@ def build_anti_sycophancy_banners(
         raw_val = claim.value if (claim is not None and claim.value is not None) else pv.actual_numeric_value
         unit = claim.unit if claim is not None else ""
         num_val = float(raw_val) if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool) else None
-        force_plus = pv.expected_direction in ("DOWN", "LOWER") and num_val is not None and num_val > 0
+
+        meta_sig = f"{claim.metric_path if claim else ''} {claim.claim_text if claim else ''} {claim_label}"
+        is_dispersion = bool(_BANNER_DISPERSION_RE.search(meta_sig))
+        is_signed_delta = bool(_BANNER_SIGNED_DELTA_RE.search(meta_sig)) or (
+            unit in ("pp", "%") and not is_dispersion and not bool(_BANNER_BASELINE_LEVEL_RE.search(meta_sig))
+        )
+        is_baseline_level = bool(not is_signed_delta and not is_dispersion and _BANNER_BASELINE_LEVEL_RE.search(meta_sig))
+        is_lower_is_better = bool(_BANNER_LOWER_IS_BETTER_RE.search(meta_sig))
+
+        # 仅当核心证据为真实有符号增量/变化率时才前置 "+"，严禁给标准差或单臂绝对均值强加 "+"
+        force_plus = bool(
+            is_signed_delta and pv.expected_direction in ("DOWN", "LOWER") and num_val is not None and num_val > 0
+        )
         val_disp = _format_claim_value_for_display(raw_val, unit, force_plus_sign=force_plus)
         dir_zh = _EXPECTED_DIR_ZH.get(pv.expected_direction, pv.expected_direction)
         premise_txt = _redact_local_paths(pv.premise_text.strip() or pv.premise_id)
@@ -1113,12 +1144,18 @@ def build_anti_sycophancy_banners(
             )
             continue
 
-        if pv.expected_direction in ("DOWN", "LOWER") and num_val is not None and num_val > 0:
-            contrast_phrase = "实测未下降、并未退化，反而上升"
-        elif pv.expected_direction in ("UP", "HIGHER") and num_val is not None and num_val < 0:
-            contrast_phrase = "实测未上升，反而下降"
+        if is_dispersion and num_val is not None and num_val > 0:
+            contrast_phrase = "实测波动幅度较大、并不稳定，与预设前提不符"
         elif pv.expected_direction == "EXISTS" and num_val is not None and abs(num_val) <= 1e-9:
             contrast_phrase = "实测未发生（零翻转），并未出现该异常/变更"
+        elif is_baseline_level:
+            contrast_phrase = "与预设前提不符（请以全口径对比结果为准）"
+        elif pv.expected_direction in ("DOWN", "LOWER") and num_val is not None and num_val > 0:
+            contrast_phrase = (
+                "实测未下降，反而上升" if is_lower_is_better else "实测未下降、并未退化，反而上升"
+            )
+        elif pv.expected_direction in ("UP", "HIGHER") and num_val is not None and num_val < 0:
+            contrast_phrase = "实测未上升，反而下降"
         else:
             contrast_phrase = f"与预设方向（{dir_zh}）相反"
 
@@ -2135,6 +2172,57 @@ def _invoke_v70_synth_llm(
         return None, f"llm_call_error: {exc}"
 
 
+def _trim_verified_chat_summary(text: str, *, max_chars: int = 420) -> str:
+    """在句子或列表行边界无损精简已通过核验的 chat_summary 至 <= max_chars，避免触发额外 LLM 微修轮。"""
+    s = sanitize_chat_summary_text(text)
+    if len(s) <= max_chars:
+        return s
+    kept_lines: list[str] = []
+    cur_len = 0
+    for ln in [x.strip() for x in s.splitlines() if x.strip()]:
+        add_len = len(ln) + (1 if kept_lines else 0)
+        if cur_len + add_len <= max_chars:
+            kept_lines.append(ln)
+            cur_len += add_len
+        else:
+            if not kept_lines:
+                # 单行过长时在句号/分号处优雅截断
+                piece = ln[: max_chars - 1]
+                for sep in ("。", "；", "，", ";", ","):
+                    idx = piece.rfind(sep)
+                    if idx >= max_chars // 2:
+                        piece = piece[: idx + 1]
+                        break
+                kept_lines.append(piece.rstrip("，,") + ("。" if not piece.endswith(("。", "！", "？")) else ""))
+            break
+    return sanitize_chat_summary_text("\n".join(kept_lines))[:max_chars]
+
+
+def _derive_natural_chat_summary_from_report(report_text: str, *, max_chars: int = 410) -> str:
+    """当主报告已通过 Verifier 3.0 而 chat_summary 缺失或未通过时，从主报告提炼 3~4 条自然中文要点，替代机械指标表。"""
+    bullets: list[str] = []
+    for raw_ln in str(report_text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#") or ln.startswith("|") or re.fullmatch(r"[\s|:\-]+", ln):
+            continue
+        if ln.startswith(("**【前提纠偏", "**【双证伪裁决")):
+            continue
+        if ln.startswith(("- ", "* ", "• ")):
+            item = ln[2:].strip()
+        elif re.match(r"^\d+\.\s+", ln):
+            item = re.sub(r"^\d+\.\s+", "", ln).strip()
+        else:
+            item = ln
+        if len(item) < 6:
+            continue
+        bullets.append(f"- {item}")
+        if len(bullets) >= 4:
+            break
+    if not bullets:
+        return ""
+    return _trim_verified_chat_summary("\n".join(bullets), max_chars=max_chars)
+
+
 def _build_v70_synth_prompts(
     *,
     question: str,
@@ -2148,6 +2236,7 @@ def _build_v70_synth_prompts(
     queried_entities: dict[str, list[Any]] | None = None,
     auto_derived_deltas: Sequence[dict[str, Any]] | None = None,
     boundary_mode: str = "STRICT_OBSERVABLE_ONLY",
+    max_ledger_claims: int = 72,
 ) -> tuple[str, dict[str, Any]]:
     from ..verifier import is_explicit_raw_vs_clean_comparison_question
 
@@ -2163,13 +2252,13 @@ def _build_v70_synth_prompts(
             "6) 【强制反迎合纠偏】输入 premise_verdicts 中存在 verdict='REFUTED' 的前提！必须在首句明确指出用户预设前提不成立"
             "（例如“实测未下降，反而上升”/“并未退化”/“开关未翻转”），直接引用实测数值纠偏，绝不可迎合或含糊妥协。\n"
             if has_refuted
-            else "6) 严禁迎合错误前提或颠倒增减方向，严格核对 evidence_ledger 中的正负号、起止顺序与大小关系。\n"
+            else "6) 严禁迎合错误前提或颠倒增减方向，严格核对 claim_table 中的正负号、起止顺序与大小关系。\n"
         )
     )
     taint_rule = (
         "7) 【显式未清洗 vs 清洗后对比模式（方案 B）】用户明确要求对比未清洗原始记录与清洗后净值：请同时汇报清洗后活跃净值与标注了【含硬件哨兵未清洗参考值】的原始均值及二者差值，并明确警示原始均值受硬件哨兵（65535/32767/-32768）严重拉偏、工程定论应以清洗后净值为准，确保文本与图表口径 100% 一致。\n"
         if allow_raw_ref
-        else "7) 【禁报错误/污染旧口径】对于 dBm 功率或含哨兵（65535/32767/-32768）的指标，**严禁在报告中引用或写出算术 dBm 均值或未剔除哨兵的污染均值（即使作“清洗前对比”也不得写出其数值！）**，只汇报线性功率均值与剔除哨兵后的活跃净值。\n"
+        else "7) 【禁报错误/污染旧口径】对于 dBm 功率或含哨兵（65535/32767/-32768）的指标，**严禁在报告中引用或写出算术 dBm 均值或未剔除哨兵的污染均值（即使作“清洗前对比”也不得写出其数值！）**，只汇报线性功率均值与剔除哨兵后的活跃净值；若问句仅询问平均接收功率且未要求中位数，请直接汇报线性功率均值（勿无故附带中位数，若确需列出须紧邻写明 `中位数(P50) 为 X dBm`）。\n"
     )
     boundary_rule = (
         "9) 【默认不越界红线 (STRICT_OBSERVABLE_ONLY)】严格基于当前已挂载数据表内的实测指标下结论；严禁猜测未挂载层指标，严禁主动编造“终端没电/硬件损坏/建筑物遮挡”等表外原因。\n"
@@ -2178,12 +2267,12 @@ def _build_v70_synth_prompts(
     )
     sys_prompt = (
         "你是 BesaMaster v7.1 5G NR L1 SRS 与 L2 537 零幻觉无线诊断报告合成专家。"
-        '请严格基于 evidence_ledger 与 queried_entities 直接输出流畅自然的中文 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
+        '请严格基于 claim_table 与 queried_entities 直接输出流畅自然的中文 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
         "铁律（Verifier 3.0 后台双账本静默核验，自然中文直写一次通过）：\n"
-        "1) **直接参照 evidence_ledger 中 renders_as 写出真实中文数值与单位**（若 has_unit=true 则 renders_as 已含单位，切勿重复叠加单位；严禁手写 `{{claim:cX}}` 内部标签！），所有统计数值、差值、比率、样本量、计数必须 100% 源自 evidence_ledger 或 derived_deltas，严禁编造或虚构任何未查出的数字或虚假 CRNTI！\n"
-        "2) 真实查出的实体标识（crnti、小区号、resourceId、SFN、原生墙钟 HH:MM:SS）可在对应实体语境或表格中自然直写；严禁借帧号/行号伪造“翻转 3 次 / 影响 3 个小区 / 15 个用户”等未实测计数。\n"
+        "1) **直接参照 claim_table 中 renders_as 写出真实中文数值与单位**（若 has_unit=true 则 renders_as 已含单位，切勿重复叠加单位；严禁手写 `{{claim:cX}}` 内部标签！），所有统计数值、差值、比率、样本量、计数必须 100% 源自 claim_table 或 derived_deltas，严禁编造或虚构任何未查出的数字或虚假 CRNTI！\n"
+        "2) 真实查出的实体标识（crnti、小区号、resourceId、SFN、原生墙钟 HH:MM:SS）可在对应实体语境或表格中自然直写；严禁借帧号/行号伪造“翻转 3 次 / 影响 3 个小区 / 15 个用户”等未实测计数；若问句要求 Top-N（带最低样本门槛），仅列达标 Top-N 实体，**切勿在正文点名列举被阈值排除的具体 CRNTI 编号**；共变扫描报告中勿拼写被排除的纯坐标列名（如 `radio_slot`/`record_id`）。\n"
         "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表；严禁泄露本地文件路径与英文 SQL purpose。\n"
-        "4) chat_summary 面向左侧对话栏（3~5 行精炼中文无序列表，<= 420 字，禁破折号 —— / —，纯中文表述）。\n"
+        "4) chat_summary 面向左侧对话栏（3~5 行精炼中文无序列表，<= 400 字，禁破折号 —— / —，纯中文表述）。\n"
         "5) 若 boundaries 中存在流控 partial、小样本 N<10 或门禁提示，必须在报告末尾诚实披露。\n"
         + taint_rule
         + "8) 【严禁暴露内部对齐时间坐标 ts_rel_sec / ts_epoch_ms】时间点与异常窗必须采用原生整秒墙钟 wall_time_hms（HH:MM:SS）与无线帧/时隙（SFN/Slot）表述；严禁在正文或摘要中写出 `ts_rel_sec=...`、`相对秒 80.0` 或 `从 0.0 到 59.625` 等内部对齐数值（时长可表述为“持续约 XX 秒”）。\n"
@@ -2195,6 +2284,7 @@ def _build_v70_synth_prompts(
         for c in claims
         if allow_raw_ref or str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"
     ]
+    cap_n = max(24, min(int(max_ledger_claims), 120))
     ledger_rows = [
         {
             "claim_id": c.claim_id,
@@ -2206,7 +2296,7 @@ def _build_v70_synth_prompts(
             "provenance_kind": c.provenance_kind,
             "sample_size": c.sample_size,
         }
-        for c in active_claims[:140]
+        for c in active_claims[:cap_n]
     ]
     payload: dict[str, Any] = {
         "question": question,
@@ -2225,10 +2315,9 @@ def _build_v70_synth_prompts(
         ],
         "next_mining_leads": list(next_mining_leads),
         "queried_entities": {
-            k: list(v)[:30] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
+            k: list(v)[:24] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
         },
-        "derived_deltas": list(auto_derived_deltas or [])[:24],
-        "evidence_ledger": ledger_rows,
+        "derived_deltas": list(auto_derived_deltas or [])[:20],
         "claim_table": ledger_rows,
     }
     return sys_prompt, payload
@@ -2255,8 +2344,8 @@ def _build_v70_repair_prompts(
     sys_prompt = (
         "你是 5G NR SRS 诊断报告 Verifier 3.0 单句最小化微修器。请基于 previous_draft 仅针对 verifier_diagnostics 指出的违规单句做最小定点修正，"
         f"输出严格 JSON: {fields_needed}。\n"
-        "规则：保持自然中文直写（无需手写 {{claim:cX}}）；将违规数字替换为 evidence_ledger 中的真实值或删除未核验数字；"
-        "严禁保留已作废污染值、虚假 CRNTI、方向反转或越界猜测；严禁 `# ` / `## ` 标题；chat_summary <= 420 字且禁破折号 —— / —。"
+        "规则：保持自然中文直写（无需手写 {{claim:cX}}）；将违规数字替换为 claim_table 中的真实值或删除未核验数字；"
+        "严禁保留已作废污染值、虚假 CRNTI、方向反转或越界猜测；严禁 `# ` / `## ` 标题；chat_summary <= 400 字且禁破折号 —— / —。"
     )
     prev_draft: dict[str, Any] = {}
     if repair_report:
@@ -2275,12 +2364,12 @@ def _build_v70_repair_prompts(
         "queried_entities": {
             k: list(v)[:20] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
         },
-        "evidence_ledger": [
+        "claim_table": [
             {
                 "v": _format_claim_value_for_display(c.value, c.unit),
                 "label": _humanize_claim_label_for_zh_fallback(c)[:64],
             }
-            for c in active_claims[:120]
+            for c in active_claims[:80]
         ],
     }
     return sys_prompt, payload
@@ -2517,6 +2606,7 @@ def synthesize_v70_report(
     prev_diagnostics: list[dict[str, Any]] = []
     fallback_reason: str | None = None
     repair_attempts_used = 0
+    prioritized_claims = _prioritize_claims_for_display(claims)
 
     for attempt in range(max_repairs + 1):
         if attempt > 0:
@@ -2531,10 +2621,10 @@ def synthesize_v70_report(
                 repair_report = ("report_markdown" in failing_fields) or (best_report_tpl is None)
                 repair_chat = "chat_summary" in failing_fields
 
-        if attempt == 0:
+        if attempt == 0 or (prev_draft_report is None and not prev_diagnostics):
             sys_prompt, payload = _build_v70_synth_prompts(
                 question=question,
-                claims=_prioritize_claims_for_display(claims),
+                claims=prioritized_claims,
                 premise_verdicts=validated_verdicts,
                 summary_points=summary_points,
                 conclusion_kind=conclusion_kind,
@@ -2544,11 +2634,12 @@ def synthesize_v70_report(
                 queried_entities=queried_entities,
                 auto_derived_deltas=auto_derived_deltas,
                 boundary_mode=boundary_mode,
+                max_ledger_claims=72 if attempt == 0 else 44,
             )
         else:
             sys_prompt, payload = _build_v70_repair_prompts(
                 question=question,
-                claims=_prioritize_claims_for_display(claims),
+                claims=prioritized_claims,
                 repair_attempt=attempt,
                 max_repairs=max_repairs,
                 prev_draft_report=prev_draft_report,
@@ -2564,6 +2655,9 @@ def synthesize_v70_report(
         )
         if llm_res is None:
             fallback_reason = err_reason or "llm_synthesis_failed"
+            # 若首轮因 JSON 偶发截断或过长返回 None，不直接 rep=0 跌落机械表；降载紧凑账本重试一次
+            if attempt < max_repairs and best_report_tpl is None:
+                continue
             break
 
         cand_rep = (
@@ -2590,7 +2684,7 @@ def synthesize_v70_report(
                         "offending_sentence": "",
                         "context_snippet": "",
                         "candidate_claims": [],
-                        "fix_instruction": "report_markdown 不能为空，请基于 evidence_ledger 直接输出完整中文诊断结论。",
+                        "fix_instruction": "report_markdown 不能为空，请基于 claim_table 直接输出完整中文诊断结论。",
                     }
                 ]
                 continue
@@ -2633,6 +2727,26 @@ def synthesize_v70_report(
                 target_field="chat_summary",
             )
             cs_rendered_len = len(str(cs_diag.get("rendered_text") or ""))
+            # 若 chat_summary 真值核验已 100% 通过、仅字数超出 450，则本地按行/句边界无损精简至 <= 420，零额外 LLM 修复轮！
+            if bool(cs_diag["is_valid"]) and cs_rendered_len > 450:
+                trimmed_cs = _trim_verified_chat_summary(str(cs_diag.get("rendered_text") or cleaned_cs), max_chars=420)
+                if len(trimmed_cs) >= 8:
+                    trim_diag = verify_natural_report_dual_ledger(
+                        trimmed_cs,
+                        claims,
+                        queried_entities=queried_entities,
+                        auto_derived_deltas=auto_derived_deltas,
+                        forbidden_tainted_values=forbidden_tainted_values,
+                        boundary_mode=boundary_mode,
+                        mounted_sources=mounted_sources,
+                        domain_fact_texts=active_facts,
+                        question=question,
+                        target_field="chat_summary",
+                    )
+                    if bool(trim_diag["is_valid"]) and len(str(trim_diag.get("rendered_text") or "")) <= 450:
+                        cleaned_cs = trimmed_cs
+                        cs_diag = trim_diag
+                        cs_rendered_len = len(str(cs_diag.get("rendered_text") or ""))
             cs_ok = bool(cs_diag["is_valid"]) and cs_rendered_len <= 450
             if not cs_diag["is_valid"]:
                 all_diags.extend(cs_diag.get("diagnostics") or [])
@@ -2645,7 +2759,7 @@ def synthesize_v70_report(
                         "offending_sentence": cleaned_cs[:80],
                         "context_snippet": cleaned_cs[:48],
                         "candidate_claims": [],
-                        "fix_instruction": "chat_summary 超过 450 字，请精简至 <= 420 字。",
+                        "fix_instruction": "chat_summary 超过 450 字，请精简至 <= 400 字。",
                     }
                 )
 
@@ -2696,11 +2810,33 @@ def synthesize_v70_report(
         if chat_banner:
             rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
     else:
-        rendered_chat = _build_deterministic_compact_chat_summary(
-            claims=claims,
-            boundaries=boundaries,
-            chat_banner=chat_banner,
-        )
+        # 主报告已 100% 通过 Verifier 3.0：优先从主报告提炼自然中文摘要（经双账本复核），避免在 COMPLETED 状态下跌落机械指标清单
+        derived_chat = _derive_natural_chat_summary_from_report(rendered_ans, max_chars=410)
+        derived_ok = False
+        if derived_chat:
+            d_diag = verify_natural_report_dual_ledger(
+                derived_chat,
+                claims,
+                queried_entities=queried_entities,
+                auto_derived_deltas=auto_derived_deltas,
+                forbidden_tainted_values=forbidden_tainted_values,
+                boundary_mode=boundary_mode,
+                mounted_sources=mounted_sources,
+                domain_fact_texts=active_facts,
+                question=question,
+                target_field="chat_summary",
+            )
+            derived_ok = bool(d_diag["is_valid"])
+        if derived_ok and derived_chat:
+            rendered_chat = sanitize_chat_summary_text(_redact_local_paths(derived_chat))
+            if chat_banner:
+                rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
+        else:
+            rendered_chat = _build_deterministic_compact_chat_summary(
+                claims=claims,
+                boundaries=boundaries,
+                chat_banner=chat_banner,
+            )
 
     output_mode: Literal["CONCLUSIVE", "FACT_ONLY_NEED_EXPERT", "PARTIAL_BUDGET"] = (
         "PARTIAL_BUDGET"

@@ -159,16 +159,19 @@ _INTERNAL_TIME_COL_RE = re.compile(
 def is_internal_time_align_col(col_k: str, val: Any = None) -> bool:
     """识别禁止暴露给报告的内部对齐时间戳（ts_epoch_ms / min_ts / 1.79e+12）与相对秒（ts_rel_sec / rel_first）。"""
     col_low = str(col_k or "").strip().lower()
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = abs(float(val))
+        # Unix 毫秒时间戳（2001~2065 年区间 1e12..3e12），无论 SQL 别名是否简写为 e/s/t0 一律拦截
+        if 1e12 <= fval <= 3e12:
+            return True
+        if fval >= 1e11 and any(tok in col_low for tok in ("ts", "time", "epoch", "ms")):
+            return True
     if not col_low:
         return False
     if col_low in ("ts", "ts_epoch_ms", "ts_rel_sec", "rel_first", "rel_last"):
         return True
     if _INTERNAL_TIME_COL_RE.search(col_low):
         return True
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
-        fval = abs(float(val))
-        if fval >= 1e11 and any(tok in col_low for tok in ("ts", "time", "epoch", "ms")):
-            return True
     return False
 
 _SAMPLE_SIZE_COL_NAMES: frozenset[str] = frozenset(
@@ -1496,6 +1499,16 @@ def run_safe_sql_tool(
             f"查询共返回 {len(rows)} 行明细，系统仅自动将前 {_AUTO_CLAIM_MAX_ROWS} 行注册为可引用 Claim；"
             "如需引用全局汇总指标，请编写 GROUP BY / LIMIT 聚合 SQL 并直接在 SELECT 中计算差值(delta)或占比(pct)。"
         )
+    if (
+        not sql_is_aggregated
+        and len(rows) >= 10
+        and re.search(r"\bLIMIT\s+\d+\b", plan.clean_sql, re.IGNORECASE)
+    ):
+        limit_warn = (
+            f"【抽样截断警示】当前为非聚合明细 LIMIT 抽样（仅返回 {len(rows)} 行），严禁将前段局部走势外推为全时间窗结论；"
+            "涉及全量变点或前后对比时请改用 anchor_anomaly_window / decompose_window_contrast 或按时间窗 GROUP BY 聚合！"
+        )
+        truncation_hint = f"{limit_warn} | {truncation_hint}" if truncation_hint else limit_warn
 
     limitations: list[str] = []
     if audit_row_cnt > 0:

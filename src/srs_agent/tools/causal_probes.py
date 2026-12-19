@@ -388,6 +388,40 @@ def _emit_anchor_chart(
     )
 
 
+def _build_probe_entity_whitelist(
+    anchor: ContrastAnchor,
+    *,
+    resource_ids: Sequence[int] | None = None,
+    extra_crntis: Sequence[int] | None = None,
+) -> dict[str, list[Any]]:
+    """从 ContrastAnchor 与探针扫描实体提取 Verifier 3.0 分桶白名单（修复 OM-16 探针查出的 CRNTI/小区/墙钟被误拦截）。"""
+    out: dict[str, list[Any]] = {}
+    crnti_all = sorted({int(x) for x in [*(anchor.crntis or []), *(extra_crntis or [])]})
+    if crnti_all:
+        out["crnti"] = crnti_all
+    if anchor.cell_keys:
+        out["cell_key"] = [str(x) for x in anchor.cell_keys]
+    if anchor.ambrs:
+        out["ambr"] = [str(x) for x in anchor.ambrs]
+    if resource_ids:
+        out["resourceId"] = sorted({int(r) for r in resource_ids})
+    hms_vals: list[str] = []
+    if anchor.changepoint_wall_hms:
+        hms_vals.append(str(anchor.changepoint_wall_hms).strip())
+    for rng in (anchor.ref_wall_range, anchor.anom_wall_range):
+        if isinstance(rng, (list, tuple)):
+            for t in rng:
+                if t and str(t).strip() and str(t).strip() not in hms_vals:
+                    hms_vals.append(str(t).strip())
+    if hms_vals:
+        out["wall_time_hms"] = hms_vals
+    if anchor.changepoint_sfn_slot:
+        m_sfn = re.search(r"SFN\s*(\d+)", str(anchor.changepoint_sfn_slot), re.IGNORECASE)
+        if m_sfn:
+            out["frmNum"] = [int(m_sfn.group(1))]
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Probe 1: anchor_anomaly_window
 # ---------------------------------------------------------------------------
@@ -662,6 +696,7 @@ def exec_anchor_anomaly_window(
             "unit": unit,
             "diff_unit": diff_unit,
             "anchor": anchor.model_dump(),
+            "queried_entity_whitelist": _build_probe_entity_whitelist(anchor),
             "n_ref": n_ref,
             "n_anom": n_anom,
             "val_before": round(vb, 4),
@@ -1227,6 +1262,10 @@ def exec_decompose_window_contrast(
         summary_dict={
             "op": "decompose_window_contrast",
             "anchor": anchor.model_dump(),
+            "queried_entity_whitelist": _build_probe_entity_whitelist(
+                anchor,
+                resource_ids=[*anomalous_resource_ids, *intact_resource_ids],
+            ),
             "l2_decomposition": l2_section,
             "l1_decomposition": l1_section,
             "active_sub_entities": active_sub_entities,
@@ -1596,6 +1635,7 @@ def exec_scan_t0_switches_and_comutations(
             "isolated_single_ue": None,
             "cell_wide_common_cause": False,
         }
+        scanned_peer_crntis: list[int] = []
         probe_metric_for_peer = anchor.trigger_metric or _resolve_col_name("usrRsrp", all_cols) or _resolve_col_name("cheReliaRho[0]", all_cols)
         if "crnti" in all_cols and probe_metric_for_peer and probe_metric_for_peer in all_cols:
             target_crntis_set = set(anchor.crntis or [])
@@ -1619,6 +1659,7 @@ def exec_scan_t0_switches_and_comutations(
             for u, val in anom_peers:
                 if u is not None and val is not None and math.isfinite(float(val)):
                     u_anom[int(u)].append(float(val))
+            scanned_peer_crntis = sorted(set(u_ref.keys()) | set(u_anom.keys()))[:32]
             all_common_ues = sorted(set(u_ref.keys()) & set(u_anom.keys()))
             if len(all_common_ues) >= 2:
                 ue_degraded: dict[int, bool] = {}
@@ -1729,7 +1770,10 @@ def exec_scan_t0_switches_and_comutations(
         f"检出真实伴随跳变 {len(top_comutations)} 项",
     ]
     if both_refuted:
-        hl_parts.append("物理一致性触发 BOTH_REFUTED（开关零翻转且同频局部资源完好+底噪平稳，同时证伪开关变更与外界传播环境恶化）")
+        hl_parts.append(
+            "[MANDATORY BOTH_REFUTED] 物理一致性已同时证伪两项候选假设（开关零翻转且同频局部资源完好+底噪平稳）；"
+            "调用 propose_conclusion 时务必在 premise_verdicts 中填写 verdict='BOTH_REFUTED' 并引用本产物 switches.active_flips_total 对应 claim_id，即可立即收口！"
+        )
 
     return rt.register_artifact(
         tool_name="stat_tool",
@@ -1753,6 +1797,11 @@ def exec_scan_t0_switches_and_comutations(
             "op": "scan_t0_switches_and_comutations",
             "view": view,
             "anchor": anchor.model_dump(),
+            "queried_entity_whitelist": _build_probe_entity_whitelist(
+                anchor,
+                resource_ids=[*partial_res_degraded, *partial_res_intact],
+                extra_crntis=scanned_peer_crntis,
+            ),
             "static_switches_audit": static_switches_audit,
             "passive_flags_audit": passive_flags_audit,
             "active_switch_flips_total": active_switch_flips_total,

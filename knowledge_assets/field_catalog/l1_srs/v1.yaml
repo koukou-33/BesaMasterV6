@@ -1051,6 +1051,7 @@ fields:
     unit: flag
     code_ref: null
     sentinels: []
+    notes: "【语义】0=正常非DTX（终端有效发射并完成探测），1=DTX（终端静默未发射）；严禁将非空值 0 误判为触发 DTX，统计 DTX 必须过滤 resourceDtxStatus = 1！"
   portDtx0:
     status: UNMAPPED_FIELD
     tlv_segment: tlv1

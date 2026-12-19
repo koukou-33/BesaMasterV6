@@ -2400,6 +2400,7 @@ def _exec_co_moving_causal_scan(
         "where_sql": clean_where,
         "n_rows": n_rows,
         "candidates_scanned": len(candidates),
+        "excluded_coordinate_count": len(set(excluded_coords)),
         "excluded_coordinate_cols": sorted(set(excluded_coords)),
         "co_moving_metrics": top_results,
         "rows": top_results,
@@ -2414,7 +2415,7 @@ def _exec_co_moving_causal_scan(
         sample_size=n_rows,
         coverage_status=cov_status,
     )
-    for idx, item in enumerate(top_results[:6]):
+    for idx, item in enumerate(top_results):
         cname = item["column"]
         if item["spearman_r"] is not None and len(claims) < MAX_STAT_CLAIMS:
             claims[f"$.co_moving[{idx}].spearman_r"] = _make_claim(
@@ -2442,7 +2443,7 @@ def _exec_co_moving_causal_scan(
             f"{it['column']}(ρ={it['spearman_r']}, r={it['pearson_r']})" for it in top_results[:4]
         )
         highlights = (
-            f"co_moving_causal_scan({real_target}, N={n_rows}, 已排除 {len(set(excluded_coords))} 个坐标/身份列): "
+            f"co_moving_causal_scan({real_target}, N={n_rows}, 已自动剔除 {len(set(excluded_coords))} 个非物理坐标/索引列，报告中勿罗列被剔除的坐标列名): "
             f"Top 伴随物理指标 = {top_str}"
         )
     else:
