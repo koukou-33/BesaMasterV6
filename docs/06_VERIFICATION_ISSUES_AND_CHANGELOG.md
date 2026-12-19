@@ -1122,3 +1122,35 @@
   - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`stderr_bytes=0`）；
   - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
   - **下一步**：已推送 `origin/main`，待测试同学基于新版本复测 Wave 1 后再启动 Wave 2（`Verifier 3.0`）。
+
+---
+
+### V-61：`BesaMaster v7.1` Wave 2 落地——`Verifier 3.0` 无感双账本、`SUPERSEDED_TAINTED` 脏证据作废与自然中文直写合成器
+
+- **工程交付摘要（按 [`docs/11`](./11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md) 第 5 章与 [`docs/12`](./12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md) Gate 6 & `REG-P3-02` / `REG-P7-01`）**：
+  1. **证据池脏均值物理作废与 `ForbiddenTaintedValues` 黑名单**（[`schemas.py`](../src/srs_agent/schemas.py)、[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)、[`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)）：
+     - 在 `ClaimableMetric` 与 `VerifiedClaim` 新增 `status: Literal["ACTIVE", "SUPERSEDED_TAINTED"]`、`suspect_sentinel_unfiltered` 与 `source_column` 元数据；
+     - `run_safe_sql_tool` Auto-Claim 2.0 自动识别未过滤 `v_l1_srs_raw` 数值查询，并改用纯中文指标标签生成（`format_chinese_sql_claim_label`，物理停止将原始英文 SQL `purpose` 拼入 `ClaimableMetric.label`）；
+     - `harness_nodes.py::supersede_tainted_claims`（兼容 `dict` 与 `ClaimableMetric` 实例）在同源清晰净值入池后自动将前序 `raw` 或 `≥10× 且 ≥1000` 断崖污染均值翻转为 `SUPERSEDED_TAINTED` 并压入 `forbidden_tainted_values` 黑名单。
+  2. **分桶实体白名单 `QueriedEntityWhitelist` 与小分组同列自动差值预注册**（[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)、[`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)）：
+     - `extract_queried_entity_whitelist` 按 `crnti`、`cell_key`、`ambr`、`resourceId`、`bwpId`、`symIdx`、`ktcIdx`、`wall_time_hms`、`frmNum`、`radio_slot`、`tti`、`file_row_id` 12 类实体严格分桶聚合（严禁压成无类型整数池）；
+     - `build_small_group_auto_deltas` 仅对 `2 ≤ len(rows) ≤ 8` 聚合结果在**同一指标列内**自动预注册两两差值（自动执行 `dBm → dB` 与 `% → pp` 量纲转换，严禁跨列乱减）。
+  3. **`Verifier 3.0` 四道 `<5ms` 无感双账本静默核验器**（[`verifier.py`](../src/srs_agent/verifier.py) `verify_natural_report_dual_ledger`）：
+     - **Pass 1（`ForbiddenTaintedValues` 一票否决）**：拦截任何命中 `SUPERSEDED_TAINTED` 脏均值与黑名单污染值的输出（即使写成“清洗前均值为 5264.68”也 100% 拦截）；
+     - **Pass 2（分桶实体白名单 + 抗计数词伪装）**：在正文（含括号附注枚举与 `Top-K` 排名标签）及 Markdown 表格列按实体语境放行真实查出的 `crnti`、原生整秒 `wall_time_hms`、`SFN`、前置 `101小区/101号小区`、`resourceId`；100% 拦截未查出虚假 `crnti`（`FABRICATED_ENTITY_ID`）；凡紧跟统计计数词（`次/个/条/行/轮/户/用户/个小区`）或前接计数动词（`共/影响/涉及/翻转`）的数字严禁走实体白名单，强制进入 Pass 3 校验；
+     - **Pass 3（`ActiveStatLedger` + 同列小分组差值 + 自然中文方向极性核验）**：校验活跃数值、样本量与同列自动差值（严格区分 `dBm` vs `dB` 单位），并检测字面矛盾与反序增减（如实测 `13.4 → 24.1` 被倒写成“从 24.1 下降至 13.4”触发 `DIRECTIONAL_POLARITY_REVERSAL`）；
+     - **Pass 4（`InBoundaryGuard` 默认不越界红线）**：在 `STRICT_OBSERVABLE_ONLY` 模式下拦截纯 `L2 537` 断言未挂载 `L1`、纯 `L1` 断言未挂载 `L2` 以及表外终端/硬件/建筑物无据猜测（`OUT_OF_BOUNDARY_SPECULATION`），放行诚实边界免责声明与 `USER_TRIGGERED_HYPOTHESIS_AUDIT` 核证语境；同时完全向下兼容既有 `{{claim:id}}` 模板。
+  4. **自然中文直写合成器与 100% 纯中文保底**（[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`evals/holdout_v70/cases.py`](../evals/holdout_v70/cases.py)）：
+     - `_collect_v70_claims_and_registry` 物理过滤 `SUPERSEDED_TAINTED` 条目；`_build_v70_synth_prompts` 废除生成期手写 `{{claim:cX}}` 要求，提供 `evidence_ledger`（保留 `claim_table` 兼容别名及 `renders_as`/`has_unit` 标注）、`queried_entities`、`derived_deltas`、`boundary_mode`；
+     - `synthesize_v70_report` 接入 `verify_natural_report_dual_ledger` 执行首轮自然中文核验与违规单句定点微修；`_humanize_claim_label_for_zh_fallback` 保障确定性保底报告与对话摘要 **0 英文 SQL `purpose` 泄露**；
+     - Holdout Pillar 3 评分器（`evals/holdout_v70/cases.py`）对自然中文直写报告自动路由至 `verify_natural_report_dual_ledger`。
+- **Wave 2 全量离线门禁实测结果（Gate 1–6 100% PASS）**：
+  - 新增 [`tests/test_v71_verifier3_dual_ledger.py`](../tests/test_v71_verifier3_dual_ledger.py)（**10/10 PASS**：完整覆盖 Gate 6 `V3-POS-01~03` 与 `V3-NEG-01~07`）；
+  - 扩充 [`tests/test_v71_eight_problems_regression.py`](../tests/test_v71_eight_problems_regression.py) 新增 **`REG-P3-02`**（`v_l1_srs_raw` 污染均值 `5264.68` 作废）与 **`REG-P7-01`**（`OM-01` Top-3 CRNTI 与 `OM-16` `01:30:45` 首轮 0 返工 + 兜底 0 英文泄露）（该文件现 **14/14 PASS**）；
+  - `srs-agent validate`：**100% PASS**；`src/srs_agent/` 零 `evals` Python 导入；
+  - 全量离线 `pytest -q -m "not live_deepseek"`（24/24 测试模块，Batch A 121 passed + Batch B 172 passed）：**293 passed, 0 failed, 0 skipped**；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`，`all_passed=true`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
+  - **下一步**：已推送 `origin/main`；按 [`docs/12`](./12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md) 第 5 章分波次离线+实网双门禁纪律，待实网 `deepseek-chat` 复测 Wave 1 热修 + Wave 2（30 题 Holdout `Verify-Repair` 返工率与零删真值签收）后启动 Wave 3（`ContrastAnchor` 宏观→微观三探针 + 信号链本体 + 双模边界门控 + `FocusState 2.5`）。
+

@@ -135,6 +135,400 @@ _BINDER_COL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r'Column "([^"]+)" not found', re.IGNORECASE),
 )
 
+_ENTITY_BUCKET_COL_MAP: dict[str, tuple[str, ...]] = {
+    "crnti": ("crnti", "ue_crnti", "user_crnti"),
+    "cell_key": ("cell_key", "logiccellid", "cellid", "cell_id", "l2phycellinst"),
+    "ambr": ("ambr",),
+    "resourceId": ("resourceid", "res_id"),
+    "bwpId": ("bwpid", "bwp_id", "bwp"),
+    "symIdx": ("symidx", "sym_idx"),
+    "ktcIdx": ("ktcidx", "ktc_idx", "ktctype", "combidx"),
+    "wall_time_hms": ("wall_time_hms", "uwtime", "wall_time", "start_time", "end_time", "switch_time", "jump_time"),
+    "frmNum": ("frmnum", "sfn", "frame_num"),
+    "radio_slot": ("radio_slot", "slotid", "slotidx", "slot"),
+    "tti": ("tti", "uwtticnt1"),
+    "file_row_id": ("file_row_id", "record_id", "row_id"),
+}
+
+_HMS_EXTRACT_RE = re.compile(r"\b(\d{1,2}:\d{2}:\d{2})\b")
+
+_SQL_STAT_PREFIX_ZH: tuple[tuple[str, str], ...] = (
+    ("rf_dbm_mean_", "线性功率均值"),
+    ("linear_mean_", "线性功率均值"),
+    ("avg_", "均值"),
+    ("mean_", "均值"),
+    ("p50_", "中位数(P50)"),
+    ("median_", "中位数(P50)"),
+    ("p95_", "P95分位"),
+    ("p90_", "P90分位"),
+    ("p10_", "P10分位"),
+    ("max_", "最大值"),
+    ("min_", "最小值"),
+    ("std_", "标准差"),
+    ("stddev_", "标准差"),
+    ("iqr_", "四分位距"),
+    ("delta_", "变化量"),
+    ("diff_", "差值"),
+    ("sum_", "总和"),
+    ("cnt_", "计数"),
+    ("count_", "计数"),
+)
+
+_SQL_STAT_SUFFIX_ZH: tuple[tuple[str, str], ...] = (
+    ("_round_dbm", "轮发线性均值"),
+    ("_res_spread_db", "跨资源极差"),
+    ("_res_max_dbm", "跨资源最大值"),
+    ("_res_min_dbm", "跨资源最小值"),
+    ("_round_p50", "轮发中位数"),
+    ("_res_min", "跨资源最小值"),
+    ("_stream_spread_db", "跨流极差"),
+    ("_min_stream_val", "最弱流值"),
+    ("_mean", "均值"),
+    ("_avg", "均值"),
+    ("_p50", "中位数(P50)"),
+    ("_median", "中位数(P50)"),
+    ("_p95", "P95分位"),
+    ("_p90", "P90分位"),
+    ("_max", "最大值"),
+    ("_min", "最小值"),
+    ("_std", "标准差"),
+    ("_iqr", "四分位距"),
+    ("_delta", "变化量"),
+    ("_diff", "差值"),
+    ("_pct", "占比(%)"),
+    ("_ratio", "比例"),
+    ("_rate", "比率"),
+    ("_cnt", "样本数"),
+    ("_count", "样本数"),
+)
+
+_COMMON_METRIC_ZH_FALLBACK: dict[str, str] = {
+    "usrrsrp": "用户接收功率(usrRsrp)",
+    "srsuenidb": "底噪干扰(srsUeNiDb)",
+    "presinr": "预估SINR(preSinr)",
+    "tavalue": "时间提前量(taValue)",
+    "instbfsinrgain": "瞬时赋形增益(instBfSinrGain)",
+    "bfgain": "瞬时赋形增益(bfGain)",
+    "postsinrperue": "后处理SINR(postSinrPerUe)",
+    "chereliarho": "信道可靠性(cheReliaRho)",
+    "portfreqrsrpuser": "分端口RSRP(portFreqRsrpUser)",
+    "codeusrspfflag": "SPF生效标志(codeUsrSpfFlag)",
+    "srsspfswitch": "SPF开关(srsSpfSwitch)",
+    "kfactor": "莱斯K因子(kFactor)",
+    "srsmaxtmdelay": "最大多径时延(srsMaxTmDelay)",
+    "bler": "误块率(BLER)",
+    "dlmcs": "下行MCS(dlMcs)",
+    "tb0schmcs": "调度MCS(tb0SchMcs)",
+    "cw0sumcs": "推荐MCS(cw0SuMcs)",
+    "schrank": "调度流数(schRank)",
+    "surank": "推荐流数(suRank)",
+    "allocrbnum": "调度RB数(allocRbNum)",
+    "tb_total_bytes": "传输块总字节(tb_total_bytes)",
+    "se_byte_per_rb": "频谱效率(se_byte_per_rb)",
+    "throughput": "吞吐量",
+    "cnt": "命中记录数(cnt)",
+    "n": "样本量(n)",
+    "n_rows": "样本行数",
+    "row_cnt": "样本行数",
+    "flips": "翻转次数",
+    "switch_flips": "开关翻转次数",
+}
+
+
+def _extract_canonical_source_col(col_k: str) -> str:
+    """从 SQL 输出列名还原底层物理列主干（例如 avg_srsMaxTmDelay -> srsMaxTmDelay）。"""
+    s = str(col_k or "").strip()
+    s_low = s.lower()
+    for pref, _ in _SQL_STAT_PREFIX_ZH:
+        if s_low.startswith(pref) and len(s) > len(pref):
+            s = s[len(pref) :]
+            s_low = s.lower()
+            break
+    for sfx, _ in _SQL_STAT_SUFFIX_ZH:
+        if s_low.endswith(sfx) and len(s) > len(sfx):
+            s = s[: -len(sfx)]
+            break
+    return s.strip("_") or str(col_k or "").strip()
+
+
+def _infer_sql_column_unit(col_k: str, val: Any, *, catalog: Any | None = None) -> str:
+    """根据列名、量值与权威字典推断统计列的物理量纲（支持 dBm / dB / % / ratio / 条）。"""
+    from ..data.metrics import is_linear_power_field
+
+    col_s = str(col_k or "").strip()
+    col_low = col_s.lower()
+    fval = float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0.0
+
+    if col_low.endswith("_pp") or "delta_pp" in col_low:
+        return "pp"
+    if col_low.endswith("_pct") or "pct" in col_low:
+        return "ratio" if (isinstance(val, float) and 0.0 < abs(fval) <= 1.0) else "%"
+    if col_low.endswith("_ratio") or "ratio" in col_low or col_low.endswith("_rate"):
+        return "ratio"
+    if col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES:
+        return "条"
+    if col_low.endswith(("_spread_db", "_diff_db", "_delta_db", "_gap_db", "_range_db", "_iqr_db", "_std_db", "_db")):
+        return "dB"
+    if col_low.endswith("_dbm"):
+        return "dBm"
+    if "byte_per_rb" in col_low or col_low.startswith("se_"):
+        return "Byte/RB"
+    if "mbps" in col_low:
+        return "Mbps"
+
+    canon = _extract_canonical_source_col(col_s)
+    if catalog is not None:
+        _, unit_c, _ = _lookup_column_catalog_meta(col_s, catalog)
+        if not unit_c and canon != col_s:
+            _, unit_c, _ = _lookup_column_catalog_meta(canon, catalog)
+        if unit_c:
+            u_norm = unit_c.strip()
+            if u_norm.lower() == "dbm" and any(tok in col_low for tok in ("delta", "diff", "spread", "gap", "std", "iqr")):
+                return "dB"
+            if u_norm.lower() != "raw":
+                return u_norm
+
+    if is_linear_power_field(col_s) or (
+        canon != col_s
+        and is_linear_power_field(canon)
+        and not any(tok in col_low for tok in ("delta", "diff", "spread", "gap", "std", "iqr", "cnt", "count", "pct", "ratio"))
+    ):
+        return "dBm"
+    if any(tok in col_low for tok in ("sinr", "bfgain", "instbfsinrgain", "rsrq")):
+        return "dB"
+    return ""
+
+
+def _extract_chinese_group_tag(row: dict[str, Any]) -> str:
+    """从 SQL 分组行中提取规范中文分组前缀（如 [101_1小区] / [AMBR=1000] / [资源2]）。"""
+    parts: list[str] = []
+    for gk, prefix in (
+        ("role_arm", ""),
+        ("cell_key", "小区"),
+        ("logicCellId", "小区"),
+        ("ambr", "AMBR="),
+        ("crnti", "CRNTI="),
+        ("resourceId", "资源"),
+        ("bwpId", "BWP "),
+        ("rank_group", ""),
+        ("group_label", ""),
+        ("bucket", ""),
+        ("grp", ""),
+        ("regime", ""),
+    ):
+        if gk in row and row[gk] is not None and str(row[gk]).strip():
+            v = str(row[gk]).strip()
+            if gk in ("cell_key", "logicCellId"):
+                parts.append(f"{v}小区")
+            elif prefix:
+                parts.append(f"{prefix}{v}")
+            else:
+                parts.append(v)
+            if len(parts) >= 2:
+                break
+    return f"[{' · '.join(parts)}] " if parts else ""
+
+
+def format_chinese_sql_claim_label(
+    col_k: str,
+    *,
+    grp_lbl: str = "",
+    catalog: Any | None = None,
+) -> str:
+    """合成纯中文指标展示标签（物理禁止拼接英文 SQL purpose）。"""
+    raw_col = str(col_k or "").strip()
+    col_low = raw_col.lower()
+    if col_low in _COMMON_METRIC_ZH_FALLBACK:
+        return f"{grp_lbl}{_COMMON_METRIC_ZH_FALLBACK[col_low]}".strip()
+
+    stat_zh = ""
+    core = raw_col
+    core_low = col_low
+    for pref, zh in _SQL_STAT_PREFIX_ZH:
+        if core_low.startswith(pref) and len(core) > len(pref):
+            stat_zh = zh
+            core = core[len(pref) :]
+            core_low = core.lower()
+            break
+    for sfx, zh in _SQL_STAT_SUFFIX_ZH:
+        if core_low.endswith(sfx) and len(core) > len(sfx):
+            stat_zh = f"{zh}" if not stat_zh else f"{stat_zh}·{zh}"
+            core = core[: -len(sfx)]
+            core_low = core.lower()
+            break
+
+    zh_name = ""
+    if catalog is not None:
+        zh_c, _, _ = _lookup_column_catalog_meta(raw_col, catalog)
+        if not zh_c and core != raw_col:
+            zh_c, _, _ = _lookup_column_catalog_meta(core, catalog)
+        if zh_c:
+            zh_name = zh_c
+
+    if not zh_name:
+        base_core = re.sub(r"\[\d+\]$", "", core_low)
+        if core_low in _COMMON_METRIC_ZH_FALLBACK:
+            zh_name = _COMMON_METRIC_ZH_FALLBACK[core_low]
+        elif base_core in _COMMON_METRIC_ZH_FALLBACK:
+            idx_m = re.search(r"(\[\d+\])$", core)
+            zh_name = f"{_COMMON_METRIC_ZH_FALLBACK[base_core]}{idx_m.group(1) if idx_m else ''}"
+        else:
+            zh_name = core or raw_col
+
+    if stat_zh and stat_zh not in zh_name:
+        return f"{grp_lbl}{zh_name} {stat_zh}".strip()
+    return f"{grp_lbl}{zh_name}".strip()
+
+
+def extract_queried_entity_whitelist(
+    rows: list[dict[str, Any]],
+    *,
+    max_per_bucket: int = 500,
+) -> dict[str, list[Any]]:
+    """按实体类型分桶提取本次 SQL 返回结果集中真实出现的标识与坐标值（Verifier 3.0 Pass 2）。"""
+    buckets: dict[str, list[Any]] = {}
+    seen: dict[str, set[str]] = {}
+    if not rows:
+        return buckets
+
+    col_to_bucket: dict[str, str] = {}
+    for bname, aliases in _ENTITY_BUCKET_COL_MAP.items():
+        for al in aliases:
+            col_to_bucket[al.lower()] = bname
+
+    for r in rows[:500]:
+        if not isinstance(r, dict):
+            continue
+        for ck, raw_v in r.items():
+            if raw_v is None or isinstance(raw_v, bool):
+                continue
+            bname = col_to_bucket.get(str(ck).lower())
+            if not bname:
+                # 兼容别名列如 start_wall_time / jump_sfn / top_crnti
+                ck_low = str(ck).lower()
+                if "crnti" in ck_low:
+                    bname = "crnti"
+                elif "wall_time" in ck_low or "uwtime" in ck_low or ck_low.endswith("_hms"):
+                    bname = "wall_time_hms"
+                elif "frmnum" in ck_low or "sfn" in ck_low:
+                    bname = "frmNum"
+                elif "resourceid" in ck_low:
+                    bname = "resourceId"
+                elif "cell_key" in ck_low or "logiccellid" in ck_low:
+                    bname = "cell_key"
+                else:
+                    continue
+
+            cur = buckets.setdefault(bname, [])
+            b_seen = seen.setdefault(bname, set())
+            if len(cur) >= max_per_bucket:
+                continue
+
+            if bname == "wall_time_hms":
+                s_raw = str(raw_v).strip()
+                mh = _HMS_EXTRACT_RE.search(s_raw)
+                val_norm: Any = mh.group(1) if mh else s_raw
+            elif isinstance(raw_v, float) and raw_v.is_integer():
+                val_norm = int(raw_v)
+            else:
+                val_norm = str(raw_v).strip() if isinstance(raw_v, str) else raw_v
+
+            sv = str(val_norm).strip()
+            if not sv:
+                continue
+            if sv not in b_seen:
+                b_seen.add(sv)
+                cur.append(val_norm)
+            # cell_key 形如 "1_101" / "101_1" 时同时登记底层小区编号，便于放行前置实体名 "101小区"
+            if bname == "cell_key" and "_" in sv:
+                for part in sv.split("_"):
+                    if part.isdigit() and part not in b_seen and len(cur) < max_per_bucket:
+                        b_seen.add(part)
+                        cur.append(part)
+    return buckets
+
+
+def build_small_group_auto_deltas(
+    rows: list[dict[str, Any]],
+    *,
+    catalog: Any | None = None,
+    max_group_rows: int = 8,
+) -> list[dict[str, Any]]:
+    """小分组（2..8 行）同列成对差值自动预注册（Verifier 3.0 Pass 3）：
+    严格在同一数值指标列的不同分组行间计算 `a - b` 与 `|a - b|`（严禁跨列相减），
+    原列量纲为 `dBm` 时差值量纲自动转为 `dB`，`%` 转为 `pp`。
+    """
+    if not isinstance(rows, list) or not (2 <= len(rows) <= max_group_rows):
+        return []
+    clean_rows = [r for r in rows if isinstance(r, dict)]
+    if len(clean_rows) < 2:
+        return []
+
+    entity_cols_lower = {al.lower() for als in _ENTITY_BUCKET_COL_MAP.values() for al in als}
+    skip_lower = _AUTO_CLAIM_SKIP_COLS_LOWER | entity_cols_lower | _SAMPLE_SIZE_COL_NAMES
+
+    # 按行提取可读分组名
+    row_labels = [
+        _extract_chinese_group_tag(r).strip("[] ") or f"组{idx + 1}"
+        for idx, r in enumerate(clean_rows)
+    ]
+
+    all_cols: list[str] = []
+    seen_c: set[str] = set()
+    for r in clean_rows:
+        for k in r.keys():
+            ks = str(k)
+            if ks not in seen_c:
+                seen_c.add(ks)
+                all_cols.append(ks)
+
+    deltas: list[dict[str, Any]] = []
+    for col_k in all_cols:
+        col_low = col_k.lower()
+        if col_low in skip_lower or col_low.endswith(("_cnt", "_count", "_id", "_idx")):
+            continue
+        col_vals: list[tuple[int, float]] = []
+        sample_raw: Any = None
+        for idx, r in enumerate(clean_rows):
+            v = r.get(col_k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                fv = float(v)
+                if fv == fv and abs(fv) < 1e15:  # finite guard
+                    col_vals.append((idx, fv))
+                    if sample_raw is None:
+                        sample_raw = v
+        if len(col_vals) < 2:
+            continue
+
+        orig_unit = _infer_sql_column_unit(col_k, sample_raw, catalog=catalog)
+        if orig_unit.lower() == "dbm":
+            delta_unit = "dB"
+        elif orig_unit == "%":
+            delta_unit = "pp"
+        else:
+            delta_unit = orig_unit
+
+        for pos_a in range(len(col_vals)):
+            idx_a, va = col_vals[pos_a]
+            for pos_b in range(pos_a + 1, len(col_vals)):
+                idx_b, vb = col_vals[pos_b]
+                signed = round(vb - va, 4)
+                abs_d = round(abs(vb - va), 4)
+                deltas.append(
+                    {
+                        "column": col_k,
+                        "group_a": row_labels[idx_a],
+                        "group_b": row_labels[idx_b],
+                        "val_a": round(va, 4),
+                        "val_b": round(vb, 4),
+                        "signed_delta": signed,
+                        "abs_delta": abs_d,
+                        "unit": delta_unit,
+                        "source_unit": orig_unit,
+                    }
+                )
+    return deltas
+
 
 class SqlColumnNotFoundError(ValueError):
     """DuckDB BinderException 缺列异常，携带基于目标视图真实列排序的 Top-5 候选列及跨视图跳转提示。"""
@@ -941,22 +1335,43 @@ def run_safe_sql_tool(
                 rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
             raise
 
-    # 5. 引擎单向 Auto-Claim 2.0（BIAS-02 / SYS-03）：最多注册前 12 行，自动注入 provenance / N / partial
+    # 5. 引擎单向 Auto-Claim 2.0 + Verifier 3.0 双账本（分桶实体白名单 + 小分组同列差值自动注册 + 脏均值标记）
     claims: dict[str, ClaimableMetric] = {}
     sql_rows_for_summary = rows[:_AUTO_CLAIM_MAX_ROWS]
     sql_digest = plan.clean_sql[:220]
     sql_is_aggregated = _is_aggregated_sql(plan.clean_sql)
     cm_fields = set(getattr(ClaimableMetric, "model_fields", {}).keys())
     has_prov_fields = {"provenance_kind", "sql_or_op_digest", "sample_size"}.issubset(cm_fields)
+    has_v3_fields = {"status", "suspect_sentinel_unfiltered", "source_column"}.issubset(cm_fields)
+
+    # 判定本次 SQL 是否直接查未清洗原始视图 v_l1_srs_raw 且未显式过滤硬件哨兵
+    clean_views_in_sql = plan.referenced_views & {
+        "v_l1_srs_valid",
+        "v_l1_srs_resource",
+        "v_l1_ue_sounding_round",
+        "v_l2_537_valid",
+        "v_l2_537_tti",
+    }
+    sql_has_explicit_sentinel_filter = bool(
+        re.search(
+            r"(?:!=|<>|not\s+in|<)\s*\(?\s*(?:65535|32767|-32768|60000|30000)",
+            plan.clean_sql,
+            re.IGNORECASE,
+        )
+    )
+    is_unfiltered_raw_query = bool(
+        "v_l1_srs_raw" in plan.referenced_views
+        and not clean_views_in_sql
+        and not sql_has_explicit_sentinel_filter
+    )
+
+    queried_entity_whitelist = extract_queried_entity_whitelist(rows)
+    auto_derived_deltas = build_small_group_auto_deltas(sql_rows_for_summary, catalog=rt.catalog)
 
     for i, row in enumerate(sql_rows_for_summary):
         if not isinstance(row, dict):
             continue
-        grp_lbl = ""
-        for gk in ("role_arm", "rank_group", "group_label", "cell_key", "bucket", "grp"):
-            if gk in row and row[gk] is not None:
-                grp_lbl = f"[{row[gk]}] "
-                break
+        grp_lbl = _extract_chinese_group_tag(row)
         row_sample_n = _extract_row_sample_size(row, len(rows), is_aggregated=sql_is_aggregated)
         for col_k, val in row.items():
             if isinstance(val, bool) or not isinstance(val, (int, float)):
@@ -965,22 +1380,21 @@ def run_safe_sql_tool(
             if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER:
                 continue
             fval = float(val)
-            if col_low.endswith("_pct") or "pct" in col_low:
-                # P1-1: 0 < |val| <= 1.0 的 *_pct 实为 0~1 比率，严禁盲贴 '%' 造成 100 倍误差！
-                unit_s = "ratio" if (isinstance(val, float) and 0.0 < abs(fval) <= 1.0) else "%"
-            elif col_low.endswith("_ratio") or "ratio" in col_low or col_low.endswith("_rate"):
-                unit_s = "ratio"
-            elif col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES:
-                unit_s = "条"
-            else:
-                unit_s = ""
+            unit_s = _infer_sql_column_unit(col_k, val, catalog=rt.catalog)
             rval = round(fval, 4) if isinstance(val, float) else int(val)
             is_partial_ratio = bool(audit_row_cnt > 0 and _RATIO_COL_RE.search(col_k))
+            zh_label = format_chinese_sql_claim_label(col_k, grp_lbl=grp_lbl, catalog=rt.catalog)
+            is_suspect_tainted = bool(
+                is_unfiltered_raw_query
+                and not (col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES)
+                and not col_low.endswith("_pct")
+                and not col_low.endswith("_ratio")
+            )
             cm_kwargs: dict[str, Any] = {
                 "metric_path": f"$.sql_rows[{i}].{col_k}",
                 "value": rval,
                 "unit": unit_s,
-                "label": f"{purpose or 'SQL'} {grp_lbl}{col_k}".strip(),
+                "label": zh_label,
                 "is_exact_ratio": is_partial_ratio,
                 "coverage_status": "partial" if is_partial_ratio else "complete",
             }
@@ -988,6 +1402,10 @@ def run_safe_sql_tool(
                 cm_kwargs["provenance_kind"] = "sandbox_sql"
                 cm_kwargs["sql_or_op_digest"] = sql_digest
                 cm_kwargs["sample_size"] = row_sample_n
+            if has_v3_fields:
+                cm_kwargs["status"] = "ACTIVE"
+                cm_kwargs["suspect_sentinel_unfiltered"] = is_suspect_tainted
+                cm_kwargs["source_column"] = _extract_canonical_source_col(col_k)
             claims[f"$.sql_rows[{i}].{col_k}"] = ClaimableMetric(**cm_kwargs)
 
     truncation_hint: str | None = None
@@ -1018,6 +1436,9 @@ def run_safe_sql_tool(
         "referenced_views": sorted(plan.referenced_views),
         "materialized_columns": materialized_cols_map,
         "materialization_ms": round(mat_ms, 2),
+        "queried_entity_whitelist": queried_entity_whitelist,
+        "auto_derived_deltas": auto_derived_deltas,
+        "is_unfiltered_raw_query": is_unfiltered_raw_query,
     }
     if truncation_hint:
         summary_dict["truncation_hint"] = truncation_hint

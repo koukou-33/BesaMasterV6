@@ -501,6 +501,7 @@ def claimable_metric_to_verified_claim(
         provenance_kind=cm.provenance_kind,
         sql_or_op_digest=cm.sql_or_op_digest,
         sample_size=cm.sample_size,
+        status=cm.status,
     )
 
 
@@ -1255,5 +1256,764 @@ def validate_premise_verdicts(
         validated.append(pv)
 
     return validated, violations
+
+
+# ===========================================================================
+# Verifier 3.0: 无感双账本四道静默核验器（< 5ms 纯 Python，废除生成期手写 {{claim:cX}}）
+# ===========================================================================
+
+# 统计计数词后缀：凡数字紧跟以下统计量词/计数词，严禁走 Pass 2 实体白名单，强制进入 Pass 3 ActiveStatLedger！
+_V3_STAT_COUNT_SUFFIX_RE = re.compile(
+    r"^\s*(?:个(?:小区|扇区|基站|站|用户|终端|UE|crnti|资源|流|层|端口|无线帧|帧|时隙|符号|子带|RB|样本|点|档|组|名|位|条件|步|处|项)?|"
+    r"条|行|次|轮|户|用户|名|位|处|项|组|份|倍|x)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+# 统计计数动词前缀（防 "影响 3 小区" / "共 3 小区" / "翻转 3 次" 冒充前置小区实体名）
+_V3_STAT_COUNT_PREFIX_RE = re.compile(
+    r"(?:共|共计|总计|总共|合计|影响|涉及|命中|存在|包含|仅有|仅|约有|约|达|达到|高达|"
+    r"翻转(?:了)?|切换(?:了)?|跳变(?:了)?|变化(?:了)?|发生(?:了)?|触发(?:了)?|出现(?:了)?)\s*$"
+)
+
+# 显式 CRNTI / 用户编号上下文（支持单值、列举与括号附注，如 "高误码用户依次为 10001（BLER 34.2%）、10002（29.8%）与 10003（25.0%）" / "crnti=10088"）
+_V3_CRNTI_CTX_RE = re.compile(
+    r"(?:crnti|ue_crnti|user_crnti|高误码用户|异常用户|目标用户|故障用户|用户|UE|终端)"
+    r"\s*(?:号|编号|ID)?\s*(?:(?:依次|分别)?(?:为|是)|包括|含|[=:：#`])?\s*"
+    r"(`?\d{3,7}`?(?:\s*(?:[（(][^）)\n]{1,36}[）)])?\s*[、,，/和及与]\s*`?\d{3,7}`?)*)",
+    re.IGNORECASE,
+)
+
+# Markdown 表格中 CRNTI / 用户列头识别
+_V3_CRNTI_COL_HEADER_RE = re.compile(r"(?:crnti|用户|ue)", re.IGNORECASE)
+
+# 前置小区实体编号（101小区 / 101号小区 / 1_101小区），严格排除 "3个小区" 与 "影响 3 小区"
+_V3_CELL_PREFIX_ENTITY_RE = re.compile(
+    r"(?<![A-Za-z0-9_.+\-])((?:\d+_)?\d{1,6})\s*(?:号?小区|号?扇区|号?基站|号?站)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+# 后置实体标识语境（带明确词法锚点，按桶严格校对）
+_V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "cell_key",
+        re.compile(
+            r"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区)\s*[=:：#`]*\s*"
+            r"((?:\d+_)?\d{1,6}(?:\s*[、,，/]\s*(?:\d+_)?\d{1,6})*)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "resourceId",
+        re.compile(
+            r"(?:resourceId|res_id|res|资源|端口)\s*[=:：#`]*\s*"
+            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "frmNum",
+        re.compile(
+            r"(?:SFN|frmNum|帧号|无线帧)\s*[=:：#`]*\s*"
+            r"(\d{1,5}(?:\s*[、,，/~～\-]\s*\d{1,5})*)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "radio_slot",
+        re.compile(
+            r"(?:radio_slot|slotId|slotIdx|slot|时隙)\s*[=:：#`]*\s*"
+            r"(\d{1,8}(?:\s*[、,，/~～\-]\s*\d{1,8})*)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bwpId",
+        re.compile(
+            r"(?:bwpId|BWP)\s*[=:：#`]*\s*"
+            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "symIdx",
+        re.compile(
+            r"(?:symIdx|sym|符号)\s*[=:：#`]*\s*"
+            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ktcIdx",
+        re.compile(
+            r"(?:ktcIdx|ktcType|combIdx|ktc|梳齿)\s*[=:：#`]*\s*"
+            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ambr",
+        re.compile(
+            r"(?:AMBR)\s*[=:：#`]*\s*"
+            r"(\d{1,6}(?:\.\d+)?\s*[KMG]?)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "tti",
+        re.compile(
+            r"(?:TTI|uwTtiCnt1)\s*[=:：#`]*\s*(\d{1,10})",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "file_row_id",
+        re.compile(
+            r"(?:file_row_id|record_id|行号|第)\s*[=:：#`]*\s*(\d{1,8})\s*(?:行)?",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+# Verifier 3.0 专用无害静态常量/协议标签掩码（严禁盲目放行未核验 crnti / 小区 / SFN）
+_V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
+    *_RF_BAND_AND_PREFIX_ENTITY_PATTERNS[:2],  # 仅保留频段代号（4.9G / n79 / 1000M），不盲目放行前置小区编号（改由分桶核对）
+    re.compile(r"(?<![0-9.])\b\d{1,2}T\d{1,2}R\b|(?<![0-9.])\b[1248]R\b", re.IGNORECASE),
+    re.compile(r"(?<![0-9.])\b[234]D\b", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_.])5G(?![A-Za-z0-9_])|\bL[123]\b|\bTLV\s*\d+\b|\b537\b|\b0x[0-9a-fA-F]+\b", re.IGNORECASE),
+    re.compile(r"\[\d+(?:\.\.\d+)?\]"),
+    re.compile(r"\braw\(\s*\d+(?:\.\d+)?\s*(?:us|μs|ns|ms|s|dB|dBm|Ts|Hz|kHz|MHz|GHz)\s*\)", re.IGNORECASE),
+    re.compile(
+        r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum|bwpReConfigFlag|schErrCode)\s*(?:=|!=|≠|==)\s*(?:0x[0-9a-fA-F]+|\d+)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:rank|schRank|schedRank|suRank)\s*(?:>=|<=|>|<|==|=|＞|＜|≥|≤|\s+)?\d+(?:\s*[~～\-/、]\s*\d+)*\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b"),
+    re.compile(r"\b(?:15|30|60|120)\s*kHz\b", re.IGNORECASE),
+    re.compile(r"\bP(?:05|10|25|50|75|90|95|99)\b", re.IGNORECASE),
+    re.compile(r"\bTop[\-\s]?\d+\b", re.IGNORECASE),
+    re.compile(r"(?:流|层)\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*)?[1-8]\s*(?:流|层)(?![A-Za-z0-9_])"),
+    re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
+    re.compile(r"(?:art_|ds_|ana_)[A-Za-z0-9_\-]+", re.IGNORECASE),
+]
+
+# 自然中文直写方向极性核验正则（用于 V3-NEG-04：拦截 "从 24.1 下降至 13.4" / "从 13.4 下降至 24.1"）
+_V3_NUM_PAT = r"([+\-]?\d+(?:\.\d+)?)\s*(%|pp|dBm|dB|Mbps|Byte/RB|B/RB|ms|us|μs|s)?"
+_V3_PROSE_DECREASE_TRANS_RE = re.compile(
+    rf"(?:从|由)\s*{_V3_NUM_PAT}\s*(?:[^\n,，。；;]{{0,8}}?)\s*"
+    rf"(?<!未)(?<!不)(?<!没有)(?:下降|降低|跌落|跌至|降至|回落|衰减|下滑|减少|骤降|剧降)(?:至|到|为)?\s*{_V3_NUM_PAT}",
+    re.IGNORECASE,
+)
+_V3_PROSE_INCREASE_TRANS_RE = re.compile(
+    rf"(?:从|由)\s*{_V3_NUM_PAT}\s*(?:[^\n,，。；;]{{0,8}}?)\s*"
+    rf"(?<!未)(?<!不)(?<!没有)(?:上升|升高|提升|提高|上涨|抬升|攀升|增长|增加|升至)(?:至|到|为)?\s*{_V3_NUM_PAT}",
+    re.IGNORECASE,
+)
+
+# Pass 4 InBoundaryGuard 越界猜测模式（仅在 STRICT_OBSERVABLE_ONLY 默认模式拦截）
+_V3_L1_LAYER_ASSERT_RE = re.compile(
+    r"(?:L1\s*SRS|usrRsrp|srsUeNiDb|preSinr|instBfSinrGain|bfGain|cheReliaRho|portFreqRsrpUser|RSRP\s*(?:过低|下降|衰减|偏低|暴跌|劣化)|底噪(?:抬升|过高|干扰)|波束赋形增益(?:下降|劣化|掉底))",
+    re.IGNORECASE,
+)
+_V3_L2_LAYER_ASSERT_RE = re.compile(
+    r"(?:L2\s*537|tb0SchMcs|cw0SuMcs|tb0TbByteLength|allocRbNum|se_byte_per_rb|调度\s*BLER\s*(?:升高|飙升|恶化)|下行吞吐(?:下降|掉坑|暴跌))",
+    re.IGNORECASE,
+)
+_V3_OUT_OF_TABLE_SPECULATION_RE = re.compile(
+    r"(?:终端(?:没电|低电量|电量不足|关通道|射频故障|硬件损坏|发热降频)|"
+    r"手机(?:没电|低电量|硬件故障)|"
+    r"(?:基站)?(?:前级|射频前端)?\s*MARP\s*(?:硬件)?(?:损坏|故障|恶化|异常)|"
+    r"RRU\s*(?:硬件)?(?:损坏|故障|异常)|"
+    r"(?:建筑物|楼宇|遮挡物)(?:转角)?遮挡导致)",
+    re.IGNORECASE,
+)
+_V3_BOUNDARY_DISCLAIMER_RE = re.compile(
+    r"(?:未挂载|未接入|不含|缺少|无法观测|无法确认|不做(?:越界)?(?:定论|猜测|推测)|需结合|不在当前(?:日志|数据表)|边界说明|仅挂载)",
+    re.IGNORECASE,
+)
+
+
+def _extract_sentence_for_span(text: str, start: int, end: int) -> str:
+    """提取违规 token 所在的完整单句，用于精准单句微修。"""
+    s = str(text or "")
+    left = max(
+        s.rfind("\n", 0, start),
+        s.rfind("。", 0, start),
+        s.rfind("；", 0, start),
+    )
+    right_cands = [p for p in (s.find("\n", end), s.find("。", end), s.find("；", end)) if p != -1]
+    right = min(right_cands) + 1 if right_cands else len(s)
+    return s[left + 1 : right].strip()[:220]
+
+
+def _normalize_entity_buckets(
+    queried_entities: dict[str, Sequence[Any]] | None,
+) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    if not isinstance(queried_entities, dict):
+        return out
+    for k, vals in queried_entities.items():
+        s: set[str] = set()
+        if isinstance(vals, (list, tuple, set)):
+            for v in vals:
+                if v is None or isinstance(v, bool):
+                    continue
+                if isinstance(v, float) and v.is_integer():
+                    s.add(str(int(v)))
+                else:
+                    sv = str(v).strip()
+                    if sv:
+                        s.add(sv)
+                        if k == "cell_key" and "_" in sv:
+                            for p in sv.split("_"):
+                                if p.isdigit():
+                                    s.add(p)
+        if s:
+            out[str(k)] = s
+    return out
+
+
+def _collect_table_crnti_spans(text: str) -> list[tuple[int, int, str]]:
+    """扫描 Markdown 表格中位于 CRNTI/用户 列的单元格数字区间，返回 (start, end, digits)。"""
+    spans: list[tuple[int, int, str]] = []
+    lines = text.splitlines(keepends=True)
+    offset = 0
+    crnti_col_idxs: set[int] = set()
+    in_table = False
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+            raw_cells = line.split("|")
+            # raw_cells[1:-1] are table cells
+            if not in_table:
+                # Header row
+                crnti_col_idxs = set()
+                for c_idx, cell in enumerate(raw_cells[1:-1]):
+                    if _V3_CRNTI_COL_HEADER_RE.search(cell):
+                        crnti_col_idxs.add(c_idx)
+                in_table = True
+            elif re.fullmatch(r"[\s|:\-]+", stripped):
+                pass
+            elif crnti_col_idxs:
+                cur_pos = offset
+                for raw_idx, cell in enumerate(raw_cells):
+                    if 1 <= raw_idx <= len(raw_cells) - 2 and (raw_idx - 1) in crnti_col_idxs:
+                        for dm in re.finditer(r"\b(\d{3,7})\b", cell):
+                            spans.append((cur_pos + dm.start(1), cur_pos + dm.end(1), dm.group(1)))
+                    cur_pos += len(cell) + 1  # +1 for '|'
+        else:
+            in_table = False
+            crnti_col_idxs = set()
+        offset += len(line)
+    return spans
+
+
+def _unit_compatible_for_v3(token_unit: str, ledger_unit: str) -> bool:
+    tu = (token_unit or "").strip().lower()
+    lu = (ledger_unit or "").strip().lower()
+    if not tu or not lu:
+        return True
+    if tu == lu:
+        return True
+    # 常见无线等价单位
+    if {tu, lu} <= {"%", "pp", "ratio"}:
+        return True
+    if {tu, lu} <= {"x", "倍"}:
+        return True
+    if {tu, lu} <= {"us", "μs"}:
+        return True
+    if {tu, lu} <= {"byte/rb", "b/rb", "bytes/rb"}:
+        return True
+    # 严禁 dBm 与 dB 混用（例如 37.5 dB 差值不能匹配 37.5 dBm，反之亦然）
+    if {tu, lu} == {"db", "dbm"}:
+        return False
+    return False
+
+
+def verify_natural_report_dual_ledger(
+    draft_text: str,
+    claims: Sequence[VerifiedClaim] | dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]],
+    *,
+    queried_entities: dict[str, Sequence[Any]] | None = None,
+    auto_derived_deltas: Sequence[dict[str, Any]] | None = None,
+    forbidden_tainted_values: Sequence[float | dict[str, Any]] | None = None,
+    boundary_mode: Literal["STRICT_OBSERVABLE_ONLY", "USER_TRIGGERED_HYPOTHESIS_AUDIT"] = "STRICT_OBSERVABLE_ONLY",
+    mounted_sources: Sequence[str] | None = None,
+    domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
+    question: str | None = None,
+    target_field: str = "report_markdown",
+) -> dict[str, Any]:
+    """Verifier 3.0 四道 `<5ms` 静默双账本真值核验器（兼容自然中文直写与传统 `{{claim:id}}` 模板）：
+
+    - Pass 1 (`ForbiddenTaintedValues`): 一票否决命中 `SUPERSEDED_TAINTED` 脏均值与被禁算术 dBm 均值；
+    - Pass 2 (`QueriedEntityWhitelist` 词法语境绑定放行): 按实体类型分桶核验 `crnti`/时间戳/`SFN`/`101小区`/`resourceId`；
+      未查出的虚假 `crnti` 100% 拦截；带统计计数词（`次/个/条/行/轮/户/用户/个小区`）或统计动词（`共/影响/涉及/翻转`）
+      的数字严禁走实体白名单，强制进入 Pass 3；
+    - Pass 3 (`ActiveStatLedger` + 小分组自动差值 + 自然文本极性核验): 校验统计数值、小分组同列差值（含 `dBm→dB`）与增减方向极性；
+    - Pass 4 (`InBoundaryGuard`): `STRICT_OBSERVABLE_ONLY` 模式下拦截越过挂载层的无据猜测与表外硬件编造。
+    """
+    text = str(draft_text or "")
+    q_str = str(question or "")
+    raw_claims = _coerce_claims_list(claims)
+
+    # 剥离 SUPERSEDED_TAINTED 条目至黑名单，仅保留 ACTIVE 条目进入 ActiveStatLedger
+    active_claims: list[VerifiedClaim] = []
+    tainted_vals: list[tuple[float, str]] = []
+    for item in forbidden_tainted_values or []:
+        if isinstance(item, dict) and isinstance(item.get("value"), (int, float)) and not isinstance(item.get("value"), bool):
+            tainted_vals.append((float(item["value"]), str(item.get("reason") or "历史污染统计值")))
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            tainted_vals.append((float(item), "历史污染统计值"))
+
+    for c in raw_claims:
+        st = str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper()
+        if st == "SUPERSEDED_TAINTED":
+            if isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+                tainted_vals.append((float(c.value), f"已作废脏统计 {c.claim_text or c.claim_id}"))
+            continue
+        active_claims.append(c)
+
+    claim_map = {c.claim_id: c for c in active_claims}
+    entity_buckets = _normalize_entity_buckets(queried_entities)
+    question_nums = {m.group(0) for m in re.finditer(r"\d+(?:\.\d+)?", q_str)}
+    question_hms = set(re.findall(r"\b\d{1,2}:\d{2}:\d{2}\b", q_str))
+
+    errors: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
+    bare_number_tokens: list[str] = []
+    invalid_claim_tags: list[str] = []
+    invalid_claim_ids: list[str] = []
+    polarity_errors: list[str] = []
+
+    def _add_diag(
+        error_kind: str,
+        offending: str,
+        start: int,
+        end: int,
+        err_msg: str,
+        fix_msg: str,
+        cands: list[str] | None = None,
+    ) -> None:
+        errors.append(err_msg)
+        diagnostics.append(
+            {
+                "target_field": target_field,
+                "error_kind": error_kind,
+                "offending_token": offending,
+                "offending_sentence": _extract_sentence_for_span(text, start, end),
+                "context_snippet": text[max(0, start - 18) : min(len(text), end + 18)].strip(),
+                "candidate_claims": list(cands or []),
+                "fix_instruction": fix_msg,
+            }
+        )
+
+    # 兼容处理传统 {{claim:id}} 标签（如存在）
+    for m in _CLAIM_TAG_RE.finditer(text):
+        cid = m.group(1)
+        if cid not in claim_map:
+            tag_str = m.group(0)
+            invalid_claim_tags.append(tag_str)
+            invalid_claim_ids.append(cid)
+            _add_diag(
+                "UNDEFINED_CLAIM_TAG",
+                tag_str,
+                m.start(),
+                m.end(),
+                f"引用了未定义的 claim 标签: {tag_str}",
+                f"请删除未定义标签 {tag_str}，直接用已核验的真实中文数值表述。",
+            )
+    if _CLAIM_TAG_RE.search(text):
+        pol_e, _, pol_d = _check_directional_polarity(text, claim_map, target_field=target_field)
+        polarity_errors.extend(pol_e)
+        errors.extend(pol_e)
+        diagnostics.extend(pol_d)
+
+    # ------------------------------------------------------------------
+    # Pass 1: ForbiddenTaintedValues 黑名单一票否决（先于任何白名单放行）
+    # ------------------------------------------------------------------
+    if tainted_vals:
+        for m in _NUMBER_TOKEN_RE.finditer(text):
+            nv = float(m.group(1))
+            is_pct = m.group(2) == "%"
+            for tv, treason in tainted_vals:
+                if _numbers_match(nv, tv, is_pct_token=is_pct):
+                    bare_number_tokens.append(m.group(0))
+                    _add_diag(
+                        "FORBIDDEN_TAINTED_VALUE",
+                        m.group(0),
+                        m.start(),
+                        m.end(),
+                        f"命中已作废污染黑名单数值 {m.group(0)!r}（{treason}），严禁在报告中输出",
+                        f"请立即删除污染均值 {m.group(0)!r}（即使作为清洗前对比也不得写出），仅保留清洗后的活跃真值。",
+                    )
+                    break
+
+    # ------------------------------------------------------------------
+    # Pass 2: 词法语境绑定的分桶实体白名单放行 + 虚假 CRNTI 拦截 + 抗计数词伪装
+    # ------------------------------------------------------------------
+    masked_chars = list(_mask_with_spaces(_CLAIM_TAG_RE, text))
+
+    def _mask_span(s_idx: int, e_idx: int) -> None:
+        for pos in range(max(0, s_idx), min(len(masked_chars), e_idx)):
+            masked_chars[pos] = " "
+
+    # 2a) 协议固定标签、domain_facts 与原问句字面量掩码
+    for pat in (
+        *build_contextual_domain_fact_patterns(domain_fact_texts),
+        *build_question_literal_exempt_patterns(question),
+        *_V3_SAFE_PROTOCOL_PATTERNS,
+    ):
+        for m in pat.finditer(text):
+            # 防止掩码前紧跟计数动词或后紧跟统计计数词
+            prefix_ctx = text[max(0, m.start() - 10) : m.start()]
+            suffix_ctx = text[m.end() : min(len(text), m.end() + 10)]
+            if _V3_STAT_COUNT_PREFIX_RE.search(prefix_ctx) and re.search(r"(?:小区|用户|资源|流)", m.group(0)):
+                continue
+            if _V3_STAT_COUNT_SUFFIX_RE.match(suffix_ctx) and not (
+                m.group(0).lower().endswith(("ghz", "mhz", "khz", "g", "m", "t4r", "r", "d"))
+                or re.match(r"^(?:top|p(?:05|10|25|50|75|90|95|99)|5g|l[123]|tlv)", m.group(0), re.IGNORECASE)
+            ):
+                continue
+            _mask_span(m.start(), m.end())
+
+    # 2b) 原生墙钟 HH:MM:SS 放行（要求在 queried_entities['wall_time_hms'] 或问句中，或无 wall_time_hms 桶时合法整秒墙钟）
+    hms_bucket = entity_buckets.get("wall_time_hms") or set()
+    for mh in re.finditer(r"\b(\d{1,2}:\d{2}:\d{2})\b", text):
+        hms_val = mh.group(1)
+        if not hms_bucket or hms_val in hms_bucket or hms_val in question_hms:
+            _mask_span(mh.start(), mh.end())
+        else:
+            # 允许补零等价（如 1:30:45 vs 01:30:45）
+            hms_pad = ":".join(p.zfill(2) for p in hms_val.split(":"))
+            if hms_pad in hms_bucket or hms_pad in question_hms:
+                _mask_span(mh.start(), mh.end())
+    # 也放行不含秒的短时间窗 HH:MM（仅当存在于问句或某 wall_time_hms 前缀）
+    for mhm in re.finditer(r"(?<![:\d])\b(\d{1,2}:\d{2})\b(?!:\d)", text):
+        hm = mhm.group(1)
+        if hm in q_str or any(h.startswith(hm) for h in hms_bucket) or not hms_bucket:
+            _mask_span(mhm.start(), mhm.end())
+
+    # 2c) CRNTI / 用户编号严格校验（支持正文语境 + Markdown 表格列）：
+    #     在 queried_entities['crnti'] 中 -> 放行；未在桶中且未在问句中 -> 100% 拦截 FABRICATED_ENTITY_ID！
+    crnti_bucket = entity_buckets.get("crnti") or set()
+    claim_str_vals = {str(int(c.value)) if isinstance(c.value, float) and c.value.is_integer() else str(c.value) for c in active_claims if c.value is not None}
+
+    def _verify_crnti_token(num_s: str, s_pos: int, e_pos: int) -> None:
+        # 若后紧跟统计计数词（如 "15 个用户" / "15 个"），它不是 CRNTI 实体 ID，交由 Pass 3 统计账本核验！
+        tail_ctx = text[e_pos : min(len(text), e_pos + 8)]
+        if _V3_STAT_COUNT_SUFFIX_RE.match(tail_ctx) or _V3_STAT_COUNT_PREFIX_RE.search(text[max(0, s_pos - 8) : s_pos]):
+            return
+        if num_s in crnti_bucket or num_s in question_nums or num_s in claim_str_vals:
+            _mask_span(s_pos, e_pos)
+        elif crnti_bucket or (len(num_s) >= 4):
+            bare_number_tokens.append(num_s)
+            _add_diag(
+                "FABRICATED_ENTITY_ID",
+                num_s,
+                s_pos,
+                e_pos,
+                f"引用了未在本次查询结果集中出现的虚假用户/CRNTI 编号: {num_s!r}",
+                f"用户编号 {num_s!r} 不在本次查询结果集中（真实查出：{sorted(crnti_bucket)[:8]}），请删除或替换为真实查出的 CRNTI。",
+                sorted(crnti_bucket)[:8],
+            )
+            _mask_span(s_pos, e_pos)
+
+    for mc in _V3_CRNTI_CTX_RE.finditer(text):
+        seg = mc.group(1)
+        seg_start = mc.start(1)
+        # 屏蔽括号内指标附注（如 "（BLER 34.2%）"），确保括号内统计数值仍交由 Pass 3 ActiveStatLedger 核验
+        seg_no_parens = _mask_with_spaces(re.compile(r"[（(][^）)\n]{1,36}[）)]"), seg)
+        for dm in re.finditer(r"\d{3,7}", seg_no_parens):
+            _verify_crnti_token(dm.group(0), seg_start + dm.start(), seg_start + dm.end())
+
+    for s_pos, e_pos, num_s in _collect_table_crnti_spans(text):
+        # 避免与正文正则重复报错
+        if "".join(masked_chars[s_pos:e_pos]).strip():
+            _verify_crnti_token(num_s, s_pos, e_pos)
+
+    # 2d) 前置小区实体编号（101小区 / 101号小区 / 1_101小区），严格区分 "3个小区" / "影响 3 小区"
+    cell_bucket = entity_buckets.get("cell_key") or set()
+    for mcell in _V3_CELL_PREFIX_ENTITY_RE.finditer(text):
+        cid_txt = mcell.group(1)
+        prefix_ctx = text[max(0, mcell.start() - 10) : mcell.start()]
+        if _V3_STAT_COUNT_PREFIX_RE.search(prefix_ctx):
+            # 例如 "影响 3 小区" / "共 3 小区" -> 统计计数，严禁豁免！
+            continue
+        if (
+            not cell_bucket
+            or cid_txt in cell_bucket
+            or cid_txt in question_nums
+            or "_" in cid_txt
+            or any(cid_txt in str(c.claim_text or "") for c in active_claims)
+        ):
+            _mask_span(mcell.start(), mcell.end())
+
+    # 2e) cell_key 下划线复合形式（如 101_1 / 1_101 / 302_2）
+    for mck in re.finditer(r"(?<![A-Za-z0-9_])(\d+_\d+)(?![A-Za-z0-9_])", text):
+        ck_val = mck.group(1)
+        if not cell_bucket or ck_val in cell_bucket or ck_val in q_str:
+            _mask_span(mck.start(), mck.end())
+
+    # 2f) 其他分桶后置实体标识（resourceId / SFN / radio_slot / bwpId / symIdx / ktcIdx / AMBR / TTI / file_row_id）
+    for bucket_name, pat in _V3_TYPED_ENTITY_PATTERNS:
+        bset = entity_buckets.get(bucket_name) or set()
+        for me in pat.finditer(text):
+            val_group = me.group(1)
+            g_start = me.start(1)
+            prefix_ctx = text[max(0, me.start() - 10) : me.start()]
+            if _V3_STAT_COUNT_PREFIX_RE.search(prefix_ctx):
+                continue
+            for dm in re.finditer(r"(?:\d+_)?\d+(?:\.\d+)?", val_group):
+                d_s = g_start + dm.start()
+                d_e = g_start + dm.end()
+                tok_val = dm.group(0)
+                tail_ctx = text[d_e : min(len(text), d_e + 10)]
+                # 严禁放行携带统计单位或统计计数词（如 "3 次" / "15 个用户" / "10 dB"）的数字！
+                if _STAT_METRIC_UNIT_GUARD_RE.match(tail_ctx) or _V3_STAT_COUNT_SUFFIX_RE.match(tail_ctx):
+                    continue
+                if (
+                    tok_val in bset
+                    or tok_val in question_nums
+                    or (not bset and bucket_name in ("bwpId", "symIdx", "ktcIdx", "ambr", "resourceId", "frmNum", "radio_slot"))
+                ):
+                    _mask_span(d_s, d_e)
+
+    # ------------------------------------------------------------------
+    # Pass 3: ActiveStatLedger + 小分组同列差值 + 自然中文极性核验
+    # ------------------------------------------------------------------
+    stat_ledger: list[tuple[float, str, str]] = []
+    for c in active_claims:
+        if isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+            stat_ledger.append((float(c.value), str(c.unit or ""), c.claim_text or c.claim_id))
+        if isinstance(c.sample_size, int) and not isinstance(c.sample_size, bool) and c.sample_size > 0:
+            stat_ledger.append((float(c.sample_size), "条", f"{c.claim_text} 样本量"))
+
+    delta_records: list[dict[str, Any]] = []
+    for d in auto_derived_deltas or []:
+        if not isinstance(d, dict):
+            continue
+        sd_val = d.get("signed_delta")
+        ad_val = d.get("abs_delta")
+        d_unit = str(d.get("unit") or "")
+        col_nm = str(d.get("column") or "")
+        if isinstance(sd_val, (int, float)) and not isinstance(sd_val, bool):
+            stat_ledger.append((float(sd_val), d_unit, f"{col_nm} 差值"))
+        if isinstance(ad_val, (int, float)) and not isinstance(ad_val, bool):
+            stat_ledger.append((float(ad_val), d_unit, f"{col_nm} 绝对差值"))
+        delta_records.append(d)
+
+    # 也收录从 active_claims 推得的同列有序差值（供自然文本极性核验 V3-NEG-04 使用）
+    signed_claim_deltas: list[tuple[float, str, str]] = []
+    for c in active_claims:
+        if isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+            mp_low = str(c.metric_path or "").lower()
+            lbl_low = str(c.claim_text or "").lower()
+            if (
+                _SIGNED_DELTA_PATH_RE.search(c.metric_path or "")
+                or "delta" in mp_low
+                or "diff" in mp_low
+                or "变化" in lbl_low
+                or "差值" in lbl_low
+            ):
+                signed_claim_deltas.append((float(c.value), str(c.unit or ""), f"{c.metric_path} {c.claim_text}"))
+
+    # 3a) 自然中文方向极性核验（拦截自相矛盾与与账本有符号差值/起止对反序的伪装下降/上升）
+    def _check_prose_transition(
+        m: re.Match[str],
+        *,
+        claimed_dir: Literal["DECREASE", "INCREASE"],
+    ) -> None:
+        va = float(m.group(1))
+        vb = float(m.group(3))
+        span_ctx = text[max(0, m.start() - 24) : min(len(text), m.end() + 16)]
+        # 1. 字面数值自相矛盾（如 "从 13.4 下降至 24.1"）
+        if claimed_dir == "DECREASE" and vb > va + 1e-6:
+            msg = f"方向极性反转: {m.group(0)!r} 写为下降，但数值实为由 {va:g} 上升至 {vb:g}"
+            polarity_errors.append(msg)
+            _add_diag(
+                "DIRECTIONAL_POLARITY_REVERSAL",
+                m.group(0),
+                m.start(),
+                m.end(),
+                msg,
+                f"请将 {m.group(0)!r} 更正为上升表述（由 {va:g} 上升至 {vb:g}）。",
+            )
+            return
+        if claimed_dir == "INCREASE" and vb < va - 1e-6:
+            msg = f"方向极性反转: {m.group(0)!r} 写为上升，但数值实为由 {va:g} 下降至 {vb:g}"
+            polarity_errors.append(msg)
+            _add_diag(
+                "DIRECTIONAL_POLARITY_REVERSAL",
+                m.group(0),
+                m.start(),
+                m.end(),
+                msg,
+                f"请将 {m.group(0)!r} 更正为下降表述（由 {va:g} 下降至 {vb:g}）。",
+            )
+            return
+
+        # 2. 起止顺序颠倒核验（V3-NEG-04：账本实测 13.4 -> 24.1, delta=+10.7，草稿倒写成 "从 24.1 下降至 13.4"！）
+        prose_diff = vb - va  # negative if DECREASE, positive if INCREASE
+        reversed_hit = False
+        actual_desc = ""
+        for d in delta_records:
+            d_va = d.get("val_a")
+            d_vb = d.get("val_b")
+            d_sd = d.get("signed_delta")
+            if isinstance(d_va, (int, float)) and isinstance(d_vb, (int, float)) and isinstance(d_sd, (int, float)):
+                # 正好是起止值颠倒（d_va == vb 且 d_vb == va，且方向相反）
+                if (
+                    _numbers_match(va, float(d_vb))
+                    and _numbers_match(vb, float(d_va))
+                    and (float(d_sd) * prose_diff < -1e-6)
+                ):
+                    reversed_hit = True
+                    actual_desc = f"由 {float(d_va):g} 变化至 {float(d_vb):g}（净变化 {float(d_sd):+g}{d.get('unit') or ''}）"
+                    break
+        if not reversed_hit:
+            for sd_v, sd_u, _ in signed_claim_deltas:
+                # 账本存在与 |va - vb| 匹配的有符号差值，但符号与草稿宣称方向完全相反！
+                if abs(sd_v) > 1e-6 and _numbers_match(abs(prose_diff), abs(sd_v)) and (sd_v * prose_diff < -1e-6):
+                    reversed_hit = True
+                    actual_desc = f"净变化为 {sd_v:+g}{sd_u}（与草稿所述方向相反）"
+                    break
+
+        if reversed_hit:
+            msg = f"方向极性反转: {m.group(0)!r} 与引擎账本实测方向相反（实测 {actual_desc}）"
+            polarity_errors.append(msg)
+            _add_diag(
+                "DIRECTIONAL_POLARITY_REVERSAL",
+                m.group(0),
+                m.start(),
+                m.end(),
+                msg,
+                f"片段 {span_ctx!r} 颠倒了实测变化方向（真实为 {actual_desc}），请立即纠偏为真实方向。",
+            )
+
+    for mp_dec in _V3_PROSE_DECREASE_TRANS_RE.finditer(text):
+        _check_prose_transition(mp_dec, claimed_dir="DECREASE")
+    for mp_inc in _V3_PROSE_INCREASE_TRANS_RE.finditer(text):
+        _check_prose_transition(mp_inc, claimed_dir="INCREASE")
+
+    # 3b) 扫描剩余未掩码数字，必须全部命中 ActiveStatLedger（含自动预注册小分组差值与单位兼容核对）
+    residual = "".join(masked_chars)
+    exempt_set = set(_KNOWN_SENTINEL_CONSTANTS)
+    unit_after_re = re.compile(rf"^\s*({_STAT_UNIT_BODY})(?![A-Za-z0-9_])", re.IGNORECASE)
+
+    for m in _NUMBER_TOKEN_RE.finditer(residual):
+        raw_tok = m.group(0)
+        num_val = float(m.group(1))
+        is_pct = m.group(2) == "%"
+        tail_s = text[m.end() : min(len(text), m.end() + 14)]
+        mu = unit_after_re.match(tail_s)
+        tok_unit = "%" if is_pct else (mu.group(1) if mu else "")
+
+        if num_val in exempt_set and not _V3_STAT_COUNT_SUFFIX_RE.match(tail_s):
+            continue
+
+        matched = False
+        for lv, lu, _ in stat_ledger:
+            if not _unit_compatible_for_v3(tok_unit, lu):
+                continue
+            if _numbers_match(num_val, lv, is_pct_token=is_pct, actual_unit=lu):
+                matched = True
+                break
+            # 支持绝对值差值在带"下降/跌落/降低/减少"等减量动词后的自然正数书写（如 "下降了 7.21 dB" 匹配 signed_delta=-7.21 dB）
+            if num_val > 0 and lv < 0 and _numbers_match(-num_val, lv, is_pct_token=is_pct, actual_unit=lu):
+                prev_ctx = text[max(0, m.start() - 12) : m.start()]
+                if re.search(r"(?:下降|降低|跌落|衰减|下滑|减少|回落|低|少|差值|极差|波动|幅度)", prev_ctx):
+                    matched = True
+                    break
+        if matched:
+            continue
+
+        bare_number_tokens.append(raw_tok)
+        cand_preview = [f"{lbl}={lv:g}{lu}" for lv, lu, lbl in stat_ledger[:6]]
+        _add_diag(
+            "UNVERIFIED_STAT_NUMBER",
+            raw_tok,
+            m.start(),
+            m.end(),
+            f"夹带未经 ActiveStatLedger 核验的统计数值: {raw_tok!r}",
+            f"数值 {raw_tok!r} 未在活跃真值账本中存在，请删除该无据数值或替换为引擎实测值（候选：{', '.join(cand_preview[:4])}）。",
+            cand_preview,
+        )
+
+    # ------------------------------------------------------------------
+    # Pass 4: InBoundaryGuard（仅 STRICT_OBSERVABLE_ONLY 默认模式拦截越界猜测）
+    # ------------------------------------------------------------------
+    if boundary_mode == "STRICT_OBSERVABLE_ONLY":
+        src_set = {str(s).strip().lower() for s in (mounted_sources or []) if str(s).strip()}
+        has_l1 = "l1_srs" in src_set
+        has_l2 = "l2_537" in src_set
+
+        # 4a) 纯 L2 537 会话禁止越界断言 L1 物理指标
+        if has_l2 and not has_l1:
+            for ml1 in _V3_L1_LAYER_ASSERT_RE.finditer(text):
+                sent = _extract_sentence_for_span(text, ml1.start(), ml1.end())
+                if not _V3_BOUNDARY_DISCLAIMER_RE.search(sent):
+                    _add_diag(
+                        "OUT_OF_BOUNDARY_SPECULATION",
+                        ml1.group(0),
+                        ml1.start(),
+                        ml1.end(),
+                        f"越界猜测拦截：当前仅挂载 L2 537 数据，严禁断言未挂载的 L1 SRS 指标 {ml1.group(0)!r}",
+                        f"请删除对未挂载 L1 指标 {ml1.group(0)!r} 的猜测断言，仅汇报 L2 537 表内实测并客观声明未挂载 L1。",
+                    )
+                    break
+
+        # 4b) 纯 L1 SRS 会话禁止越界断言 L2 537 调度指标
+        if has_l1 and not has_l2:
+            for ml2 in _V3_L2_LAYER_ASSERT_RE.finditer(text):
+                sent = _extract_sentence_for_span(text, ml2.start(), ml2.end())
+                if not _V3_BOUNDARY_DISCLAIMER_RE.search(sent):
+                    _add_diag(
+                        "OUT_OF_BOUNDARY_SPECULATION",
+                        ml2.group(0),
+                        ml2.start(),
+                        ml2.end(),
+                        f"越界猜测拦截：当前仅挂载 L1 SRS 数据，严禁断言未挂载的 L2 537 指标 {ml2.group(0)!r}",
+                        f"请删除对未挂载 L2 指标 {ml2.group(0)!r} 的猜测断言，仅汇报 L1 SRS 表内实测。",
+                    )
+                    break
+
+        # 4c) 默认模式禁止编造表外终端/硬件/建筑物故事
+        for msp in _V3_OUT_OF_TABLE_SPECULATION_RE.finditer(text):
+            sent = _extract_sentence_for_span(text, msp.start(), msp.end())
+            if not _V3_BOUNDARY_DISCLAIMER_RE.search(sent):
+                _add_diag(
+                    "OUT_OF_BOUNDARY_SPECULATION",
+                    msp.group(0),
+                    msp.start(),
+                    msp.end(),
+                    f"默认模式越界猜测拦截：严禁主动编造表外原因 {msp.group(0)!r}",
+                    f"请删除表外无据推测 {msp.group(0)!r}，客观收口于当前已挂载表内的实测现象。",
+                )
+
+    rendered = _render_claim_placeholders(text, claim_map) if _CLAIM_TAG_RE.search(text) else text
+    is_valid = len(errors) == 0
+    repair_hint = ""
+    if not is_valid:
+        repair_hint = (
+            f"Verifier 3.0 双账本核验未通过（共 {len(errors)} 处违规），请仅针对以下违规单句执行最小定点修正：\n"
+            + "\n".join(f"- [{d['error_kind']}] {d['fix_instruction']}" for d in diagnostics[:8])
+        )
+
+    return {
+        "is_valid": is_valid,
+        "rendered_text": rendered,
+        "invalid_claim_tags": invalid_claim_tags,
+        "invalid_claim_ids": invalid_claim_ids,
+        "bare_number_tokens": bare_number_tokens,
+        "polarity_errors": polarity_errors,
+        "errors": errors,
+        "repair_hint": repair_hint,
+        "diagnostics": diagnostics,
+    }
+
 
 

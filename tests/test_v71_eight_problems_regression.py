@@ -1427,3 +1427,291 @@ def test_reg_p4_01_emit_chart_zero_50row_truncation_and_extrema_envelope(tmp_pat
     y_vals = [float(p[1]) for p in pts_20k]
     assert min(y_vals) == pytest.approx(injected_min, abs=1e-6)
     assert max(y_vals) == pytest.approx(injected_max, abs=1e-6)
+
+
+# ===========================================================================
+# REG-P3-02: Unmapped Long-Tail Sentinel Pollution -> SUPERSEDED_TAINTED (Wave 2)
+# ===========================================================================
+
+
+def test_reg_p3_02_raw_to_valid_supersedes_tainted_mean_and_forbids_polluted_value(tmp_path: Path) -> None:
+    """REG-P3-02: Unmapped long-tail column contains 8% 65535 sentinels (raw mean 5264.68 vs clean mean 23.78).
+    Step 1 queries v_l1_srs_raw -> polluted 5264.68; Step 2 queries v_l1_srs_valid -> clean 23.78.
+    supersede_tainted_claims marks old claim SUPERSEDED_TAINTED, and Verifier 3.0 blocks any draft mentioning 5264.68
+    so final report_markdown & chat_summary contain 23.78 and NEVER 5264.68."""
+    from srs_agent.agent.harness_nodes import supersede_tainted_claims
+    from srs_agent.agent.synthesizer import synthesize_v70_report
+    from srs_agent.schemas import ConclusionProposal
+
+    settings, rt = _make_runtime(tmp_path / "ws_p3_02")
+    fields = [
+        "uwDate",
+        "uwTime",
+        "frmNum",
+        "subFrmNum",
+        "slotId",
+        "logicCellId",
+        "l2PhyCellInst",
+        "crnti",
+        "extLongTailMetric",
+    ]
+    rows: list[dict[str, Any]] = []
+    # 92 clean rows around 23.78 + 8 sentinel rows of 65535 => raw mean = (92*23.78 + 8*65535)/100 = 5264.6776 ≈ 5264.68
+    base_sec = 2 * 3600
+    for i in range(100):
+        frm, subf, sid = _slot_to_air_coords(i * 20)
+        val = 65535 if i < 8 else 23.78
+        rows.append(
+            {
+                "uwDate": "2026/10/11",
+                "uwTime": _sec_to_hms(base_sec + i // 10),
+                "frmNum": frm,
+                "subFrmNum": subf,
+                "slotId": sid,
+                "logicCellId": 101,
+                "l2PhyCellInst": 1,
+                "crnti": 10001,
+                "extLongTailMetric": val,
+            }
+        )
+
+    csv_path = _write_csv(tmp_path / "p3_02_longtail.csv", fields, rows)
+    ds, _ = ingest_dataset(
+        [str(csv_path)],
+        settings=settings,
+        db=rt.db,
+        dataset_id="ds_p3_02",
+        display_name="LongTail-65535",
+    )
+
+    # Step 1: unfiltered query on v_l1_srs_raw -> polluted mean ~5264.68
+    art_raw = run_safe_sql_tool(
+        rt,
+        dataset_ids=[ds.dataset_id],
+        sql="SELECT ROUND(AVG(extLongTailMetric), 2) AS avg_extLongTailMetric FROM v_l1_srs_raw",
+        purpose="check raw long tail metric mean",
+    )
+    # Step 2: clean query on v_l1_srs_valid -> clean mean 23.78
+    art_valid = run_safe_sql_tool(
+        rt,
+        dataset_ids=[ds.dataset_id],
+        sql="SELECT ROUND(AVG(extLongTailMetric), 2) AS avg_extLongTailMetric FROM v_l1_srs_valid",
+        purpose="check valid long tail metric mean",
+    )
+
+    claim_registry: dict[str, Any] = {}
+    for art in (art_raw, art_valid):
+        for k, cm in art.claimable_metrics.items():
+            claim_registry[f"{art.artifact_id}::{k}"] = cm
+    forbidden_tainted: list[dict[str, Any]] = []
+    superseded = supersede_tainted_claims(claim_registry, forbidden_tainted)
+
+    assert superseded, "Expected raw polluted claim (~5264.68) to be marked SUPERSEDED_TAINTED"
+    tainted_vals = [float(x["value"]) for x in forbidden_tainted]
+    assert any(abs(v - 5264.68) < 0.05 for v in tainted_vals), f"Expected 5264.68 in forbidden_tainted: {tainted_vals}"
+    assert any(
+        cm.status == "ACTIVE" and abs(float(cm.value) - 23.78) < 0.01
+        for cm in claim_registry.values()
+        if cm.value is not None
+    )
+
+    # Simulate live LLM that tries on attempt 0 to cite "清洗前均值为 5264.68，清洗后为 23.78"
+    # -> Verifier 3.0 Pass 1 MUST veto it and trigger 1 targeted repair -> attempt 1 drops 5264.68!
+    class _TaintedThenCleanLLM:
+        is_live = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat_json(self, *, system_prompt: str, user_prompt: str, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls == 1:
+                return {
+                    "report_markdown": "### 扩展指标均值\n- 清洗前均值为 5264.68，清洗后活跃净均值为 23.78。",
+                    "chat_summary": "- 清洗前均值 5264.68，清洗后为 23.78。",
+                }
+            return {
+                "report_markdown": "### 扩展指标均值\n- 剔除 65535 硬件哨兵后，实测该长尾扩展列活跃净均值为 23.78。",
+                "chat_summary": "- 剔除硬件哨兵后，实测长尾扩展列净均值为 23.78。",
+            }
+
+    llm = _TaintedThenCleanLLM()
+    tel: dict[str, Any] = {}
+    rep = synthesize_v70_report(
+        {
+            "analysis_id": "ana_p3_02",
+            "question": "计算 extLongTailMetric 的均值",
+            "assembled_context": {
+                "forbidden_tainted_values": forbidden_tainted,
+                "mounted_sources": ["l1_srs"],
+            },
+        },
+        llm_client=llm,
+        claim_registry=claim_registry,
+        artifacts=[art_raw, art_valid],
+        conclusion_proposal=ConclusionProposal(
+            conclusion_kind=ConclusionKind.DESCRIPTIVE_OBSERVATION,
+            summary_points=["剔除硬件哨兵后扩展列均值为 23.78。"],
+        ),
+        telemetry_out=tel,
+    )
+
+    assert tel["repair_attempts"] == 1
+    assert "23.78" in rep.direct_answer and "23.78" in rep.chat_summary
+    assert "5264.68" not in rep.direct_answer
+    assert "5264.68" not in rep.chat_summary
+    assert "5264.68" not in rep.rendered_markdown
+
+
+# ===========================================================================
+# REG-P7-01: OM-01 Top-3 CRNTI & OM-16 01:30:45 Zero-Repair + Pure Chinese Fallback
+# ===========================================================================
+
+
+def test_reg_p7_01_om01_om16_zero_repair_and_zero_english_fallback(tmp_path: Path) -> None:
+    """REG-P7-01:
+    1) OM-01 Top-3 CRNTI (10001, 10002, 10003) & OM-16 BWP switch wall_time_hms (01:30:45)
+       pass natural-Chinese Verifier 3.0 on first attempt (repair_attempts == 0) with 0 deletions;
+    2) Forced fallback path produces 0 English SQL purpose words in direct_answer & chat_summary."""
+    from srs_agent.agent.synthesizer import synthesize_v70_report
+    from srs_agent.schemas import ConclusionProposal
+
+    settings, rt = _make_runtime(tmp_path / "ws_p7_01")
+    fields = [
+        "uwDate",
+        "uwTime",
+        "frmNum",
+        "subFrmNum",
+        "slotId",
+        "logicCellId",
+        "l2PhyCellInst",
+        "crnti",
+        "bwpId",
+        "preSinr",
+    ]
+    rows: list[dict[str, Any]] = []
+    # 01:30:44 (bwpId=0) -> 01:30:45 (bwpId=1) across crnti 10001, 10002, 10003
+    for idx, (cr, sinr) in enumerate(((10001, 6.5), (10002, 8.2), (10003, 11.4))):
+        for step in range(4):
+            frm, subf, sid = _slot_to_air_coords((idx * 4 + step) * 20)
+            hms = "01:30:44" if step < 2 else "01:30:45"
+            bwp = 0 if step < 2 else 1
+            rows.append(
+                {
+                    "uwDate": "2026/10/11",
+                    "uwTime": hms,
+                    "frmNum": frm,
+                    "subFrmNum": subf,
+                    "slotId": sid,
+                    "logicCellId": 101,
+                    "l2PhyCellInst": 1,
+                    "crnti": cr,
+                    "bwpId": bwp,
+                    "preSinr": sinr,
+                }
+            )
+
+    csv_path = _write_csv(tmp_path / "p7_01_om.csv", fields, rows)
+    ds, _ = ingest_dataset(
+        [str(csv_path)],
+        settings=settings,
+        db=rt.db,
+        dataset_id="ds_p7_01",
+        display_name="OM01-OM16",
+    )
+
+    art_top3 = run_safe_sql_tool(
+        rt,
+        dataset_ids=[ds.dataset_id],
+        sql=(
+            "SELECT crnti, ROUND(MEDIAN(preSinr), 2) AS preSinr_p50, COUNT(*) AS cnt "
+            "FROM v_l1_srs_valid GROUP BY crnti ORDER BY preSinr_p50 ASC LIMIT 3"
+        ),
+        purpose="find top 3 worst preSinr crnti users",
+    )
+    art_bwp = run_safe_sql_tool(
+        rt,
+        dataset_ids=[ds.dataset_id],
+        sql=(
+            "SELECT MIN(wall_time_hms) AS switch_hms, MIN(bwpId) AS bwp_id, COUNT(*) AS cnt "
+            "FROM v_l1_srs_valid WHERE bwpId = 1"
+        ),
+        purpose="locate exact BWP switch wall_time_hms timestamp",
+    )
+
+    # Confirm Auto-Claim 2.0 did not leak English SQL purpose into ClaimableMetric.label
+    for art in (art_top3, art_bwp):
+        for cm in art.claimable_metrics.values():
+            assert "find top 3" not in cm.label
+            assert "locate exact BWP" not in cm.label
+
+    class _NaturalDirectLLM:
+        is_live = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat_json(self, *, system_prompt: str, user_prompt: str, **kwargs: Any) -> dict[str, Any]:
+            self.calls += 1
+            return {
+                "report_markdown": (
+                    "### Top-3 目标用户与 BWP 切换时刻核查\n"
+                    "- 实测 Top-3 目标用户依次为 10001（preSinr 中位数 6.5 dB）、10002（8.2 dB）与 10003（11.4 dB）。\n"
+                    "- BWP 切换至 BWP 1 的精确墙钟时刻为 01:30:45。\n"
+                ),
+                "chat_summary": (
+                    "- Top-3 用户 10001、10002、10003 的 preSinr 中位数分别为 6.5 dB、8.2 dB、11.4 dB。\n"
+                    "- BWP 切换精确时刻为 01:30:45。"
+                ),
+            }
+
+    tel_ok: dict[str, Any] = {}
+    llm_ok = _NaturalDirectLLM()
+    rep_ok = synthesize_v70_report(
+        {
+            "analysis_id": "ana_p7_01_ok",
+            "question": "列出 preSinr 最低的 Top-3 crnti，并定位 BWP 切换精确时刻",
+            "assembled_context": {"mounted_sources": ["l1_srs"]},
+        },
+        llm_client=llm_ok,
+        artifacts=[art_top3, art_bwp],
+        conclusion_proposal=ConclusionProposal(
+            conclusion_kind=ConclusionKind.DESCRIPTIVE_OBSERVATION,
+            summary_points=["已定位 Top-3 用户及 01:30:45 切换时刻。"],
+        ),
+        telemetry_out=tel_ok,
+    )
+    assert tel_ok["repair_attempts"] == 0
+    assert llm_ok.calls == 1
+    for expected in ("10001", "10002", "10003", "01:30:45", "6.5", "8.2", "11.4"):
+        assert expected in rep_ok.direct_answer
+        assert expected in rep_ok.chat_summary
+
+    # Part (2): Forced fallback path must contain 0 English SQL purpose words
+    class _AlwaysFailLLM:
+        is_live = True
+
+        def chat_json(self, *, system_prompt: str, user_prompt: str, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "report_markdown": "### 幻觉\n- 虚构指标 999.9 dB。",
+                "chat_summary": "- 虚构指标 999.9 dB。",
+            }
+
+    rep_fb = synthesize_v70_report(
+        {
+            "analysis_id": "ana_p7_01_fb",
+            "question": "列出 preSinr 最低的 Top-3 crnti，并定位 BWP 切换精确时刻",
+            "assembled_context": {"mounted_sources": ["l1_srs"]},
+        },
+        llm_client=_AlwaysFailLLM(),
+        artifacts=[art_top3, art_bwp],
+        max_repairs=1,
+    )
+    assert rep_fb.stop_reason == "VERIFIER_FALLBACK_DETERMINISTIC_TABLE"
+    for bad_en in ("find top 3", "locate exact BWP", "worst preSinr", "wall_time_hms timestamp"):
+        assert bad_en not in rep_fb.direct_answer
+        assert bad_en not in rep_fb.chat_summary
+    assert not re.search(r"[A-Za-z]{3,}\s+[A-Za-z]{3,}\s+[A-Za-z]{3,}", rep_fb.chat_summary), (
+        f"English prose leaked into fallback chat_summary: {rep_fb.chat_summary}"
+    )
+

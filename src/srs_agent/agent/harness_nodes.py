@@ -2746,6 +2746,159 @@ def _infer_covered_dataset_ids_for_query(
     return base_ids
 
 
+def _canonical_metric_token(col_or_mp: str) -> str:
+    """提取指标规范特征根用于识别同一指标的新旧净值替换（如 raw_mean_srsMaxTmDelay vs clean_mean_srsMaxTmDelay）。"""
+    s = str(col_or_mp or "").strip()
+    if "::" in s:
+        s = s.split("::", 1)[1]
+    if "." in s:
+        s = s.rsplit(".", 1)[-1]
+    s = re.sub(
+        r"^(?:raw|clean|valid|unfiltered|filtered|avg|mean|p50|median|max|min|std|rf_dbm_mean)_+",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"_+(?:raw|clean|valid|unfiltered|filtered|avg|mean|p50|median|max|min|std|dbm|db|pct|ratio)$",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    return s.lower()
+
+
+def supersede_tainted_claims(
+    claim_registry: dict[str, Any],
+    forbidden_tainted_values: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Verifier 3.0 证据池 SUPERSEDED_TAINTED 作废协议：
+    当同一指标存在先前未过滤/raw 脏统计值（suspect_sentinel_unfiltered=True 或 >=10x 且 >=1000 的污染均值），
+    且后续出现基于已清洗视图/过滤后的同源净值时，自动将旧条目状态置为 SUPERSEDED_TAINTED 并写入黑名单。
+    同时兼容 dict 条目与 ClaimableMetric 模型实例；若传入 forbidden_tainted_values 列表则同步原位追加。
+    """
+    blacklist: list[dict[str, Any]] = forbidden_tainted_values if forbidden_tainted_values is not None else []
+    seen_vals: set[float] = set()
+    for item in blacklist:
+        if isinstance(item, dict) and isinstance(item.get("value"), (int, float)):
+            seen_vals.add(round(float(item["value"]), 4))
+        elif isinstance(item, (int, float)):
+            seen_vals.add(round(float(item), 4))
+
+    def _get(obj: Any, attr: str, default: Any = None) -> Any:
+        if isinstance(obj, dict):
+            return obj.get(attr, default)
+        return getattr(obj, attr, default)
+
+    def _set_status(obj: Any, st: str) -> None:
+        if isinstance(obj, dict):
+            obj["status"] = st
+        elif hasattr(obj, "status"):
+            setattr(obj, "status", st)
+
+    # 收集所有干净的活跃数值指标（按规范指标根索引）
+    clean_by_root: dict[str, list[float]] = {}
+    for _cid, entry in claim_registry.items():
+        if not isinstance(entry, dict) and not hasattr(entry, "value"):
+            continue
+        if str(_get(entry, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
+            val = _get(entry, "value")
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                rv = round(float(val), 4)
+                if rv not in seen_vals:
+                    seen_vals.add(rv)
+                    blacklist.append(
+                        {
+                            "value": rv,
+                            "unit": str(_get(entry, "unit", "") or ""),
+                            "metric": str(_get(entry, "source_column") or _get(entry, "metric_path") or ""),
+                            "reason": "SUPERSEDED_TAINTED 历史污染均值",
+                        }
+                    )
+            continue
+        if bool(_get(entry, "suspect_sentinel_unfiltered", False)):
+            continue
+        val = _get(entry, "value")
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            continue
+        root = _canonical_metric_token(str(_get(entry, "source_column") or _get(entry, "metric_path") or ""))
+        if root:
+            clean_by_root.setdefault(root, []).append(float(val))
+
+    if not clean_by_root:
+        return blacklist
+
+    for _cid, entry in claim_registry.items():
+        if not isinstance(entry, dict) and not hasattr(entry, "value"):
+            continue
+        if str(_get(entry, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
+            continue
+        val = _get(entry, "value")
+        if not isinstance(val, (int, float)) or isinstance(val, bool):
+            continue
+        fval = float(val)
+        root = _canonical_metric_token(str(_get(entry, "source_column") or _get(entry, "metric_path") or ""))
+        clean_vals = clean_by_root.get(root) or []
+        if not clean_vals:
+            # 允许基于同一列关键字子串匹配（如 ext_delay vs avg_ext_delay）
+            for c_root, c_vals in clean_by_root.items():
+                if root and c_root and len(root) >= 4 and len(c_root) >= 4 and (root in c_root or c_root in root):
+                    clean_vals = c_vals
+                    break
+        if not clean_vals:
+            continue
+
+        is_tainted = False
+        if bool(_get(entry, "suspect_sentinel_unfiltered", False)):
+            # 若存在同源净值且二者显著不同，直接作废旧 raw 脏值
+            if any(abs(fval - cv) > max(1.0, 0.2 * abs(cv)) for cv in clean_vals):
+                is_tainted = True
+        elif abs(fval) >= 1000.0:
+            # 即使未显式标记 suspect，若同指标出现 >=10x 且 >=1000 的断崖均值并已被同源小净值替代（如 5264.68 vs 23.78），亦自动作废
+            min_clean = min(abs(cv) for cv in clean_vals)
+            if abs(fval) >= max(1000.0, 10.0 * max(min_clean, 1.0)) and str(_get(entry, "unit", "") or "").strip() not in ("条",):
+                is_tainted = True
+
+        if is_tainted:
+            _set_status(entry, "SUPERSEDED_TAINTED")
+            rv = round(fval, 4)
+            if rv not in seen_vals:
+                seen_vals.add(rv)
+                blacklist.append(
+                    {
+                        "value": rv,
+                        "unit": str(_get(entry, "unit", "") or ""),
+                        "metric": str(_get(entry, "source_column") or _get(entry, "metric_path") or ""),
+                        "reason": "SUPERSEDED_TAINTED 含哨兵未过滤脏统计值（已被同源净值替代）",
+                    }
+                )
+    return blacklist
+
+
+def merge_queried_entity_whitelists(
+    base: dict[str, list[Any]] | None,
+    incoming: dict[str, list[Any]] | None,
+    *,
+    max_per_bucket: int = 500,
+) -> dict[str, list[Any]]:
+    """按实体类型分桶合并 QueriedEntityWhitelist（严禁压成无类型整数池）。"""
+    out: dict[str, list[Any]] = {}
+    for src in (base or {}, incoming or {}):
+        if not isinstance(src, dict):
+            continue
+        for bucket, vals in src.items():
+            if not isinstance(vals, list):
+                continue
+            cur = out.setdefault(str(bucket), [])
+            seen = {str(x) for x in cur}
+            for v in vals:
+                sv = str(v).strip()
+                if sv and sv not in seen and len(cur) < max_per_bucket:
+                    seen.add(sv)
+                    cur.append(v)
+    return out
+
+
 def _merge_artifact_claims_into_registry(
     claim_registry: dict[str, dict[str, Any]],
     artifact: ToolArtifact,
@@ -2790,7 +2943,7 @@ def _merge_artifact_claims_into_registry(
         dumped["metric_path"] = scoped_mp
         dumped["artifact_id"] = art_id
         claim_registry[cid] = dumped
-        new_briefs[cid] = {
+        brief_item: dict[str, Any] = {
             "metric_path": base_mp,
             "label": cm.label,
             "value": cm.value,
@@ -2798,6 +2951,9 @@ def _merge_artifact_claims_into_registry(
             "sample_size": cm.sample_size,
             "coverage_status": cm.coverage_status,
         }
+        if str(cm.status or "ACTIVE").upper() != "ACTIVE":
+            brief_item["status"] = cm.status
+        new_briefs[cid] = brief_item
     return new_briefs, added_cnt
 
 
@@ -4554,8 +4710,31 @@ def v70_tool_executor_node(
             sql_errors_in_round=batch_sql_errs,
         )
 
+    # Wave 2 (Verifier 3.0): 合并分桶实体白名单、小分组同列差值并执行 SUPERSEDED_TAINTED 脏均值作废
+    merged_entities = merge_queried_entity_whitelists(
+        assembled_ctx.get("queried_entity_whitelist"),
+        None,
+    )
+    accum_deltas: list[dict[str, Any]] = list(assembled_ctx.get("auto_derived_deltas") or [])
+    for loaded_a in prior_loaded_arts:
+        a_sd = loaded_a.summary_dict if isinstance(loaded_a.summary_dict, dict) else {}
+        if isinstance(a_sd.get("queried_entity_whitelist"), dict):
+            merged_entities = merge_queried_entity_whitelists(merged_entities, a_sd["queried_entity_whitelist"])
+        if isinstance(a_sd.get("auto_derived_deltas"), list):
+            for d_item in a_sd["auto_derived_deltas"]:
+                if isinstance(d_item, dict) and d_item not in accum_deltas and len(accum_deltas) < 256:
+                    accum_deltas.append(d_item)
+
+    tainted_blacklist = supersede_tainted_claims(
+        claim_registry,
+        list(assembled_ctx.get("forbidden_tainted_values") or []),
+    )
+
     assembled_ctx["claim_registry"] = claim_registry
     assembled_ctx["audit_row_count"] = audit_row_count
+    assembled_ctx["queried_entity_whitelist"] = merged_entities
+    assembled_ctx["auto_derived_deltas"] = accum_deltas
+    assembled_ctx["forbidden_tainted_values"] = tainted_blacklist
 
     updates: dict[str, Any] = {
         "turn_artifacts": [r.model_dump(mode="json") for r in new_refs],
@@ -4920,6 +5099,21 @@ def v70_synthesizer_node(
 
     synth_state = dict(state)
     synth_state["working_memory"] = memory.model_dump(mode="json")
+    synth_ctx = dict(assembled_ctx)
+    if not synth_ctx.get("mounted_sources"):
+        m_sources: list[str] = []
+        for did in state.get("dataset_ids") or []:
+            try:
+                ds_rec = rt.db.get_dataset(str(did))
+                for st_v in (getattr(ds_rec, "source_types", None) or []):
+                    s_low = str(st_v).strip().lower()
+                    if s_low and s_low not in m_sources:
+                        m_sources.append(s_low)
+            except Exception:
+                continue
+        if m_sources:
+            synth_ctx["mounted_sources"] = m_sources
+    synth_state["assembled_context"] = synth_ctx
     extra_bounds: list[str] = []
     if assembled_ctx.get("oos_boundary_note"):
         extra_bounds.append(str(assembled_ctx["oos_boundary_note"]))

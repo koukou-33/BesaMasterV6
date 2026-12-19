@@ -383,6 +383,9 @@ class ClaimableMetric(BaseModel):
     provenance_kind: Literal["deterministic_tool", "sandbox_sql", "stat_tool"] = "deterministic_tool"
     sql_or_op_digest: str | None = None
     sample_size: int | None = None
+    status: Literal["ACTIVE", "SUPERSEDED_TAINTED"] = "ACTIVE"
+    suspect_sentinel_unfiltered: bool = False
+    source_column: str | None = None
 
 
 class ArtifactRef(BaseModel):
@@ -506,6 +509,7 @@ class VerifiedClaim(BaseModel):
     provenance_kind: Literal["deterministic_tool", "sandbox_sql", "stat_tool"] = "deterministic_tool"
     sql_or_op_digest: str | None = None
     sample_size: int | None = None
+    status: Literal["ACTIVE", "SUPERSEDED_TAINTED"] = "ACTIVE"
 
 
 class SuspectFieldRef(BaseModel):

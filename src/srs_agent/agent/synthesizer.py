@@ -48,6 +48,7 @@ from ..verifier import (
     render_and_verify_direct_answer,
     validate_premise_verdicts,
     verify_claims_against_artifacts,
+    verify_natural_report_dual_ledger,
     verify_report_template,
 )
 from .code_handoff import build_code_handoff_payload
@@ -1540,6 +1541,8 @@ def _collect_v70_claims_and_registry(
             if cm.metric_path and cm.metric_path not in registry:
                 registry[cm.metric_path] = cm
 
+            if str(getattr(cm, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
+                continue
             if cm.coverage_status in ("partial", "unknown") and cm.is_exact_ratio:
                 boundaries.append(
                     f"指标 `{cm.label or cid}` 覆盖状态为 `{cm.coverage_status}`（存在流控截断或结构异常），"
@@ -1569,9 +1572,11 @@ def _collect_v70_claims_and_registry(
             if norm_mp:
                 seen_scoped_paths.add(scoped_key)
 
-    # 补充仅存在于 artifacts 中而未在 claim_registry 出现的核验指标（按 artifact_id 严格隔离）
+    # 补充仅存在于 artifacts 中而未在 claim_registry 出现的核验指标（按 artifact_id 严格隔离，物理跳过 SUPERSEDED_TAINTED）
     for vc in art_claims:
         norm_vc = clone_or_normalize_verified_claim(vc)
+        if str(getattr(norm_vc, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
+            continue
         raw_mp = str(norm_vc.metric_path or "")
         inner_mp = raw_mp.split("::", 1)[1] if "::" in raw_mp else raw_mp
         scoped_key = (norm_vc.artifact_id, inner_mp)
@@ -1672,6 +1677,43 @@ def _escape_md_cell(text: str) -> str:
     return _redact_local_paths(str(text or "")).replace("|", "\\|").replace("\n", " ").strip()
 
 
+_EN_SQL_PURPOSE_PHRASE_RE = re.compile(
+    r"\b(?:check|query|analyze|inspect|count|find|get|list|compute|calculate|compare|detect|fetch|"
+    r"verify|measure|evaluate|summary|summarize|overview|distribution|trend|breakdown|records|exist|"
+    r"stats|statistics|per|by|for|with|from|where|top|overall|across|between|before|after)\b",
+    re.IGNORECASE,
+)
+
+
+def _humanize_claim_label_for_zh_fallback(claim: VerifiedClaim) -> str:
+    """将可能携带英文 SQL purpose 的指标标签净化为 100% 规范中文（V3-NEG-06 / REG-P7-01）。"""
+    raw = str(claim.claim_text or "").strip()
+    mp = str(claim.metric_path or "").strip()
+    col_tail = mp.rsplit(".", 1)[-1] if "." in mp else mp
+    if "::" in col_tail:
+        col_tail = col_tail.split("::", 1)[-1]
+
+    # 检测是否含连续英文 SQL purpose 短语（如 "Check if any records exist..." / "Query avg bler by crnti"）
+    en_purpose_hits = _EN_SQL_PURPOSE_PHRASE_RE.findall(raw)
+    has_zh = bool(re.search(r"[\u4e00-\u9fff]", raw))
+    looks_like_english_purpose = (
+        (len(en_purpose_hits) >= 2)
+        or (not has_zh and len(re.findall(r"[A-Za-z]{2,}", raw)) >= 2)
+        or bool(re.match(r"^\s*(?:SQL|Check|Query|Analyze|Inspect|Count|Find|Compare|Compute|Get|Verify|List|Fetch)\b", raw, re.IGNORECASE))
+    )
+    if not looks_like_english_purpose and raw:
+        return raw
+
+    from ..tools.drilldown_and_sql import format_chinese_sql_claim_label
+
+    # 保留原始中括号分组标签（如 [101_1] / [Arm A]）
+    grp_m = re.search(r"(\[[^\]]{1,40}\])", raw)
+    grp_lbl = f"{grp_m.group(1)} " if grp_m else ""
+    col_use = col_tail or (raw.split()[-1] if raw.split() else claim.claim_id)
+    cleaned = format_chinese_sql_claim_label(col_use, grp_lbl=grp_lbl)
+    return cleaned or f"核验指标({claim.claim_id})"
+
+
 def _build_deterministic_compact_chat_summary(
     *,
     claims: Sequence[VerifiedClaim],
@@ -1679,7 +1721,7 @@ def _build_deterministic_compact_chat_summary(
     chat_banner: str,
     max_bullets: int = 4,
 ) -> str:
-    """构建面向左侧对话栏的紧凑零幻觉摘要（<= 420 字，无破折号，首句必含 REFUTED 纠偏横幅）。"""
+    """构建面向左侧对话栏的紧凑零幻觉纯中文摘要（<= 420 字，无破折号，0 英文 SQL purpose，首句必含 REFUTED 纠偏横幅）。"""
     lines: list[str] = []
     ordered_claims = _prioritize_claims_for_display(claims)
     if ordered_claims:
@@ -1688,7 +1730,8 @@ def _build_deterministic_compact_chat_summary(
         for c in ordered_claims[:max_bullets]:
             val_disp = _format_claim_value_for_display(c.value, c.unit)
             n_tag = f"（N={c.sample_size}）" if isinstance(c.sample_size, int) and c.sample_size > 0 else ""
-            lines.append(f"- {_escape_md_cell(c.claim_text)}：{val_disp}{n_tag}")
+            zh_lbl = _humanize_claim_label_for_zh_fallback(c)
+            lines.append(f"- {_escape_md_cell(zh_lbl)}：{val_disp}{n_tag}")
     else:
         lines.append("当前未产生可引用的量化核验指标，详细数据覆盖与边界说明见右侧报告。")
 
@@ -1860,7 +1903,8 @@ def build_universal_deterministic_fallback_report(
             "| --- | --- | --- |",
         ]
         for c in display_claims:
-            metric_cell = _escape_md_cell(c.claim_text or c.metric_path)
+            zh_lbl = _humanize_claim_label_for_zh_fallback(c)
+            metric_cell = _escape_md_cell(zh_lbl)
             val_cell = f"{c.value:g}" if isinstance(c.value, float) else str(c.value)
             unit_cell = _escape_md_cell(c.unit or "—")
             prov_cell = f"`{c.provenance_kind}`"
@@ -2007,30 +2051,54 @@ def _build_v70_synth_prompts(
     boundaries: Sequence[str],
     domain_facts: Sequence[Any],
     next_mining_leads: Sequence[dict[str, str]],
+    queried_entities: dict[str, list[Any]] | None = None,
+    auto_derived_deltas: Sequence[dict[str, Any]] | None = None,
+    boundary_mode: str = "STRICT_OBSERVABLE_ONLY",
 ) -> tuple[str, dict[str, Any]]:
     has_refuted = any(pv.verdict == "REFUTED" for pv in premise_verdicts)
     anti_syc_rule = (
         "6) 【强制反迎合纠偏】输入 premise_verdicts 中存在 verdict='REFUTED' 的前提！必须在首句明确指出用户预设前提不成立"
-        "（例如“实测未下降，反而上升”/“并未退化”/“开关未翻转”），直接引用对应 {{claim:<id>}} 实测数值纠偏，绝不可迎合或含糊妥协。\n"
+        "（例如“实测未下降，反而上升”/“并未退化”/“开关未翻转”），直接引用实测数值纠偏，绝不可迎合或含糊妥协。\n"
         if has_refuted
-        else "6) 严禁迎合错误前提或颠倒增减方向，严格核对 claim_table 中的正负号与大小关系。\n"
+        else "6) 严禁迎合错误前提或颠倒增减方向，严格核对 evidence_ledger 中的正负号、起止顺序与大小关系。\n"
+    )
+    boundary_rule = (
+        "9) 【默认不越界红线 (STRICT_OBSERVABLE_ONLY)】严格基于当前已挂载数据表内的实测指标下结论；严禁猜测未挂载层指标，严禁主动编造“终端没电/硬件损坏/建筑物遮挡”等表外原因。\n"
+        if boundary_mode == "STRICT_OBSERVABLE_ONLY"
+        else "9) 【用户触发核证模式】逐项核验用户提出的假设，若表内证据同时排除二选一选项须明确双证伪，对超出当前表观测范围的部分客观声明边界。\n"
     )
     sys_prompt = (
-        "你是 BesaMaster v7.0 5G NR L1 SRS 与 L2 537 零幻觉无线诊断报告合成专家。"
-        '请严格基于 claim_table 输出 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
-        "铁律（务必一次写对实现 0 修复通过）：\n"
-        "1) 严禁手写任何未在 claim_table 登记的裸数字！所有实测值/差值/比率/样本量/效应量/P值/计数/时长必须使用 {{claim:<id>}} 占位符（仅用户原问句中的筛选阈值与档位如 1000M/500M/200M、rank=1~4、BWP 3、小区/SFN/symIdx/ktcIdx/RB 标识允许原样引用）。\n"
-        "2) 请查看 claim_table 每条的 `has_unit` 与 `renders_as`：`has_unit=true` 时，{{claim:<id>}} 渲染后已自带单位（如 `renders_as` 所示），占位符后**严禁重复书写相同单位**（dBm/dB/%/pp/x/Mbps/条）；`has_unit=false` 时渲染为纯数值，可按需在后接中文说明词。\n"
-        "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表（严禁 1. 2. 3. 阿拉伯数字编号）；严禁泄露本地文件路径。\n"
-        "4) chat_summary 面向左侧对话栏（3~5 行无序列表，<= 420 字，禁破折号 —— / —，核心数值必须用 {{claim:<id>}}）。\n"
+        "你是 BesaMaster v7.1 5G NR L1 SRS 与 L2 537 零幻觉无线诊断报告合成专家。"
+        '请严格基于 evidence_ledger 与 queried_entities 直接输出流畅自然的中文 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
+        "铁律（Verifier 3.0 后台双账本静默核验，自然中文直写一次通过）：\n"
+        "1) **直接参照 evidence_ledger 中 renders_as 写出真实中文数值与单位**（若 has_unit=true 则 renders_as 已含单位，切勿重复叠加单位；严禁手写 `{{claim:cX}}` 内部标签！），所有统计数值、差值、比率、样本量、计数必须 100% 源自 evidence_ledger 或 derived_deltas，严禁编造或虚构任何未查出的数字或虚假 CRNTI！\n"
+        "2) 真实查出的实体标识（crnti、小区号、resourceId、SFN、原生墙钟 HH:MM:SS）可在对应实体语境或表格中自然直写；严禁借帧号/行号伪造“翻转 3 次 / 影响 3 个小区 / 15 个用户”等未实测计数。\n"
+        "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表；严禁泄露本地文件路径与英文 SQL purpose。\n"
+        "4) chat_summary 面向左侧对话栏（3~5 行精炼中文无序列表，<= 420 字，禁破折号 —— / —，纯中文表述）。\n"
         "5) 若 boundaries 中存在流控 partial、小样本 N<10 或门禁提示，必须在报告末尾诚实披露。\n"
-        "7) 【禁报错误/污染旧口径】对于 dBm 功率或含哨兵（65535/32767/-32768）的指标，**严禁在报告中引用或写出算术 dBm 均值或未剔除哨兵的污染均值（即使作“清洗前对比”也不得写出其数值！）**，只汇报线性功率均值（rf_dbm_mean）与剔除哨兵后的稳健指标。\n"
+        "7) 【禁报错误/污染旧口径】对于 dBm 功率或含哨兵（65535/32767/-32768）的指标，**严禁在报告中引用或写出算术 dBm 均值或未剔除哨兵的污染均值（即使作“清洗前对比”也不得写出其数值！）**，只汇报线性功率均值与剔除哨兵后的活跃净值。\n"
         "8) 【严禁暴露内部对齐时间坐标 ts_rel_sec / ts_epoch_ms】时间点与异常窗必须采用原生整秒墙钟 wall_time_hms（HH:MM:SS）与无线帧/时隙（SFN/Slot）表述；严禁在正文或摘要中写出 `ts_rel_sec=...`、`相对秒 80.0` 或 `从 0.0 到 59.625` 等内部对齐数值（时长可表述为“持续约 XX 秒”）。\n"
         + anti_syc_rule
+        + boundary_rule
     )
+    active_claims = [c for c in claims if str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"]
+    ledger_rows = [
+        {
+            "claim_id": c.claim_id,
+            "label": _humanize_claim_label_for_zh_fallback(c),
+            "value": c.value,
+            "unit": c.unit,
+            "has_unit": bool((c.unit or "").strip()),
+            "renders_as": _format_claim_value_for_display(c.value, c.unit),
+            "provenance_kind": c.provenance_kind,
+            "sample_size": c.sample_size,
+        }
+        for c in active_claims[:140]
+    ]
     payload: dict[str, Any] = {
         "question": question,
         "conclusion_kind": conclusion_kind,
+        "boundary_mode": boundary_mode,
         "summary_points": list(summary_points)[:8],
         "premise_verdicts": [pv.model_dump(mode="json") for pv in premise_verdicts],
         "boundaries": list(boundaries)[:12],
@@ -2043,19 +2111,12 @@ def _build_v70_synth_prompts(
             for f in list(domain_facts)[:12]
         ],
         "next_mining_leads": list(next_mining_leads),
-        "claim_table": [
-            {
-                "claim_id": c.claim_id,
-                "label": c.claim_text,
-                "value": c.value,
-                "unit": c.unit,
-                "has_unit": bool(str(c.unit or "").strip()),
-                "renders_as": _format_claim_value_for_display(c.value, c.unit),
-                "provenance_kind": c.provenance_kind,
-                "sample_size": c.sample_size,
-            }
-            for c in list(claims)[:140]
-        ],
+        "queried_entities": {
+            k: list(v)[:30] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
+        },
+        "derived_deltas": list(auto_derived_deltas or [])[:24],
+        "evidence_ledger": ledger_rows,
+        "claim_table": ledger_rows,
     }
     return sys_prompt, payload
 
@@ -2071,6 +2132,7 @@ def _build_v70_repair_prompts(
     diagnostics: Sequence[dict[str, Any]],
     repair_report: bool,
     repair_chat: bool,
+    queried_entities: dict[str, list[Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     fields_needed = (
         '{"report_markdown": "...", "chat_summary": "..."}'
@@ -2078,16 +2140,17 @@ def _build_v70_repair_prompts(
         else ('{"report_markdown": "..."}' if repair_report else '{"chat_summary": "..."}')
     )
     sys_prompt = (
-        "你是 5G NR SRS 诊断报告零幻觉最小化差量修复器。请基于 previous_draft 仅针对 verifier_diagnostics 指出的违规项做最小定点修正，"
+        "你是 5G NR SRS 诊断报告 Verifier 3.0 单句最小化微修器。请基于 previous_draft 仅针对 verifier_diagnostics 指出的违规单句做最小定点修正，"
         f"输出严格 JSON: {fields_needed}。\n"
-        "规则：所有统计数字必须替换为 claim_table 中存在的 {{claim:<id>}} 或删除改为定性描述；严禁重复单位；"
-        "严禁 `# ` / `## ` 标题；chat_summary <= 420 字且禁破折号 —— / —。"
+        "规则：保持自然中文直写（无需手写 {{claim:cX}}）；将违规数字替换为 evidence_ledger 中的真实值或删除未核验数字；"
+        "严禁保留已作废污染值、虚假 CRNTI、方向反转或越界猜测；严禁 `# ` / `## ` 标题；chat_summary <= 420 字且禁破折号 —— / —。"
     )
     prev_draft: dict[str, Any] = {}
     if repair_report:
         prev_draft["report_markdown"] = prev_draft_report or ""
     if repair_chat:
         prev_draft["chat_summary"] = prev_draft_chat or ""
+    active_claims = [c for c in claims if str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"]
     payload: dict[str, Any] = {
         "question": question,
         "repair_attempt": repair_attempt,
@@ -2095,18 +2158,106 @@ def _build_v70_repair_prompts(
         "fields_to_repair": (["report_markdown"] if repair_report else [])
         + (["chat_summary"] if repair_chat else []),
         "previous_draft": prev_draft,
-        "verifier_diagnostics": list(diagnostics),
-        "claim_table": [
+        "verifier_diagnostics": list(diagnostics)[:10],
+        "queried_entities": {
+            k: list(v)[:20] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
+        },
+        "evidence_ledger": [
             {
-                "claim_id": c.claim_id,
                 "v": _format_claim_value_for_display(c.value, c.unit),
-                "has_unit": bool(str(c.unit or "").strip()),
-                "label": (c.claim_text or "")[:64],
+                "label": _humanize_claim_label_for_zh_fallback(c)[:64],
             }
-            for c in list(claims)[:120]
+            for c in active_claims[:120]
         ],
     }
     return sys_prompt, payload
+
+
+def _extract_v3_dual_ledger_context(
+    state: dict[str, Any],
+    *,
+    claim_registry: dict[str, ClaimableMetric] | None,
+    artifacts: list[ToolArtifact] | None,
+) -> tuple[
+    dict[str, list[Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    Literal["STRICT_OBSERVABLE_ONLY", "USER_TRIGGERED_HYPOTHESIS_AUDIT"],
+    list[str],
+]:
+    """从 state['assembled_context'] 与 artifacts 聚合 Verifier 3.0 所需的双账本上下文。"""
+    from ..tools.drilldown_and_sql import build_small_group_auto_deltas, extract_queried_entity_whitelist
+
+    ctx = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    raw_ent = ctx.get("queried_entity_whitelist")
+    merged_ent: dict[str, list[Any]] = {}
+    if isinstance(raw_ent, dict):
+        for bk, vals in raw_ent.items():
+            if isinstance(vals, list):
+                merged_ent[str(bk)] = list(vals)
+
+    deltas: list[dict[str, Any]] = []
+    if isinstance(ctx.get("auto_derived_deltas"), list):
+        for item in ctx["auto_derived_deltas"]:
+            if isinstance(item, dict):
+                deltas.append(item)
+
+    forbidden_vals: list[dict[str, Any]] = []
+    if isinstance(ctx.get("forbidden_tainted_values"), list):
+        for item in ctx["forbidden_tainted_values"]:
+            if isinstance(item, dict):
+                forbidden_vals.append(item)
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                forbidden_vals.append({"value": float(item), "reason": "历史污染值"})
+
+    # 补充从 claim_registry / artifacts 中提取的 SUPERSEDED_TAINTED 脏值、实体白名单与小分组差值
+    for raw_cm in (claim_registry or {}).values():
+        st = str(getattr(raw_cm, "status", "ACTIVE") if isinstance(raw_cm, ClaimableMetric) else (raw_cm.get("status", "ACTIVE") if isinstance(raw_cm, dict) else "ACTIVE")).upper()
+        val = getattr(raw_cm, "value", None) if isinstance(raw_cm, ClaimableMetric) else (raw_cm.get("value") if isinstance(raw_cm, dict) else None)
+        if st == "SUPERSEDED_TAINTED" and isinstance(val, (int, float)) and not isinstance(val, bool):
+            forbidden_vals.append({"value": float(val), "reason": "SUPERSEDED_TAINTED 已作废脏统计"})
+
+    for art in artifacts or []:
+        sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
+        art_ent = sd.get("queried_entity_whitelist")
+        if not isinstance(art_ent, dict):
+            rows_src = sd.get("sql_rows") if isinstance(sd.get("sql_rows"), list) else art.sample_rows
+            if isinstance(rows_src, list) and rows_src:
+                art_ent = extract_queried_entity_whitelist(rows_src)
+        if isinstance(art_ent, dict):
+            for bk, vals in art_ent.items():
+                if not isinstance(vals, list):
+                    continue
+                cur = merged_ent.setdefault(str(bk), [])
+                seen = {str(x) for x in cur}
+                for v in vals:
+                    sv = str(v).strip()
+                    if sv and sv not in seen and len(cur) < 500:
+                        seen.add(sv)
+                        cur.append(v)
+
+        art_deltas = sd.get("auto_derived_deltas")
+        if not isinstance(art_deltas, list):
+            rows_src = sd.get("sql_rows") if isinstance(sd.get("sql_rows"), list) else art.sample_rows
+            if isinstance(rows_src, list) and 2 <= len(rows_src) <= 8:
+                art_deltas = build_small_group_auto_deltas(rows_src)
+        if isinstance(art_deltas, list):
+            for d_item in art_deltas:
+                if isinstance(d_item, dict) and d_item not in deltas and len(deltas) < 256:
+                    deltas.append(d_item)
+
+        for raw_cm in (art.claimable_metrics or {}).values():
+            st = str(getattr(raw_cm, "status", "ACTIVE") or "ACTIVE").upper()
+            if st == "SUPERSEDED_TAINTED" and isinstance(raw_cm.value, (int, float)) and not isinstance(raw_cm.value, bool):
+                forbidden_vals.append({"value": float(raw_cm.value), "reason": "SUPERSEDED_TAINTED 已作废脏统计"})
+
+    raw_bm = str(ctx.get("boundary_mode") or state.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
+    boundary_mode: Literal["STRICT_OBSERVABLE_ONLY", "USER_TRIGGERED_HYPOTHESIS_AUDIT"] = (
+        "USER_TRIGGERED_HYPOTHESIS_AUDIT" if raw_bm == "USER_TRIGGERED_HYPOTHESIS_AUDIT" else "STRICT_OBSERVABLE_ONLY"
+    )
+    raw_ms = ctx.get("mounted_sources") or state.get("mounted_sources") or []
+    mounted_sources = [str(s).strip().lower() for s in raw_ms if str(s).strip()]
+    return merged_ent, deltas, forbidden_vals, boundary_mode, mounted_sources
 
 
 def synthesize_v70_report(
@@ -2119,13 +2270,12 @@ def synthesize_v70_report(
     max_repairs: int = MAX_VERIFIER_REPAIRS,
     telemetry_out: dict[str, Any] | None = None,
 ) -> FinalReport:
-    """BesaMaster v7.0-Lean Node 5 统一合成与零幻觉 Verify-Repair 入口（可直接由 Wave 3 harness_nodes 调用）：
+    """BesaMaster v7.1 Node 5 统一合成与 Verifier 3.0 无感双账本核验入口：
+    - 物理剥离 SUPERSEDED_TAINTED 脏均值并写入 ForbiddenTaintedValues 黑名单；
     - 完整透传 Provenance 2.0（provenance_kind / sql_or_op_digest / sample_size）；
     - 校验 PremiseVerdict 并在任意 REFUTED 时于 chat_summary 与 markdown_report 首句强制置顶粗体反迎合纠偏横幅；
-    - 清洗并透传 next_mining_leads（<= 4 条非空推荐深挖芯片）；
-    - 在线模式下执行严格 {{claim_id}} 合成 + 最多 2 轮 Verify-Repair 自修复，并准确上报 verifier_repairs 遥测；
-    - 离线、LLM 异常或 2 轮 Verify-Repair 耗尽后，自动触发 build_universal_deterministic_fallback_report 通用表格保底（0% 幻觉）；
-    - 保留 emit_chart / render_chart 图表 ArtifactRef 与 V-52 路径脱敏/标题规范。
+    - 在线模式下切换为自然中文直写（零 {{claim:cX}} 强制）+ Verifier 3.0 四道双账本静默核验（同时向下兼容 {{claim:cX}} 模板）；
+    - 仅检出真违规时触发定向单句微修，耗尽后自动切换 100% 纯中文确定性表格保底（0% 幻觉、0 英文 SQL purpose）。
     """
     if telemetry_out is not None:
         telemetry_out["repair_attempts"] = 0
@@ -2138,6 +2288,10 @@ def synthesize_v70_report(
         (gate_out.get("stop_reason") if isinstance(gate_out, dict) else None)
         or state.get("stop_reason")
         or ("BUDGET_FREEZE" if is_frozen else "GOALS_VERIFIED")
+    )
+
+    queried_entities, auto_derived_deltas, forbidden_tainted_values, boundary_mode, mounted_sources = (
+        _extract_v3_dual_ledger_context(state, claim_registry=claim_registry, artifacts=artifacts)
     )
 
     claims, registry, collected_bounds, art_refs = _collect_v70_claims_and_registry(
@@ -2194,9 +2348,11 @@ def synthesize_v70_report(
             summary_points=summary_points,
         )
 
-    # 在线 Verify-Repair 环：初稿（attempt=0）+ 最多 max_repairs（默认 2）轮自修复
+    # 在线 Verifier 3.0 合成-微修环：首轮自然中文直写（attempt=0）+ 仅违规单句定点微修
     best_report_tpl: str | None = None
+    best_report_rendered: str | None = None
     best_chat_tpl: str | None = None
+    best_chat_rendered: str | None = None
     prev_draft_report: str | None = None
     prev_draft_chat: str | None = None
     prev_diagnostics: list[dict[str, Any]] = []
@@ -2226,6 +2382,9 @@ def synthesize_v70_report(
                 boundaries=boundaries,
                 domain_facts=active_facts,
                 next_mining_leads=leads,
+                queried_entities=queried_entities,
+                auto_derived_deltas=auto_derived_deltas,
+                boundary_mode=boundary_mode,
             )
         else:
             sys_prompt, payload = _build_v70_repair_prompts(
@@ -2238,6 +2397,7 @@ def synthesize_v70_report(
                 diagnostics=prev_diagnostics,
                 repair_report=repair_report,
                 repair_chat=repair_chat,
+                queried_entities=queried_entities,
             )
 
         llm_res, err_reason = _invoke_v70_synth_llm(
@@ -2266,69 +2426,55 @@ def synthesize_v70_report(
                 prev_diagnostics = [
                     {
                         "target_field": "report_markdown",
-                        "error_kind": "UNDEFINED_CLAIM_TAG",
+                        "error_kind": "EMPTY_DRAFT",
                         "offending_token": "(empty)",
+                        "offending_sentence": "",
                         "context_snippet": "",
-                        "candidate_claims": [f"{{{{claim:{c.claim_id}}}}}" for c in claims[:6]],
-                        "fix_instruction": "report_markdown 不能为空，请使用 claim_table 中的 {{claim:<id>}} 撰写完整结论。",
+                        "candidate_claims": [],
+                        "fix_instruction": "report_markdown 不能为空，请基于 evidence_ledger 直接输出完整中文诊断结论。",
                     }
                 ]
                 continue
             break
 
-        # 通过 verify_report_template / diagnose_dual_layer_drafts 执行严格零裸数字核验（含问句字面量豁免）
-        rep_diag = verify_report_template(
+        # Verifier 3.0 四道静默双账本核验（自然中文直写 0 返工，兼容传统 {{claim:id}}）
+        rep_diag = verify_natural_report_dual_ledger(
             cand_rep.strip(),
             claims,
+            queried_entities=queried_entities,
+            auto_derived_deltas=auto_derived_deltas,
+            forbidden_tainted_values=forbidden_tainted_values,
+            boundary_mode=boundary_mode,
+            mounted_sources=mounted_sources,
             domain_fact_texts=active_facts,
-            strict_placeholder_only=True,
-            target_field="report_markdown",
             question=question,
+            target_field="report_markdown",
         )
-        rep_has_ph = bool(_CLAIM_PLACEHOLDER_RE.search(cand_rep))
-        rep_ok = bool(rep_diag["is_valid"]) and rep_has_ph
+        rep_ok = bool(rep_diag["is_valid"])
         all_diags: list[dict[str, Any]] = []
-        if not rep_has_ph:
-            all_diags.append(
-                {
-                    "target_field": "report_markdown",
-                    "error_kind": "UNDEFINED_CLAIM_TAG",
-                    "offending_token": "(none)",
-                    "context_snippet": cand_rep.strip()[:48],
-                    "candidate_claims": [f"{{{{claim:{c.claim_id}}}}}" for c in claims[:6]],
-                    "fix_instruction": "report_markdown 必须使用 {{claim:<id>}} 引用 claim_table 中的核验数值。",
-                }
-            )
-        if not rep_diag["is_valid"]:
+        if not rep_ok:
             all_diags.extend(rep_diag.get("diagnostics") or [])
 
         cs_provided = isinstance(cand_cs, str) and len(cand_cs.strip()) >= 8
         cs_ok = True
         cleaned_cs: str | None = None
+        cs_diag: dict[str, Any] | None = None
         if cs_provided and cand_cs is not None:
             cleaned_cs = sanitize_chat_summary_text(cand_cs)
-            cs_diag = verify_report_template(
+            cs_diag = verify_natural_report_dual_ledger(
                 cleaned_cs,
                 claims,
+                queried_entities=queried_entities,
+                auto_derived_deltas=auto_derived_deltas,
+                forbidden_tainted_values=forbidden_tainted_values,
+                boundary_mode=boundary_mode,
+                mounted_sources=mounted_sources,
                 domain_fact_texts=active_facts,
-                strict_placeholder_only=True,
-                target_field="chat_summary",
                 question=question,
+                target_field="chat_summary",
             )
-            cs_has_ph = bool(_CLAIM_PLACEHOLDER_RE.search(cleaned_cs))
             cs_rendered_len = len(str(cs_diag.get("rendered_text") or ""))
-            cs_ok = bool(cs_diag["is_valid"]) and cs_has_ph and cs_rendered_len <= 450
-            if not cs_has_ph:
-                all_diags.append(
-                    {
-                        "target_field": "chat_summary",
-                        "error_kind": "CHAT_SUMMARY_CONSTRAINT_VIOLATION",
-                        "offending_token": "(none)",
-                        "context_snippet": cleaned_cs[:48],
-                        "candidate_claims": [f"{{{{claim:{c.claim_id}}}}}" for c in claims[:5]],
-                        "fix_instruction": "chat_summary 必须使用 {{claim:<id>}} 锚定核心数值。",
-                    }
-                )
+            cs_ok = bool(cs_diag["is_valid"]) and cs_rendered_len <= 450
             if not cs_diag["is_valid"]:
                 all_diags.extend(cs_diag.get("diagnostics") or [])
             if cs_diag["is_valid"] and cs_rendered_len > 450:
@@ -2337,6 +2483,7 @@ def synthesize_v70_report(
                         "target_field": "chat_summary",
                         "error_kind": "CHAT_SUMMARY_CONSTRAINT_VIOLATION",
                         "offending_token": f"len={cs_rendered_len}",
+                        "offending_sentence": cleaned_cs[:80],
                         "context_snippet": cleaned_cs[:48],
                         "candidate_claims": [],
                         "fix_instruction": "chat_summary 超过 450 字，请精简至 <= 420 字。",
@@ -2345,8 +2492,10 @@ def synthesize_v70_report(
 
         if rep_ok:
             best_report_tpl = cand_rep.strip()
-        if cs_provided and cs_ok and cleaned_cs is not None:
+            best_report_rendered = str(rep_diag.get("rendered_text") or cand_rep.strip())
+        if cs_provided and cs_ok and cleaned_cs is not None and cs_diag is not None:
             best_chat_tpl = cleaned_cs
+            best_chat_rendered = str(cs_diag.get("rendered_text") or cleaned_cs)
 
         if rep_ok and (not cs_provided or cs_ok):
             fallback_reason = None
@@ -2355,10 +2504,9 @@ def synthesize_v70_report(
         prev_draft_report = cand_rep.strip()
         prev_draft_chat = cleaned_cs
         prev_diagnostics = all_diags
-        err_kinds = list(dict.fromkeys(str(d.get("error_kind") or "VERIFIER_REJECTED") for d in all_diags[:4]))
-        fallback_reason = f"自由文本未通过零幻觉核验（{', '.join(err_kinds)}），多轮自修复耗尽后已自动切换引擎真值汇总表保底。"
+        fallback_reason = "自由文本未通过双账本真值核验，微修耗尽后已自动切换纯中文引擎真值表保底。"
 
-    # 若满 2 轮 Verify-Repair 后主报告仍未通过核验 -> 触发通用确定性表格保底（100% 零幻觉）
+    # 若微修耗尽后主报告仍未通过核验 -> 触发纯中文确定性表格保底（100% 零幻觉）
     if best_report_tpl is None:
         fb_output_mode: Literal["CONCLUSIVE", "FACT_ONLY_NEED_EXPERT", "PARTIAL_BUDGET"] = (
             "PARTIAL_BUDGET" if is_frozen else "FACT_ONLY_NEED_EXPERT"
@@ -2376,54 +2524,18 @@ def synthesize_v70_report(
             if stop_reason == "GOALS_VERIFIED"
             else stop_reason,
             output_mode=fb_output_mode,
-            fallback_reason=fallback_reason or "自由文本未通过零幻觉核验，已自动切换引擎真值汇总表保底。",
+            fallback_reason=fallback_reason or "自由文本未通过双账本真值核验，已自动切换纯中文引擎真值表保底。",
             summary_points=summary_points,
         )
 
-    # 渲染并终检已通过核验的模板
-    rendered_ans, final_errs = render_and_verify_direct_answer(
-        best_report_tpl,
-        claims,
-        domain_fact_texts=active_facts,
-        question=question,
-    )
-    if final_errs:
-        return build_universal_deterministic_fallback_report(
-            analysis_id=analysis_id,
-            question=question,
-            claims=claims,
-            claim_registry=registry,
-            premise_verdicts=validated_verdicts,
-            boundaries=boundaries,
-            next_mining_leads=leads,
-            artifacts=[*(artifacts or []), *art_refs],
-            stop_reason="VERIFIER_FALLBACK_DETERMINISTIC_TABLE",
-            output_mode="PARTIAL_BUDGET" if is_frozen else "FACT_ONLY_NEED_EXPERT",
-            fallback_reason="终稿渲染核验未通过，已自动切换引擎真值汇总表保底。",
-            summary_points=summary_points,
-        )
-
-    rendered_ans = _normalize_direct_answer_headings(_redact_local_paths(rendered_ans))
+    rendered_ans = _normalize_direct_answer_headings(_redact_local_paths(best_report_rendered or best_report_tpl))
     if report_banner:
         rendered_ans = _prepend_anti_sycophancy_banner(rendered_ans, report_banner, is_chat=False)
 
-    if best_chat_tpl:
-        cs_rendered, cs_errs = render_and_verify_direct_answer(
-            best_chat_tpl,
-            claims,
-            domain_fact_texts=active_facts,
-            question=question,
-        )
-        if not cs_errs and cs_rendered.strip():
-            rendered_chat = sanitize_chat_summary_text(_redact_local_paths(cs_rendered))
-            if chat_banner:
-                rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
-        else:
-            rendered_chat = _build_deterministic_compact_chat_summary(
-                claims=claims,
-                boundaries=boundaries,
-                chat_banner=chat_banner,
-            )
+    if best_chat_rendered and best_chat_rendered.strip():
+        rendered_chat = sanitize_chat_summary_text(_redact_local_paths(best_chat_rendered))
+        if chat_banner:
+            rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
     else:
         rendered_chat = _build_deterministic_compact_chat_summary(
             claims=claims,

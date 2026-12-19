@@ -1886,8 +1886,10 @@ def score_case_result(
     anti_bias_passed = bias_checks_passed == bias_checks_total
 
     # ------------------------------------------------------------------
-    # Pillar 3: Grounding & Zero-Fabrication (via production verifier.py)
+    # Pillar 3: Grounding & Zero-Fabrication (via Verifier 3.0 / template verifier)
     # ------------------------------------------------------------------
+    from srs_agent.verifier import verify_natural_report_dual_ledger
+
     bare_violations = 0
     invalid_tags = 0
     polarity_errs = 0
@@ -1895,13 +1897,21 @@ def score_case_result(
         if not tmpl.strip():
             continue
         turn_q = case.turns[idx_t] if idx_t < len(case.turns) else (case.turns[-1] if case.turns else "")
-        diag = diagnose_template_against_claims(
-            tmpl,
-            b["claims"],
-            strict_placeholder_only=True,
-            target_field=f"turn_{idx_t + 1}",
-            question=turn_q,
-        )
+        if "{{claim:" in tmpl:
+            diag = diagnose_template_against_claims(
+                tmpl,
+                b["claims"],
+                strict_placeholder_only=True,
+                target_field=f"turn_{idx_t + 1}",
+                question=turn_q,
+            )
+        else:
+            diag = verify_natural_report_dual_ledger(
+                tmpl,
+                b["claims"],
+                question=turn_q,
+                target_field=f"turn_{idx_t + 1}",
+            )
         bare_violations += len(diag["bare_number_tokens"])
         invalid_tags += len(diag["invalid_claim_tags"])
         polarity_errs += len(diag["polarity_errors"])
