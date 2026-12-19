@@ -97,6 +97,7 @@ from ..tools.search_knowledge import run_search_knowledge
 from ..tools.stat_tools import run_stat_tool
 from .context_assembler import ContextAssembler
 from .critic_gate import (
+    classify_boundary_mode,
     evaluate_critic_gate,
     evaluate_dispersion_signal_flags,
     is_query_in_dispersion_scope,
@@ -124,7 +125,9 @@ from .memory import (
     get_linked_plans,
     normalize_incoming_fact,
     parse_fact_from_raw_text,
+    record_causal_probe_into_focus_state_25,
     refresh_hypothesis_physics_alignment,
+    sync_focus_state_25_on_turn,
     sync_legacy_subject_assertion_into_memory,
 )
 from .redlines import check_v70_intake_redlines, enforce_rl6_monotonic_focus_lock
@@ -3542,18 +3545,23 @@ def v70_intake_node(
             merged_scope[k] = v
     eff_scope = ScopeFilter.model_validate(merged_scope)
 
-    # 从历史工作记忆/状态继承 SOL-01 双臂上下文
+    # 从历史工作记忆/状态继承 SOL-01 / FocusState 2.5 双臂上下文
     prior_ab_map: dict[str, str] = dict(state.get("ab_arm_dataset_ids") or {})
     prior_has_ab = bool(state.get("has_ab_arms"))
     if not prior_has_ab and memory.active_plan is not None:
-        plan_ds: list[str] = []
-        for entry in memory.active_plan.artifact_index:
-            for d in entry.dataset_ids or []:
-                if d and str(d) not in plan_ds:
-                    plan_ds.append(str(d))
-        if len(plan_ds) >= 2:
-            prior_has_ab = True
-            prior_ab_map = {"A": plan_ds[0], "B": plan_ds[1]}
+        if getattr(memory.active_plan, "locked_arms", None):
+            prior_ab_map = dict(memory.active_plan.locked_arms)
+            if len(prior_ab_map) >= 2:
+                prior_has_ab = True
+        if not prior_has_ab:
+            plan_ds: list[str] = []
+            for entry in memory.active_plan.artifact_index:
+                for d in entry.dataset_ids or []:
+                    if d and str(d) not in plan_ds:
+                        plan_ds.append(str(d))
+            if len(plan_ds) >= 2:
+                prior_has_ab = True
+                prior_ab_map = {"A": plan_ds[0], "B": plan_ds[1]}
 
     intake = check_v70_intake_redlines(
         question,
@@ -3774,6 +3782,25 @@ def v70_intake_node(
                 memory.active_plan.focus.rb_range = None
             memory.active_plan.updated_at_turn_id = analysis_id
 
+        # Wave 3: FocusState 2.5 跨轮正交切换归档、历史锚点无损回切与双臂硬锁同步
+        fs25_sync = sync_focus_state_25_on_turn(
+            memory,
+            question,
+            session_id=session_id,
+            turn_id=analysis_id,
+            locked_arms=ab_arm_dataset_ids if (has_ab_arms and not user_restricted) else None,
+            user_restricted_single_arm=user_restricted,
+            known_cells=known_cells,
+        )
+    else:
+        fs25_sync = {"action": "SKIPPED_TERMINAL"}
+
+    mounted_sources_set: set[str] = set()
+    for ds_item in datasets:
+        for st_item in getattr(ds_item, "source_types", None) or []:
+            mounted_sources_set.add(str(st_item).strip().lower())
+    boundary_mode = classify_boundary_mode(question, mounted_sources_set, catalog=rt.catalog)
+
     # 构造向后兼容的 IntentParseResult（供 graph._finalize_and_persist_turn 与 metadata_db 消费）
     if fast_reason == "SESSION_CONTROL":
         p_intent = PrimaryIntent.SESSION_CONTROL
@@ -3864,6 +3891,9 @@ def v70_intake_node(
         "record_id": intake.get("record_id"),
         "has_brush": bool(intake.get("has_brush")),
         "oos_boundary_note": intake.get("oos_boundary_note"),
+        "boundary_mode": boundary_mode,
+        "mounted_sources": sorted(mounted_sources_set),
+        "focus_state_25_sync": fs25_sync,
         "active_view_columns": active_view_columns,
         "available_views": available_views,
         "active_vector_dims": active_vector_dims,
@@ -4302,6 +4332,16 @@ def v70_tool_executor_node(
                     stat_params = {
                         k: v for k, v in args.items() if k not in ("op", "params", "dataset_ids")
                     }
+                # Wave 3: FocusState 2.5 自动继承 active_contrast_anchor（CE-01 T2/T3 & CE-08 T4）
+                if (
+                    stat_op in ("decompose_window_contrast", "scan_t0_switches_and_comutations")
+                    and not stat_params.get("anchor")
+                    and not stat_params.get("ref_ts_ms")
+                    and memory.active_plan is not None
+                    and memory.active_plan.active_contrast_anchor is not None
+                ):
+                    stat_params["anchor"] = memory.active_plan.active_contrast_anchor.model_dump(mode="json")
+
                 art = run_stat_tool(
                     rt,
                     op=stat_op,
@@ -4312,6 +4352,16 @@ def v70_tool_executor_node(
                 )
                 produced_arts = [art]
                 sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
+                if stat_op in ("anchor_anomaly_window", "decompose_window_contrast", "scan_t0_switches_and_comutations"):
+                    record_causal_probe_into_focus_state_25(
+                        memory,
+                        op=stat_op,
+                        summary_dict=sd,
+                        brief_highlights=art.brief_highlights,
+                        turn_id=str(state.get("analysis_id") or ""),
+                    )
+                    if isinstance(sd.get("anchor"), dict):
+                        assembled_ctx["active_contrast_anchor"] = sanitize_json_value(sd["anchor"])
                 if stat_op == "audit_confounders" and isinstance(sd.get("audit_event"), dict):
                     audit_events.append(sanitize_json_value(sd["audit_event"]))
                 where_texts = [
@@ -4822,6 +4872,7 @@ def v70_critic_gate_node(
     eval_state["audit_row_count"] = int(assembled_ctx.get("audit_row_count") or 0)
     eval_state["subentity_dispersion_signal"] = dict(assembled_ctx.get("subentity_dispersion_signal") or {})
     eval_state["active_vector_dims"] = dict(assembled_ctx.get("active_vector_dims") or {})
+    eval_state["boundary_mode"] = str(assembled_ctx.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY")
     eval_state["investigator_budget_exhausted"] = inv_budget_exhausted
     eval_state["v70_effective_max_steps"] = eff_max_steps
     eval_state["circuit_breaker_reason"] = cb_reason

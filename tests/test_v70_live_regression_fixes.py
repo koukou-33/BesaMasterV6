@@ -335,8 +335,8 @@ def test_p0_3_claim_registry_isolates_multiple_sql_artifacts_without_overwrite(t
 
 def test_p0_4_budget_convergence_and_no_futile_loopback() -> None:
     s = AppSettings()
-    assert s.v70_max_steps_standard == 4
-    assert s.v70_max_llm_calls_standard == 6
+    assert s.v70_max_steps_standard == 8
+    assert s.v70_max_llm_calls_standard == 12
     assert DEFAULT_MAX_TOOL_RESULT_CHARS == 1800
 
     # Budget hint stays valid JSON inside role='tool' content

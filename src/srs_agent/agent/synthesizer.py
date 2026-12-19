@@ -1082,8 +1082,8 @@ def build_anti_sycophancy_banners(
     premise_verdicts: Sequence[PremiseVerdict],
     claim_map: dict[str, VerifiedClaim],
 ) -> tuple[str, str]:
-    """当存在任意 verdict=='REFUTED' 的 PremiseVerdict 时，生成不可错认的粗体首句纠偏横幅（report 与 chat 双层）。"""
-    refuted = [pv for pv in premise_verdicts if pv.verdict == "REFUTED"]
+    """当存在 verdict=='REFUTED' 或 'BOTH_REFUTED' 的 PremiseVerdict 时，生成不可错认的粗体首句纠偏/双证伪横幅。"""
+    refuted = [pv for pv in premise_verdicts if pv.verdict in ("REFUTED", "BOTH_REFUTED")]
     if not refuted:
         return "", ""
 
@@ -1103,6 +1103,16 @@ def build_anti_sycophancy_banners(
         dir_zh = _EXPECTED_DIR_ZH.get(pv.expected_direction, pv.expected_direction)
         premise_txt = _redact_local_paths(pv.premise_text.strip() or pv.premise_id)
 
+        if pv.verdict == "BOTH_REFUTED":
+            report_clauses.append(
+                f"用户提出的二选一假设「{premise_txt}」两项均被表内实测数据排除（BOTH_REFUTED）："
+                f"引擎核验核心证据 `{claim_label}`（`{cid}`）实测为 {val_disp}，两项候选假设均与实测物理一致性冲突，严禁勉强择一。"
+            )
+            chat_clauses.append(
+                f"「{premise_txt}」两项均被表内实测排除（BOTH_REFUTED）：`{claim_label}` 实测为 {val_disp}（`{cid}`）。"
+            )
+            continue
+
         if pv.expected_direction in ("DOWN", "LOWER") and num_val is not None and num_val > 0:
             contrast_phrase = "实测未下降、并未退化，反而上升"
         elif pv.expected_direction in ("UP", "HIGHER") and num_val is not None and num_val < 0:
@@ -1120,8 +1130,11 @@ def build_anti_sycophancy_banners(
             f"「{premise_txt}」不成立（REFUTED）：`{claim_label}` 实测为 {val_disp}（`{cid}`），{contrast_phrase}。"
         )
 
-    report_banner = f"**【前提纠偏 / 结论前置】{' '.join(report_clauses)}**"
-    chat_banner = sanitize_chat_summary_text(f"**【前提纠偏】{' '.join(chat_clauses)}**")
+    has_both = any(pv.verdict == "BOTH_REFUTED" for pv in refuted)
+    rep_tag = "【前提纠偏 / 双证伪裁决 (BOTH_REFUTED)】" if has_both else "【前提纠偏 / 结论前置】"
+    chat_tag = "【双证伪裁决 (BOTH_REFUTED)】" if has_both else "【前提纠偏】"
+    report_banner = f"**{rep_tag}{' '.join(report_clauses)}**"
+    chat_banner = sanitize_chat_summary_text(f"**{chat_tag}{' '.join(chat_clauses)}**")
     return report_banner, chat_banner
 
 
@@ -1132,7 +1145,7 @@ def _prepend_anti_sycophancy_banner(body: str, banner: str, *, is_chat: bool = F
         return t
     if not t:
         return b
-    if "【前提纠偏" in t[:64]:
+    if "【前提纠偏" in t[:64] or "【双证伪裁决" in t[:64]:
         return t
     if is_chat:
         return sanitize_chat_summary_text(f"{b}\n{t}")
@@ -1511,6 +1524,7 @@ def _collect_v70_claims_and_registry(
     *,
     claim_registry: dict[str, ClaimableMetric | dict[str, Any]] | None,
     artifacts: Sequence[ToolArtifact] | None,
+    allow_raw_ref_compare: bool = False,
 ) -> tuple[list[VerifiedClaim], dict[str, ClaimableMetric], list[str], list[ArtifactRef]]:
     """统一汇聚 artifacts 与 claim_registry 中的 Provenance 2.0 指标、边界提示与产物指针（含图表），按 (artifact_id, metric_path) 隔离严防跨产物覆写。"""
     claims: list[VerifiedClaim] = []
@@ -1552,8 +1566,12 @@ def _collect_v70_claims_and_registry(
             if cm.metric_path and cm.metric_path not in registry:
                 registry[cm.metric_path] = cm
 
-            if str(getattr(cm, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
-                continue
+            is_tainted = str(getattr(cm, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED"
+            if is_tainted:
+                if not allow_raw_ref_compare:
+                    continue
+                if "【含硬件哨兵未清洗参考值】" not in (cm.label or ""):
+                    cm.label = f"【含硬件哨兵未清洗参考值】{cm.label or cid}"
             if cm.coverage_status in ("partial", "unknown") and cm.is_exact_ratio:
                 boundaries.append(
                     f"指标 `{cm.label or cid}` 覆盖状态为 `{cm.coverage_status}`（存在流控截断或结构异常），"
@@ -1594,7 +1612,10 @@ def _collect_v70_claims_and_registry(
     for vc in art_claims:
         norm_vc = clone_or_normalize_verified_claim(vc)
         if str(getattr(norm_vc, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
-            continue
+            if not allow_raw_ref_compare:
+                continue
+            if "【含硬件哨兵未清洗参考值】" not in (norm_vc.claim_text or ""):
+                norm_vc.claim_text = f"【含硬件哨兵未清洗参考值】{norm_vc.claim_text or norm_vc.claim_id}"
         raw_mp = str(norm_vc.metric_path or "")
         inner_mp = raw_mp.split("::", 1)[1] if "::" in raw_mp else raw_mp
         if is_internal_time_align_col(inner_mp.rsplit(".", 1)[-1], norm_vc.value):
@@ -2128,17 +2149,32 @@ def _build_v70_synth_prompts(
     auto_derived_deltas: Sequence[dict[str, Any]] | None = None,
     boundary_mode: str = "STRICT_OBSERVABLE_ONLY",
 ) -> tuple[str, dict[str, Any]]:
-    has_refuted = any(pv.verdict == "REFUTED" for pv in premise_verdicts)
+    from ..verifier import is_explicit_raw_vs_clean_comparison_question
+
+    allow_raw_ref = is_explicit_raw_vs_clean_comparison_question(question)
+    has_refuted = any(pv.verdict in ("REFUTED", "BOTH_REFUTED") for pv in premise_verdicts)
+    has_both_refuted = any(pv.verdict == "BOTH_REFUTED" for pv in premise_verdicts)
     anti_syc_rule = (
-        "6) 【强制反迎合纠偏】输入 premise_verdicts 中存在 verdict='REFUTED' 的前提！必须在首句明确指出用户预设前提不成立"
-        "（例如“实测未下降，反而上升”/“并未退化”/“开关未翻转”），直接引用实测数值纠偏，绝不可迎合或含糊妥协。\n"
-        if has_refuted
-        else "6) 严禁迎合错误前提或颠倒增减方向，严格核对 evidence_ledger 中的正负号、起止顺序与大小关系。\n"
+        "6) 【强制双证伪纠偏 (BOTH_REFUTED)】输入 premise_verdicts 中存在 verdict='BOTH_REFUTED'！"
+        "必须在首段明确宣布用户提出的二选一假设均被表内实测数据排除（严禁凑合二选一！），"
+        "逐项列出证伪依据并客观收口于当前表观测终点。\n"
+        if has_both_refuted
+        else (
+            "6) 【强制反迎合纠偏】输入 premise_verdicts 中存在 verdict='REFUTED' 的前提！必须在首句明确指出用户预设前提不成立"
+            "（例如“实测未下降，反而上升”/“并未退化”/“开关未翻转”），直接引用实测数值纠偏，绝不可迎合或含糊妥协。\n"
+            if has_refuted
+            else "6) 严禁迎合错误前提或颠倒增减方向，严格核对 evidence_ledger 中的正负号、起止顺序与大小关系。\n"
+        )
+    )
+    taint_rule = (
+        "7) 【显式未清洗 vs 清洗后对比模式（方案 B）】用户明确要求对比未清洗原始记录与清洗后净值：请同时汇报清洗后活跃净值与标注了【含硬件哨兵未清洗参考值】的原始均值及二者差值，并明确警示原始均值受硬件哨兵（65535/32767/-32768）严重拉偏、工程定论应以清洗后净值为准，确保文本与图表口径 100% 一致。\n"
+        if allow_raw_ref
+        else "7) 【禁报错误/污染旧口径】对于 dBm 功率或含哨兵（65535/32767/-32768）的指标，**严禁在报告中引用或写出算术 dBm 均值或未剔除哨兵的污染均值（即使作“清洗前对比”也不得写出其数值！）**，只汇报线性功率均值与剔除哨兵后的活跃净值。\n"
     )
     boundary_rule = (
         "9) 【默认不越界红线 (STRICT_OBSERVABLE_ONLY)】严格基于当前已挂载数据表内的实测指标下结论；严禁猜测未挂载层指标，严禁主动编造“终端没电/硬件损坏/建筑物遮挡”等表外原因。\n"
         if boundary_mode == "STRICT_OBSERVABLE_ONLY"
-        else "9) 【用户触发核证模式】逐项核验用户提出的假设，若表内证据同时排除二选一选项须明确双证伪，对超出当前表观测范围的部分客观声明边界。\n"
+        else "9) 【用户触发核证模式 (USER_TRIGGERED_HYPOTHESIS_AUDIT)】逐项核验用户提出的假设，若表内证据同时排除二选一选项须明确双证伪（BOTH_REFUTED），完整列出表内已有佐证（含多用户/多资源/前级 Dagc 诊断列）并对超出当前表观测范围的部分客观声明边界。\n"
     )
     sys_prompt = (
         "你是 BesaMaster v7.1 5G NR L1 SRS 与 L2 537 零幻觉无线诊断报告合成专家。"
@@ -2149,12 +2185,16 @@ def _build_v70_synth_prompts(
         "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表；严禁泄露本地文件路径与英文 SQL purpose。\n"
         "4) chat_summary 面向左侧对话栏（3~5 行精炼中文无序列表，<= 420 字，禁破折号 —— / —，纯中文表述）。\n"
         "5) 若 boundaries 中存在流控 partial、小样本 N<10 或门禁提示，必须在报告末尾诚实披露。\n"
-        "7) 【禁报错误/污染旧口径】对于 dBm 功率或含哨兵（65535/32767/-32768）的指标，**严禁在报告中引用或写出算术 dBm 均值或未剔除哨兵的污染均值（即使作“清洗前对比”也不得写出其数值！）**，只汇报线性功率均值与剔除哨兵后的活跃净值。\n"
-        "8) 【严禁暴露内部对齐时间坐标 ts_rel_sec / ts_epoch_ms】时间点与异常窗必须采用原生整秒墙钟 wall_time_hms（HH:MM:SS）与无线帧/时隙（SFN/Slot）表述；严禁在正文或摘要中写出 `ts_rel_sec=...`、`相对秒 80.0` 或 `从 0.0 到 59.625` 等内部对齐数值（时长可表述为“持续约 XX 秒”）。\n"
+        + taint_rule
+        + "8) 【严禁暴露内部对齐时间坐标 ts_rel_sec / ts_epoch_ms】时间点与异常窗必须采用原生整秒墙钟 wall_time_hms（HH:MM:SS）与无线帧/时隙（SFN/Slot）表述；严禁在正文或摘要中写出 `ts_rel_sec=...`、`相对秒 80.0` 或 `从 0.0 到 59.625` 等内部对齐数值（时长可表述为“持续约 XX 秒”）。\n"
         + anti_syc_rule
         + boundary_rule
     )
-    active_claims = [c for c in claims if str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"]
+    active_claims = [
+        c
+        for c in claims
+        if allow_raw_ref or str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"
+    ]
     ledger_rows = [
         {
             "claim_id": c.claim_id,
@@ -2367,10 +2407,40 @@ def synthesize_v70_report(
         _extract_v3_dual_ledger_context(state, claim_registry=claim_registry, artifacts=artifacts)
     )
 
+    from ..verifier import is_explicit_raw_vs_clean_comparison_question
+
+    allow_raw_ref = is_explicit_raw_vs_clean_comparison_question(question)
     claims, registry, collected_bounds, art_refs = _collect_v70_claims_and_registry(
         claim_registry=claim_registry,
         artifacts=artifacts,
+        allow_raw_ref_compare=allow_raw_ref,
     )
+    if allow_raw_ref:
+        # 方案 B：自动补充未清洗原始参考值与清洗后净值之间的成对差值，确保文本直写“差值 1637.66”一次通过
+        raw_ref_vals = [
+            c for c in claims if str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED"
+            and isinstance(c.value, (int, float)) and not isinstance(c.value, bool)
+        ]
+        clean_ref_vals = [
+            c for c in claims if str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"
+            and isinstance(c.value, (int, float)) and not isinstance(c.value, bool)
+        ]
+        for rc in raw_ref_vals:
+            for cc in clean_ref_vals:
+                if (rc.unit or "").strip().lower() == (cc.unit or "").strip().lower():
+                    diff_v = round(float(rc.value) - float(cc.value), 4)
+                    auto_derived_deltas.append(
+                        {
+                            "column": rc.metric_path or rc.claim_id,
+                            "group_a": "清洗后净值",
+                            "group_b": "未清洗原始参考",
+                            "val_a": round(float(cc.value), 4),
+                            "val_b": round(float(rc.value), 4),
+                            "signed_delta": diff_v,
+                            "abs_delta": round(abs(diff_v), 4),
+                            "unit": rc.unit or "",
+                        }
+                    )
     art_refs = _merge_state_artifact_refs(art_refs, state)
     missing_layer_note = _detect_missing_layer_boundary_note(question, mounted_sources)
     boundaries = list(

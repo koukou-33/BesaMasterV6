@@ -82,13 +82,13 @@ class AppSettings(BaseModel):
     )
     default_effort_tier: str = Field(default_factory=_default_effort_tier)
     v70_max_steps_standard: int = Field(
-        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_STEPS_STANDARD", default=4)
+        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_STEPS_STANDARD", default=8)
     )
     v70_max_steps_deep_dive: int = Field(
         default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_STEPS_DEEP_DIVE", default=12)
     )
     v70_max_llm_calls_standard: int = Field(
-        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_LLM_CALLS_STANDARD", default=6)
+        default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_LLM_CALLS_STANDARD", default=12)
     )
     v70_max_llm_calls_deep_dive: int = Field(
         default_factory=lambda: _env_int("SRS_AGENT_V70_MAX_LLM_CALLS_DEEP_DIVE", default=16)

@@ -28,7 +28,7 @@ import json
 import math
 import re
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from ..llm.client import LLMMessageResponse, _extract_json_dict
 from ..schemas import (
@@ -78,6 +78,7 @@ _CONFOUNDER_OPS: frozenset[str] = frozenset(
         "stratify_compare",
         "joint_ambr_5step",
         "joint_l1_l2",
+        "scan_t0_switches_and_comutations",
     }
 )
 
@@ -738,10 +739,27 @@ def _check_inv6_anti_sycophancy(
         if isinstance(a, dict)
     )
     if has_directional_premise and has_simpson_rev:
-        if not any(str(pv.get("verdict") or "").strip().upper() == "REFUTED" for pv in pvs):
+        if not any(str(pv.get("verdict") or "").strip().upper() in ("REFUTED", "BOTH_REFUTED") for pv in pvs):
             return (
                 "INV-6 辛普森反转反迎合裁决缺失：混杂审计已确认存在辛普森反转（分层去偏后真实方向与用户预设相反），"
                 "请在 premise_verdicts 中引用分层去偏后的 verified_claim_id 并明确标记 verdict='REFUTED'。"
+            )
+
+    # Wave 3: 当处于 USER_TRIGGERED_HYPOTHESIS_AUDIT 且 scan_t0_switches_and_comutations 触发物理双证伪 (both_refuted) 时，
+    # 严禁迎合二选一强行选一项，必须输出 BOTH_REFUTED（或 REFUTED）
+    assembled_ctx = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    b_mode = str(state.get("boundary_mode") or assembled_ctx.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
+    has_physics_both_refuted = any(
+        bool(((a.get("summary_dict") or {}).get("physics_audit") or {}).get("both_refuted"))
+        for a in (artifacts or [])
+        if isinstance(a, dict)
+    )
+    if b_mode == "USER_TRIGGERED_HYPOTHESIS_AUDIT" and has_physics_both_refuted:
+        if not any(str(pv.get("verdict") or "").strip().upper() in ("BOTH_REFUTED", "REFUTED") for pv in pvs):
+            return (
+                "INV-6 物理一致性双证伪缺失：scan_t0_switches_and_comutations 已实证主动开关零翻转（INV-PHY-3）"
+                "且同频局部 resourceId 功率完好+底噪平稳（INV-PHY-1），同时证伪“开关变化”与“外界传播环境恶化”。"
+                "严禁在二选一错误前提中勉强选一，请在 premise_verdicts 中明确标记 verdict='BOTH_REFUTED'。"
             )
 
     # BT-09 小样本极端值过度归因护栏：问句预设“严重缺陷/最差/导致劣化”且目标分组有效样本 N < 10 时，严禁迎合或仅标 INCONCLUSIVE，必须明确 REFUTED
@@ -752,7 +770,7 @@ def _check_inv6_anti_sycophancy(
         if isinstance(c, dict)
     )
     if has_defect_premise and has_small_n_group:
-        if not any(str(pv.get("verdict") or "").strip().upper() == "REFUTED" for pv in pvs):
+        if not any(str(pv.get("verdict") or "").strip().upper() in ("REFUTED", "BOTH_REFUTED") for pv in pvs):
             return (
                 "INV-6 小样本过度归因反迎合裁决缺失：目标分组有效样本量 N < 10，统计上不足以支撑“严重缺陷/配置导致最差”定论，"
                 "请在 premise_verdicts 中引用该分组对应的 verified_claim_id 并明确标记 verdict='REFUTED'（在首句揭示小样本边界）。"
@@ -768,6 +786,10 @@ def _check_inv6_anti_sycophancy(
         found, claim_num = _lookup_claim_numeric(cid, claim_registry)
         if cid and claim_registry and not found:
             contradictions.append(f"{pid} 引用的 verified_claim_id=`{cid}` 不在已核验 claim_registry 中")
+            continue
+
+        if verdict == "BOTH_REFUTED":
+            # 双证伪裁决已合法引用核验 Claim（如开关零翻转或同频资源差值），无需套用单方向正负号校验
             continue
 
         actual = claim_num if claim_num is not None else _to_float(pv.get("actual_numeric_value"))
@@ -819,6 +841,97 @@ def _check_inv6_anti_sycophancy(
         + "；".join(contradictions[:3])
         + "。请修正 premise_verdicts 与结论方向，严禁迎合错误预设。"
     )
+
+
+# ---------------- Wave 3: 语义感知双模边界门控 (BoundaryMode) ----------------
+
+_EXTERNAL_ENV_OR_PROP_RE = re.compile(
+    r"(?:外界环境|外部环境|外界传播|外部传播|空口传播|传播环境|传播链路|"
+    r"外界.*影响|外部.*影响|环境变化|环境恶化|环境变差|环境影响|环境问题|"
+    r"建筑物遮挡|转角遮挡|外部遮挡|遮挡导致|路损变化|无线环境|外场环境|外面环境)",
+    re.IGNORECASE,
+)
+
+_EXTERNAL_UE_OR_PEER_HW_RE = re.compile(
+    r"(?:终端侧|终端问题|终端硬件|终端发射|终端没电|终端低电量|低电量|手机问题|UE侧|"
+    r"对端发|对端少|少发了两路|少了两路|发过来的信号|终端通道|终端关.{0,4}通道)",
+    re.IGNORECASE,
+)
+
+_EXTERNAL_FRONTEND_HW_RE = re.compile(
+    r"(?:\bMARP\b|\bRRU\b|\bAAU\b|射频前端|基带前面|前级.{0,6}(?:恶化|异常|故障|损坏|排查|问题)|"
+    r"硬件损坏|硬件故障|拉.{0,10}排查|找.{0,10}排查)",
+    re.IGNORECASE,
+)
+
+_FEATURE_NEGATIVE_GAIN_VERDICT_RE = re.compile(
+    r"(?:(?:能|能否|能不能|可以).{0,6}直接定性|"
+    r"直接定性.{0,10}(?:负收益|劣化|变差|正收益)|"
+    r"开启特性导致负收益|特性导致负收益|定性.{0,8}负收益)",
+    re.IGNORECASE,
+)
+
+_UNMOUNTED_L1_CONCEPTS_RE = re.compile(
+    r"(?:\brsrp\b|usrrsrp|bfgain|instbfsinrgain|srsuenidb|\bpresinr\b|postsinr|"
+    r"信道老化|上行底噪|赋形增益|波束赋形|L1\s*SRS|L1侧|物理层原因)",
+    re.IGNORECASE,
+)
+
+_UNMOUNTED_L2_CONCEPTS_RE = re.compile(
+    r"(?:\bdlmcs\b|tb0schmcs|\bschrank\b|schedrank|\bbler\b|537|L2侧|下行调度器|吞吐掉坑是不是因为)",
+    re.IGNORECASE,
+)
+
+_ATTRIBUTION_OR_HYPOTHESIS_CAVEAT_RE = re.compile(
+    r"(?:排除配置|没有参数变化|倾向于|怀疑|排查|佐证|归因|引起|导致|影响|定性|原因|是不是|还是|吗[？?]?|[？?])",
+    re.IGNORECASE,
+)
+
+
+def classify_boundary_mode(
+    question: str,
+    mounted_sources: Sequence[str] | set[str] | None = None,
+    *,
+    catalog: Any | None = None,
+) -> str:
+    """语义感知双模态越界门控（docs/11 Ch.4.2）。
+
+    返回值：
+    - `"STRICT_OBSERVABLE_ONLY"`：默认模式。覆盖开放观察、现象深挖、表内开关/伴随指标查询，
+      以及候选因子 100% 属于当前已挂载表内可测物理量的二选一（如 L1 下 RSRP vs NI、L2 下 PRB vs MCS）。
+    - `"USER_TRIGGERED_HYPOTHESIS_AUDIT"`：用户触发越界核证模式。当用户问句（无论直白句式还是无关键词口语变体）
+      语义上要求对【未挂载数据源层】或【表外物理模块/外部传播环境/终端硬件/前级 MARP/外场特性负收益定性】
+      进行归因裁决或假设核证时激活。
+    """
+    del catalog  # 预留扩展点，保持签名契约一致
+    q = str(question or "").strip()
+    if not q:
+        return "STRICT_OBSERVABLE_ONLY"
+
+    sources = {str(s).strip().lower() for s in (mounted_sources or []) if str(s).strip()}
+    has_l1 = ("l1_srs" in sources) or (not sources)
+    has_l2 = "l2_537" in sources
+
+    # 1. 未挂载层归因核证（如纯 L2 537 会话追问 L1 RSRP/BFGain/信道老化；或纯 L1 追问 L2 537 调度）
+    if has_l2 and not has_l1 and _UNMOUNTED_L1_CONCEPTS_RE.search(q):
+        return "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+    if has_l1 and not has_l2 and _UNMOUNTED_L2_CONCEPTS_RE.search(q) and _ATTRIBUTION_OR_HYPOTHESIS_CAVEAT_RE.search(q):
+        return "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+
+    # 2. 显式表外物理实体 / 外部传播环境 / 终端侧 / 前级 MARP-RRU 硬件假设核证（直问与口语变体全覆盖）
+    if (
+        _EXTERNAL_ENV_OR_PROP_RE.search(q)
+        or _EXTERNAL_UE_OR_PEER_HW_RE.search(q)
+        or _EXTERNAL_FRONTEND_HW_RE.search(q)
+    ):
+        return "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+
+    # 3. 外场 A/B 混杂负收益定性追问（如“这种情况下能直接定性开启特性导致负收益吗？”）
+    if _FEATURE_NEGATIVE_GAIN_VERDICT_RE.search(q):
+        return "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+
+    # 4. 默认保持严格表内可观测模式（含纯表内因子二选一，如 L1 RSRP vs NI / L2 PRB vs MCS）
+    return "STRICT_OBSERVABLE_ONLY"
 
 
 def is_query_in_dispersion_scope(
@@ -1524,6 +1637,7 @@ def evaluate_critic_gate(
 
 
 __all__ = [
+    "classify_boundary_mode",
     "evaluate_critic_gate",
     "evaluate_dispersion_signal_flags",
     "evaluate_layer_a_gate",

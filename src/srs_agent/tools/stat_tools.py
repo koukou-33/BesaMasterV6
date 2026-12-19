@@ -81,6 +81,14 @@ STAT_TOOL_OPS: tuple[str, ...] = (
     "domain_workflow",
 )
 
+CAUSAL_PROBE_OPS: tuple[str, ...] = (
+    "anchor_anomaly_window",
+    "decompose_window_contrast",
+    "scan_t0_switches_and_comutations",
+)
+
+ALL_STAT_TOOL_OPS: tuple[str, ...] = STAT_TOOL_OPS + CAUSAL_PROBE_OPS
+
 MAX_STAT_CLAIMS: int = 24
 MAX_DOMAIN_WORKFLOW_CLAIMS: int = 200
 
@@ -4325,8 +4333,8 @@ def run_stat_tool(
     """v7.0-Lean 参数化确定性统计工具统一调度入口（支持 6 大正交统计原语）。"""
     t0 = time.perf_counter()
     clean_op = str(op or "").strip()
-    if clean_op not in STAT_TOOL_OPS:
-        raise ValueError(f"未知 stat_tool 算子 {op!r}（允许值: {STAT_TOOL_OPS}）")
+    if clean_op not in ALL_STAT_TOOL_OPS:
+        raise ValueError(f"未知 stat_tool 算子 {op!r}（允许值: {ALL_STAT_TOOL_OPS}）")
 
     eff_params = dict(params or {})
     norm_mounts = _normalize_mounts(mounts)
@@ -4345,6 +4353,46 @@ def run_stat_tool(
         return cached
 
     digest = _compact_digest(clean_op, eff_params)
+
+    if clean_op in CAUSAL_PROBE_OPS:
+        from .causal_probes import (
+            exec_anchor_anomaly_window,
+            exec_decompose_window_contrast,
+            exec_scan_t0_switches_and_comutations,
+        )
+
+        if clean_op == "anchor_anomaly_window":
+            return exec_anchor_anomaly_window(
+                rt,
+                dataset_ids=dataset_ids,
+                params=eff_params,
+                mounts=norm_mounts,
+                scope=norm_scope,
+                qfp=qfp,
+                digest=digest,
+                t0=t0,
+            )
+        if clean_op == "decompose_window_contrast":
+            return exec_decompose_window_contrast(
+                rt,
+                dataset_ids=dataset_ids,
+                params=eff_params,
+                mounts=norm_mounts,
+                scope=norm_scope,
+                qfp=qfp,
+                digest=digest,
+                t0=t0,
+            )
+        return exec_scan_t0_switches_and_comutations(
+            rt,
+            dataset_ids=dataset_ids,
+            params=eff_params,
+            mounts=norm_mounts,
+            scope=norm_scope,
+            qfp=qfp,
+            digest=digest,
+            t0=t0,
+        )
 
     if clean_op == "compare_groups":
         return _exec_compare_groups(
@@ -4415,6 +4463,8 @@ def run_stat_tool(
 
 __all__ = [
     "STAT_TOOL_OPS",
+    "CAUSAL_PROBE_OPS",
+    "ALL_STAT_TOOL_OPS",
     "run_stat_tool",
     "mann_whitney_u_test",
     "ks_2samp_test",

@@ -208,6 +208,91 @@ def validate_knowledge_assets(assets_root: Path) -> list[str]:
                     if not isinstance(code_ref, str) or not code_ref.strip():
                         errors.append(f"{label}: CODE_VERIFIED 数组族必须声明非空字符串 code_ref")
 
+    # 1.5 校验信号链物理本体 signal_chain_ontology.yaml（v7.1 Gate 1）
+    ontology_path = assets_root / "field_catalog" / "signal_chain_ontology.yaml"
+    if ontology_path.exists():
+        ont = yaml.safe_load(ontology_path.read_text(encoding="utf-8")) or {}
+        valid_directions = {
+            "HIGHER_IS_BETTER",
+            "LOWER_IS_BETTER",
+            "CLOSER_TO_ZERO_IS_BETTER",
+            "NEUTRAL_STATE",
+        }
+        expected_causal_roles = {
+            "STATIC_CONFIG_SWITCH",
+            "RUNTIME_PASSIVE_FLAG",
+            "CHANNEL_SIGNAL_AND_NI",
+            "FRONT_END_DIAGNOSTIC",
+            "BEAMFORMING_GAIN_SINR",
+            "L2_LINK_ADAPTATION_SCHED",
+        }
+        causal_roles = ont.get("causal_roles") or {}
+        if not isinstance(causal_roles, dict):
+            errors.append(f"{ontology_path}: causal_roles 必须为映射对象")
+        else:
+            missing_roles = sorted(expected_causal_roles - set(causal_roles.keys()))
+            if missing_roles:
+                errors.append(f"{ontology_path}: causal_roles 缺失必填因果角色 {missing_roles}")
+            for role_name, role_meta in causal_roles.items():
+                if not isinstance(role_meta, dict):
+                    errors.append(f"{ontology_path}::causal_roles.{role_name}: 必须为对象")
+                    continue
+                for pr in role_meta.get("bound_physical_roles") or []:
+                    if pr not in valid_roles:
+                        errors.append(
+                            f"{ontology_path}::causal_roles.{role_name}: bound_physical_roles={pr!r} 不在 _concepts.yaml 白名单中"
+                        )
+
+        phys_invs = ont.get("physics_invariants") or {}
+        if not isinstance(phys_invs, dict):
+            errors.append(f"{ontology_path}: physics_invariants 必须为映射对象")
+        else:
+            for req_inv in ("INV-PHY-1", "INV-PHY-2", "INV-PHY-3", "INV-PHY-4", "INV-PHY-5"):
+                inv_meta = phys_invs.get(req_inv)
+                if not isinstance(inv_meta, dict) or not str(inv_meta.get("statement") or "").strip():
+                    errors.append(f"{ontology_path}: 缺失或空物理不变量 {req_inv}")
+
+        pol_sec = ont.get("polarity_and_deadbands") or {}
+        if not isinstance(pol_sec, dict):
+            errors.append(f"{ontology_path}: polarity_and_deadbands 必须为映射对象")
+        else:
+            role_defs = pol_sec.get("role_defaults") or {}
+            if not isinstance(role_defs, dict):
+                errors.append(f"{ontology_path}: polarity_and_deadbands.role_defaults 必须为映射对象")
+            else:
+                for pr, cfg in role_defs.items():
+                    if pr not in valid_roles:
+                        errors.append(
+                            f"{ontology_path}::polarity_and_deadbands.role_defaults.{pr}: 不在 _concepts.yaml physical_roles 白名单中"
+                        )
+                    if not isinstance(cfg, dict):
+                        errors.append(f"{ontology_path}::role_defaults.{pr}: 必须为对象")
+                        continue
+                    bd = cfg.get("better_direction")
+                    if bd not in valid_directions:
+                        errors.append(
+                            f"{ontology_path}::role_defaults.{pr}: better_direction={bd!r} 不在 {sorted(valid_directions)} 中"
+                        )
+                    for db_k in ("ab_deadband", "changepoint_deadband"):
+                        v = cfg.get(db_k)
+                        if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) < 0:
+                            errors.append(f"{ontology_path}::role_defaults.{pr}: {db_k}={v!r} 必须为非负数值")
+            metric_ovs = pol_sec.get("metric_overrides") or {}
+            if isinstance(metric_ovs, dict):
+                for mname, cfg in metric_ovs.items():
+                    if not isinstance(cfg, dict):
+                        errors.append(f"{ontology_path}::metric_overrides.{mname}: 必须为对象")
+                        continue
+                    bd = cfg.get("better_direction")
+                    if bd not in valid_directions:
+                        errors.append(
+                            f"{ontology_path}::metric_overrides.{mname}: better_direction={bd!r} 不在 {sorted(valid_directions)} 中"
+                        )
+                    for db_k in ("ab_deadband", "changepoint_deadband"):
+                        v = cfg.get(db_k)
+                        if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) < 0:
+                            errors.append(f"{ontology_path}::metric_overrides.{mname}: {db_k}={v!r} 必须为非负数值")
+
     # 2. 校验 playbooks 与 intent_matrix（双向核对 playbook_id 存在性与全工具 op 映射）
     valid_evidence = {e.value for e in EvidenceType}
     valid_intents = {i.value for i in PrimaryIntent}

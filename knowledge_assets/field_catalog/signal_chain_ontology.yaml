@@ -1,0 +1,303 @@
+# 存放路径：knowledge_assets/field_catalog/signal_chain_ontology.yaml
+# 职责：BesaMaster v7.1 轻量化 5G NR L1 SRS + L2 537 信号链物理本体
+# 铁律：100% 绑定 _concepts.yaml 与 v1.yaml 既有 16 种 physical_role 与 data_level 枚举，零重复字段清单维护
+
+schema_version: signal_chain_ontology.v1
+
+# 1. 六类信号链因果角色（100% 绑定 v1.yaml 既有 physical_role + 特征列前缀兜底）
+causal_roles:
+  STATIC_CONFIG_SWITCH:
+    zh_name: 主动配置开关与资源配置
+    description: 后台/RRC 静态或半静态配置开关、门限与探测资源带宽配置，可作为变点主动因
+    bound_physical_roles:
+      - FEATURE_SWITCH
+      - THRESHOLD
+      - FREQ_RESOURCE
+      - LAYER_COUNT
+      - TERMINAL_CAPABILITY
+      - SERVING_STATE
+    col_hints:
+      - srsSpfSwitch
+      - codeUsrSpfSw
+      - bwpId
+      - bwpReConfigFlag
+      - freqUserRbNum
+      - freqUserRbStart
+      - spfPreSinrThd
+      - rxAntNum
+      - ueLayerNum
+      - compFlag
+    is_active_cause: true
+
+  RUNTIME_PASSIVE_FLAG:
+    zh_name: 运行态被动标志
+    description: 基带算法根据实时信道测量与门限比对输出的被动结果标志；主开关零翻转时为信道越限的下游果，严禁当成后台关开关
+    bound_physical_roles:
+      - FEATURE_FLAG
+    col_hints:
+      - codeUsrSpfFlag
+      - spfModelType
+      - resourceDtxStatus
+      - isAiranActInd
+    is_active_cause: false
+
+  CHANNEL_SIGNAL_AND_NI:
+    zh_name: 信道信号功率、底噪干扰与多径相干
+    description: 分资源/分端口接收功率、时频底噪干扰、传播时延及多径/相干估计
+    bound_physical_roles:
+      - SIGNAL_POWER
+      - INTERFERENCE_NOISE
+      - SINR
+      - PROPAGATION_DELAY
+      - CHANNEL_DISPERSION
+    col_hints:
+      - usrRsrp
+      - portFreqRsrpUser
+      - isRsrp
+      - srsUeNiDb
+      - preSinr
+      - cheReliaRho
+      - srsMaxTmDelay
+      - kFactor
+      - taValue
+    is_active_cause: false
+
+  FRONT_END_DIAGNOSTIC:
+    zh_name: 表内前级数字增益与射频接口诊断列
+    description: 基带表内已采集的前级数字 AGC/接口诊断列（如 DAGC/AGC 增益），用于佐证基站侧前级通道状态
+    bound_physical_roles:
+      - DIAGNOSTIC_ARRAY
+    col_hints:
+      - almnetBaseDagc
+      - dbgAgcGain
+      - dagcAndHisCheFilterFlag
+      - bfDagc
+      - dfmIfDagc
+    is_active_cause: false
+
+  BEAMFORMING_GAIN_SINR:
+    zh_name: 空间流级赋形增益与后处理 SINR
+    description: 空间流级瞬时波束赋形增益及后处理 SINR，决定高 Rank 有效信道质量
+    bound_physical_roles:
+      - BF_GAIN
+    col_hints:
+      - instBfSinrGain
+      - postSinrPerUe
+      - bfGain
+    is_active_cause: false
+
+  L2_LINK_ADAPTATION_SCHED:
+    zh_name: L2 537 链路自适应与下行调度
+    description: 权值类型、推荐/实际调度秩、MCS、PRB、HARQ BLER 与传输块吞吐指标
+    bound_physical_roles: []
+    col_hints:
+      - weightTypeDlsch
+      - suRank
+      - schRank
+      - schedRank
+      - tb0SchMcs
+      - cw0SuMcs
+      - dlMcs
+      - allocRbNum
+      - bler
+      - bler_pct
+      - tb_total_bytes
+      - se_byte_per_rb
+    is_active_cause: false
+
+# 2. 五条跨维物理一致性不变量（驱动推理自洽性与 USER_TRIGGERED_HYPOTHESIS_AUDIT 双证伪）
+physics_invariants:
+  INV-PHY-1:
+    title: 同用户多 Resource 共传播环境定律
+    statement: 同小区同频段同轮发周期内同一用户的不同 resourceId 共享外部大尺度路损与宽带外部底噪。若部分 resourceId 独立掉底（如 -120 dBm）而同刻其余 resourceId 功率完好且底噪 NI 平稳，确定性证伪“外界空口传播环境恶化/宽带外部干扰”。
+    refutes_hypotheses:
+      - EXTERNAL_PROPAGATION_ENVIRONMENT
+      - WIDEBAND_EXTERNAL_INTERFERENCE
+
+  INV-PHY-2:
+    title: 单码字高阶流短板制约定律
+    statement: 5G NR schRank <= 4 单码字传输下所有调度流共用同一 tb0SchMcs，有效 SINR 受最弱空间流制约；当 schRank 维持不变而第 [2..3] 高阶流 bfgain/postSinr 塌陷时，直接导致单码字 BLER 冲高与 MCS 下调。
+    refutes_hypotheses: []
+
+  INV-PHY-3:
+    title: 配置零翻转排除后台改参定律
+    statement: 当变点 t0 处所有 STATIC_CONFIG_SWITCH 与 BWP/探测带宽配置翻转次数为 0 时，确定性排除参数/开关变更导致测量跳变；若 freqUserRbNum 发生跳变，须先核算单 RE 功率谱密度变化。
+    refutes_hypotheses:
+      - SWITCH_OR_CONFIG_CHANGE
+
+  INV-PHY-4:
+    title: 单用户孤立 vs 同小区多用户共现区分定律
+    statement: 同小区同时间窗内多用户（多 crnti）同步发生同类劣化指向小区级共因（外部干扰或基站公共通道）；仅单用户孤立发生而同刻同小区其余用户正常，排除小区级公共故障。
+    refutes_hypotheses:
+      - CELL_WIDE_COMMON_FAULT
+
+  INV-PHY-5:
+    title: 外场 A/B 信道基线对齐定律
+    statement: 非同刻路测对比 A/B 组特性收益前，若检出外部底噪 NI 或覆盖 RSRP 存在显著基线偏移（如底噪高 +7~18 dB），严禁直接定性“开启特性导致负收益”，必须输出同覆盖同底噪分层对齐结果。
+    refutes_hypotheses:
+      - DIRECT_NEGATIVE_FEATURE_GAIN
+
+# 3. 四类指标劣化/优化极性与双场景最小工程死区契约（统一 stat_tools / causal_probes / verifier 真相源）
+polarity_and_deadbands:
+  role_defaults:
+    SIGNAL_POWER:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: dB
+    SINR:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: dB
+    BF_GAIN:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: dB
+    INTERFERENCE_NOISE:
+      better_direction: LOWER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: dB
+    CHANNEL_DISPERSION:
+      better_direction: LOWER_IS_BETTER
+      ab_deadband: 0.10
+      changepoint_deadband: 0.20
+      relative_deadband: true
+      min_cliffs_delta: 0.33
+      unit: ratio
+    PROPAGATION_DELAY:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: Ts
+    IDENTITY:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    TIME_COORD:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    FREQ_RESOURCE:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    LAYER_COUNT:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    TERMINAL_CAPABILITY:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    SERVING_STATE:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    FEATURE_SWITCH:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    FEATURE_FLAG:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    THRESHOLD:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    DIAGNOSTIC_ARRAY:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.05
+      changepoint_deadband: 0.10
+      min_cliffs_delta: 0.33
+      unit: ""
+
+  metric_overrides:
+    cheReliaRho:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 0.03
+      changepoint_deadband: 0.05
+      min_cliffs_delta: 0.33
+      unit: ""
+    kFactor:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: dB
+    bler_pct:
+      better_direction: LOWER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 3.0
+      min_cliffs_delta: 0.25
+      unit: pp
+    bler:
+      better_direction: LOWER_IS_BETTER
+      ab_deadband: 0.01
+      changepoint_deadband: 0.03
+      min_cliffs_delta: 0.25
+      unit: ratio
+    dlMcs:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: ""
+    tb0SchMcs:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 1.0
+      changepoint_deadband: 2.0
+      min_cliffs_delta: 0.33
+      unit: ""
+    se_byte_per_rb:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 0.03
+      changepoint_deadband: 0.05
+      relative_deadband: true
+      min_cliffs_delta: 0.33
+      unit: Byte/RB
+    tb_total_bytes:
+      better_direction: HIGHER_IS_BETTER
+      ab_deadband: 0.03
+      changepoint_deadband: 0.05
+      relative_deadband: true
+      min_cliffs_delta: 0.33
+      unit: Byte
+    freqOffset:
+      better_direction: CLOSER_TO_ZERO_IS_BETTER
+      ab_deadband: 10.0
+      changepoint_deadband: 25.0
+      min_cliffs_delta: 0.33
+      unit: Hz
+    timingErr:
+      better_direction: CLOSER_TO_ZERO_IS_BETTER
+      ab_deadband: 0.5
+      changepoint_deadband: 1.0
+      min_cliffs_delta: 0.33
+      unit: Ts

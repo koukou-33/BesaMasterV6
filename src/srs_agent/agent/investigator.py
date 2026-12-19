@@ -144,7 +144,11 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "(threshold/pairwise rule discovery), co_moving_causal_scan (non-spurious "
                 "Spearman/Pearson co-movement), array_channel_stats (streaming rxAntNum-trimmed "
                 "v_l1_srs_arrays stats), domain_workflow (1-step lossless stats + full chart suites: "
-                "spf_audit/changepoint/joint_l1_l2/tdd_cli/ta_causal with optional where_sql)."
+                "spf_audit/changepoint/joint_l1_l2/tdd_cli/ta_causal with optional where_sql), "
+                "anchor_anomaly_window (lock [W_ref, t0, W_anom] ContrastAnchor + marked chart), "
+                "decompose_window_contrast (aligned L2 537 + L1 [0..K-1] stream & per-resource contrast), "
+                "scan_t0_switches_and_comutations (static switch vs passive flag audit + 0ms metadata-pruned "
+                "4,186-col co-mutation scan + physics INV-PHY-1..4 dual-refutation audit)."
             ),
             "parameters": {
                 "type": "object",
@@ -158,6 +162,9 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "co_moving_causal_scan",
                             "array_channel_stats",
                             "domain_workflow",
+                            "anchor_anomaly_window",
+                            "decompose_window_contrast",
+                            "scan_t0_switches_and_comutations",
                         ],
                         "description": "Deterministic statistical operator name.",
                     },
@@ -170,8 +177,10 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "decision_stump_scan: {view, target_condition_sql, candidate_features?, where_sql?, top_k?}; "
                             "co_moving_causal_scan: {view, target_col, where_sql?, candidate_cols?, top_k?}; "
                             "array_channel_stats: {array_col, where_sql?, group_by?, trim_col?}; "
-                            "domain_workflow: {workflow: 'spf_audit'|'changepoint'|'joint_l1_l2'|'tdd_cli'|'ta_causal', where_sql?, ...} "
-                            "(emits full lossless native chart suites + structured stats in 1 step)."
+                            "domain_workflow: {workflow: 'spf_audit'|'changepoint'|'joint_l1_l2'|'tdd_cli'|'ta_causal', where_sql?, ...}; "
+                            "anchor_anomaly_window: {view?, metric_col?, where_sql?, direction?}; "
+                            "decompose_window_contrast: {anchor?, where_sql?}; "
+                            "scan_t0_switches_and_comutations: {anchor?, where_sql?, top_k?}."
                         ),
                     },
                 },
@@ -291,7 +300,7 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                                 "actual_numeric_value": {"type": ["number", "null"]},
                                 "verdict": {
                                     "type": "string",
-                                    "enum": ["CONFIRMED", "REFUTED", "INCONCLUSIVE"],
+                                    "enum": ["CONFIRMED", "REFUTED", "BOTH_REFUTED", "INCONCLUSIVE"],
                                 },
                             },
                             "required": [
@@ -384,12 +393,13 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "4. `run_stat_tool(op, params)`: Parameterized deterministic stats with Provenance 2.0 claims: "
         "`compare_groups`, `audit_confounders`, `decision_stump_scan`, `co_moving_causal_scan`, "
         "`array_channel_stats`, `domain_workflow` (`spf_audit`, `tdd_cli`, `joint_l1_l2`, `changepoint`, `ta_causal`, "
-        "supporting optional `where_sql` — each 1-step suite automatically emits complete lossless chart suites!).\n"
+        "supporting optional `where_sql`), plus Wave 3 causal probes `anchor_anomaly_window`, "
+        "`decompose_window_contrast`, and `scan_t0_switches_and_comutations` (0ms metadata-pruned 4,186-col scan + INV-PHY-1..4).\n"
         "5. `emit_chart(chart_type, title, x_col, y_cols, source_artifact_id, inline_sql, facet_col, dual_panel_metrics, subtitle)`: "
         "Stream full per-series ECharts 5 visuals (`scatter`, `bar`, `cdf`, `heatmap`, `pie`) directly from DuckDB "
         "(no 50-row truncation), supporting wildcard multi-stream `y_cols=['instBfSinrGain[*]']` and optional `dual_panel_metrics`.\n"
         "6. `propose_conclusion(conclusion_kind, summary_points, premise_verdicts, memory_facts_to_upsert, next_mining_leads)`: "
-        "Finish investigation and hand structured findings to the anti-bias critic gate.\n\n"
+        "Finish investigation and hand structured findings to the anti-bias critic gate (use `verdict='BOTH_REFUTED'` when both options of a user's binary hypothesis are refuted by in-table physics).\n\n"
         "## Compact Diagnostic Skill Index\n"
         f"{skill_table}\n\n"
         "## Mandatory RF Physics & Anti-Bias Redlines\n"
@@ -766,6 +776,20 @@ def _format_workspace_brief(state: dict[str, Any]) -> str:
         if active_filters:
             lines.append(f"Active scope filter: {safe_json_dumps(active_filters)}")
 
+    # Wave 3: BoundaryMode 双模边界指令（动态注入，不污染静态 messages[0]）
+    b_mode = str(_get_state_or_assembled(state, "boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
+    if b_mode == "USER_TRIGGERED_HYPOTHESIS_AUDIT":
+        lines.append(
+            "BoundaryMode: USER_TRIGGERED_HYPOTHESIS_AUDIT — 用户主动提出外部/跨层假设或二选一归因；"
+            "请优先调用 `scan_t0_switches_and_comutations` 与表内佐证扫描（多用户共现/分资源/前级 Dagc 诊断列），"
+            "若二选一均被表内实测证伪须提交 `verdict='BOTH_REFUTED'`，并客观声明表外未观测边界。"
+        )
+    else:
+        lines.append(
+            "BoundaryMode: STRICT_OBSERVABLE_ONLY — 默认严格表内可观测模式；把已挂载表内所有子维度与伴随跳变挖透，"
+            "严禁猜测未挂载层指标，严禁主动编造终端没电/硬件损坏/建筑物遮挡等表外原因。"
+        )
+
     return "\n".join(lines)
 
 
@@ -844,6 +868,34 @@ def _format_memory_and_plan(state: dict[str, Any]) -> str:
                     focus_bits.append(f"wall_time={wt}")
                 if focus_bits:
                     plan_lines.append("Focus: " + "; ".join(focus_bits))
+
+            # Wave 3: FocusState 2.5 强类型跨轮寄存器注入（ContrastAnchor / Sub-Entities / Locked Arms / Stage Ledger）
+            anc = ap.get("active_contrast_anchor")
+            if isinstance(anc, dict) and anc.get("ref_ts_ms") and anc.get("anom_ts_ms"):
+                plan_lines.append(
+                    "FocusState 2.5 Active ContrastAnchor: "
+                    f"id={anc.get('anchor_id')}, t0={anc.get('changepoint_wall_hms') or 'N/A'} "
+                    f"({anc.get('changepoint_sfn_slot') or 'N/A'}), "
+                    f"W_ref={anc.get('ref_wall_range') or anc.get('ref_ts_ms')}, "
+                    f"W_anom={anc.get('anom_wall_range') or anc.get('anom_ts_ms')}, "
+                    f"trigger={anc.get('trigger_metric') or 'N/A'} "
+                    "(calling decompose_window_contrast / scan_t0_switches_and_comutations inherits this anchor automatically)"
+                )
+            sub_ent = ap.get("active_sub_entities")
+            if isinstance(sub_ent, dict) and any(sub_ent.values()):
+                plan_lines.append(f"FocusState 2.5 Active Sub-Entities: {safe_json_dumps(sub_ent)}")
+            locked_arms = ap.get("locked_arms")
+            if isinstance(locked_arms, dict) and locked_arms:
+                plan_lines.append(f"FocusState 2.5 Locked Arms: {safe_json_dumps(locked_arms)}")
+            stage_ledger = ap.get("verified_stage_ledger") or []
+            if isinstance(stage_ledger, list) and stage_ledger:
+                sl_lines = [
+                    f"- [{s.get('op') or 'stage'}] {str(s.get('highlight') or '')[:160]}"
+                    for s in stage_ledger[-4:]
+                    if isinstance(s, dict)
+                ]
+                if sl_lines:
+                    plan_lines.append("FocusState 2.5 Verified Stage Ledger:\n" + "\n".join(sl_lines))
 
             conclusions = ap.get("key_conclusions") or []
             if conclusions:
@@ -1065,8 +1117,8 @@ def _resolve_budgets(
         max_steps = int(getattr(settings, "v70_max_steps_deep_dive", 12) or 12)
         max_llm_calls = int(getattr(settings, "v70_max_llm_calls_deep_dive", 16) or 16)
     else:
-        max_steps = int(getattr(settings, "v70_max_steps_standard", 4) or 4)
-        max_llm_calls = int(getattr(settings, "v70_max_llm_calls_standard", 6) or 6)
+        max_steps = int(getattr(settings, "v70_max_steps_standard", 8) or 8)
+        max_llm_calls = int(getattr(settings, "v70_max_llm_calls_standard", 12) or 12)
     # P0-4: 门禁触发有效回环时，预留 +1 轮修复额度避免 39ms 弹回
     loopback_bonus = min(max(0, int(critic_loopbacks or 0)), 2 if is_deep else 1)
     return max(1, max_steps + loopback_bonus), max(1, max_llm_calls + loopback_bonus)
@@ -1148,7 +1200,7 @@ def _validate_and_normalize_proposal(raw_args: dict[str, Any]) -> dict[str, Any]
     cleaned_pvs: list[dict[str, Any]] = []
     if isinstance(raw_pvs, list):
         valid_dirs = {"UP", "DOWN", "HIGHER", "LOWER", "EXISTS", "ZERO"}
-        valid_verdicts = {"CONFIRMED", "REFUTED", "INCONCLUSIVE"}
+        valid_verdicts = {"CONFIRMED", "REFUTED", "BOTH_REFUTED", "INCONCLUSIVE"}
         for idx, pv in enumerate(raw_pvs):
             if isinstance(pv, PremiseVerdict):
                 cleaned_pvs.append(pv.model_dump(mode="json"))

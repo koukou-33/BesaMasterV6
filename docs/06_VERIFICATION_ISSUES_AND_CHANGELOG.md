@@ -1191,4 +1191,34 @@
   - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
   - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
 
+---
+
+### V-63：`BesaMaster v7.1` Wave 3 全量交付 + 设计拍板闭环（方案 B + 8 步标准预算）
+
+- **用户拍板与交付范围**：
+  1. **问题 4（`W2-G1` 原始 vs 清洗后对比）采纳方案 B**：默认常规问法（`BT-07`/`REG-P3-02`/`V3-NEG-03`）保持 `SUPERSEDED_TAINTED` 一票否决拦截；仅当用户**显式要求对比“未清洗原始 vs 清洗后”**时（`verifier.py::is_explicit_raw_vs_clean_comparison_question`），图文双端放行原始参考值并强制标注 `【含硬件哨兵未清洗参考值】`，同时自动预注册原始 vs 清洗后差值；
+  2. **标准步数预算扩容**：`v70_max_steps_standard` 由 `4` 扩至 **`8`**、`v70_max_llm_calls_standard` 由 `6` 扩至 **`12`**（[`config.py`](../src/srs_agent/config.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）；
+  3. **保底表头保持英文 5 列**：`Metric | Value | Unit | Provenance | Sample N` 维持不变；
+  4. **Wave 3 按 [`docs/11`](./11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md) Ch.3.3 & Ch.4 + [`docs/12`](./12_V71_CAUSAL_TEST_AND_EVAL_DESIGN.md) Gate 7 完整落地**：
+     - **信号链物理本体**（新增 [`signal_chain_ontology.yaml`](../knowledge_assets/field_catalog/signal_chain_ontology.yaml)、[`catalog.py`](../src/srs_agent/knowledge/catalog.py)、[`validator.py`](../src/srs_agent/knowledge/validator.py)）：100% 绑定 `_concepts.yaml` 16 种 `physical_role`，声明 6 类因果角色（`STATIC_CONFIG_SWITCH` / `RUNTIME_PASSIVE_FLAG` / `CHANNEL_SIGNAL_AND_NI` / `FRONT_END_DIAGNOSTIC` / `BEAMFORMING_GAIN_SINR` / `L2_LINK_ADAPTATION_SCHED`）、5 条跨维物理一致性不变量（`INV-PHY-1 ~ INV-PHY-5`）、4 类指标极性（`HIGHER_IS_BETTER` / `LOWER_IS_BETTER` / `CLOSER_TO_ZERO_IS_BETTER` / `NEUTRAL_STATE`）与 A/B / 变点双场景最小工程死区，并纳入 `srs-agent validate` Gate 1 静态校验；
+     - **三大同锚点百毫秒级表内微观深挖探针**（新增 [`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)，挂载于 [`stat_tools.py`](../src/srs_agent/tools/stat_tools.py) 与 `V70_TOOL_SCHEMAS`）：
+       - `anchor_anomaly_window`：在连续 `ts_epoch_ms` 上执行 $O(N)$ 前缀和变点定锚（支持向量族自动展开 `[0..K-1]`），输出原生整秒 `wall_time_hms` + `SFN, Slot` 的 `ContrastAnchor` 与带变点参考线的原生 `ChartSpec`；
+       - `decompose_window_contrast`：在对齐窗口 `[W_ref vs W_anom]`（跨 L2↔L1 独立时钟域时自动回退原生 `wall_time_hms + SFN` 精确对齐，零丢样本）内完成 L2 537（吞吐与 `schRank` 分层 `dlMcs & bler_pct` 矩阵 + `weightTypeDlsch`）与 L1 SRS（`[0..K-1]` 全流 + 分 `resourceId` + `symIdx × ktcIdx` 底噪）无稀释拆解；
+       - `scan_t0_switches_and_comutations`：Pass A 严格区分主动配置开关（`STATIC_CONFIG_SWITCH`）与运行态被动标志（`RUNTIME_PASSIVE_FLAG`）；Pass B 基于 `0ms` `parquet_metadata(...)` 预裁剪 4,186 列宽表全空/常数列与 4 层非物理列，仅投影百余活跃列计算 Robust Z / Cliff's $\delta$、绑定四类极性与工程死区及 `v1.yaml` 中文语义卡；Pass C 执行同小区多用户共现率（`INV-PHY-4`）与分资源共传播（`INV-PHY-1`）双证伪审计（`physics_audit.both_refuted`）；
+     - **语义感知双模边界门控与 `BOTH_REFUTED` 全链路**（[`schemas.py`](../src/srs_agent/schemas.py)、[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)、[`verifier.py`](../src/srs_agent/verifier.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+       - 新增 `classify_boundary_mode(question, mounted_sources)` 精准区分表内因子二选一（保持 `STRICT_OBSERVABLE_ONLY`）与直问/无关键词口语表外归因及未挂载层设问（激活 `USER_TRIGGERED_HYPOTHESIS_AUDIT`）；
+       - `PremiseVerdict`、`INV-6`、`validate_premise_verdicts` 与 `build_anti_sycophancy_banners` 原生支持 `BOTH_REFUTED` 双证伪裁决（首段输出双证伪横幅且通过 `InBoundaryGuard`）；
+     - **`FocusState 2.5` 跨轮强类型寄存器与正交无损回切**（[`schemas.py`](../src/srs_agent/schemas.py)、[`memory.py`](../src/srs_agent/agent/memory.py)、[`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+       - 扩展 `InvestigationPlan`：`locked_arms`、`active_contrast_anchor`、`active_sub_entities`、`verified_stage_ledger`（纯 JSON 兼容，保持 `LANGGRAPH_STRICT_MSGPACK=true` 零字节 stderr）；
+       - `sync_focus_state_25_on_turn` 实现多轮双臂常驻锁、正交全局新话题无损归档局部锚点、显式回切原突变时刻无损重激活，并在工具执行器自动继承 `active_contrast_anchor` 且保持静态 `messages[0]` 字节锁定。
+- **全量 Gate 1–7 离线门禁实测结果（100% PASS）**：
+  - 扩充 [`tests/test_v71_eight_problems_regression.py`](../tests/test_v71_eight_problems_regression.py) 补齐 `REG-P5-01`（4,186 列 Parquet 元数据 0ms 裁剪 + 第 1,850 列 + 极性死区）、`REG-P6-01`、`REG-P6-02`、`REG-P8-01`（全部 18 项回归用例 PASS）；
+  - 新增 [`tests/test_v71_causal_and_boundary.py`](../tests/test_v71_causal_and_boundary.py)（**15/15 PASS**：覆盖 8 步预算、方案 B、信号链本体与四类极性死区、`CE-01 ~ CE-08` 及固定数据 × 四维可变问法扰动 `V1_DIRECT`/`V2_COLLOQUIAL`/`V3_MULTITURN`/`V4_TRAP`）；
+  - Gate 1：`srs-agent validate`（含 `signal_chain_ontology.yaml`）**100% PASS**；`src/srs_agent/` 零 `evals` Python 导入；
+  - 全量离线 `pytest -q -m "not live_deepseek"`（26/26 测试模块：存量+v6.2 `121 passed` + v7.0 `138 passed` + v7.1 `59 passed`）：**318 passed, 0 failed, 0 skipped**；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
+
+
 

@@ -361,7 +361,7 @@ class PremiseVerdict(BaseModel):
     expected_direction: Literal["UP", "DOWN", "HIGHER", "LOWER", "EXISTS", "ZERO"]
     verified_claim_id: str
     actual_numeric_value: float | None = None
-    verdict: Literal["CONFIRMED", "REFUTED", "INCONCLUSIVE"] = "CONFIRMED"
+    verdict: Literal["CONFIRMED", "REFUTED", "BOTH_REFUTED", "INCONCLUSIVE"] = "CONFIRMED"
 
     @field_validator("actual_numeric_value", mode="before")
     @classmethod
@@ -987,8 +987,25 @@ class ArtifactIndexEntry(BaseModel):
         return self
 
 
+class ContrastAnchor(BaseModel):
+    """BesaMaster v7.1 标准对比锚点：锁定 [W_ref, W_anom, t0] 供跨层拆解、开关伴随扫描与跨轮无损继承。"""
+
+    anchor_id: str = Field(default_factory=lambda: f"anc_{uuid.uuid4().hex[:8]}")
+    cell_keys: list[str] = Field(default_factory=list)
+    crntis: list[int] = Field(default_factory=list)
+    ambrs: list[str] = Field(default_factory=list)
+    ref_ts_ms: tuple[float, float]
+    anom_ts_ms: tuple[float, float]
+    changepoint_ts_ms: float | None = None
+    changepoint_wall_hms: str | None = None
+    changepoint_sfn_slot: str | None = None
+    ref_wall_range: tuple[str | None, str | None] | None = None
+    anom_wall_range: tuple[str | None, str | None] | None = None
+    trigger_metric: str | None = None
+
+
 class InvestigationPlan(BaseModel):
-    """Layer M2 / M3 单个完整诊断问题的工作计划聚合根（支持跨计划关联 linked_plan_ids 与结论摘要 conclusion_digest）。"""
+    """Layer M2 / M3 单个完整诊断问题的工作计划聚合根（支持 FocusState 2.5、跨计划关联与结论摘要）。"""
 
     plan_id: str = Field(default_factory=lambda: f"plan_{uuid.uuid4().hex[:10]}")
     session_id: str
@@ -1001,6 +1018,11 @@ class InvestigationPlan(BaseModel):
     root_question: str
     status: Literal["ACTIVE", "PAUSED", "COMPLETED", "ABANDONED"] = "ACTIVE"
     focus: FocusFrame = Field(default_factory=FocusFrame)
+    # FocusState 2.5 跨轮强类型寄存器（纯 JSON 兼容，满足 strict msgpack 零 stderr）
+    locked_arms: dict[str, str] = Field(default_factory=dict)
+    active_contrast_anchor: ContrastAnchor | None = None
+    active_sub_entities: dict[str, Any] = Field(default_factory=dict)
+    verified_stage_ledger: list[dict[str, Any]] = Field(default_factory=list)
     plan_steps: list[PlanStep] = Field(default_factory=list)
     hypothesis_ledger: list[PersistedHypothesis] = Field(default_factory=list)
     artifact_index: list[ArtifactIndexEntry] = Field(default_factory=list)

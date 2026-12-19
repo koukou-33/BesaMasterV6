@@ -1179,6 +1179,10 @@ def validate_premise_verdicts(
                     pv.actual_numeric_value = actual_f
 
             exp = pv.expected_direction
+            if pv.verdict == "BOTH_REFUTED":
+                # Wave 3: 物理一致性双证伪裁决（BOTH_REFUTED）已锚定核验 Claim，严禁覆写降级为单向 REFUTED
+                validated.append(pv)
+                continue
             if exp in ("DOWN", "LOWER"):
                 if actual_f > eps:
                     if pv.verdict != "REFUTED":
@@ -1593,6 +1597,26 @@ def _unit_compatible_for_v3(token_unit: str, ledger_unit: str) -> bool:
     return False
 
 
+_EXPLICIT_RAW_VS_CLEAN_RAW_RE = re.compile(
+    r"(?:未清洗|清洗前|未过滤|过滤前|未剔除|剔除前|原始记录|原始值|原始均值|含哨兵|带哨兵|raw\s*(?:均值|记录|vs))",
+    re.IGNORECASE,
+)
+_EXPLICIT_RAW_VS_CLEAN_CLEAN_RE = re.compile(
+    r"(?:清洗后|过滤后|剔除(?:异常|哨兵)?后|净均值|去哨兵|对比|对照|差多少|差异|vs)",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_raw_vs_clean_comparison_question(question: str | None) -> bool:
+    """方案 B（W2-G1）：仅当用户问句显式要求对比“未清洗/清洗前原始记录”与“清洗/剔除异常值后”结果时返回 True。
+    常规均值/上限查询（如 BT-07 / REG-P3-02）与空问句（V3-NEG-03）一律返回 False，维持严禁污染均值铁律。
+    """
+    q = str(question or "").strip()
+    if not q:
+        return False
+    return bool(_EXPLICIT_RAW_VS_CLEAN_RAW_RE.search(q) and _EXPLICIT_RAW_VS_CLEAN_CLEAN_RE.search(q))
+
+
 def verify_natural_report_dual_ledger(
     draft_text: str,
     claims: Sequence[VerifiedClaim] | dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]],
@@ -1608,7 +1632,8 @@ def verify_natural_report_dual_ledger(
 ) -> dict[str, Any]:
     """Verifier 3.0 四道 `<5ms` 静默双账本真值核验器（兼容自然中文直写与传统 `{{claim:id}}` 模板）：
 
-    - Pass 1 (`ForbiddenTaintedValues`): 一票否决命中 `SUPERSEDED_TAINTED` 脏均值与被禁算术 dBm 均值；
+    - Pass 1 (`ForbiddenTaintedValues`): 一票否决命中 `SUPERSEDED_TAINTED` 脏均值与被禁算术 dBm 均值
+      （方案 B：仅当用户显式要求对比“未清洗原始 vs 清洗后”时，允许携带哨兵警示标注的原始参考值同口径放行）；
     - Pass 2 (`QueriedEntityWhitelist` 词法语境绑定放行): 按实体类型分桶核验 `crnti`/时间戳/`SFN`/`101小区`/`resourceId`；
       未查出的虚假 `crnti` 100% 拦截；带统计计数词（`次/个/条/行/轮/户/用户/个小区`）或统计动词（`共/影响/涉及/翻转`）
       的数字严禁走实体白名单，强制进入 Pass 3；
@@ -1618,20 +1643,25 @@ def verify_natural_report_dual_ledger(
     text = str(draft_text or "")
     q_str = str(question or "")
     raw_claims = _coerce_claims_list(claims)
+    allow_raw_ref_compare = is_explicit_raw_vs_clean_comparison_question(q_str)
 
-    # 剥离 SUPERSEDED_TAINTED 条目至黑名单，仅保留 ACTIVE 条目进入 ActiveStatLedger
+    # 剥离 SUPERSEDED_TAINTED 条目至黑名单，仅保留 ACTIVE 条目进入 ActiveStatLedger；
+    # 方案 B：若用户显式要求对比未清洗与清洗后，则将 SUPERSEDED_TAINTED 保留为带警示标注的参考条目（不进黑名单）
     active_claims: list[VerifiedClaim] = []
     tainted_vals: list[tuple[float, str]] = []
-    for item in forbidden_tainted_values or []:
-        if isinstance(item, dict) and isinstance(item.get("value"), (int, float)) and not isinstance(item.get("value"), bool):
-            tainted_vals.append((float(item["value"]), str(item.get("reason") or "历史污染统计值")))
-        elif isinstance(item, (int, float)) and not isinstance(item, bool):
-            tainted_vals.append((float(item), "历史污染统计值"))
+    if not allow_raw_ref_compare:
+        for item in forbidden_tainted_values or []:
+            if isinstance(item, dict) and isinstance(item.get("value"), (int, float)) and not isinstance(item.get("value"), bool):
+                tainted_vals.append((float(item["value"]), str(item.get("reason") or "历史污染统计值")))
+            elif isinstance(item, (int, float)) and not isinstance(item, bool):
+                tainted_vals.append((float(item), "历史污染统计值"))
 
     for c in raw_claims:
         st = str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper()
         if st == "SUPERSEDED_TAINTED":
-            if isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+            if allow_raw_ref_compare:
+                active_claims.append(c)
+            elif isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
                 tainted_vals.append((float(c.value), f"已作废脏统计 {c.claim_text or c.claim_id}"))
             continue
         active_claims.append(c)

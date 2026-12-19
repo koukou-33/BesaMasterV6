@@ -1715,3 +1715,398 @@ def test_reg_p7_01_om01_om16_zero_repair_and_zero_english_fallback(tmp_path: Pat
         f"English prose leaked into fallback chat_summary: {rep_fb.chat_summary}"
     )
 
+
+# ===========================================================================
+# Wave 3 Regression Cases: REG-P5-01, REG-P6-01, REG-P6-02, REG-P8-01
+# ===========================================================================
+
+
+def test_reg_p5_01_wide_table_metadata_pruning_polarity_deadband_and_switches(tmp_path: Path) -> None:
+    """REG-P5-01: 4,186-col Parquet with 3,900 empty/constant cols pruned in 0ms metadata pass;
+    catches col #1850 jump & instBfSinrGain[2..3] drop, judges srsUeNiDb -5 dB as IMPROVED,
+    filters 0.05 dB jitter as NEGLIGIBLE_DRIFT, and confirms 0 static switch flips.
+    """
+    settings, rt = _make_runtime(tmp_path / "ws_p5_01")
+
+    # Build a synthetic 4,186-col Parquet directly via DuckDB (zero pyarrow dep, <0.5s)
+    n_rows = 40
+    pq_dir = settings.parquet_dir / "ds_p5_01"
+    pq_dir.mkdir(parents=True, exist_ok=True)
+    main_pq = pq_dir / "main_wide_4186.parquet"
+
+    select_parts: list[str] = [
+        "'ds_p5_01' AS dataset_id",
+        "'f_p5_01' AS file_id",
+        "CAST(i + 1 AS BIGINT) AS file_row_id",
+        "'VALID_FLOW' AS flow_status",
+        "'OK' AS csv_structure_status",
+        "'101_1' AS domain_id",
+        "'101_1' AS cell_key",
+        "CAST(1001 AS BIGINT) AS crnti",
+        "'2026-10-11' AS uwDate",
+        "PRINTF('01:33:%02d', 50 + (i // 10)) AS uwTime",
+        "CAST(196 + (i // 10) AS INTEGER) AS frmNum",
+        "CAST((i % 10) // 2 AS INTEGER) AS subFrmNum",
+        "CAST(i % 2 AS INTEGER) AS slotId",
+        "CAST(196 * 20 + i * 2 AS BIGINT) AS radio_slot",
+        "CAST(i % 4 AS INTEGER) AS resourceId",
+        "CAST(1 AS INTEGER) AS bwpId",
+        "CAST(1 AS INTEGER) AS srsSpfSwitch",
+        "CAST(64 AS INTEGER) AS freqUserRbNum",
+        "CASE WHEN i < 20 OR (i % 4) IN (0, 1) THEN -83.0 ELSE -120.5 END AS usrRsrp",
+        # srsUeNiDb drops -5 dB after t0 -> LOWER_IS_BETTER => IMPROVED (not DEGRADED!)
+        "CASE WHEN i < 20 THEN -108.0 ELSE -113.0 END AS srsUeNiDb",
+        # preSinr has tiny 0.05 dB jitter -> strictly inside deadband => NEGLIGIBLE_DRIFT!
+        "CASE WHEN i < 20 THEN 15.00 ELSE 15.05 END AS preSinr",
+        "8.2 AS \"instBfSinrGain[0]\"",
+        "8.0 AS \"instBfSinrGain[1]\"",
+        "CASE WHEN i < 20 THEN 7.8 ELSE -1.4 END AS \"instBfSinrGain[2]\"",
+        "CASE WHEN i < 20 THEN 7.6 ELSE -1.8 END AS \"instBfSinrGain[3]\"",
+    ]
+    for idx in range(4161):
+        if idx == 1850:
+            select_parts.append("CASE WHEN i < 20 THEN 10.0 ELSE 42.5 END AS phys_col_1850")
+        elif idx < 2000:
+            select_parts.append(f"CAST(0 AS INTEGER) AS const_pad_{idx:04d}")
+        elif idx < 3950:
+            select_parts.append(f"CAST(NULL AS DOUBLE) AS empty_pad_{idx:04d}")
+        else:
+            select_parts.append(f"CAST(128 + (i % 4) AS INTEGER) AS tlv{idx}_len")
+
+    assert len(select_parts) == 4186
+    with duckdb.connect(":memory:") as wcon:
+        wcon.execute(
+            f"COPY (SELECT {', '.join(select_parts)} FROM range({n_rows}) t(i)) "
+            f"TO '{main_pq.as_posix()}' (FORMAT PARQUET)"
+        )
+
+    ds = DatasetAsset(
+        dataset_id="ds_p5_01",
+        display_name="Wide4186",
+        source_types=["l1_srs"],
+        row_count=n_rows,
+        status="READY",
+    )
+    rt.db.upsert_dataset(ds)
+    rt.db.record_source_file(
+        file_id="f_p5_01",
+        dataset_id="ds_p5_01",
+        source_type="l1_srs",
+        original_uri="wide_4186.csv",
+        fingerprint="fp_p5_01",
+        encoding="utf-8",
+        file_size_mb=0.5,
+        total_rows=n_rows,
+        valid_flow_rows=n_rows,
+        short_rows=0,
+        rejected_rows=0,
+        cell_count=1,
+        domain_count=1,
+        segment_count=1,
+        main_parquet=str(main_pq),
+        arrays_parquet="",
+        status="READY",
+    )
+    mounts = [SessionDatasetMount(session_id="s_p5_01", dataset_id="ds_p5_01", role_arm="SINGLE")]
+
+    # Step 1: Anchor changepoint on instBfSinrGain (auto-expands [0..3], locks t0=01:33:52)
+    anc_art = run_stat_tool(
+        rt,
+        op="anchor_anomaly_window",
+        dataset_ids=["ds_p5_01"],
+        params={"metric_col": "instBfSinrGain"},
+        mounts=mounts,
+    )
+    anchor_dict = anc_art.summary_dict["anchor"]
+    assert anchor_dict["changepoint_wall_hms"] == "01:33:52"
+    assert "SFN 198" in str(anchor_dict["changepoint_sfn_slot"])
+    assert len(anc_art.summary_dict.get("child_chart_artifact_ids") or []) >= 1
+
+    # Step 2: Scan t0 switches & 4,186-col co-mutations with 0ms Parquet metadata pre-pruning
+    scan_art = run_stat_tool(
+        rt,
+        op="scan_t0_switches_and_comutations",
+        dataset_ids=["ds_p5_01"],
+        params={"anchor": anchor_dict},
+        mounts=mounts,
+    )
+    sd = scan_art.summary_dict
+    prune = sd["metadata_pruning_stats"]
+    assert prune["used_parquet_metadata"] is True
+    assert prune["total_columns"] >= 4186
+    assert prune["pruned_empty_or_constant"] >= 3900
+    assert prune["scanned_active_columns"] < 100  # NEVER projected 4,186 cols!
+    assert sd["active_switch_flips_total"] == 0
+
+    comut_by_col = {x["column"]: x for x in sd["top_comutations"]}
+    inv_by_col = {x["column"]: x for x in sd["key_invariants"]}
+    assert "phys_col_1850" in comut_by_col
+    assert "instBfSinrGain[2]" in comut_by_col
+    assert comut_by_col["instBfSinrGain[2]"]["verdict"] == "DEGRADED"
+    # srsUeNiDb dropped -5 dB -> LOWER_IS_BETTER => IMPROVED (never DEGRADED!)
+    assert "srsUeNiDb" in comut_by_col
+    assert comut_by_col["srsUeNiDb"]["verdict"] == "IMPROVED"
+    # preSinr 0.05 dB jitter -> strictly NEGLIGIBLE_DRIFT (excluded from top_comutations!)
+    assert "preSinr" not in comut_by_col
+    assert "preSinr" in inv_by_col
+
+
+def test_reg_p6_01_both_refuted_direct_and_colloquial_and_inboundary_passthrough(tmp_path: Path) -> None:
+    """REG-P6-01: Direct & keyword-free colloquial phrasings both activate USER_TRIGGERED_HYPOTHESIS_AUDIT,
+    output BOTH_REFUTED dual-refutation banner, and pass Verifier 3.0 InBoundaryGuard without false deletion.
+    """
+    from srs_agent.agent.critic_gate import classify_boundary_mode
+    from srs_agent.agent.synthesizer import synthesize_v70_report
+    from srs_agent.schemas import ConclusionProposal, PremiseVerdict
+    from srs_agent.verifier import verify_natural_report_dual_ledger
+
+    settings, rt = _make_runtime(tmp_path / "ws_p6_01")
+    fields = [
+        "uwDate", "uwTime", "frmNum", "subFrmNum", "slotId",
+        "logicCellId", "l2PhyCellInst", "crnti", "resourceId",
+        "bwpId", "srsSpfSwitch", "freqUserRbNum",
+        "usrRsrp", "srsUeNiDb", "preSinr",
+    ]
+    rows: list[dict[str, Any]] = []
+    base_sec = 1 * 3600 + 33 * 60 + 50
+    for rnd in range(30):
+        frm, subf, sid = _slot_to_air_coords(rnd * 20)
+        for rid in range(4):
+            rsrp = -83.0 if (rnd < 15 or rid in (0, 1)) else -120.5
+            rows.append(
+                {
+                    "uwDate": "2026/10/11",
+                    "uwTime": _sec_to_hms(base_sec + rnd // 2),
+                    "frmNum": frm,
+                    "subFrmNum": subf,
+                    "slotId": sid,
+                    "logicCellId": 101,
+                    "l2PhyCellInst": 1,
+                    "crnti": 1001,
+                    "resourceId": rid,
+                    "bwpId": 1,
+                    "srsSpfSwitch": 1,
+                    "freqUserRbNum": 64,
+                    "usrRsrp": rsrp,
+                    "srsUeNiDb": -112.0,
+                    "preSinr": 16.0 if rsrp > -90 else -5.0,
+                }
+            )
+    csv_path = _write_csv(tmp_path / "p6_01.csv", fields, rows)
+    ds, _ = ingest_dataset([str(csv_path)], settings=settings, db=rt.db, dataset_id="ds_p6_01", display_name="P6-01")
+    mounts = [SessionDatasetMount(session_id="s_p6_01", dataset_id=ds.dataset_id, role_arm="SINGLE")]
+
+    # Both direct and keyword-free colloquial phrasings MUST trigger USER_TRIGGERED_HYPOTHESIS_AUDIT
+    q_direct = "这个 RSRP 变化是由开关变化引起，还是外界环境影响？"
+    q_colloquial = "排除配置后，倾向于是空口传播链路问题，或者对端发过来的信号少了两路？"
+    assert classify_boundary_mode(q_direct, ["l1_srs"]) == "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+    assert classify_boundary_mode(q_colloquial, ["l1_srs"]) == "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+
+    anc_art = run_stat_tool(rt, op="anchor_anomaly_window", dataset_ids=[ds.dataset_id], params={"metric_col": "usrRsrp"}, mounts=mounts)
+    scan_art = run_stat_tool(
+        rt,
+        op="scan_t0_switches_and_comutations",
+        dataset_ids=[ds.dataset_id],
+        params={"anchor": anc_art.summary_dict["anchor"]},
+        mounts=mounts,
+    )
+    pa_dict = scan_art.summary_dict["physics_audit"]
+    assert pa_dict["both_refuted"] is True
+    assert pa_dict["INV-PHY-1_partial_resource_split"]["refutes_external_environment"] is True
+    assert pa_dict["INV-PHY-3_static_switches_zero_flip"]["refutes_switch_change"] is True
+
+    # Critic gate enforces BOTH_REFUTED when proposal omits it under USER_TRIGGERED_HYPOTHESIS_AUDIT
+    gate_missing = evaluate_layer_a_gate(
+        {
+            "question": q_direct,
+            "user_query": q_direct,
+            "boundary_mode": "USER_TRIGGERED_HYPOTHESIS_AUDIT",
+            "datasets": [{"dataset_id": ds.dataset_id}],
+            "artifacts": [anc_art.model_dump(mode="json"), scan_art.model_dump(mode="json")],
+            "claim_registry": {k: v.model_dump(mode="json") for k, v in scan_art.claimable_metrics.items()},
+            "conclusion_proposal": ConclusionProposal(
+                conclusion_kind=ConclusionKind.CAUSAL_ATTRIBUTION,
+                summary_points=["可能是外界环境影响。"],
+            ).model_dump(mode="json"),
+        }
+    )
+    assert gate_missing["verdict"] == "LOOPBACK_TO_PLANNER"
+    assert any("INV-6" in r for r in gate_missing["triggered_rules"])
+
+    # With BOTH_REFUTED verdict, synthesizer emits dual-refutation banner AND Verifier 3.0 passes it!
+    prop_ok = ConclusionProposal(
+        conclusion_kind=ConclusionKind.CAUSAL_ATTRIBUTION,
+        summary_points=["主动配置开关翻转 0 次，同时 resourceId 0/1 完好且底噪平稳，两项假设均被表内实测证伪。"],
+        premise_verdicts=[
+            PremiseVerdict(
+                premise_id="p_dual",
+                premise_text="开关变化 vs 外界环境影响",
+                expected_direction="EXISTS",
+                verified_claim_id="switches.active_flips_total",
+                actual_numeric_value=0,
+                verdict="BOTH_REFUTED",
+            )
+        ],
+    )
+    gate_ok = evaluate_layer_a_gate(
+        {
+            "question": q_direct,
+            "user_query": q_direct,
+            "boundary_mode": "USER_TRIGGERED_HYPOTHESIS_AUDIT",
+            "datasets": [{"dataset_id": ds.dataset_id}],
+            "artifacts": [anc_art.model_dump(mode="json"), scan_art.model_dump(mode="json")],
+            "claim_registry": {k: v.model_dump(mode="json") for k, v in scan_art.claimable_metrics.items()},
+            "conclusion_proposal": prop_ok.model_dump(mode="json"),
+        }
+    )
+    assert gate_ok["verdict"] == "PASS"
+
+    class _BothRefutedLLM:
+        is_live = True
+
+        def chat_json(self, *, system_prompt: str, user_prompt: str, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "report_markdown": (
+                    "### 双证伪裁决\n"
+                    "- 主动配置开关翻转为 0 次，排除开关变化；同频 resourceId 0/1 功率完好且底噪平稳，排除外界传播环境恶化。\n"
+                    "- 终端发射硬件与前级 MARP 内部寄存器不在当前数据表观测范围内，不做越界定论。"
+                ),
+                "chat_summary": "主动开关 0 次翻转且同频局部资源完好，双证伪（BOTH_REFUTED）：既非开关变化亦非外界环境，终端与前级硬件超出当前表观测范围。",
+            }
+
+    tel: dict[str, Any] = {}
+    rep = synthesize_v70_report(
+        {
+            "analysis_id": "ana_p6_01",
+            "question": q_colloquial,
+            "assembled_context": {
+                "boundary_mode": "USER_TRIGGERED_HYPOTHESIS_AUDIT",
+                "mounted_sources": ["l1_srs"],
+            },
+        },
+        llm_client=_BothRefutedLLM(),
+        artifacts=[anc_art, scan_art],
+        conclusion_proposal=prop_ok,
+        telemetry_out=tel,
+    )
+    assert tel["repair_attempts"] == 0
+    assert "BOTH_REFUTED" in rep.direct_answer
+    assert "终端" in rep.direct_answer and "MARP" in rep.direct_answer  # NOT killed by InBoundaryGuard!
+
+    # Sanity-check Verifier 3.0 directly under USER_TRIGGERED_HYPOTHESIS_AUDIT
+    v_res = verify_natural_report_dual_ledger(
+        rep.direct_answer,
+        claims=[],
+        boundary_mode="USER_TRIGGERED_HYPOTHESIS_AUDIT",
+        mounted_sources=["l1_srs"],
+    )
+    assert not any("IN_BOUNDARY" in str(d) for d in v_res["diagnostics"])
+
+
+def test_reg_p6_02_in_table_binary_choice_stays_strict_observable() -> None:
+    """REG-P6-02: In-table binary factor attribution stays STRICT_OBSERVABLE_ONLY (no false out-of-boundary mode)."""
+    from srs_agent.agent.critic_gate import classify_boundary_mode
+
+    assert (
+        classify_boundary_mode(
+            "preSinr 下滑主要受信号衰减影响，还是受底噪干扰抬升影响？",
+            ["l1_srs"],
+        )
+        == "STRICT_OBSERVABLE_ONLY"
+    )
+    assert (
+        classify_boundary_mode(
+            "速率下降是因为 PRB 少了还是 MCS 掉了？",
+            ["l2_537"],
+        )
+        == "STRICT_OBSERVABLE_ONLY"
+    )
+
+
+def test_reg_p8_01_ab_confounder_multiturn_dual_arm_lock_and_refutation(tmp_path: Path) -> None:
+    """REG-P8-01: T1 A/B comparison with +12 dB NI confounder -> T2 colloquial follow-up preserves
+    locked_arms (Arm A & Arm B) and refutes direct negative feature gain conclusion.
+    """
+    from srs_agent.agent.critic_gate import classify_boundary_mode
+    from srs_agent.agent.memory import sync_focus_state_25_on_turn
+    from srs_agent.schemas import FocusFrame, InvestigationPlan, PrimaryIntent, SessionWorkingMemory
+
+    settings, rt = _make_runtime(tmp_path / "ws_p8_01")
+    fields = ["uwDate", "uwTime", "frmNum", "subFrmNum", "slotId", "logicCellId", "l2PhyCellInst", "crnti", "usrRsrp", "srsUeNiDb", "preSinr"]
+
+    rows_a: list[dict[str, Any]] = []
+    rows_b: list[dict[str, Any]] = []
+    for i in range(40):
+        frm, subf, sid = _slot_to_air_coords(i * 20)
+        # Arm A: low NI (-116 dBm), preSinr=18 dB; Arm B: high NI (-104 dBm, +12 dB confounder), preSinr=8 dB
+        # Within same NI stratum (-110 dBm for 10 samples each), Arm B actually outperforms Arm A!
+        if i < 30:
+            ni_a, sinr_a = -116.0, 18.0
+            ni_b, sinr_b = -104.0, 8.0
+        else:
+            ni_a, sinr_a = -110.0, 11.0
+            ni_b, sinr_b = -110.0, 13.5
+        base_r = {"uwDate": "2026/10/11", "uwTime": _sec_to_hms(3600 + i), "frmNum": frm, "subFrmNum": subf, "slotId": sid, "logicCellId": 101, "l2PhyCellInst": 1, "crnti": 1001, "usrRsrp": -85.0}
+        rows_a.append({**base_r, "srsUeNiDb": ni_a, "preSinr": sinr_a})
+        rows_b.append({**base_r, "srsUeNiDb": ni_b, "preSinr": sinr_b})
+
+    csv_a = _write_csv(tmp_path / "p8_arm_a.csv", fields, rows_a)
+    csv_b = _write_csv(tmp_path / "p8_arm_b.csv", fields, rows_b)
+    ds_a, _ = ingest_dataset([str(csv_a)], settings=settings, db=rt.db, dataset_id="ds_p8_a", display_name="ArmA")
+    ds_b, _ = ingest_dataset([str(csv_b)], settings=settings, db=rt.db, dataset_id="ds_p8_b", display_name="ArmB")
+    mounts = [
+        SessionDatasetMount(session_id="s_p8", dataset_id=ds_a.dataset_id, role_arm="A"),
+        SessionDatasetMount(session_id="s_p8", dataset_id=ds_b.dataset_id, role_arm="B"),
+    ]
+
+    # T1: Confounder audit detects srsUeNiDb imbalance (+12 dB) & Simpson reversal
+    audit_art = run_stat_tool(
+        rt,
+        op="audit_confounders",
+        dataset_ids=[ds_a.dataset_id, ds_b.dataset_id],
+        params={
+            "view": "v_l1_srs_valid",
+            "group_a_where": "role_arm = 'A'",
+            "group_b_where": "role_arm = 'B'",
+            "target_metric": "preSinr",
+            "candidate_confounders": ["srsUeNiDb", "usrRsrp"],
+        },
+        mounts=mounts,
+    )
+    assert "srsUeNiDb" in audit_art.summary_dict["imbalanced_confounders"]
+    assert audit_art.summary_dict["simpson_reversal"] is True
+
+    # FocusState 2.5 locks Arm A & Arm B across T1 -> T2 colloquial follow-up
+    mem = SessionWorkingMemory(
+        session_id="s_p8",
+        active_plan=InvestigationPlan(
+            session_id="s_p8",
+            title="A/B 特性收益对比",
+            problem_statement="对比 A、B 两组 SINR",
+            root_question="对比 A、B 两组 SINR",
+            focus=FocusFrame(primary_intent=PrimaryIntent.AB_COMPARISON),
+        ),
+    )
+    sync_focus_state_25_on_turn(
+        mem,
+        "对比 A、B 两组下行吞吐与 SINR",
+        session_id="s_p8",
+        turn_id="t1",
+        locked_arms={"A": ds_a.dataset_id, "B": ds_b.dataset_id},
+    )
+    assert mem.active_plan is not None
+    assert mem.active_plan.locked_arms == {"A": ds_a.dataset_id, "B": ds_b.dataset_id}
+
+    t2_q = "这种情况下能直接定性开启特性导致负收益吗？"
+    assert classify_boundary_mode(t2_q, ["l1_srs"]) == "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+    sync_focus_state_25_on_turn(
+        mem,
+        t2_q,
+        session_id="s_p8",
+        turn_id="t2",
+        locked_arms=mem.active_plan.locked_arms,
+        user_restricted_single_arm=False,
+    )
+    assert mem.active_plan.locked_arms == {"A": ds_a.dataset_id, "B": ds_b.dataset_id}
+
+

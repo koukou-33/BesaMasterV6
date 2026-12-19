@@ -15,6 +15,7 @@ class KnowledgeCatalog:
     def __init__(self, assets_root: Path | str) -> None:
         self.assets_root = Path(assets_root)
         self.concepts: dict[str, Any] = {}
+        self.signal_chain_ontology: dict[str, Any] = {}
         self.fields_by_source: dict[str, dict[str, dict[str, Any]]] = {}
         self.arrays_by_source: dict[str, dict[str, dict[str, Any]]] = {}
         self.features: dict[str, dict[str, Any]] = {}
@@ -24,6 +25,12 @@ class KnowledgeCatalog:
         concepts_path = self.assets_root / "field_catalog" / "_concepts.yaml"
         if concepts_path.exists():
             self.concepts = yaml.safe_load(concepts_path.read_text(encoding="utf-8")) or {}
+
+        ontology_path = self.assets_root / "field_catalog" / "signal_chain_ontology.yaml"
+        if ontology_path.exists():
+            self.signal_chain_ontology = yaml.safe_load(ontology_path.read_text(encoding="utf-8")) or {}
+        else:
+            self.signal_chain_ontology = {}
 
         self.fields_by_source.clear()
         self.arrays_by_source.clear()
@@ -478,3 +485,236 @@ class KnowledgeCatalog:
                 if m not in out:
                     out.append(m)
         return out
+
+    # ── v7.1 Wave 3: 信号链物理本体查询与四类极性/工程死区统一裁决 ──────────
+
+    def get_signal_chain_ontology(self) -> dict[str, Any]:
+        """返回已加载的 signal_chain_ontology.yaml 字典（若未存在返回空字典）。"""
+        return self.signal_chain_ontology or {}
+
+    def get_metric_causal_role(self, field_name: str, source_type: str = "l1_srs") -> str:
+        """解析字段所属的 6 类信号链因果角色（静态配置开关 / 被动运行标志 / 信道信号底噪 / 前级诊断 / 赋形增益 / L2调度）。"""
+        raw = str(field_name or "").strip()
+        if not raw:
+            return "UNKNOWN"
+        base = re.sub(r"\[\d+\]$", "", raw)
+        base_no_dup = re.sub(r"^tlv\d+_dup\d+_", "", base, flags=re.IGNORECASE)
+        ont = self.signal_chain_ontology or {}
+        causal_roles = ont.get("causal_roles") or {}
+
+        # 1. 优先查字段字典的 physical_role 绑定
+        meta = self.get_field_meta(raw, source_type)
+        if meta is None and source_type != "l2_537":
+            meta = self.get_field_meta(raw, "l2_537")
+        phys_role = str((meta or {}).get("physical_role") or "").strip().upper()
+        if phys_role:
+            for crole, cmeta in causal_roles.items():
+                if not isinstance(cmeta, dict):
+                    continue
+                bound = [str(r).upper() for r in (cmeta.get("bound_physical_roles") or [])]
+                if phys_role in bound:
+                    # 细化：DIAGNOSTIC_ARRAY 中的前级 Dagc/Agc 归 FRONT_END_DIAGNOSTIC
+                    return str(crole)
+
+        # 2. 次优按 col_hints 精确或前缀匹配（兼容 L2 537 及未入字典列）
+        cand_lowers = {raw.lower(), base.lower(), base_no_dup.lower()}
+        for crole, cmeta in causal_roles.items():
+            if not isinstance(cmeta, dict):
+                continue
+            hints = [str(h).lower() for h in (cmeta.get("col_hints") or [])]
+            for h in hints:
+                if h in cand_lowers or any(c.startswith(h) for c in cand_lowers if len(h) >= 4):
+                    return str(crole)
+
+        if source_type.lower() == "l2_537":
+            return "L2_LINK_ADAPTATION_SCHED"
+        return "CHANNEL_SIGNAL_AND_NI"
+
+    def get_metric_polarity_and_deadband(
+        self,
+        field_name: str,
+        source_type: str = "l1_srs",
+        mode: str = "changepoint",
+    ) -> dict[str, Any]:
+        """返回字段的四类极性、对应场景最小工程死区与 Cliff's delta 阈值。"""
+        raw = str(field_name or "").strip()
+        base = re.sub(r"\[\d+\]$", "", raw)
+        base_no_dup = re.sub(r"^tlv\d+_dup\d+_", "", base, flags=re.IGNORECASE)
+        ont = self.signal_chain_ontology or {}
+        pol_sec = ont.get("polarity_and_deadbands") or {}
+        overrides = pol_sec.get("metric_overrides") or {}
+        role_defs = pol_sec.get("role_defaults") or {}
+
+        cfg: dict[str, Any] | None = None
+        for key in (raw, base, base_no_dup):
+            if key in overrides and isinstance(overrides[key], dict):
+                cfg = dict(overrides[key])
+                break
+        if cfg is None:
+            lower_map = {str(k).lower(): v for k, v in overrides.items() if isinstance(v, dict)}
+            for key in (raw.lower(), base.lower(), base_no_dup.lower()):
+                if key in lower_map:
+                    cfg = dict(lower_map[key])
+                    break
+
+        meta = self.get_field_meta(raw, source_type)
+        if meta is None and source_type != "l2_537":
+            meta = self.get_field_meta(raw, "l2_537")
+        phys_role = str((meta or {}).get("physical_role") or "").strip().upper()
+
+        if cfg is None and phys_role and phys_role in role_defs and isinstance(role_defs[phys_role], dict):
+            cfg = dict(role_defs[phys_role])
+
+        if cfg is None:
+            # 常见命名兜底（如自定义长尾指标或未入字典列）
+            low = base_no_dup.lower()
+            if any(tok in low for tok in ("ni", "noise", "interf", "bler", "nack", "delay")):
+                cfg = {
+                    "better_direction": "LOWER_IS_BETTER",
+                    "ab_deadband": 1.0,
+                    "changepoint_deadband": 2.0,
+                    "min_cliffs_delta": 0.33,
+                    "unit": str((meta or {}).get("unit") or ""),
+                }
+            elif any(tok in low for tok in ("rsrp", "sinr", "bfgain", "gain", "mcs", "se_", "throughput", "rho", "kfactor")):
+                cfg = {
+                    "better_direction": "HIGHER_IS_BETTER",
+                    "ab_deadband": 1.0,
+                    "changepoint_deadband": 2.0,
+                    "min_cliffs_delta": 0.33,
+                    "unit": str((meta or {}).get("unit") or ""),
+                }
+            elif any(tok in low for tok in ("freqoffset", "timingerr", "phaseerr")):
+                cfg = {
+                    "better_direction": "CLOSER_TO_ZERO_IS_BETTER",
+                    "ab_deadband": 1.0,
+                    "changepoint_deadband": 2.0,
+                    "min_cliffs_delta": 0.33,
+                    "unit": str((meta or {}).get("unit") or ""),
+                }
+            else:
+                cfg = {
+                    "better_direction": "NEUTRAL_STATE",
+                    "ab_deadband": 0.05,
+                    "changepoint_deadband": 0.10,
+                    "min_cliffs_delta": 0.33,
+                    "unit": str((meta or {}).get("unit") or ""),
+                }
+
+        mode_key = "ab_deadband" if str(mode).lower() in ("ab", "ab_compare", "ab_test") else "changepoint_deadband"
+        deadband = float(cfg.get(mode_key, cfg.get("changepoint_deadband", 0.0)) or 0.0)
+        return {
+            "better_direction": str(cfg.get("better_direction") or "NEUTRAL_STATE"),
+            "deadband": deadband,
+            "ab_deadband": float(cfg.get("ab_deadband", deadband) or 0.0),
+            "changepoint_deadband": float(cfg.get("changepoint_deadband", deadband) or 0.0),
+            "relative_deadband": bool(cfg.get("relative_deadband", False)),
+            "min_cliffs_delta": float(cfg.get("min_cliffs_delta", 0.33) or 0.0),
+            "unit": str(cfg.get("unit") or (meta or {}).get("unit") or ""),
+            "physical_role": phys_role or "UNKNOWN",
+            "causal_role": self.get_metric_causal_role(raw, source_type),
+        }
+
+    def evaluate_metric_shift(
+        self,
+        field_name: str,
+        val_before: float,
+        val_after: float,
+        *,
+        cliffs_delta: float | None = None,
+        source_type: str = "l1_srs",
+        mode: str = "changepoint",
+    ) -> dict[str, Any]:
+        """按 signal_chain_ontology.yaml 四类极性与工程死区裁决变化语义（IMPROVED / DEGRADED / NEGLIGIBLE_DRIFT / NEUTRAL_STATE_SHIFT）。"""
+        pol = self.get_metric_polarity_and_deadband(field_name, source_type=source_type, mode=mode)
+        bd = pol["better_direction"]
+        deadband = float(pol["deadband"])
+        rel_db = bool(pol["relative_deadband"])
+        min_cd = float(pol["min_cliffs_delta"])
+
+        vb = float(val_before)
+        va = float(val_after)
+        delta = va - vb
+        abs_delta = abs(delta)
+
+        if rel_db:
+            denom = max(abs(vb), 1e-9)
+            eff_mag = abs_delta / denom
+        else:
+            eff_mag = abs_delta
+
+        if bd == "CLOSER_TO_ZERO_IS_BETTER":
+            shift_from_zero = abs(va) - abs(vb)
+            mag_for_db = abs(shift_from_zero) / max(abs(vb), 1e-9) if rel_db else abs(shift_from_zero)
+            below_db = mag_for_db < deadband or abs(shift_from_zero) <= 1e-12
+            below_cd = cliffs_delta is not None and min_cd > 0 and abs(float(cliffs_delta)) < min_cd
+            if below_db or below_cd:
+                verdict = "NEGLIGIBLE_DRIFT"
+            elif shift_from_zero < 0:
+                verdict = "IMPROVED"
+            else:
+                verdict = "DEGRADED"
+        elif bd == "NEUTRAL_STATE":
+            if (deadband > 0 and eff_mag < deadband) or abs_delta <= 1e-12:
+                verdict = "NEGLIGIBLE_DRIFT"
+            else:
+                verdict = "NEUTRAL_STATE_SHIFT"
+        elif bd == "HIGHER_IS_BETTER":
+            below_db = eff_mag < deadband or abs_delta <= 1e-12
+            below_cd = cliffs_delta is not None and min_cd > 0 and abs(float(cliffs_delta)) < min_cd
+            if below_db or below_cd:
+                verdict = "NEGLIGIBLE_DRIFT"
+            elif delta > 0:
+                verdict = "IMPROVED"
+            else:
+                verdict = "DEGRADED"
+        elif bd == "LOWER_IS_BETTER":
+            below_db = eff_mag < deadband or abs_delta <= 1e-12
+            below_cd = cliffs_delta is not None and min_cd > 0 and abs(float(cliffs_delta)) < min_cd
+            if below_db or below_cd:
+                verdict = "NEGLIGIBLE_DRIFT"
+            elif delta < 0:
+                verdict = "IMPROVED"
+            else:
+                verdict = "DEGRADED"
+        else:
+            verdict = "NEGLIGIBLE_DRIFT" if abs_delta <= 1e-12 else "NEUTRAL_STATE_SHIFT"
+
+        return {
+            "field": field_name,
+            "val_before": round(vb, 6),
+            "val_after": round(va, 6),
+            "delta": round(delta, 6),
+            "abs_delta": round(abs_delta, 6),
+            "verdict": verdict,
+            "better_direction": bd,
+            "deadband": deadband,
+            "relative_deadband": rel_db,
+            "cliffs_delta": round(float(cliffs_delta), 4) if cliffs_delta is not None else None,
+            "min_cliffs_delta": min_cd,
+            "causal_role": pol["causal_role"],
+            "physical_role": pol["physical_role"],
+            "unit": pol["unit"],
+        }
+
+    def get_semantic_card(self, field_name: str, source_type: str = "l1_srs") -> dict[str, Any]:
+        """提取字段的中文语义卡，供 causal_probes 伴随跳变回执直出（CAT-04）。"""
+        meta = self.get_field_meta(field_name, source_type)
+        if meta is None and source_type != "l2_537":
+            meta = self.get_field_meta(field_name, "l2_537")
+        meta = meta or {}
+        zh = str(meta.get("zh_name") or "").strip()
+        if zh.lower() in {"tbd", "todo", "unknown", "none", "null", "n/a"}:
+            zh = ""
+        return {
+            "field": field_name,
+            "zh_name": zh or field_name,
+            "physical_role": str(meta.get("physical_role") or "UNKNOWN"),
+            "causal_role": self.get_metric_causal_role(field_name, source_type),
+            "data_level": str(meta.get("data_level") or "unknown"),
+            "unit": str(meta.get("unit") or ""),
+            "status": str(meta.get("status") or "UNMAPPED_FIELD"),
+            "code_ref": str(meta.get("code_ref") or ""),
+            "notes": str(meta.get("notes") or "")[:240],
+        }
+

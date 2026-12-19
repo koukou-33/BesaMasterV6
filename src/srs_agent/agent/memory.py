@@ -29,6 +29,7 @@ from ..schemas import (
     STAGE_RANK,
     ArtifactIndexEntry,
     ArtifactRef,
+    ContrastAnchor,
     DomainFact,
     DrillLevel,
     EventAnchor,
@@ -2346,3 +2347,181 @@ def finalize_plan_after_turn(
     memory.memory_version += 1
     memory.updated_at = now
     return memory
+
+
+# ---------------- Wave 3: FocusState 2.5 跨轮强类型锚点/双臂记忆与正交无损回切 ----------------
+
+_FS25_REACTIVATE_RE = re.compile(
+    r"(?:回到刚才|回到之前|切回刚才|切回之前|继续刚才|刚才那个|刚才的|之前那个|原突变|原变点)",
+    re.IGNORECASE,
+)
+
+_FS25_ANCHOR_FOLLOWUP_RE = re.compile(
+    r"(?:那一段|那段|突变|变点|下降点|掉坑那段|当时|同一时刻|那个时刻|后两流|那两流|这几个端口|端口)",
+    re.IGNORECASE,
+)
+
+_FS25_GLOBAL_ORTHOGONAL_RE = re.compile(
+    r"(?:全时段|全局|整体(?:的)?|先看下整体|换个问题|另外看下|顺便看下)",
+    re.IGNORECASE,
+)
+
+_FS25_HMS_RE = re.compile(r"\b(\d{2}:\d{2}:\d{2})\b")
+_FS25_SFN_RE = re.compile(r"\bSFN\s*(\d{1,4})\b", re.IGNORECASE)
+
+
+def sync_focus_state_25_on_turn(
+    memory: SessionWorkingMemory,
+    question: str,
+    *,
+    session_id: str,
+    turn_id: str,
+    locked_arms: dict[str, str] | None = None,
+    user_restricted_single_arm: bool = False,
+    known_cells: list[str] | None = None,
+) -> dict[str, Any]:
+    """FocusState 2.5 跨轮接力与正交切换状态机（支持 CE-01 / CE-07 / CE-08 / REG-P8-01）。
+
+    1. 显式回切历史锚点（如“回到刚才 01:33:52 的突变”）：归档当前计划并无损重激活携带匹配 `ContrastAnchor` 的归档计划；
+    2. 正交全局新话题（如当前锁定 `01:33:52` 局部变点，本轮问“先看下全时段整体的 SPF 生效比例”）：
+       无损归档原计划（保留其 `active_contrast_anchor`），新启干净计划（`active_contrast_anchor=None`）防局部窗口污染；
+    3. 同主线追问：保留 `active_contrast_anchor`、`active_sub_entities`、`verified_stage_ledger` 与 `locked_arms`。
+    """
+    q = str(question or "").strip()
+    action = "KEEP_ACTIVE"
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    q_hms = _FS25_HMS_RE.findall(q)
+    q_sfns = _FS25_SFN_RE.findall(q)
+
+    # 1) 检查是否需要从 archived_plans 无损重激活历史 ContrastAnchor（CE-08 T4）
+    wants_reactivate = bool(_FS25_REACTIVATE_RE.search(q))
+    matched_arch_idx: int | None = None
+    if memory.archived_plans and (wants_reactivate or q_hms or q_sfns):
+        cur_anc = memory.active_plan.active_contrast_anchor if memory.active_plan else None
+        cur_matches = False
+        if cur_anc is not None:
+            if q_hms and cur_anc.changepoint_wall_hms in q_hms:
+                cur_matches = True
+            if q_sfns and cur_anc.changepoint_sfn_slot and any(f"SFN {s}" in cur_anc.changepoint_sfn_slot for s in q_sfns):
+                cur_matches = True
+        if not cur_matches:
+            for idx in range(len(memory.archived_plans) - 1, -1, -1):
+                ap = memory.archived_plans[idx]
+                anc = ap.active_contrast_anchor
+                if anc is None:
+                    continue
+                if q_hms and anc.changepoint_wall_hms and anc.changepoint_wall_hms in q_hms:
+                    matched_arch_idx = idx
+                    break
+                if q_sfns and anc.changepoint_sfn_slot and any(f"SFN {s}" in anc.changepoint_sfn_slot for s in q_sfns):
+                    matched_arch_idx = idx
+                    break
+                if wants_reactivate and matched_arch_idx is None:
+                    matched_arch_idx = idx
+
+    if matched_arch_idx is not None:
+        restored = memory.archived_plans.pop(matched_arch_idx)
+        restored.status = "ACTIVE"
+        restored.updated_at_turn_id = turn_id
+        restored.updated_at = now
+        if memory.active_plan is not None:
+            old_p = memory.active_plan
+            old_p.status = "PAUSED"
+            old_p.updated_at = now
+            memory.archived_plans.append(old_p)
+        memory.active_plan = restored
+        action = "REACTIVATED_ANCHOR_PLAN"
+    elif memory.active_plan is not None and memory.active_plan.active_contrast_anchor is not None:
+        # 2) 检查是否发生正交全局话题切换（CE-08 T3：全时段整体 SPF 等）
+        cur_anc = memory.active_plan.active_contrast_anchor
+        refs_cur_anchor = bool(
+            _FS25_ANCHOR_FOLLOWUP_RE.search(q)
+            or (cur_anc.changepoint_wall_hms and cur_anc.changepoint_wall_hms in q)
+            or (q_sfns and cur_anc.changepoint_sfn_slot and any(f"SFN {s}" in cur_anc.changepoint_sfn_slot for s in q_sfns))
+        )
+        is_global_ortho = bool(_FS25_GLOBAL_ORTHOGONAL_RE.search(q)) and not refs_cur_anchor
+        if not is_global_ortho and not refs_cur_anchor:
+            # 若原锚点为 bfgain/rsrp/ta/se 局部突变，新问句切换至全时段 SPF/CLI 且未引用局部变点，也触发正交归档
+            trig_low = str(cur_anc.trigger_metric or "").lower()
+            if re.search(r"\bspf\b|生效比例|生效率|时频干扰|波导", q, re.IGNORECASE) and "spf" not in trig_low:
+                is_global_ortho = True
+        if is_global_ortho:
+            old_p = memory.active_plan
+            old_p.status = "PAUSED"
+            old_p.updated_at = now
+            memory.archived_plans.append(old_p)
+            memory.active_plan = InvestigationPlan(
+                session_id=session_id,
+                title=q[:60] or "正交全局调查计划",
+                problem_statement=q[:240] or "正交全局调查",
+                root_question=q[:500] or "正交全局调查",
+                topic_signature="v71_orthogonal_global",
+                focus=FocusFrame(
+                    primary_intent=PrimaryIntent.METRIC_OBSERVE,
+                    stage=InvestigationStage.OBSERVE,
+                    target_cells=list(known_cells or []),
+                ),
+                locked_arms=dict(old_p.locked_arms) if (old_p.locked_arms and not user_restricted_single_arm) else {},
+                active_contrast_anchor=None,
+                created_at_turn_id=turn_id,
+                updated_at_turn_id=turn_id,
+            )
+            action = "ARCHIVED_FOR_ORTHOGONAL_GLOBAL"
+
+    # 3) 双臂硬锁同步（REG-P8-01 / CE-07：除非当轮显式限定单臂，否则常驻锁定双臂）
+    if memory.active_plan is not None:
+        if locked_arms and not user_restricted_single_arm:
+            memory.active_plan.locked_arms = dict(locked_arms)
+        elif user_restricted_single_arm:
+            memory.active_plan.locked_arms = {}
+
+    return {
+        "action": action,
+        "active_plan_id": memory.active_plan.plan_id if memory.active_plan else None,
+        "has_active_anchor": bool(memory.active_plan and memory.active_plan.active_contrast_anchor is not None),
+        "active_anchor_id": (
+            memory.active_plan.active_contrast_anchor.anchor_id
+            if (memory.active_plan and memory.active_plan.active_contrast_anchor)
+            else None
+        ),
+        "archived_plan_count": len(memory.archived_plans),
+    }
+
+
+def record_causal_probe_into_focus_state_25(
+    memory: SessionWorkingMemory,
+    *,
+    op: str,
+    summary_dict: dict[str, Any],
+    brief_highlights: str,
+    turn_id: str,
+) -> None:
+    """将三大因果深挖探针的锚点、子实体分裂与阶段实证摘要持久化进 FocusState 2.5。"""
+    if memory.active_plan is None or not isinstance(summary_dict, dict):
+        return
+    plan = memory.active_plan
+    raw_anc = summary_dict.get("anchor")
+    if isinstance(raw_anc, dict) and raw_anc.get("ref_ts_ms") and raw_anc.get("anom_ts_ms"):
+        try:
+            plan.active_contrast_anchor = ContrastAnchor.model_validate(raw_anc)
+        except Exception:
+            pass
+    sub_ent = summary_dict.get("active_sub_entities")
+    if isinstance(sub_ent, dict):
+        merged_sub = dict(plan.active_sub_entities or {})
+        for k, v in sub_ent.items():
+            if v:
+                merged_sub[k] = v
+        plan.active_sub_entities = merged_sub
+    if brief_highlights:
+        plan.verified_stage_ledger.append(
+            {
+                "turn_id": turn_id,
+                "op": str(op),
+                "highlight": str(brief_highlights)[:240],
+            }
+        )
+        if len(plan.verified_stage_ledger) > 12:
+            plan.verified_stage_ledger = plan.verified_stage_ledger[-12:]
+

@@ -243,14 +243,17 @@ def test_w1_bug03_final_step_convergence_and_no_ts_rel_sec(tmp_path: Path) -> No
         "working_memory": {"session_id": "sess_w1_bug03"},
     }
 
-    # Case A: steps_done = 2 -> remaining = 2, no chart yet -> warn to emit chart NOW & reserve last round
-    out_rem2 = v70_tool_executor_node({**base_state, "investigator_steps": 2}, rt)
+    max_std = int(rt.settings.v70_max_steps_standard)
+    assert max_std == 8
+
+    # Case A: steps_done = max_std - 2 (6) -> remaining = 2, no chart yet -> warn to emit chart NOW & reserve last round
+    out_rem2 = v70_tool_executor_node({**base_state, "investigator_steps": max_std - 2}, rt)
     tool_msg_2 = json.loads(out_rem2["investigator_messages"][-1]["content"])
     assert "尚未产出任何交互图表" in tool_msg_2.get("budget_hint", "")
     assert "emit_chart" in tool_msg_2.get("budget_hint", "")
 
-    # Case B: steps_done = 3 -> remaining = 1 -> FINAL_STEP_CONVERGE_WARNING
-    out_rem1 = v70_tool_executor_node({**base_state, "investigator_steps": 3}, rt)
+    # Case B: steps_done = max_std - 1 (7) -> remaining = 1 -> FINAL_STEP_CONVERGE_WARNING
+    out_rem1 = v70_tool_executor_node({**base_state, "investigator_steps": max_std - 1}, rt)
     tool_msg_1 = json.loads(out_rem1["investigator_messages"][-1]["content"])
     assert "FINAL_STEP_CONVERGE_WARNING" in tool_msg_1.get("budget_hint", "")
     assert "PARTIAL_BUDGET" in tool_msg_1.get("budget_hint", "")
