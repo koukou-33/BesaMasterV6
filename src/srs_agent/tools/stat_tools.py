@@ -3481,6 +3481,59 @@ def _exec_domain_workflow(
                 pass
             child_refs, child_ids = _pack_child_chart_refs(spf_chart_arts)
 
+            # 补充 spfModelType (0=3D, 1=4D, 仅在 codeUsrSpfFlag=1 生效态下有效) 占比统计，1 步完整回答 W3-A2
+            m34_summary: dict[str, Any] = {}
+            m34_hl = ""
+            try:
+                sent_m = rt.catalog.get_sentinels_map("l1_srs")
+                with _open_session_duckdb_compat(
+                    rt,
+                    dataset_ids=dataset_ids,
+                    mounts=mounts,
+                    scope=scope,
+                    catalog_sentinels=sent_m,
+                ) as (con_m, _meta_m):
+                    cols_m = _describe_view_cols(con_m, "v_l1_srs_valid")
+                    if "spfModelType" in cols_m and flag_field in cols_m:
+                        fq = sql_ident(flag_field)
+                        row_m = con_m.execute(
+                            f"""
+                            SELECT
+                                COUNT(*) AS total_n,
+                                COUNT(*) FILTER (WHERE TRY_CAST({fq} AS INTEGER) = 1) AS on_n,
+                                COUNT(*) FILTER (WHERE TRY_CAST({fq} AS INTEGER) = 1 AND TRY_CAST(spfModelType AS INTEGER) = 0) AS cnt_3d,
+                                COUNT(*) FILTER (WHERE TRY_CAST({fq} AS INTEGER) = 1 AND TRY_CAST(spfModelType AS INTEGER) = 1) AS cnt_4d
+                            FROM v_l1_srs_valid
+                            """
+                        ).fetchone()
+                        if row_m and int(row_m[0] or 0) > 0:
+                            tot_n = int(row_m[0] or 0)
+                            on_n = int(row_m[1] or 0)
+                            c3d = int(row_m[2] or 0)
+                            c4d = int(row_m[3] or 0)
+                            if c3d > 0 or c4d > 0:
+                                p3d_tot = round((c3d / tot_n) * 100.0, 2)
+                                p4d_tot = round((c4d / tot_n) * 100.0, 2)
+                                p3d_on = round((c3d / on_n) * 100.0, 2) if on_n > 0 else 0.0
+                                p4d_on = round((c4d / on_n) * 100.0, 2) if on_n > 0 else 0.0
+                                m34_summary = {
+                                    "available": True,
+                                    "total_records": tot_n,
+                                    "on_records": on_n,
+                                    "count_3d": c3d,
+                                    "count_4d": c4d,
+                                    "pct_3d_of_total": p3d_tot,
+                                    "pct_4d_of_total": p4d_tot,
+                                    "pct_3d_of_on": p3d_on,
+                                    "pct_4d_of_on": p4d_on,
+                                }
+                                m34_hl = (
+                                    f" | 生效模型分布(codeUsrSpfFlag=1): 3D={c3d}条(占全量{p3d_tot}%/占生效{p3d_on}%), "
+                                    f"4D={c4d}条(占全量{p4d_tot}%/占生效{p4d_on}%)"
+                                )
+            except Exception:
+                m34_summary = {}
+
             norm_summary = dict(delegated.summary_dict)
             norm_summary["op"] = "domain_workflow"
             norm_summary["workflow"] = "spf_audit"
@@ -3491,6 +3544,8 @@ def _exec_domain_workflow(
             norm_summary["residual_off_of_evaluated_ratio"] = res_eval_ratio
             norm_summary["sounding_round_on_ratio"] = sr_on
             norm_summary["record_on_ratio"] = rc_on
+            if m34_summary:
+                norm_summary["model_type_3d_4d"] = m34_summary
             norm_summary["child_chart_refs"] = child_refs
             norm_summary["child_chart_artifact_ids"] = child_ids
             norm_summary["chart_artifact_ids"] = child_ids
@@ -3516,8 +3571,29 @@ def _exec_domain_workflow(
                     "reasons[3]",
                     "reasons[4]",
                 ),
-                max_claims=MAX_DOMAIN_WORKFLOW_CLAIMS - 1,
+                max_claims=max(8, MAX_DOMAIN_WORKFLOW_CLAIMS - (7 if m34_summary else 1)),
             )
+            if m34_summary:
+                tot_m = int(m34_summary["total_records"])
+                on_m = int(m34_summary["on_records"])
+                for k_c, val_c, u_c, lbl_c, ss_c in (
+                    ("$.spf_model_type.count_3d", m34_summary["count_3d"], "条", "SPF 生效态 3D 模型样本数 (spfModelType=0)", tot_m),
+                    ("$.spf_model_type.pct_3d_of_total", m34_summary["pct_3d_of_total"], "%", "SPF 3D 模型占全量比例", tot_m),
+                    ("$.spf_model_type.pct_3d_of_on", m34_summary["pct_3d_of_on"], "%", "SPF 3D 模型占生效态比例", on_m),
+                    ("$.spf_model_type.count_4d", m34_summary["count_4d"], "条", "SPF 生效态 4D 模型样本数 (spfModelType=1)", tot_m),
+                    ("$.spf_model_type.pct_4d_of_total", m34_summary["pct_4d_of_total"], "%", "SPF 4D 模型占全量比例", tot_m),
+                    ("$.spf_model_type.pct_4d_of_on", m34_summary["pct_4d_of_on"], "%", "SPF 4D 模型占生效态比例", on_m),
+                ):
+                    norm_claims[k_c] = _make_claim(
+                        path=k_c,
+                        value=val_c,
+                        unit=u_c,
+                        label=lbl_c,
+                        digest=digest,
+                        sample_size=ss_c,
+                        coverage_status=delegated.coverage_status,
+                        is_exact_ratio=(u_c == "%" and delegated.coverage_status == "partial"),
+                    )
             norm_claims["$.residual_off_ratio"] = _make_claim(
                 path="$.residual_off_ratio",
                 value=res_ratio,
@@ -3546,7 +3622,7 @@ def _exec_domain_workflow(
                 ),
                 row_count=delegated.row_count,
                 brief_highlights=(
-                    f"{delegated.brief_highlights} | residual_off_ratio={res_ratio:.4f}"
+                    f"{delegated.brief_highlights} | residual_off_ratio={res_ratio:.4f}{m34_hl}"
                     f" | 已产出 {len(child_ids)} 张套图"
                 ),
                 summary_dict=norm_summary,

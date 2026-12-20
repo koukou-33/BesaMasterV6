@@ -529,6 +529,74 @@ def extract_queried_entity_whitelist(
     return buckets
 
 
+_BEFORE_LABEL_RE = re.compile(
+    r"(?:^|[\s_\-\[（(])(?:before|pre|w_ref|ref|baseline|arm\s*a|a组|a臂|正常|基线|突变前|变点前|跳变前|前段|前半|前窗|之前|阶段1|第1段)(?:$|[\s_\-\]）)])",
+    re.IGNORECASE,
+)
+_AFTER_LABEL_RE = re.compile(
+    r"(?:^|[\s_\-\[（(])(?:after|post|w_anom|anom|anomaly|arm\s*b|b组|b臂|异常|劣化|突变后|变点后|跳变后|后段|后半|后窗|之后|阶段2|第2段)(?:$|[\s_\-\]）)])",
+    re.IGNORECASE,
+)
+_ORDER_TIME_COL_HINTS: tuple[str, ...] = (
+    "min_ts", "start_ts", "first_ts", "ts_epoch_ms", "min_time", "start_time",
+    "first_time", "wall_time_hms", "min_wall_time", "min_sfn", "frmnum", "sfn",
+)
+
+
+def _extract_row_order_label(row: dict[str, Any], idx: int) -> str:
+    tag = _extract_chinese_group_tag(row).strip("[] ")
+    if tag:
+        return tag
+    for k in ("period", "window", "time_window", "phase", "stage", "segment", "time_seg", "half", "win", "label"):
+        for rk, rv in row.items():
+            if str(rk).lower() == k and rv is not None and str(rv).strip():
+                return str(rv).strip()
+    return f"组{idx + 1}"
+
+
+def _resolve_ordered_pair(
+    row_a: dict[str, Any],
+    lbl_a: str,
+    row_b: dict[str, Any],
+    lbl_b: str,
+) -> tuple[bool, bool]:
+    """返回 (is_ordered, should_swap)：
+    - 若两行存在明确时序/对照先后（before->after、Arm A->Arm B、或行内起始时间/SFN 递增），返回 (True, should_swap)；
+    - 若两行属于无向平行实体对比（如 101_1 小区 vs 302_2 小区），返回 (False, False)，严禁误用于 Pass 3a 方向反转否决！
+    """
+    a_is_before = bool(_BEFORE_LABEL_RE.search(lbl_a)) or lbl_a.strip().upper() == "A"
+    a_is_after = bool(_AFTER_LABEL_RE.search(lbl_a)) or lbl_a.strip().upper() == "B"
+    b_is_before = bool(_BEFORE_LABEL_RE.search(lbl_b)) or lbl_b.strip().upper() == "A"
+    b_is_after = bool(_AFTER_LABEL_RE.search(lbl_b)) or lbl_b.strip().upper() == "B"
+    if a_is_before and b_is_after and not a_is_after and not b_is_before:
+        return True, False
+    if a_is_after and b_is_before and not a_is_before and not b_is_after:
+        return True, True
+
+    # 兜底检查行内是否存在可比时间/SFN 起始列
+    for hint in _ORDER_TIME_COL_HINTS:
+        va_t = None
+        vb_t = None
+        for rk, rv in row_a.items():
+            if str(rk).lower() == hint and rv is not None:
+                va_t = rv
+                break
+        for rk, rv in row_b.items():
+            if str(rk).lower() == hint and rv is not None:
+                vb_t = rv
+                break
+        if va_t is not None and vb_t is not None and va_t != vb_t:
+            try:
+                if isinstance(va_t, (int, float)) and isinstance(vb_t, (int, float)):
+                    return True, float(va_t) > float(vb_t)
+                sa, sb = str(va_t).strip(), str(vb_t).strip()
+                if sa and sb and sa != sb:
+                    return True, sa > sb
+            except Exception:
+                pass
+    return False, False
+
+
 def build_small_group_auto_deltas(
     rows: list[dict[str, Any]],
     *,
@@ -536,8 +604,9 @@ def build_small_group_auto_deltas(
     max_group_rows: int = 12,
 ) -> list[dict[str, Any]]:
     """小分组（2..12 行）同列成对差值自动预注册（Verifier 3.0 Pass 3）：
-    严格在同一数值指标列的不同分组行间计算 `a - b` 与 `|a - b|`（严禁跨列相减），
-    原列量纲为 `dBm` 时差值量纲自动转为 `dB`，`%` 转为 `pp`。
+    严格在同一数值指标列的不同分组行间计算 `b - a` 与 `|b - a|`（严禁跨列相减），
+    原列量纲为 `dBm` 时差值量纲自动转为 `dB`，`%` 转为 `pp`；
+    自动按 `before->after` / `Arm A->Arm B` / 行内时间戳正向定向，避免 SQL 字典序 `'after' < 'before'` 颠倒极性。
     """
     if not isinstance(rows, list) or not (2 <= len(rows) <= max_group_rows):
         return []
@@ -548,11 +617,7 @@ def build_small_group_auto_deltas(
     entity_cols_lower = {al.lower() for als in _ENTITY_BUCKET_COL_MAP.values() for al in als}
     skip_lower = _AUTO_CLAIM_SKIP_COLS_LOWER | entity_cols_lower | _SAMPLE_SIZE_COL_NAMES
 
-    # 按行提取可读分组名
-    row_labels = [
-        _extract_chinese_group_tag(r).strip("[] ") or f"组{idx + 1}"
-        for idx, r in enumerate(clean_rows)
-    ]
+    row_labels = [_extract_row_order_label(r, idx) for idx, r in enumerate(clean_rows)]
 
     all_cols: list[str] = []
     seen_c: set[str] = set()
@@ -593,19 +658,27 @@ def build_small_group_auto_deltas(
             idx_a, va = col_vals[pos_a]
             for pos_b in range(pos_a + 1, len(col_vals)):
                 idx_b, vb = col_vals[pos_b]
-                signed = round(vb - va, 4)
-                abs_d = round(abs(vb - va), 4)
+                is_ordered, should_swap = _resolve_ordered_pair(
+                    clean_rows[idx_a], row_labels[idx_a], clean_rows[idx_b], row_labels[idx_b]
+                )
+                if should_swap:
+                    idx_a_eff, va_eff, idx_b_eff, vb_eff = idx_b, vb, idx_a, va
+                else:
+                    idx_a_eff, va_eff, idx_b_eff, vb_eff = idx_a, va, idx_b, vb
+                signed = round(vb_eff - va_eff, 4)
+                abs_d = round(abs(vb_eff - va_eff), 4)
                 deltas.append(
                     {
                         "column": col_k,
-                        "group_a": row_labels[idx_a],
-                        "group_b": row_labels[idx_b],
-                        "val_a": round(va, 4),
-                        "val_b": round(vb, 4),
+                        "group_a": row_labels[idx_a_eff],
+                        "group_b": row_labels[idx_b_eff],
+                        "val_a": round(va_eff, 4),
+                        "val_b": round(vb_eff, 4),
                         "signed_delta": signed,
                         "abs_delta": abs_d,
                         "unit": delta_unit,
                         "source_unit": orig_unit,
+                        "is_ordered_transition": is_ordered,
                     }
                 )
     return deltas

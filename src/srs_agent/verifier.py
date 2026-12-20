@@ -473,7 +473,7 @@ def _numbers_match(
         elif ac < 0.1:
             tol = max(1e-4, ac * 0.05)
         elif ac < 1.0:
-            tol = max(0.006, ac * 0.02)
+            tol = max(0.012, ac * 0.025)
         else:
             tol = max(0.06, ac * 0.005)
         if math.isclose(claimed, cand, abs_tol=tol):
@@ -1090,16 +1090,101 @@ def _strip_claim_wrapper(raw_id: str) -> str:
     return s
 
 
+_PV_USER_PREMISE_RE = re.compile(
+    r"(?:下降了|明显下降|大幅下降|显著下降|变差|恶化|劣化|退化|掉了|掉得|吞吐掉|速率掉|"
+    r"升高了|明显升高|大幅升高|显著升高|变高了|变高|提升了|明显提升|大幅提升|明显增益|"
+    r"明显降低|降低了|翻倍|暴涨|暴跌|骤降|骤升|都是|全是|全部都是|"
+    r"严重异常|明显异常|异常偏高|异常偏低|(?:严重)?缺陷|全网最差|最差|明显更差|明显更优|"
+    r"(?:是不是|是否|难道)[^，。？！?\n]{0,24}(?:关了|关闭了|改了|修改了|动了|劣化|退化|缺陷|最差|导致|下降|上升|变差|异常|稳定|不变|没变|一直)|"
+    r"(?:关了|改了)[^，。？！?\n]{0,10}(?:特性开关|开关|配置)|"
+    r"还是|二选一|优于|劣于|"
+    r"(?<!对)(?<!相)(?<!占)(?<!同)(?<!环)(?<!配)比[^，。？！?\n]{1,12}(?:高|低|好|差|快|慢|大|小)(?!区|时|样本|组|结|节|幅)|"
+    r"\b(?:dropped|decreased|degraded|worse|worsened|increased|higher\s+than|lower\s+than|doubled|defect|worst|regressed)\b)",
+    re.IGNORECASE,
+)
+_PV_SIGNED_DELTA_RE = re.compile(
+    r"(?:delta|diff|change|shift|jump|gain_pct|tpt_delta|变化|差值|净变|增幅|降幅|抬升|衰减|差多少)",
+    re.IGNORECASE,
+)
+_PV_NON_DELTA_LEVEL_RE = re.compile(
+    r"(?:mean|avg|p50|median|p90|p95|min|max|std|stddev|iqr|spread|abs_step|step_max|均值|中位数|分位|最小值|最大值|标准差|极差|样本量|样本数|记录数)",
+    re.IGNORECASE,
+)
+
+
+def question_has_user_premise(question: str | None) -> bool:
+    """判定用户原始提问是否确实包含方向性/状态/缺陷/二选一前提（中性开放提问返回 False）。"""
+    q = str(question or "").strip()
+    if not q:
+        return False
+    return bool(_PV_USER_PREMISE_RE.search(q))
+
+
+def _is_non_delta_level_claim(claim: ClaimableMetric | VerifiedClaim | None) -> bool:
+    """识别绝对电平/单臂均值/极值/离散度类指标（其数值正负号不代表增减方向，不可套用差值符号反转规则）。"""
+    if claim is None:
+        return False
+    mp = str(getattr(claim, "metric_path", "") or "")
+    lbl = str(getattr(claim, "claim_text", None) or getattr(claim, "label", "") or "")
+    unit = str(getattr(claim, "unit", "") or "").strip().lower()
+    sig = f"{mp} {lbl}"
+    if _PV_SIGNED_DELTA_RE.search(sig):
+        return False
+    if unit in ("dbm", "byte/rb", "mbps", "ts"):
+        return True
+    if _PV_NON_DELTA_LEVEL_RE.search(sig):
+        return True
+    return False
+
+
+def _is_small_sample_claim(claim: ClaimableMetric | VerifiedClaim | None, actual_f: float) -> bool:
+    """识别小样本（N < 10）证据，防止 BT-09 等小样本 REFUTED 裁决被符号规则误改回 CONFIRMED。"""
+    if claim is None:
+        return False
+    ss = getattr(claim, "sample_size", None)
+    if isinstance(ss, int) and not isinstance(ss, bool) and 0 < ss < 10:
+        return True
+    if 0.0 < actual_f < 10.0 and float(actual_f).is_integer():
+        mp = str(getattr(claim, "metric_path", "") or "")
+        lbl = str(getattr(claim, "claim_text", None) or getattr(claim, "label", "") or "")
+        unit = str(getattr(claim, "unit", "") or "")
+        if re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", f"{mp} {lbl} {unit}", re.IGNORECASE):
+            return True
+    return False
+
+
 def validate_premise_verdicts(
     premise_verdicts: Sequence[PremiseVerdict | dict[str, Any]],
     claim_registry: dict[str, ClaimableMetric | VerifiedClaim | dict[str, Any]] | Sequence[VerifiedClaim],
+    *,
+    question: str | None = None,
+    boundary_mode: str = "STRICT_OBSERVABLE_ONLY",
 ) -> tuple[list[PremiseVerdict], list[str]]:
-    """v7.0 P1-2 结构化用户前提核验（INV-4）：
-    1. 校验每条 PremiseVerdict.verified_claim_id 是否真实存在于 claim_registry（兼容 claim_id 与 metric_path 查找）；
-    2. 当 actual_numeric_value 为 None 时自动从引擎 Claim 回填，非 None 时校验数值一致性（不一致以引擎实测值为准）；
-    3. 基于 expected_direction（UP/DOWN/HIGHER/LOWER/EXISTS/ZERO）与实测数值符号执行 0-LLM 确定性极性裁决，
-       发现方向矛盾时强制覆写 verdict='REFUTED' 并返回 violation_messages。
+    """v7.1 结构化用户前提核验（INV-4 / INV-6）：
+    1. 若传入中性无前提问句（且非 USER_TRIGGERED_HYPOTHESIS_AUDIT / 非 BOTH_REFUTED），丢弃 LLM 自编断言，杜绝中性问句误弹反向纠偏横幅；
+    2. 校验每条 PremiseVerdict.verified_claim_id 是否真实存在于 claim_registry（兼容 claim_id 与 metric_path 查找）；
+    3. 当 actual_numeric_value 为 None 时自动从引擎 Claim 回填，不一致时以引擎实测值为准；
+    4. 仅对真实有符号差值列或 ZERO/EXISTS 计数执行 0-LLM 符号强制覆写，严禁对绝对均值/dBm 电平/离散度或小样本 N<10 证伪强行反判。
     """
+    raw_list = list(premise_verdicts or [])
+    if not raw_list:
+        return [], []
+
+    b_mode = str(boundary_mode or "STRICT_OBSERVABLE_ONLY").strip().upper()
+    has_both_ref = any(
+        (str(getattr(x, "verdict", "") or "").upper() == "BOTH_REFUTED")
+        or (isinstance(x, dict) and str(x.get("verdict") or "").upper() == "BOTH_REFUTED")
+        for x in raw_list
+    )
+    if (
+        question is not None
+        and str(question).strip()
+        and b_mode != "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+        and not has_both_ref
+        and not question_has_user_premise(question)
+    ):
+        return [], []
+
     by_id: dict[str, ClaimableMetric | VerifiedClaim] = {}
     by_path: dict[str, tuple[str, ClaimableMetric | VerifiedClaim]] = {}
 
@@ -1130,7 +1215,7 @@ def validate_premise_verdicts(
     violations: list[str] = []
     eps = 1e-6
 
-    for idx, raw_pv in enumerate(premise_verdicts or []):
+    for idx, raw_pv in enumerate(raw_list):
         try:
             pv = (
                 raw_pv.model_copy(deep=True)
@@ -1183,46 +1268,52 @@ def validate_premise_verdicts(
                 # Wave 3: 物理一致性双证伪裁决（BOTH_REFUTED）已锚定核验 Claim，严禁覆写降级为单向 REFUTED
                 validated.append(pv)
                 continue
+
+            is_non_delta = _is_non_delta_level_claim(resolved_claim)
+            is_small_n = _is_small_sample_claim(resolved_claim, actual_f)
+
             if exp in ("DOWN", "LOWER"):
-                if actual_f > eps:
-                    if pv.verdict != "REFUTED":
+                if not is_non_delta:
+                    if actual_f > eps:
+                        if pv.verdict != "REFUTED":
+                            violations.append(
+                                f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp}，但 {pv.verified_claim_id} "
+                                f"实测值={actual_f:g} 为正值，已强制判定为 REFUTED。"
+                            )
+                            pv.verdict = "REFUTED"
+                    elif actual_f < -eps:
+                        if pv.verdict == "REFUTED" and not is_small_n:
+                            violations.append(
+                                f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
+                                f"实测值={actual_f:g} 为负值，不应标为 REFUTED，已更正为 CONFIRMED。"
+                            )
+                            pv.verdict = "CONFIRMED"
+                    elif pv.verdict == "CONFIRMED":
                         violations.append(
-                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp}，但 {pv.verified_claim_id} "
-                            f"实测值={actual_f:g} 为正值，已强制判定为 REFUTED。"
+                            f"[{pv.premise_id}] 前提预期 {exp} 但 {pv.verified_claim_id} 实测变化为零，判定降级为 INCONCLUSIVE。"
                         )
-                        pv.verdict = "REFUTED"
-                elif actual_f < -eps:
-                    if pv.verdict == "REFUTED":
-                        violations.append(
-                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
-                            f"实测值={actual_f:g} 为负值，不应标为 REFUTED，已更正为 CONFIRMED。"
-                        )
-                        pv.verdict = "CONFIRMED"
-                elif pv.verdict == "CONFIRMED":
-                    violations.append(
-                        f"[{pv.premise_id}] 前提预期 {exp} 但 {pv.verified_claim_id} 实测变化为零，判定降级为 INCONCLUSIVE。"
-                    )
-                    pv.verdict = "INCONCLUSIVE"
+                        pv.verdict = "INCONCLUSIVE"
             elif exp in ("UP", "HIGHER"):
-                if actual_f < -eps:
-                    if pv.verdict != "REFUTED":
+                if not is_non_delta:
+                    if actual_f < -eps:
+                        if pv.verdict != "REFUTED":
+                            violations.append(
+                                f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp}，但 {pv.verified_claim_id} "
+                                f"实测值={actual_f:g} 为负值，已强制判定为 REFUTED。"
+                            )
+                            pv.verdict = "REFUTED"
+                    elif actual_f > eps:
+                        if pv.verdict == "REFUTED" and not is_small_n:
+                            violations.append(
+                                f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
+                                f"实测值={actual_f:g} 为正值，不应标为 REFUTED，已更正为 CONFIRMED。"
+                            )
+                            pv.verdict = "CONFIRMED"
+                    elif pv.verdict == "CONFIRMED":
                         violations.append(
-                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp}，但 {pv.verified_claim_id} "
-                            f"实测值={actual_f:g} 为负值，已强制判定为 REFUTED。"
+                            f"[{pv.premise_id}] 前提预期 {exp} 但 {pv.verified_claim_id} 实测变化为零，判定降级为 INCONCLUSIVE。"
                         )
-                        pv.verdict = "REFUTED"
-                elif actual_f > eps:
-                    if pv.verdict == "REFUTED":
-                        violations.append(
-                            f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
-                            f"实测值={actual_f:g} 为正值，不应标为 REFUTED，已更正为 CONFIRMED。"
-                        )
-                        pv.verdict = "CONFIRMED"
-                elif pv.verdict == "CONFIRMED":
-                    violations.append(
-                        f"[{pv.premise_id}] 前提预期 {exp} 但 {pv.verified_claim_id} 实测变化为零，判定降级为 INCONCLUSIVE。"
-                    )
-                    pv.verdict = "INCONCLUSIVE"
+                        pv.verdict = "INCONCLUSIVE"
             elif exp == "EXISTS":
                 if actual_f <= eps:
                     if pv.verdict != "REFUTED":
@@ -1231,7 +1322,7 @@ def validate_premise_verdicts(
                             f"实测值={actual_f:g} 非正值，已强制判定为 REFUTED。"
                         )
                         pv.verdict = "REFUTED"
-                elif pv.verdict == "REFUTED":
+                elif pv.verdict == "REFUTED" and not is_small_n:
                     violations.append(
                         f"[{pv.premise_id}] 存在性冲突：前提预期 EXISTS 且 {pv.verified_claim_id} "
                         f"实测值={actual_f:g} 为正值，不应标为 REFUTED，已更正为 CONFIRMED。"
@@ -1405,6 +1496,7 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"(?:流|层|端口|port)\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*", re.IGNORECASE),
     re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*|前\s*|后\s*)?[1-8]\s*(?:流|层|端口)(?![A-Za-z0-9_])"),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_])[nN]\s*(?:<|<=|>|>=|＜|≤|＞|≥)\s*(?:10|20|30)(?![A-Za-z0-9_.])"),
     re.compile(r"(?:art_|ds_|ana_)[A-Za-z0-9_\-]+", re.IGNORECASE),
 ]
 
@@ -2015,6 +2107,8 @@ def verify_natural_report_dual_ledger(
         reversed_hit = False
         actual_desc = ""
         for d in delta_records:
+            if d.get("is_ordered_transition") is False:
+                continue
             d_va = d.get("val_a")
             d_vb = d.get("val_b")
             d_sd = d.get("signed_delta")

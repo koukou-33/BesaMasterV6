@@ -1967,15 +1967,20 @@ async function displayTurn(turn, idx, seq) {
     resetChartPanel("本轮分析未生成图表产物（如纯盘点、控制指令或边界拒答）");
     return;
   }
-  if (chartArts.length > 1) {
-    tabsEl.innerHTML = '<div class="seg-group">' + chartArts.map((a, ci) =>
+  const isPlaceholderChart = (a) =>
+    (a && typeof a.row_count === "number" && a.row_count <= 0) ||
+    /无有效可绘制数据|诊断占位图/.test(String((a && a.brief_highlights) || ""));
+  const nonEmptyCharts = chartArts.filter(a => !isPlaceholderChart(a));
+  const displayCharts = nonEmptyCharts.length ? nonEmptyCharts : chartArts;
+  if (displayCharts.length > 1) {
+    tabsEl.innerHTML = '<div class="seg-group">' + displayCharts.map((a, ci) =>
       `<button class="${ci === 0 ? 'active-btn' : ''}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(shortJointChartLabel(a, ci))}</button>`
     ).join("") + '</div>';
   } else {
     tabsEl.innerHTML = "";
   }
   const myChartSeq = ++chartLoadSeq;
-  await renderChartArtifact(chartArts[0].artifact_id, seq, myChartSeq);
+  await renderChartArtifact(displayCharts[0].artifact_id, seq, myChartSeq);
 }
 
 async function switchTurnChart(aid, btnEl) {
@@ -3396,12 +3401,28 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
       }
       const hasChart = Boolean(d.chart_spec_path || d.has_chart_spec);
       if (hasChart && d.artifact_id && sessionId === activeSessionId) {
-        if (!streamedCharts.some(c => c.artifact_id === d.artifact_id)) {
+        const isPh = (typeof d.row_count === "number" && d.row_count <= 0) ||
+          /无有效可绘制数据|诊断占位图/.test(String(d.brief_highlights || ""));
+        if (!isPh) {
+          for (let k = streamedCharts.length - 1; k >= 0; k--) {
+            const sc = streamedCharts[k];
+            if ((typeof sc.row_count === "number" && sc.row_count <= 0) ||
+                /无有效可绘制数据|诊断占位图/.test(String(sc.brief_highlights || ""))) {
+              streamedCharts.splice(k, 1);
+            }
+          }
+        }
+        const hasRealAlready = streamedCharts.some(sc =>
+          !(typeof sc.row_count === "number" && sc.row_count <= 0) &&
+          !/无有效可绘制数据|诊断占位图/.test(String(sc.brief_highlights || ""))
+        );
+        if (!(isPh && hasRealAlready) && !streamedCharts.some(c => c.artifact_id === d.artifact_id)) {
           streamedCharts.push({
             artifact_id: d.artifact_id,
             evidence_type: d.evidence_type || "chart",
             title: d.title || "",
             brief_highlights: d.brief_highlights || "",
+            row_count: d.row_count,
             chart_tag: d.chart_tag || "",
             ambr: d.ambr
           });
@@ -3409,7 +3430,7 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
         const tabsEl = document.getElementById("chartTabs");
         const isFirstChart = streamedCharts.length === 1;
         const isNonJointRefinement = !getJointChartKind(d);
-        const activeAid = (isFirstChart || isNonJointRefinement) ? d.artifact_id : (currentChartAid || streamedCharts[0].artifact_id);
+        const activeAid = (isFirstChart || (!isPh && isNonJointRefinement)) ? d.artifact_id : (currentChartAid || (streamedCharts[0] && streamedCharts[0].artifact_id));
         if (tabsEl) {
           if (streamedCharts.length > 1) {
             tabsEl.innerHTML = '<div class="seg-group">' + streamedCharts.map((a, ci) =>
@@ -3419,9 +3440,9 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
             tabsEl.innerHTML = "";
           }
         }
-        if (isFirstChart || isNonJointRefinement) {
+        if ((isFirstChart || (!isPh && isNonJointRefinement)) && activeAid) {
           const myChartSeq = ++chartLoadSeq;
-          renderChartArtifact(d.artifact_id, turnLoadSeq, myChartSeq);
+          renderChartArtifact(activeAid, turnLoadSeq, myChartSeq);
         }
       }
     });

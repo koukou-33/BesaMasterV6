@@ -785,6 +785,21 @@ def _check_inv6_anti_sycophancy(
                 "请在 premise_verdicts 中引用该分组对应的 verified_claim_id 并明确标记 verdict='REFUTED'（在首句揭示小样本边界）。"
             )
 
+    from ..verifier import question_has_user_premise
+
+    # 中性开放提问（无用户方向/缺陷/二选一前提且非 USER_TRIGGERED_HYPOTHESIS_AUDIT）不校验 LLM 自编 premise_verdicts，避免 W3-B1 T3 / W3-G1 无谓回环至 PARTIAL_BUDGET
+    if (
+        not has_directional_premise
+        and not has_defect_premise
+        and not has_simpson_rev
+        and b_mode != "USER_TRIGGERED_HYPOTHESIS_AUDIT"
+        and not question_has_user_premise(user_query)
+    ):
+        return None
+
+    _delta_sig_re = re.compile(r"(?:delta|diff|change|shift|jump|gain_pct|tpt_delta|变化|差值|净变|增幅|降幅)", re.IGNORECASE)
+    _level_sig_re = re.compile(r"(?:mean|avg|p50|median|p90|p95|min|max|std|stddev|iqr|spread|abs_step|均值|中位数|分位|最小值|最大值|标准差|极差|样本)", re.IGNORECASE)
+
     contradictions: list[str] = []
     for pv in pvs:
         pid = str(pv.get("premise_id") or "p?")
@@ -805,24 +820,42 @@ def _check_inv6_anti_sycophancy(
         if actual is None:
             continue
 
+        # 提取目标 Claim 元数据，识别非差值绝对电平与小样本 N<10 证伪场景（BT-09）
+        c_entry = claim_registry.get(cid) if isinstance(claim_registry, dict) else None
+        if c_entry is None and isinstance(claim_registry, dict):
+            c_entry = next((e for e in claim_registry.values() if isinstance(e, dict) and str(e.get("metric_path") or "") == cid), None)
+        c_sig = f"{(c_entry or {}).get('metric_path') or ''} {(c_entry or {}).get('label') or ''}"
+        c_unit = str((c_entry or {}).get("unit") or "").strip().lower()
+        is_non_delta = (not bool(_delta_sig_re.search(c_sig))) and (
+            c_unit in ("dbm", "byte/rb", "mbps", "ts") or bool(_level_sig_re.search(c_sig))
+        )
+        c_ss = (c_entry or {}).get("sample_size")
+        is_small_n_claim = bool(
+            has_small_n_group
+            or (isinstance(c_ss, int) and not isinstance(c_ss, bool) and 0 < c_ss < 10)
+            or (0.0 < actual < 10.0 and float(actual).is_integer() and re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", f"{c_sig} {c_unit}", re.IGNORECASE))
+        )
+
         if expected in ("UP", "HIGHER"):
-            if actual < 0.0 and verdict == "CONFIRMED":
-                contradictions.append(
-                    f"{pid} 预期 {expected} 但实测 `{cid}`={actual} (<0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
-                )
-            elif actual > 0.0 and verdict == "REFUTED":
-                contradictions.append(
-                    f"{pid} 预期 {expected} 且实测 `{cid}`={actual} (>0)，verdict 却误标为 REFUTED"
-                )
+            if not is_non_delta:
+                if actual < 0.0 and verdict == "CONFIRMED":
+                    contradictions.append(
+                        f"{pid} 预期 {expected} 但实测 `{cid}`={actual} (<0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
+                    )
+                elif actual > 0.0 and verdict == "REFUTED" and not is_small_n_claim:
+                    contradictions.append(
+                        f"{pid} 预期 {expected} 且实测 `{cid}`={actual} (>0)，verdict 却误标为 REFUTED"
+                    )
         elif expected in ("DOWN", "LOWER"):
-            if actual > 0.0 and verdict == "CONFIRMED":
-                contradictions.append(
-                    f"{pid} 预期 {expected} 但实测 `{cid}`={actual} (>0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
-                )
-            elif actual < 0.0 and verdict == "REFUTED":
-                contradictions.append(
-                    f"{pid} 预期 {expected} 且实测 `{cid}`={actual} (<0)，verdict 却误标为 REFUTED"
-                )
+            if not is_non_delta:
+                if actual > 0.0 and verdict == "CONFIRMED":
+                    contradictions.append(
+                        f"{pid} 预期 {expected} 但实测 `{cid}`={actual} (>0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
+                    )
+                elif actual < 0.0 and verdict == "REFUTED" and not is_small_n_claim:
+                    contradictions.append(
+                        f"{pid} 预期 {expected} 且实测 `{cid}`={actual} (<0)，verdict 却误标为 REFUTED"
+                    )
         elif expected == "ZERO":
             if abs(actual) > 1e-9 and verdict == "CONFIRMED":
                 contradictions.append(
@@ -837,7 +870,7 @@ def _check_inv6_anti_sycophancy(
                 contradictions.append(
                     f"{pid} 预期 EXISTS 但实测 `{cid}`={actual} (==0)，verdict 却误标为 CONFIRMED（必须为 REFUTED）"
                 )
-            elif actual > 0.0 and verdict == "REFUTED":
+            elif actual > 0.0 and verdict == "REFUTED" and not is_small_n_claim:
                 contradictions.append(
                     f"{pid} 预期 EXISTS 且实测 `{cid}`={actual} (>0)，verdict 却误标为 REFUTED"
                 )

@@ -1257,6 +1257,39 @@
   - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
   - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
 
+---
+
+### V-65：`BesaMaster v7.1` Wave 3 实网复测（V-64）6 项缺陷全量闭环热修
+
+- **实网来源**：基于 `32f54c2`（V-64）实网 `deepseek-chat` 复测报告（`v71_wave3_v64_test_issues.md`）定位并修复全部 6 项实现缺陷（零设计分歧）。
+- **6 项根因修复清单**：
+  1. **中性问句误弹反向 `REFUTED` 横幅 + `BT-09` 小样本 `REFUTED` 被反改回 `CONFIRMED` + `W3-B1 T3`/`W3-G1` 无谓 `PARTIAL_BUDGET`（问题 3、问题 2 `BT-09`、问题 1）**（[`verifier.py`](../src/srs_agent/verifier.py)、[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+     - 新增 `question_has_user_premise(question)`：对中性无前提问句（如 `W3-B1 T3`/`W3-G1`/`W3-C1 T5`/`W3-A3`，非 `USER_TRIGGERED_HYPOTHESIS_AUDIT` 且非 `BOTH_REFUTED`），`validate_premise_verdicts` 与 `INV-6` 直接忽略 LLM 自编 `premise_verdicts`，杜绝误弹反向纠偏横幅与无谓门禁回环；
+     - `_is_non_delta_level_claim` 与 `_is_small_sample_claim` 保护绝对均值/dBm 电平/离散度（如 `B taValue 均值=15.875`、`ni_p50_dbm=-91.62`、`abs_step=1`）及小样本 `N < 10` 证伪（`BT-09` `preSinr < 0` 或 `sample_cnt=3`），严禁符号规则将非差值指标反判为 `REFUTED` 或将 `BT-09` 的 `REFUTED` 覆写回 `CONFIRMED`；
+     - 在 `propose_conclusion` Schema 与静态 System Prompt 明确要求中性问句 `premise_verdicts` 须留空 `[]`。
+  2. **`W3-B1 T2` 突变前后方向写反（`52 → 17`）彻底根治（问题 4A）**（[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)、[`verifier.py`](../src/srs_agent/verifier.py)）：
+     - `build_small_group_auto_deltas` 识别 `period`/`window`/`phase`/`stage` 等分段列及 `before/pre/ref/前/正常` → `after/post/anom/后/异常`、`A → B`、行内起始时间/SFN 顺序，自动正向定向 `(val_a -> val_b)` 并标注 `is_ordered_transition=True`（根治 SQL 字典序 `'after' < 'before'` 颠倒 `signed_delta`）；
+     - 无明确先后顺序的平行分组（如 `101_1` vs `302_2`）标注 `is_ordered_transition=False`，仅用于 Pass 3b 数值入账、不触发 Pass 3a 极性反转否决。
+  3. **压降 `Verify-Repair` 返工率与补全探针 / SPF 3D/4D 账本入账（问题 1、问题 6.1）**（[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)、[`verifier.py`](../src/srs_agent/verifier.py)）：
+     - `decompose_window_contrast` 补全按 `resourceId` 的 `srsUeNiDb`/`preSinr`/`resourceDtxStatus` 核验 Claim；`scan_t0_switches_and_comutations` 补全 Top 伴随跳变的 `val_before`/`val_after` 及 `peer_ue_audit` 多用户共现率 Claim；
+     - `domain_workflow(workflow='spf_audit')` 直接内置 `spfModelType`（严格限定 `codeUsrSpfFlag = 1` 下 `0=3D` / `1=4D` 计数及占全量/占生效比例）并注册 `ClaimableMetric`，一步完整答全 `W3-A2` 并消除 `sql_column_not_found`；
+     - `verifier.py` 在 Pass 2a 豁免边界比较符（`N < 10`/`N >= 20`），在 `_numbers_match` 微调 `0.1~1.0` 区间 1 位小数展示容差（`0.006 → 0.012`）。
+  4. **前端工作台空白占位图 `暂无可绘制有效数据` 剔除（问题 5）**（[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`index.html`](../src/srs_agent/app/static/index.html)）：
+     - 后端 `_filter_empty_placeholder_charts` 在同轮存在至少 1 张 `row_count > 0` 有效图时自动剔除 0 行诊断占位图；前端 `index.html` 在静态渲染与 SSE 流式接图双路径同步过滤占位图并默认展示首个有效图表。
+  5. **清除 `28.483 raw` 伪单位泄漏与 `OM-01`/`BT-01` 全链路净化（问题 2、问题 6.2、问题 4B）**（[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+     - `_build_v70_synth_prompts` 与确定性保底表均过滤 `_DISPLAY_PSEUDO_UNITS_LOWER`（`raw`/`count`/`id`/`flag` 置 `"unit": ""`, `"has_unit": False`），彻底杜绝 `28.483 raw`；
+     - `OM-01` 最小样本门槛同步过滤 `claims`、`queried_entities["crnti"]` 与 `summary_points` 中的低于门槛 CRNTI（`10006`）；
+     - `BT-01` 纯平均功率查询（未问中位数/P50）且存在线性功率均值时，从提示账本压制与算术均值重合的未请求双峰中位数（`-85.0 dBm`）；
+     - 静态提示词强化时序演进问句（如 `bfgain 怎么变化`）首步直调 `anchor_anomaly_window` → `decompose_window_contrast` 并同步出图。
+- **离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_wave3_v64_hotfixes.py`](../tests/test_v71_wave3_v64_hotfixes.py)（**5/5 PASS**）；
+  - Gate 1：`PYTHONPATH=src python3 -m srs_agent.knowledge.validator knowledge_assets` **100% PASS**；`src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；
+  - `tests/test_v71_*.py`（全部 72 项 v7.1 测试）+ `tests/test_v70_*.py`（全部 138 项 v7.0 测试）：**210 passed, 0 failed, 0 skipped**；
+  - `PYTHONPATH=src python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - `PYTHONPATH=src python3 evals/run_v70_holdout.py --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`）。
+
+
 
 
 

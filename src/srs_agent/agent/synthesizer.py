@@ -1695,11 +1695,33 @@ def _collect_v70_claims_and_registry(
     return claims, registry, list(dict.fromkeys(b for b in boundaries if b.strip())), art_refs
 
 
+def _is_empty_placeholder_chart_ref(ref: ArtifactRef) -> bool:
+    """识别 0 行/无有效可绘制数据的诊断占位图，避免在同轮存在有效非空图时抢占默认 Tab 1。"""
+    if not getattr(ref, "chart_spec_path", None):
+        return False
+    rc = getattr(ref, "row_count", None)
+    if isinstance(rc, int) and rc <= 0:
+        return True
+    hl = str(getattr(ref, "brief_highlights", "") or "")
+    return ("无有效可绘制数据" in hl) or ("诊断占位图" in hl)
+
+
+def _filter_empty_placeholder_charts(art_refs: list[ArtifactRef]) -> list[ArtifactRef]:
+    """当本轮已产出至少 1 张非空有效图时，自动剔除同轮重试留下的 0 行空白占位图。"""
+    has_valid_chart = any(
+        bool(getattr(r, "chart_spec_path", None)) and not _is_empty_placeholder_chart_ref(r)
+        for r in art_refs
+    )
+    if not has_valid_chart:
+        return art_refs
+    return [r for r in art_refs if not _is_empty_placeholder_chart_ref(r)]
+
+
 def _merge_state_artifact_refs(
     art_refs: list[ArtifactRef],
     state: dict[str, Any],
 ) -> list[ArtifactRef]:
-    """保留 state['turn_artifacts'] 中的 ArtifactRef（含 emit_chart / render_chart 图表指针）。"""
+    """保留 state['turn_artifacts'] 中的 ArtifactRef（含 emit_chart / render_chart 图表指针），并剔除已被有效图替代的空白占位图。"""
     out = list(art_refs)
     seen = {r.artifact_id for r in out}
     for raw in state.get("turn_artifacts") or []:
@@ -1710,7 +1732,7 @@ def _merge_state_artifact_refs(
         if ref.artifact_id not in seen:
             seen.add(ref.artifact_id)
             out.append(ref)
-    return out
+    return _filter_empty_placeholder_charts(out)
 
 
 def _collect_state_boundaries(state: dict[str, Any]) -> list[str]:
@@ -1985,6 +2007,8 @@ def build_universal_deterministic_fallback_report(
             seen_aids.add(ref.artifact_id)
             art_refs.append(ref)
 
+    art_refs = _filter_empty_placeholder_charts(art_refs)
+
     all_bounds: list[str] = list(collected_bounds)
     for b in boundaries or []:
         cleaned_b = _redact_local_paths(str(b or "").strip())
@@ -1995,7 +2019,11 @@ def build_universal_deterministic_fallback_report(
 
     validated_verdicts: list[PremiseVerdict] = []
     if premise_verdicts:
-        validated_verdicts, pv_violations = validate_premise_verdicts(premise_verdicts, registry or final_claims)
+        validated_verdicts, pv_violations = validate_premise_verdicts(
+            premise_verdicts,
+            registry or final_claims,
+            question=question or None,
+        )
         all_bounds.extend(_redact_local_paths(v) for v in pv_violations)
 
     all_bounds = list(dict.fromkeys(b for b in all_bounds if b.strip()))
@@ -2037,7 +2065,8 @@ def build_universal_deterministic_fallback_report(
             zh_lbl = _humanize_claim_label_for_zh_fallback(c)
             metric_cell = _escape_md_cell(zh_lbl)
             val_cell = f"{c.value:g}" if isinstance(c.value, float) else str(c.value)
-            unit_cell = _escape_md_cell(c.unit or "—")
+            clean_u_fb = "" if str(c.unit or "").strip().lower() in _DISPLAY_PSEUDO_UNITS_LOWER else str(c.unit or "").strip()
+            unit_cell = _escape_md_cell(clean_u_fb or "—")
             prov_cell = f"`{c.provenance_kind}`"
             n_cell = str(c.sample_size) if isinstance(c.sample_size, int) and c.sample_size > 0 else "—"
             tbl_lines.append(f"| {metric_cell} | {val_cell} | {unit_cell} | {prov_cell} | {n_cell} |")
@@ -2284,20 +2313,52 @@ def _build_v70_synth_prompts(
         for c in claims
         if allow_raw_ref or str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"
     ]
+    # BT-01 净化：当用户仅问“平均接收功率/均值”且未要求中位数/P50/分位时，若已存在线性功率均值且某 p50/中位数值偏离 >=5 dB（双峰陷阱重合），从提示账本压制该未请求中位数
+    q_pure_avg_power = bool(
+        re.search(r"(?:平均|均值)", question)
+        and re.search(r"(?:接收功率|usrRsrp|RSRP|功率)", question, re.IGNORECASE)
+        and not re.search(r"(?:中位|P50|分位|median)", question, re.IGNORECASE)
+    )
+    if q_pure_avg_power:
+        lin_means = [
+            float(c.value)
+            for c in active_claims
+            if isinstance(c.value, (int, float))
+            and not isinstance(c.value, bool)
+            and re.search(r"(?:rf_dbm_mean|linear_mean|线性(?:功率)?均值|lin_mean)", f"{c.metric_path} {c.claim_text}", re.IGNORECASE)
+        ]
+        if lin_means:
+            filtered_bt01: list[VerifiedClaim] = []
+            for c in active_claims:
+                is_med = bool(re.search(r"(?:p50|median|中位)", f"{c.metric_path} {c.claim_text}", re.IGNORECASE))
+                if (
+                    is_med
+                    and isinstance(c.value, (int, float))
+                    and not isinstance(c.value, bool)
+                    and all(abs(float(c.value) - lm) >= 5.0 for lm in lin_means)
+                ):
+                    continue
+                filtered_bt01.append(c)
+            if filtered_bt01:
+                active_claims = filtered_bt01
+
     cap_n = max(24, min(int(max_ledger_claims), 120))
-    ledger_rows = [
-        {
-            "claim_id": c.claim_id,
-            "label": _humanize_claim_label_for_zh_fallback(c),
-            "value": c.value,
-            "unit": c.unit,
-            "has_unit": bool((c.unit or "").strip()),
-            "renders_as": _format_claim_value_for_display(c.value, c.unit),
-            "provenance_kind": c.provenance_kind,
-            "sample_size": c.sample_size,
-        }
-        for c in active_claims[:cap_n]
-    ]
+    ledger_rows: list[dict[str, Any]] = []
+    for c in active_claims[:cap_n]:
+        raw_u = str(c.unit or "").strip()
+        clean_u = "" if raw_u.lower() in _DISPLAY_PSEUDO_UNITS_LOWER else raw_u
+        ledger_rows.append(
+            {
+                "claim_id": c.claim_id,
+                "label": _humanize_claim_label_for_zh_fallback(c),
+                "value": c.value,
+                "unit": clean_u,
+                "has_unit": bool(clean_u),
+                "renders_as": _format_claim_value_for_display(c.value, clean_u),
+                "provenance_kind": c.provenance_kind,
+                "sample_size": c.sample_size,
+            }
+        )
     payload: dict[str, Any] = {
         "question": question,
         "conclusion_kind": conclusion_kind,
@@ -2553,9 +2614,39 @@ def synthesize_v70_report(
             for sp in summary_points
             if not re.search(r"(?:停止原因[：:]\s*max_steps_reached|调查提前收口（max_steps_reached)", str(sp or ""))
         ]
+
+    # OM-01 净化：问句含显式最小样本门槛（如“至少 20 次调度”）时，将低于门槛的噪声 CRNTI（如 10006）从 claims / queried_entities / summary_points 全链路剔除
+    min_n_q = _extract_question_min_sample_n(question)
+    if min_n_q is not None and claims:
+        qual_crntis: set[str] = set()
+        below_crntis: set[str] = set()
+        for c in claims:
+            c_txt = f"{c.claim_text or ''} {c.metric_path or ''}"
+            ids_found = set(re.findall(r"(?:CRNTI\s*[=:：]?\s*|\[)(\d{4,7})\b", c_txt, re.IGNORECASE))
+            if isinstance(c.sample_size, int) and c.sample_size >= min_n_q:
+                qual_crntis.update(ids_found)
+            elif isinstance(c.sample_size, int) and 0 < c.sample_size < min_n_q:
+                below_crntis.update(ids_found)
+        excluded_sub_crntis = below_crntis - qual_crntis
+        claims = _filter_claims_by_top_k_question(claims, question)
+        if excluded_sub_crntis:
+            if isinstance(queried_entities.get("crnti"), list):
+                queried_entities["crnti"] = [
+                    x for x in queried_entities["crnti"] if str(x).strip() not in excluded_sub_crntis
+                ]
+            summary_points = [
+                sp
+                for sp in summary_points
+                if not any(re.search(rf"(?<!\d){re.escape(cid_s)}(?!\d)", str(sp or "")) for cid_s in excluded_sub_crntis)
+            ]
     validated_verdicts: list[PremiseVerdict] = []
     if raw_verdicts:
-        validated_verdicts, pv_violations = validate_premise_verdicts(raw_verdicts, registry or claims)
+        validated_verdicts, pv_violations = validate_premise_verdicts(
+            raw_verdicts,
+            registry or claims,
+            question=question,
+            boundary_mode=boundary_mode,
+        )
         boundaries.extend(_redact_local_paths(v) for v in pv_violations)
     boundaries = list(dict.fromkeys(b for b in boundaries if b.strip()))
 

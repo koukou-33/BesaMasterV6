@@ -1178,6 +1178,72 @@ def exec_decompose_window_contrast(
                             sample_size=len(b_ref["rsrp"]) + len(b_anom["rsrp"]),
                             coverage_status=cov_status,
                         )
+                    if ni_ref_lin is not None and ni_anom_lin is not None:
+                        claims[f"l1.res{rid}.ni_ref"] = _make_claim(
+                            path=f"l1.res{rid}.ni_ref",
+                            value=round(ni_ref_lin, 4),
+                            unit="dBm",
+                            label=f"L1 resourceId={rid} 正常窗底噪 NI 线性均值",
+                            digest=digest,
+                            sample_size=len(b_ref["ni"]),
+                            coverage_status=cov_status,
+                        )
+                        claims[f"l1.res{rid}.ni_anom"] = _make_claim(
+                            path=f"l1.res{rid}.ni_anom",
+                            value=round(ni_anom_lin, 4),
+                            unit="dBm",
+                            label=f"L1 resourceId={rid} 异常窗底噪 NI 线性均值",
+                            digest=digest,
+                            sample_size=len(b_anom["ni"]),
+                            coverage_status=cov_status,
+                        )
+                        claims[f"l1.res{rid}.ni_delta"] = _make_claim(
+                            path=f"l1.res{rid}.ni_delta",
+                            value=round(ni_anom_lin - ni_ref_lin, 4),
+                            unit="dB",
+                            label=f"L1 resourceId={rid} 底噪 NI 前后差值",
+                            digest=digest,
+                            sample_size=len(b_ref["ni"]) + len(b_anom["ni"]),
+                            coverage_status=cov_status,
+                        )
+                    if sinr_ref_p50 is not None and sinr_anom_p50 is not None:
+                        claims[f"l1.res{rid}.sinr_ref"] = _make_claim(
+                            path=f"l1.res{rid}.sinr_ref",
+                            value=round(sinr_ref_p50, 4),
+                            unit="dB",
+                            label=f"L1 resourceId={rid} 正常窗 preSinr 中位数",
+                            digest=digest,
+                            sample_size=len(b_ref["sinr"]),
+                            coverage_status=cov_status,
+                        )
+                        claims[f"l1.res{rid}.sinr_anom"] = _make_claim(
+                            path=f"l1.res{rid}.sinr_anom",
+                            value=round(sinr_anom_p50, 4),
+                            unit="dB",
+                            label=f"L1 resourceId={rid} 异常窗 preSinr 中位数",
+                            digest=digest,
+                            sample_size=len(b_anom["sinr"]),
+                            coverage_status=cov_status,
+                        )
+                        claims[f"l1.res{rid}.sinr_delta"] = _make_claim(
+                            path=f"l1.res{rid}.sinr_delta",
+                            value=round(sinr_anom_p50 - sinr_ref_p50, 4),
+                            unit="dB",
+                            label=f"L1 resourceId={rid} preSinr 前后差值",
+                            digest=digest,
+                            sample_size=len(b_ref["sinr"]) + len(b_anom["sinr"]),
+                            coverage_status=cov_status,
+                        )
+                    if dtx_ref is not None and dtx_anom is not None:
+                        claims[f"l1.res{rid}.dtx_anom_pct"] = _make_claim(
+                            path=f"l1.res{rid}.dtx_anom_pct",
+                            value=round(dtx_anom, 2),
+                            unit="%",
+                            label=f"L1 resourceId={rid} 异常窗 DTX 占比",
+                            digest=digest,
+                            sample_size=len(b_anom["dtx"]),
+                            coverage_status=cov_status,
+                        )
 
             # 3) 按 symIdx x ktcIdx 对比底噪分布（若存在）
             tf_ni_contrast: list[dict[str, Any]] = []
@@ -1748,19 +1814,68 @@ def exec_scan_t0_switches_and_comutations(
             "recommended_verdict": "BOTH_REFUTED" if both_refuted else None,
         }
 
-        # 注册 Top 伴随跳变进真值账本
+        # 注册 Top 伴随跳变（含前后实测值与差值）及多用户共现率进真值账本，减少 Verifier 3.0 返工
         for item in top_comutations[:10]:
             col = item["column"]
             zh = item["zh_name"]
+            n_tot_c = item["n_ref"] + item["n_anom"]
             claims[f"comut.{col}.delta"] = _make_claim(
                 path=f"comut.{col}.delta",
                 value=item["delta"],
                 unit=item["diff_unit"],
                 label=f"{zh} 变点前后差值 ({item['verdict']})",
                 digest=digest,
-                sample_size=item["n_ref"] + item["n_anom"],
+                sample_size=n_tot_c,
                 coverage_status=cov_status,
             )
+            if len(claims) < 42:
+                claims[f"comut.{col}.val_before"] = _make_claim(
+                    path=f"comut.{col}.val_before",
+                    value=item["val_before"],
+                    unit=item["unit"],
+                    label=f"{zh} 正常窗实测值",
+                    digest=digest,
+                    sample_size=item["n_ref"],
+                    coverage_status=cov_status,
+                )
+                claims[f"comut.{col}.val_after"] = _make_claim(
+                    path=f"comut.{col}.val_after",
+                    value=item["val_after"],
+                    unit=item["unit"],
+                    label=f"{zh} 异常窗实测值",
+                    digest=digest,
+                    sample_size=item["n_anom"],
+                    coverage_status=cov_status,
+                )
+        if peer_ue_audit.get("total_ue_count", 0) >= 2:
+            claims["peer_ue.total_ue_count"] = _make_claim(
+                path="peer_ue.total_ue_count",
+                value=int(peer_ue_audit["total_ue_count"]),
+                unit="户",
+                label="同小区参与对比用户总数",
+                digest=digest,
+                sample_size=int(peer_ue_audit["total_ue_count"]),
+                coverage_status=cov_status,
+            )
+            claims["peer_ue.degraded_ue_count"] = _make_claim(
+                path="peer_ue.degraded_ue_count",
+                value=int(peer_ue_audit["degraded_ue_count"]),
+                unit="户",
+                label="同小区同刻劣化用户数",
+                digest=digest,
+                sample_size=int(peer_ue_audit["total_ue_count"]),
+                coverage_status=cov_status,
+            )
+            if peer_ue_audit.get("peer_ue_cooccurrence_rate") is not None:
+                claims["peer_ue.cooccurrence_rate"] = _make_claim(
+                    path="peer_ue.cooccurrence_rate",
+                    value=float(peer_ue_audit["peer_ue_cooccurrence_rate"]),
+                    unit="ratio",
+                    label="同小区伴随用户共现率",
+                    digest=digest,
+                    sample_size=int(peer_ue_audit["peer_ue_count"]),
+                    coverage_status=cov_status,
+                )
 
     hl_parts = [
         f"t0={anchor.changepoint_wall_hms or 'N/A'} 开关与全表伴随审计：",

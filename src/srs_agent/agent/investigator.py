@@ -288,8 +288,9 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "premise_verdicts": {
                         "type": "array",
                         "description": (
-                            "Mandatory when user query contains a directional premise/assertion. "
-                            "REFUTE false premises directly using verified claim values."
+                            "ONLY populate when the USER's question explicitly contains a directional premise, "
+                            "defect/switch assertion, or binary hypothesis; MUST be empty [] for neutral descriptive, "
+                            "plotting, or open comparison questions. REFUTE false user premises directly using signed-delta or count claims."
                         ),
                         "items": {
                             "type": "object",
@@ -444,17 +445,18 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "ALWAYS run `run_stat_tool(op='audit_confounders', ...)` to check covariate imbalance and Simpson reversal.\n"
         "- **SPF Residual Drilldown**: If `spf_audit` reports `residual_off_ratio > 0.05`, "
         "follow up with `run_stat_tool(op='decision_stump_scan', ...)` to uncover hidden threshold and co-occurring conditions.\n"
-        "- **Anti-Sycophancy Premise Check**: Whenever the user's question contains ANY leading, directional, or "
+        "- **Anti-Sycophancy Premise Check**: Whenever the USER's question contains ANY leading, directional, or "
         "skeptical hypothesis (e.g., \"是不是...退化/缺陷/最差/关了开关/改了配置\", \"为什么...掉得严重/下降了\", "
         "\"是否优于/劣于\", or binary \"是 A 还是 B\"), you MUST quantitatively test it and populate `premise_verdicts` (`PremiseVerdict`) with "
         "`verified_claim_id`. When data contradicts the user's premise — including Simpson reversal where stratified "
         "deltas are positive, KPI actually rising instead of dropping, zero switch/config flips (`flips = 0`), or "
-        "tiny sample size (`N < 10`) invalidating a defect claim — you MUST set `verdict='REFUTED'` (or `verdict='BOTH_REFUTED'` when `physics_audit.both_refuted == True`) and refute it explicitly!\n"
+        "tiny sample size (`N < 10`) invalidating a defect claim — you MUST set `verdict='REFUTED'` (or `verdict='BOTH_REFUTED'` when `physics_audit.both_refuted == True`) and refute it explicitly! "
+        "**Neutral Question Rule**: If the user asks a neutral descriptive, plotting, or open comparison question (e.g. \"时序图是怎样\", \"分布怎么样\", \"对比看下差多少\"), leave `premise_verdicts=[]` (NEVER invent self-assertions in `premise_verdicts`!).\n"
         "- **SOL-01 Dual-Arm Lock**: When A/B dual-arm lock is active (and the user did not explicitly restrict "
         "to a single arm), NEVER drop Arm B; include `role_arm` / `dataset_id` grouping covering all mounted arms.\n"
         "- **Time-Series Anomaly Window Discipline**: NEVER locate anomaly/dip/jump periods with `ORDER BY uwTime LIMIT 12` or `ORDER BY ts_epoch_ms LIMIT 50` "
-        "(which only sees the first few seconds and misses mid-timeline changepoints!). ALWAYS call `run_stat_tool(op='anchor_anomaly_window', ...)` "
-        "-> `decompose_window_contrast` -> `scan_t0_switches_and_comutations` (or `domain_workflow(workflow='changepoint')`) FIRST to lock true `[W_ref, t0, W_anom]` windows.\n"
+        "(which only sees the first few seconds and misses mid-timeline changepoints!). For ANY time-series evolution question (e.g. \"bfgain 怎么变化\", \"usrRsrp 随时间变化\"), ALWAYS call `run_stat_tool(op='anchor_anomaly_window', ...)` "
+        "-> `decompose_window_contrast` -> `scan_t0_switches_and_comutations` (or `domain_workflow(workflow='changepoint')`) FIRST in Step 1-2 to lock true `[W_ref, t0, W_anom]` windows AND emit a marked changepoint chart!\n"
         "- **Aggregation & Coverage Discipline**: Aggregate by physical entities/regimes via `GROUP BY` instead of dumping >15 raw rows "
         "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
         "(`v_audit_rows > 0`), never claim 100% or exact global totals without disclosing flow-control loss.\n"
