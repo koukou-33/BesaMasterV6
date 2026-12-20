@@ -432,7 +432,8 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "(e.g. \"至少 20 次调度\"), enforce `HAVING COUNT(*) >= K` and `LIMIT N` directly inside SQL and report ONLY the qualifying Top-N CRNTIs — "
         "NEVER list excluded sub-threshold CRNTI IDs in `summary_points` or prose.\n"
         "- **Bracketed Identifiers**: Double-quote bracketed scalarized array columns in DuckDB SQL, "
-        "e.g. `\"postSinrPerUe[0]\"`, `\"instBfSinrGain[2]\"`, `\"isRsrp[0]\"`.\n"
+        "e.g. `\"postSinrPerUe[0]\"`, `\"instBfSinrGain[2]\"`, `\"isRsrp[0]\"` "
+        "(NEVER reference bare `postSinr` if absent from `Workspace Brief` — use `\"postSinrPerUe[0]\"` instead).\n"
         "- **Sentinel Filtering**: Exclude invalid sentinels (`32767`, `65535`, `-32768`, etc.) in `WHERE` / "
         "`FILTER` BEFORE computing averages or maxima (prefer pre-cleaned `v_l1_srs_valid` / `v_l1_srs_resource` / `v_l2_537_valid`, and "
         "verify `MAX(col)` for unregistered sentinels like `65535`). NEVER emit an uncleaned sentinel-polluted "
@@ -480,7 +481,7 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "  - Step 1: `anchor_anomaly_window` locks `[W_ref, t0, W_anom]` + emits marked changepoint chart;\n"
         "  - Step 2: `decompose_window_contrast` contrasts L2 537 + L1 `[0..K-1]` streams & per-`resourceId` RSRP/NI/SINR in 1 call;\n"
         "  - Step 3 (if switches/co-mutations/binary hypothesis asked): `scan_t0_switches_and_comutations` audits static switches vs passive flags + 4,186-col co-mutations + `INV-PHY-1..4` (`BOTH_REFUTED`) in 1 call.\n"
-        "- **Clean Vector `emit_chart`**: Whenever invoking `emit_chart` for time-series/comparisons, do NOT combine `facet_col='resourceId'` with multi-port/stream wildcard `y_cols` (`portFreqRsrpUser[*]`, `instBfSinrGain[*]`) to avoid 16 overlapping legends.\n"
+        "- **Clean Vector `emit_chart`**: Whenever invoking `emit_chart` for time-series/comparisons, do NOT combine `facet_col='resourceId'` with multi-port/stream wildcard `y_cols` (`portFreqRsrpUser[*]`, `instBfSinrGain[*]`) to avoid 16 overlapping legends; when answering per-`resourceId` RSRP/SINR anomalies, emit a per-`resourceId` scatter chart if none exists yet.\n"
         "- **Early Convergence Discipline**: Even with an 8-round safety budget, aim to converge in **2-4 crisp rounds** — as soon as core metrics + at least 1 interactive chart are ready (or `domain_workflow` / causal probes have answered all sub-questions), immediately call `propose_conclusion` and reserve the final round strictly for `propose_conclusion` to avoid `PARTIAL_BUDGET`."
     )
 

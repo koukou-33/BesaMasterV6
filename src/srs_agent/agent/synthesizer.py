@@ -1123,11 +1123,15 @@ def build_anti_sycophancy_banners(
     if not refuted:
         return "", ""
 
+    has_both = any(pv.verdict == "BOTH_REFUTED" for pv in refuted)
+    target_verdicts = [pv for pv in refuted if pv.verdict == "BOTH_REFUTED"] if has_both else refuted
+
     by_path: dict[str, VerifiedClaim] = {c.metric_path: c for c in claim_map.values() if c.metric_path}
     report_clauses: list[str] = []
     chat_clauses: list[str] = []
+    seen_verdict_keys: set[tuple[str, str, str]] = set()
 
-    for pv in refuted:
+    for pv in target_verdicts:
         claim = claim_map.get(pv.verified_claim_id) or by_path.get(pv.verified_claim_id)
         cid = claim.claim_id if claim is not None else pv.verified_claim_id
         claim_label = _format_clean_banner_label(claim, cid)
@@ -1150,6 +1154,11 @@ def build_anti_sycophancy_banners(
         val_disp = _format_claim_value_for_display(raw_val, unit, force_plus_sign=force_plus)
         dir_zh = _EXPECTED_DIR_ZH.get(pv.expected_direction, pv.expected_direction)
         premise_txt = _redact_local_paths(pv.premise_text.strip() or pv.premise_id)
+
+        dedup_key = (pv.verdict, premise_txt, cid)
+        if dedup_key in seen_verdict_keys:
+            continue
+        seen_verdict_keys.add(dedup_key)
 
         if pv.verdict == "BOTH_REFUTED":
             report_clauses.append(
@@ -1184,7 +1193,10 @@ def build_anti_sycophancy_banners(
             f"「{premise_txt}」不成立（REFUTED）：`{claim_label}` 实测为 {val_disp}（`{cid}`），{contrast_phrase}。"
         )
 
-    has_both = any(pv.verdict == "BOTH_REFUTED" for pv in refuted)
+    report_clauses = list(dict.fromkeys(report_clauses))
+    chat_clauses = list(dict.fromkeys(chat_clauses))
+    chat_clauses = chat_clauses[:1] if has_both else chat_clauses[:2]
+
     rep_tag = "【前提纠偏 / 双证伪裁决 (BOTH_REFUTED)】" if has_both else "【前提纠偏 / 结论前置】"
     chat_tag = "【双证伪裁决 (BOTH_REFUTED)】" if has_both else "【前提纠偏】"
     report_banner = f"**{rep_tag}{' '.join(report_clauses)}**"
@@ -1967,6 +1979,112 @@ def _filter_claims_by_top_k_question(
     ]
 
 
+_OM01_COUNT_COLS: frozenset[str] = frozenset(
+    {"n", "cnt", "count", "sample_cnt", "sched_cnt", "tti_cnt"}
+)
+
+
+def _norm_crnti_token(val: Any) -> str:
+    if isinstance(val, bool) or val is None:
+        return ""
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    s = str(val).strip()
+    if re.fullmatch(r"\d+\.0+", s):
+        return s.split(".", 1)[0]
+    return s
+
+
+def _text_mentions_any_crnti(text: str, crntis: set[str]) -> bool:
+    if not crntis or not text:
+        return False
+    return any(re.search(rf"(?<!\d){re.escape(cid_s)}(?!\d)", text) for cid_s in crntis)
+
+
+def _claim_mentions_excluded_crnti(claim: VerifiedClaim, excluded_crntis: set[str]) -> bool:
+    if not excluded_crntis:
+        return False
+    c_txt = f"{claim.claim_text or ''} {claim.metric_path or ''}"
+    if _text_mentions_any_crnti(c_txt, excluded_crntis):
+        return True
+    val_tok = _norm_crnti_token(claim.value)
+    if val_tok and val_tok in excluded_crntis and re.search(r"crnti", c_txt, re.IGNORECASE):
+        return True
+    return False
+
+
+def _collect_om01_excluded_crntis(
+    claims: Sequence[VerifiedClaim],
+    artifacts: Sequence[Any] | None,
+    min_n_q: int,
+) -> set[str]:
+    """扫描 claims 与 artifacts[*].summary_dict['rows']/sql_rows/sample_rows，计算低于最小样本门槛的被排除 CRNTI 集合。"""
+    qual_crntis: set[str] = set()
+    below_crntis: set[str] = set()
+
+    for c in claims:
+        c_txt = f"{c.claim_text or ''} {c.metric_path or ''}"
+        ids_found = set(re.findall(r"(?:CRNTI\s*[=:：]?\s*|\[)(\d{4,7})\b", c_txt, re.IGNORECASE))
+        if not ids_found:
+            continue
+        cnt_val: int | None = c.sample_size if isinstance(c.sample_size, int) and c.sample_size > 0 else None
+        if cnt_val is None and isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+            col_tail = str(c.metric_path or "").rsplit(".", 1)[-1].rsplit("::", 1)[-1].strip().lower()
+            if col_tail in _OM01_COUNT_COLS:
+                cnt_val = int(c.value)
+        if cnt_val is not None:
+            if cnt_val >= min_n_q:
+                qual_crntis.update(ids_found)
+            elif 0 < cnt_val < min_n_q:
+                below_crntis.update(ids_found)
+
+    for art in artifacts or []:
+        sd = (
+            art.summary_dict
+            if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
+            else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
+        )
+        sr = (
+            art.sample_rows
+            if hasattr(art, "sample_rows") and isinstance(art.sample_rows, list)
+            else (art.get("sample_rows") if isinstance(art, dict) and isinstance(art.get("sample_rows"), list) else [])
+        )
+        row_lists: list[list[Any]] = []
+        for rkey in ("rows", "sql_rows"):
+            rv = sd.get(rkey)
+            if isinstance(rv, list) and rv:
+                row_lists.append(rv)
+        if sr:
+            row_lists.append(sr)
+
+        for rlist in row_lists:
+            for row in rlist:
+                if not isinstance(row, dict):
+                    continue
+                crnti_tok = ""
+                cnt_num: float | None = None
+                for rk, rv in row.items():
+                    kl = str(rk or "").strip().lower()
+                    if not crnti_tok and (kl in ("crnti", "ue_crnti", "rnti") or kl.endswith("crnti")):
+                        tok = _norm_crnti_token(rv)
+                        if tok and re.fullmatch(r"\d{1,10}", tok):
+                            crnti_tok = tok
+                    elif cnt_num is None and kl in _OM01_COUNT_COLS:
+                        if isinstance(rv, (int, float)) and not isinstance(rv, bool):
+                            cnt_num = float(rv)
+                        elif isinstance(rv, str) and rv.strip().isdigit():
+                            cnt_num = float(int(rv.strip()))
+                if crnti_tok and cnt_num is not None:
+                    if cnt_num >= min_n_q:
+                        qual_crntis.add(crnti_tok)
+                    elif 0 <= cnt_num < min_n_q:
+                        below_crntis.add(crnti_tok)
+
+    return below_crntis - qual_crntis
+
+
 def build_universal_deterministic_fallback_report(
     *,
     analysis_id: str,
@@ -2014,6 +2132,23 @@ def build_universal_deterministic_fallback_report(
                     sample_size=vc.sample_size,
                 )
 
+    min_n_fb = _extract_question_min_sample_n(question)
+    excluded_fb_crntis: set[str] = (
+        _collect_om01_excluded_crntis(final_claims, tool_arts, min_n_fb)
+        if min_n_fb is not None
+        else set()
+    )
+    if excluded_fb_crntis:
+        final_claims = [c for c in final_claims if not _claim_mentions_excluded_crnti(c, excluded_fb_crntis)]
+        registry = {
+            k: v
+            for k, v in registry.items()
+            if not _text_mentions_any_crnti(
+                f"{k} {getattr(v, 'label', '') or ''} {getattr(v, 'metric_path', '') or ''}",
+                excluded_fb_crntis,
+            )
+        }
+
     final_claims = _prioritize_claims_for_display(final_claims)
     final_claims = _filter_claims_by_top_k_question(final_claims, question)
     display_claims = final_claims[:24]
@@ -2033,6 +2168,8 @@ def build_universal_deterministic_fallback_report(
             all_bounds.append(cleaned_b)
     if fallback_reason:
         all_bounds.append(f"合成保底说明：{_redact_local_paths(fallback_reason)}")
+    if excluded_fb_crntis:
+        all_bounds = [b for b in all_bounds if not _text_mentions_any_crnti(b, excluded_fb_crntis)]
 
     validated_verdicts: list[PremiseVerdict] = []
     if premise_verdicts:
@@ -2045,6 +2182,15 @@ def build_universal_deterministic_fallback_report(
 
     all_bounds = list(dict.fromkeys(b for b in all_bounds if b.strip()))
     sanitized_leads = sanitize_next_mining_leads(list(next_mining_leads or []), max_items=4)
+    if excluded_fb_crntis:
+        sanitized_leads = [
+            ld
+            for ld in sanitized_leads
+            if not _text_mentions_any_crnti(
+                f"{ld.get('label', '')} {ld.get('question', '')}" if isinstance(ld, dict) else str(ld or ""),
+                excluded_fb_crntis,
+            )
+        ]
     claim_map = {c.claim_id: c for c in final_claims}
     report_banner, chat_banner = build_anti_sycophancy_banners(validated_verdicts, claim_map)
 
@@ -2452,6 +2598,7 @@ def _build_v70_repair_prompts(
     repair_report: bool,
     repair_chat: bool,
     queried_entities: dict[str, list[Any]] | None = None,
+    auto_derived_deltas: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     fields_needed = (
         '{"report_markdown": "...", "chat_summary": "..."}'
@@ -2461,7 +2608,7 @@ def _build_v70_repair_prompts(
     sys_prompt = (
         "你是 5G NR SRS 诊断报告 Verifier 3.0 单句最小化微修器。请基于 previous_draft 仅针对 verifier_diagnostics 指出的违规单句做最小定点修正，"
         f"输出严格 JSON: {fields_needed}。\n"
-        "规则：保持自然中文直写（无需手写 {{claim:cX}}）；将违规数字替换为 claim_table 中的真实值或删除未核验数字；"
+        "规则：保持自然中文直写（无需手写 {{claim:cX}}）；将违规数字替换为 claim_table 或 derived_deltas 中的真实值或删除未核验数字；"
         "严禁保留已作废污染值、虚假 CRNTI、方向反转或越界猜测；严禁 `# ` / `## ` 标题；chat_summary <= 400 字且禁破折号 —— / —。"
     )
     prev_draft: dict[str, Any] = {}
@@ -2481,6 +2628,7 @@ def _build_v70_repair_prompts(
         "queried_entities": {
             k: list(v)[:20] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
         },
+        "derived_deltas": list(auto_derived_deltas or [])[:20],
         "claim_table": [
             {
                 "v": _format_claim_value_for_display(c.value, c.unit),
@@ -2671,30 +2819,153 @@ def synthesize_v70_report(
             if not re.search(r"(?:停止原因[：:]\s*max_steps_reached|调查提前收口（max_steps_reached)", str(sp or ""))
         ]
 
-    # OM-01 净化：问句含显式最小样本门槛（如“至少 20 次调度”）时，将低于门槛的噪声 CRNTI（如 10006）从 claims / queried_entities / summary_points 全链路剔除
+    # OM-01 全链路净化：问句含显式最小样本门槛（如“至少 20 次调度”）时，
+    # 扫描 claims 与 artifacts[*].summary_dict["rows"]/sample_rows，将低于门槛的噪声 CRNTI（如 10006）
+    # 从 claims / registry / queried_entities / summary_points / leads / boundaries 全链路剔除，并写入禁报表防 Verifier 3.0 放行
     min_n_q = _extract_question_min_sample_n(question)
-    if min_n_q is not None and claims:
-        qual_crntis: set[str] = set()
-        below_crntis: set[str] = set()
-        for c in claims:
-            c_txt = f"{c.claim_text or ''} {c.metric_path or ''}"
-            ids_found = set(re.findall(r"(?:CRNTI\s*[=:：]?\s*|\[)(\d{4,7})\b", c_txt, re.IGNORECASE))
-            if isinstance(c.sample_size, int) and c.sample_size >= min_n_q:
-                qual_crntis.update(ids_found)
-            elif isinstance(c.sample_size, int) and 0 < c.sample_size < min_n_q:
-                below_crntis.update(ids_found)
-        excluded_sub_crntis = below_crntis - qual_crntis
+    if min_n_q is not None:
+        excluded_sub_crntis = _collect_om01_excluded_crntis(claims, artifacts, min_n_q)
+        orig_om01_claims = list(claims)
+        if excluded_sub_crntis:
+            claims = [c for c in claims if not _claim_mentions_excluded_crnti(c, excluded_sub_crntis)]
         claims = _filter_claims_by_top_k_question(claims, question)
+        kept_om01_cids = {c.claim_id for c in claims}
+        removed_om01_cids = {c.claim_id for c in orig_om01_claims if c.claim_id not in kept_om01_cids}
+        removed_om01_mpaths = {
+            c.metric_path
+            for c in orig_om01_claims
+            if c.claim_id not in kept_om01_cids and c.metric_path
+        }
+        if isinstance(registry, dict) and (removed_om01_cids or removed_om01_mpaths or excluded_sub_crntis):
+            def _reg_entry_excluded_om01(rk: str, rv: Any) -> bool:
+                rv_mp = str(
+                    getattr(rv, "metric_path", "")
+                    if not isinstance(rv, dict)
+                    else (rv.get("metric_path") or "")
+                )
+                if rk in removed_om01_cids or rk in removed_om01_mpaths or (rv_mp and rv_mp in removed_om01_mpaths):
+                    return True
+                if excluded_sub_crntis:
+                    rv_lbl = str(
+                        getattr(rv, "label", "")
+                        if not isinstance(rv, dict)
+                        else (rv.get("label") or "")
+                    )
+                    if _text_mentions_any_crnti(f"{rk} {rv_lbl} {rv_mp}", excluded_sub_crntis):
+                        return True
+                    rv_val = getattr(rv, "value", None) if not isinstance(rv, dict) else rv.get("value")
+                    if _norm_crnti_token(rv_val) in excluded_sub_crntis and re.search(
+                        r"crnti", f"{rk} {rv_lbl} {rv_mp}", re.IGNORECASE
+                    ):
+                        return True
+                return False
+
+            registry = {k: v for k, v in registry.items() if not _reg_entry_excluded_om01(k, v)}
         if excluded_sub_crntis:
             if isinstance(queried_entities.get("crnti"), list):
                 queried_entities["crnti"] = [
-                    x for x in queried_entities["crnti"] if str(x).strip() not in excluded_sub_crntis
+                    x for x in queried_entities["crnti"] if _norm_crnti_token(x) not in excluded_sub_crntis
                 ]
             summary_points = [
                 sp
                 for sp in summary_points
-                if not any(re.search(rf"(?<!\d){re.escape(cid_s)}(?!\d)", str(sp or "")) for cid_s in excluded_sub_crntis)
+                if not _text_mentions_any_crnti(str(sp or ""), excluded_sub_crntis)
             ]
+            leads = [
+                ld
+                for ld in leads
+                if not _text_mentions_any_crnti(
+                    f"{ld.get('label', '')} {ld.get('question', '')}" if isinstance(ld, dict) else str(ld or ""),
+                    excluded_sub_crntis,
+                )
+            ]
+            boundaries = [
+                b for b in boundaries if not _text_mentions_any_crnti(str(b or ""), excluded_sub_crntis)
+            ]
+            for cid_s in sorted(excluded_sub_crntis):
+                try:
+                    num_cid = float(cid_s)
+                except ValueError:
+                    continue
+                forbidden_tainted_values.append(
+                    {
+                        "value": num_cid,
+                        "reason": f"OM-01 低于最小样本门槛 N<{min_n_q} 的被排除 CRNTI",
+                        "exact": True,
+                    }
+                )
+
+    # W3-F1 T2 弱场未过滤 L2 537 指标全链路剔除：当问句显式按 L1 preSinr 门限切分且已存在 L1 过滤断言时，
+    # 剔除未按 preSinr / L1 视图 / JOIN v_segment_window 过滤的 L2 537 全量断言与对应 summary_points，并置顶观测边界
+    if re.search(r"preSinr\s*[<>]=?\s*-?\d", question, re.IGNORECASE) and claims:
+        art_sql_by_id: dict[str, str] = {}
+        for art in artifacts or []:
+            aid = getattr(art, "artifact_id", None) or (art.get("artifact_id") if isinstance(art, dict) else None)
+            sd = (
+                art.summary_dict
+                if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
+                else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
+            )
+            sql_s = str(sd.get("sql") or sd.get("executed_sql") or "").strip()
+            if aid and sql_s:
+                art_sql_by_id[str(aid)] = sql_s
+
+        def _claim_digest_str(c: VerifiedClaim) -> str:
+            return str(getattr(c, "sql_or_op_digest", "") or "").strip() or art_sql_by_id.get(str(c.artifact_id), "")
+
+        _l1_filtered_re = re.compile(r"(?:preSinr|v_l1_srs|v_l1_ue_sounding_round)", re.IGNORECASE)
+        _l2_view_re = re.compile(r"v_l2_537", re.IGNORECASE)
+        _l2_filtered_guard_re = re.compile(
+            r"(?:preSinr|v_l1_srs|v_l1_ue_sounding_round|JOIN\s+v_segment_window)", re.IGNORECASE
+        )
+
+        has_l1_filtered_claim = any(_l1_filtered_re.search(_claim_digest_str(c)) for c in claims)
+        if has_l1_filtered_claim:
+            unfiltered_l2_claims = [
+                c
+                for c in claims
+                if _l2_view_re.search(_claim_digest_str(c))
+                and not _l2_filtered_guard_re.search(_claim_digest_str(c))
+            ]
+            if unfiltered_l2_claims:
+                removed_l2_cids = {c.claim_id for c in unfiltered_l2_claims}
+                removed_l2_mpaths = {c.metric_path for c in unfiltered_l2_claims if c.metric_path}
+                claims = [c for c in claims if c.claim_id not in removed_l2_cids]
+                if isinstance(registry, dict):
+                    def _reg_entry_unfiltered_l2(rk: str, rv: Any) -> bool:
+                        rv_mp = str(
+                            getattr(rv, "metric_path", "")
+                            if not isinstance(rv, dict)
+                            else (rv.get("metric_path") or "")
+                        )
+                        if rk in removed_l2_cids or rk in removed_l2_mpaths or (rv_mp and rv_mp in removed_l2_mpaths):
+                            return True
+                        rv_dig = str(
+                            getattr(rv, "sql_or_op_digest", "")
+                            if not isinstance(rv, dict)
+                            else (rv.get("sql_or_op_digest") or "")
+                        )
+                        return bool(_l2_view_re.search(rv_dig) and not _l2_filtered_guard_re.search(rv_dig))
+
+                    registry = {k: v for k, v in registry.items() if not _reg_entry_unfiltered_l2(k, v)}
+                _unfiltered_l2_sp_re = re.compile(
+                    r"(?:(?<![A-Za-z0-9_])(?:bler|bler_pct|se|se_byte_per_rb|rank|surank|schedrank|tb|tb_total_bytes|mcs|cw0sumcs|tb0schmcs|v_l2_537)(?![A-Za-z0-9_])|L2\s*537|误块|频谱效率|吞吐)",
+                    re.IGNORECASE,
+                )
+                _l1_sp_anchor_re = re.compile(r"(?:postSinr|preSinr|bfgain|instBfSinrGain)", re.IGNORECASE)
+                summary_points = [
+                    sp
+                    for sp in summary_points
+                    if not (
+                        _unfiltered_l2_sp_re.search(str(sp or ""))
+                        and not _l1_sp_anchor_re.search(str(sp or ""))
+                    )
+                ]
+                _weak_l2_boundary_note = (
+                    "观测边界：L2 537 视图不含 preSinr 列，无法按 preSinr 门限切分弱场样本，本轮弱场对比严格以 L1 实测为准。"
+                )
+                boundaries = list(dict.fromkeys([_weak_l2_boundary_note, *boundaries]))
+
     # BT-01 全链路净化：纯平均接收功率问句中，若存在线性功率均值且某未请求中位数偏离 >=5 dB（双峰陷阱），
     # 同步从 FinalReport.verified_claims、registry（含 metric_path 别名键）与 summary_points 剔除并加入防泄漏禁报表
     orig_claims_by_id = {c.claim_id: c for c in claims}
@@ -2765,7 +3036,7 @@ def synthesize_v70_report(
             premise_verdicts=validated_verdicts,
             boundaries=boundaries,
             next_mining_leads=leads,
-            artifacts=[*(artifacts or []), *art_refs],
+            artifacts=art_refs,
             stop_reason=stop_reason,
             output_mode=fb_mode,
             fallback_reason=None if claims else "当前无可用量化核验指标，已切换确定性汇总保底。",
@@ -2824,6 +3095,7 @@ def synthesize_v70_report(
                 repair_report=repair_report,
                 repair_chat=repair_chat,
                 queried_entities=queried_entities,
+                auto_derived_deltas=auto_derived_deltas,
             )
 
         llm_res, err_reason = _invoke_v70_synth_llm(
@@ -2968,7 +3240,7 @@ def synthesize_v70_report(
             premise_verdicts=validated_verdicts,
             boundaries=boundaries,
             next_mining_leads=leads,
-            artifacts=[*(artifacts or []), *art_refs],
+            artifacts=art_refs,
             stop_reason="VERIFIER_FALLBACK_DETERMINISTIC_TABLE"
             if stop_reason == "GOALS_VERIFIED"
             else stop_reason,

@@ -177,9 +177,11 @@ _DEFAULT_CONFOUNDER_CANDIDATES: tuple[str, ...] = (
     "ueLayerNum",
     "txAntNum",
     "preSinr",
+    "preSinr_round_p50",
     "spfPreSinr",
     "preSinrUeCurr",
     "usrRsrp",
+    "usrRsrp_round_dbm",
     "cell_key",
     "cell_id",
     "taValue",
@@ -710,6 +712,14 @@ def _describe_view_cols(con: duckdb.DuckDBPyConnection, view: str) -> dict[str, 
     return {str(r[0]): str(r[1]).upper() for r in rows}
 
 
+_COL_SHORTHAND_ALIASES: dict[str, tuple[str, ...]] = {
+    "postsinr": ("postSinrPerUe[0]", "postSinrPerUe"),
+    "bfgain": ("instBfSinrGain[0]", "instBfSinrGain"),
+    "presinr": ("preSinr_round_p50",),
+    "usrrsrp": ("usrRsrp_round_dbm",),
+}
+
+
 def _resolve_col_name(col: str | None, col_types: dict[str, str]) -> str | None:
     if not col:
         return None
@@ -717,9 +727,19 @@ def _resolve_col_name(col: str | None, col_types: dict[str, str]) -> str | None:
     if target in col_types:
         return target
     t_low = target.lower()
-    for real_c in col_types:
-        if real_c.lower() == t_low:
-            return real_c
+    lower_map = {real_c.lower(): real_c for real_c in col_types}
+    if t_low in lower_map:
+        return lower_map[t_low]
+    # Scalarized [0] array column alias (e.g. postSinrPerUe -> postSinrPerUe[0])
+    if "[" not in target:
+        idx0_key = f"{t_low}[0]"
+        if idx0_key in lower_map:
+            return lower_map[idx0_key]
+    # Shorthand alias fallback (only when exact/case-insensitive match is absent)
+    for cand in _COL_SHORTHAND_ALIASES.get(t_low, ()):
+        c_low = cand.lower()
+        if c_low in lower_map:
+            return lower_map[c_low]
     return None
 
 
@@ -1463,6 +1483,16 @@ def _exec_audit_confounders(
         stratified_diff_p50: float | None = None
         stratified_diff_mean: float | None = None
         target_unit = ""
+
+        # 若未显式指定 target_metric 但检出强弱场混杂因子失衡，自动探测默认主 KPI 以完成辛普森悖论分层反转审计
+        if real_target is None and not target_metric_raw:
+            _field_conf_lower = {"presinr", "presinr_round_p50", "spfpresinr"}
+            if any(c.lower() in _field_conf_lower for c in imbalanced_confounders):
+                for _fallback_kpi in ("postSinrPerUe[0]", "postSinr", "instBfSinrGain[0]"):
+                    _cand_t = _resolve_col_name(_fallback_kpi, col_types)
+                    if _cand_t and _is_numeric_duckdb_type(col_types[_cand_t]):
+                        real_target = _cand_t
+                        break
 
         if real_target:
             target_is_dbm = _detect_is_dbm(rt, real_target, view, None)

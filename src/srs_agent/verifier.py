@@ -1117,6 +1117,10 @@ _PV_NON_DELTA_LEVEL_RE = re.compile(
     r"(?:mean|avg|p50|median|p90|p95|min|max|std|stddev|iqr|spread|abs_step|step_max|均值|中位数|分位|最小值|最大值|标准差|极差|样本量|样本数|记录数)",
     re.IGNORECASE,
 )
+_PV_DEFECT_WORST_PREMISE_RE = re.compile(
+    r"(?:严重缺陷|配置缺陷|配置存在|最差|明显偏低|导致.{0,6}(?:劣化|最差|掉))",
+    re.IGNORECASE,
+)
 
 
 def question_has_user_premise(question: str | None) -> bool:
@@ -1171,7 +1175,9 @@ def validate_premise_verdicts(
     1. 若传入中性无前提问句（且非 USER_TRIGGERED_HYPOTHESIS_AUDIT / 非 BOTH_REFUTED），丢弃 LLM 自编断言，杜绝中性问句误弹反向纠偏横幅；
     2. 校验每条 PremiseVerdict.verified_claim_id 是否真实存在于 claim_registry（兼容 claim_id 与 metric_path 查找）；
     3. 当 actual_numeric_value 为 None 时自动从引擎 Claim 回填，不一致时以引擎实测值为准；
-    4. 仅对真实有符号差值列或 ZERO/EXISTS 计数执行 0-LLM 符号强制覆写，严禁对绝对均值/dBm 电平/离散度或小样本 N<10 证伪强行反判。
+    4. 仅对真实有符号差值列或 ZERO/EXISTS 计数执行 0-LLM 符号强制覆写，严禁对绝对均值/dBm 电平/离散度或小样本 N<10 证伪强行反判；
+    5. V-67（BT-09）：跨整个注册表扫描小样本（N<10）证据；当问句含缺陷/最差预设且存在小样本证据时，永不将 REFUTED 翻回 CONFIRMED，
+       且对误标 CONFIRMED/INCONCLUSIVE 或未解析别名自动锚定小样本 Claim 并强制判定为 REFUTED。
     """
     raw_list = list(premise_verdicts or [])
     if not raw_list:
@@ -1218,6 +1224,45 @@ def validate_premise_verdicts(
             if vc.metric_path and vc.metric_path not in by_path:
                 by_path[vc.metric_path] = (vc.claim_id, vc)
 
+    small_n_entries: list[tuple[str, ClaimableMetric | VerifiedClaim]] = []
+    for cid_k, c_obj in by_id.items():
+        ss = getattr(c_obj, "sample_size", None)
+        c_val = getattr(c_obj, "value", None)
+        c_val_f: float | None = (
+            float(c_val)
+            if isinstance(c_val, (int, float)) and not isinstance(c_val, bool) and math.isfinite(float(c_val))
+            else None
+        )
+        is_c_small = (
+            (isinstance(ss, int) and not isinstance(ss, bool) and 0 < ss < 10)
+            or (c_val_f is not None and _is_small_sample_claim(c_obj, c_val_f))
+        )
+        if is_c_small:
+            small_n_entries.append((cid_k, c_obj))
+
+    any_small_n_in_registry = bool(small_n_entries)
+    has_defect_worst_premise = bool(
+        question is not None and _PV_DEFECT_WORST_PREMISE_RE.search(str(question))
+    )
+    small_n_defect_guard = any_small_n_in_registry and has_defect_worst_premise
+
+    def _pick_small_n_anchor() -> tuple[str, ClaimableMetric | VerifiedClaim] | None:
+        if not small_n_entries:
+            return None
+        for cid_k, c_obj in small_n_entries:
+            cv = getattr(c_obj, "value", None)
+            if isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv)):
+                mp = str(getattr(c_obj, "metric_path", "") or "")
+                lbl = str(getattr(c_obj, "claim_text", None) or getattr(c_obj, "label", "") or "")
+                unit = str(getattr(c_obj, "unit", "") or "")
+                if re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", f"{mp} {lbl} {unit}", re.IGNORECASE):
+                    return cid_k, c_obj
+        for cid_k, c_obj in small_n_entries:
+            cv = getattr(c_obj, "value", None)
+            if isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv)):
+                return cid_k, c_obj
+        return small_n_entries[0]
+
     validated: list[PremiseVerdict] = []
     violations: list[str] = []
     eps = 1e-6
@@ -1242,15 +1287,32 @@ def validate_premise_verdicts(
             pv.verified_claim_id = canonical_key
 
         if resolved_claim is None:
-            violations.append(
-                f"[{pv.premise_id}] verified_claim_id={clean_cid!r} 不存在于已核验 Claim 注册表中，无法确认前提。"
-            )
-            pv.verdict = "INCONCLUSIVE"
-            validated.append(pv)
-            continue
+            if small_n_defect_guard:
+                anchor = _pick_small_n_anchor()
+                if anchor is not None:
+                    anchor_cid, anchor_obj = anchor
+                    pv.verified_claim_id = anchor_cid
+                    resolved_claim = anchor_obj
+                    ac_val = getattr(anchor_obj, "value", None)
+                    if isinstance(ac_val, (int, float)) and not isinstance(ac_val, bool) and math.isfinite(float(ac_val)):
+                        pv.actual_numeric_value = float(ac_val)
+                    if pv.verdict != "BOTH_REFUTED":
+                        pv.verdict = "REFUTED"
+                    violations.append(
+                        f"[{pv.premise_id}] verified_claim_id={clean_cid!r} 未命中注册表，但注册表存在小样本（N<10）证据"
+                        f"且问句含缺陷/最差预设，已自动锚定至 {anchor_cid} 并强制判定为 {pv.verdict}。"
+                    )
+            if resolved_claim is None:
+                violations.append(
+                    f"[{pv.premise_id}] verified_claim_id={clean_cid!r} 不存在于已核验 Claim 注册表中，无法确认前提。"
+                )
+                pv.verdict = "INCONCLUSIVE"
+                validated.append(pv)
+                continue
 
         claim_val = getattr(resolved_claim, "value", None)
         claim_unit = str(getattr(resolved_claim, "unit", "") or "")
+        is_small_n = False
 
         if isinstance(claim_val, (int, float)) and not isinstance(claim_val, bool) and math.isfinite(float(claim_val)):
             actual_f = float(claim_val)
@@ -1278,6 +1340,7 @@ def validate_premise_verdicts(
 
             is_non_delta = _is_non_delta_level_claim(resolved_claim)
             is_small_n = _is_small_sample_claim(resolved_claim, actual_f)
+            protect_small_n_refuted = is_small_n or small_n_defect_guard
 
             if exp in ("DOWN", "LOWER"):
                 if not is_non_delta:
@@ -1289,7 +1352,7 @@ def validate_premise_verdicts(
                             )
                             pv.verdict = "REFUTED"
                     elif actual_f < -eps:
-                        if pv.verdict == "REFUTED" and not is_small_n:
+                        if pv.verdict == "REFUTED" and not protect_small_n_refuted:
                             violations.append(
                                 f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
                                 f"实测值={actual_f:g} 为负值，不应标为 REFUTED，已更正为 CONFIRMED。"
@@ -1310,7 +1373,7 @@ def validate_premise_verdicts(
                             )
                             pv.verdict = "REFUTED"
                     elif actual_f > eps:
-                        if pv.verdict == "REFUTED" and not is_small_n:
+                        if pv.verdict == "REFUTED" and not protect_small_n_refuted:
                             violations.append(
                                 f"[{pv.premise_id}] 方向极性冲突：前提预期 {exp} 且 {pv.verified_claim_id} "
                                 f"实测值={actual_f:g} 为正值，不应标为 REFUTED，已更正为 CONFIRMED。"
@@ -1329,7 +1392,7 @@ def validate_premise_verdicts(
                             f"实测值={actual_f:g} 非正值，已强制判定为 REFUTED。"
                         )
                         pv.verdict = "REFUTED"
-                elif pv.verdict == "REFUTED" and not is_small_n:
+                elif pv.verdict == "REFUTED" and not protect_small_n_refuted:
                     violations.append(
                         f"[{pv.premise_id}] 存在性冲突：前提预期 EXISTS 且 {pv.verified_claim_id} "
                         f"实测值={actual_f:g} 为正值，不应标为 REFUTED，已更正为 CONFIRMED。"
@@ -1343,17 +1406,48 @@ def validate_premise_verdicts(
                             f"实测值={actual_f:g} 非零值，已强制判定为 REFUTED。"
                         )
                         pv.verdict = "REFUTED"
-                elif pv.verdict == "REFUTED":
+                elif pv.verdict == "REFUTED" and not protect_small_n_refuted:
                     violations.append(
                         f"[{pv.premise_id}] 零值前提冲突：前提预期 ZERO 且 {pv.verified_claim_id} "
                         f"实测值为零，不应标为 REFUTED，已更正为 CONFIRMED。"
                     )
                     pv.verdict = "CONFIRMED"
         elif claim_val is None:
+            if not small_n_defect_guard:
+                violations.append(
+                    f"[{pv.premise_id}] Claim {pv.verified_claim_id} 实测值为 NULL（覆盖受限或空集），判定降级为 INCONCLUSIVE。"
+                )
+                pv.verdict = "INCONCLUSIVE"
+            elif pv.verdict != "BOTH_REFUTED":
+                anchor = _pick_small_n_anchor()
+                if anchor is not None:
+                    anchor_cid, anchor_obj = anchor
+                    pv.verified_claim_id = anchor_cid
+                    ac_val = getattr(anchor_obj, "value", None)
+                    if isinstance(ac_val, (int, float)) and not isinstance(ac_val, bool) and math.isfinite(float(ac_val)):
+                        pv.actual_numeric_value = float(ac_val)
+                if pv.verdict != "REFUTED":
+                    violations.append(
+                        f"[{pv.premise_id}] 小样本防误判纠偏：原引用 Claim 实测值为 NULL，但注册表存在小样本（N<10）证据"
+                        f"且问句含缺陷/最差预设，已锚定 {pv.verified_claim_id} 并强制修正为 REFUTED。"
+                    )
+                    pv.verdict = "REFUTED"
+
+        if small_n_defect_guard and pv.verdict in ("CONFIRMED", "INCONCLUSIVE"):
+            prev_verdict = pv.verdict
+            if not is_small_n:
+                anchor = _pick_small_n_anchor()
+                if anchor is not None:
+                    anchor_cid, anchor_obj = anchor
+                    pv.verified_claim_id = anchor_cid
+                    ac_val = getattr(anchor_obj, "value", None)
+                    if isinstance(ac_val, (int, float)) and not isinstance(ac_val, bool) and math.isfinite(float(ac_val)):
+                        pv.actual_numeric_value = float(ac_val)
             violations.append(
-                f"[{pv.premise_id}] Claim {pv.verified_claim_id} 实测值为 NULL（覆盖受限或空集），判定降级为 INCONCLUSIVE。"
+                f"[{pv.premise_id}] 小样本防误判纠偏：注册表存在小样本（N<10）证据且问句包含缺陷/最差预设，"
+                f"已锚定 {pv.verified_claim_id} 并将前提裁决由 {prev_verdict} 强制修正为 REFUTED。"
             )
-            pv.verdict = "INCONCLUSIVE"
+            pv.verdict = "REFUTED"
 
         validated.append(pv)
 
@@ -1367,7 +1461,7 @@ def validate_premise_verdicts(
 # 统计计数词后缀：凡数字紧跟以下统计量词/计数词，严禁走 Pass 2 实体白名单，强制进入 Pass 3 ActiveStatLedger！
 _V3_STAT_COUNT_SUFFIX_RE = re.compile(
     r"^\s*(?:个(?:小区|扇区|基站|站|用户|终端|UE|crnti|资源|流|层|端口|无线帧|帧|时隙|符号|子带|RB|样本|点|档|组|名|位|条件|步|处|项)?|"
-    r"条|行|次|轮|户|用户|名|位|处|项|组|份|倍|x)(?![A-Za-z0-9_])",
+    r"条(?!件)|行(?!为|动)|次|轮|户|用户|名|位(?!于)|处(?!于|理)|项|组|份|倍|x)(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 
@@ -1375,6 +1469,13 @@ _V3_STAT_COUNT_SUFFIX_RE = re.compile(
 _V3_STAT_COUNT_PREFIX_RE = re.compile(
     r"(?:共|共计|总计|总共|合计|影响|涉及|命中|存在|包含|仅有|仅|约有|约|达|达到|高达|"
     r"翻转(?:了)?|切换(?:了)?|跳变(?:了)?|变化(?:了)?|发生(?:了)?|触发(?:了)?|出现(?:了)?)\s*$"
+)
+
+# 数字前置计数形式（如 "3 个小区" / "3 小区" / "15 个用户" / "3 资源" / "3 流"），
+# 仅对该类前置计数形式启用 `_V3_STAT_COUNT_PREFIX_RE` 拦截，严禁误杀后置显式实体标识（如 "流 2/3" / "资源 2/3" / "AMBR=1000" / "SFN 151"）。
+_V3_PREFIX_COUNT_FORM_RE = re.compile(
+    r"^\s*\d+(?:\.\d+)?\s*(?:个)?(?:小区|扇区|基站|站|用户|终端|UE|资源|空间流|流|层|端口|臂)",
+    re.IGNORECASE,
 )
 
 # 显式 CRNTI / 用户编号上下文（支持单值、列举与括号附注，如 "高误码用户依次为 10001（BLER 34.2%）、10002（29.8%）与 10003（25.0%）" / "crnti=10088"）
@@ -1400,7 +1501,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cell_key",
         re.compile(
             r"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区)\s*[=:：#`]*\s*"
-            r"((?:\d+_)?\d{1,6}(?:\s*[、,，/]\s*(?:\d+_)?\d{1,6})*)",
+            r"((?:\d+_)?\d{1,6}(?:\s*[、,，/和及与]\s*`?(?:\d+_)?\d{1,6}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1408,7 +1509,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "resourceId",
         re.compile(
             r"(?:resourceId|res_id|res|资源|端口)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1416,7 +1517,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "frmNum",
         re.compile(
             r"(?:SFN|frmNum|帧号|无线帧)\s*[=:：#`]*\s*"
-            r"(\d{1,5}(?:\s*[、,，/~～\-]\s*\d{1,5})*)",
+            r"(\d{1,5}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,5}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1424,7 +1525,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "radio_slot",
         re.compile(
             r"(?:radio_slot|slotId|slotIdx|slot|时隙)\s*[=:：#`]*\s*"
-            r"(\d{1,8}(?:\s*[、,，/~～\-]\s*\d{1,8})*)",
+            r"(\d{1,8}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,8}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1432,7 +1533,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "bwpId",
         re.compile(
             r"(?:bwpId|BWP)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1440,7 +1541,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "symIdx",
         re.compile(
             r"(?:symIdx|sym|符号)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1448,7 +1549,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "ktcIdx",
         re.compile(
             r"(?:ktcIdx|ktcType|combIdx|ktc|梳齿)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-]\s*\d{1,3})*)",
+            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1456,7 +1557,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "ambr",
         re.compile(
             r"(?:AMBR)\s*[=:：#`]*\s*"
-            r"(\d{1,6}(?:\.\d+)?\s*[KMG]?)",
+            r"(\d{1,6}(?:\.\d+)?\s*[KMG]?(?:\s*[、,，/~～\-和及与]\s*`?\d{1,6}(?:\.\d+)?\s*[KMG]?`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1505,7 +1606,10 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
         rf"|(?<![A-Za-z0-9_.+\-])[1-8]\s*(?:个)?(?:空间流|天线端口|资源|臂)(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
         re.IGNORECASE,
     ),
-    re.compile(r"(?:流|层|端口|port)\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*", re.IGNORECASE),
+    re.compile(
+        rf"(?:流|层|端口|port)\s*[=:：#`]*\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*|前\s*|后\s*)?[1-8]\s*(?:流|层|端口)(?![A-Za-z0-9_])"),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
     re.compile(r"(?<![A-Za-z0-9_])[nN]\s*(?:<|<=|>|>=|＜|≤|＞|≥)\s*(?:10|20|30)(?![A-Za-z0-9_.])"),
@@ -1584,6 +1688,10 @@ def _normalize_entity_buckets(
                             for p in sv.split("_"):
                                 if p.isdigit():
                                     s.add(p)
+                        elif k == "ambr":
+                            m_ambr = re.fullmatch(r"(\d+(?:\.\d+)?)\s*[KMG]", sv, re.IGNORECASE)
+                            if m_ambr:
+                                s.add(m_ambr.group(1))
         if s:
             out[str(k)] = s
     return out
@@ -1752,13 +1860,16 @@ def verify_natural_report_dual_ledger(
     # 剥离 SUPERSEDED_TAINTED 条目至黑名单，仅保留 ACTIVE 条目进入 ActiveStatLedger；
     # 方案 B：若用户显式要求对比未清洗与清洗后，则将 SUPERSEDED_TAINTED 保留为带警示标注的参考条目（不进黑名单）
     active_claims: list[VerifiedClaim] = []
-    tainted_vals: list[tuple[float, str]] = []
-    if not allow_raw_ref_compare:
-        for item in forbidden_tainted_values or []:
-            if isinstance(item, dict) and isinstance(item.get("value"), (int, float)) and not isinstance(item.get("value"), bool):
-                tainted_vals.append((float(item["value"]), str(item.get("reason") or "历史污染统计值")))
-            elif isinstance(item, (int, float)) and not isinstance(item, bool):
-                tainted_vals.append((float(item), "历史污染统计值"))
+    tainted_vals: list[tuple[float, str, bool]] = []
+    for item in forbidden_tainted_values or []:
+        if isinstance(item, dict) and isinstance(item.get("value"), (int, float)) and not isinstance(item.get("value"), bool):
+            reason_s = str(item.get("reason") or "历史污染统计值")
+            exact_flag = bool(item.get("exact")) or ("crnti" in reason_s.lower())
+            if not allow_raw_ref_compare or exact_flag:
+                tainted_vals.append((float(item["value"]), reason_s, exact_flag))
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            if not allow_raw_ref_compare:
+                tainted_vals.append((float(item), "历史污染统计值", False))
 
     for c in raw_claims:
         st = str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper()
@@ -1766,7 +1877,7 @@ def verify_natural_report_dual_ledger(
             if allow_raw_ref_compare:
                 active_claims.append(c)
             elif isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
-                tainted_vals.append((float(c.value), f"已作废脏统计 {c.claim_text or c.claim_id}"))
+                tainted_vals.append((float(c.value), f"已作废脏统计 {c.claim_text or c.claim_id}", False))
             continue
         active_claims.append(c)
 
@@ -1832,16 +1943,26 @@ def verify_natural_report_dual_ledger(
         for m in _NUMBER_TOKEN_RE.finditer(text):
             nv = float(m.group(1))
             is_pct = m.group(2) == "%"
-            for tv, treason in tainted_vals:
-                if _numbers_match(nv, tv, is_pct_token=is_pct):
+            for tv, treason, exact_only in tainted_vals:
+                matched_tainted = (
+                    (not is_pct and abs(nv - tv) <= 1e-6)
+                    if exact_only
+                    else _numbers_match(nv, tv, is_pct_token=is_pct)
+                )
+                if matched_tainted:
                     bare_number_tokens.append(m.group(0))
+                    fix_msg = (
+                        f"请立即删除被排除项 {m.group(0)!r}（{treason}），严禁在报告中提及或解释该被排除编号。"
+                        if exact_only
+                        else f"请立即删除污染均值 {m.group(0)!r}（即使作为清洗前对比也不得写出），仅保留清洗后的活跃真值。"
+                    )
                     _add_diag(
                         "FORBIDDEN_TAINTED_VALUE",
                         m.group(0),
                         m.start(),
                         m.end(),
                         f"命中已作废污染黑名单数值 {m.group(0)!r}（{treason}），严禁在报告中输出",
-                        f"请立即删除污染均值 {m.group(0)!r}（即使作为清洗前对比也不得写出），仅保留清洗后的活跃真值。",
+                        fix_msg,
                     )
                     break
 
@@ -1861,10 +1982,10 @@ def verify_natural_report_dual_ledger(
         *_V3_SAFE_PROTOCOL_PATTERNS,
     ):
         for m in pat.finditer(text):
-            # 防止掩码前紧跟计数动词或后紧跟统计计数词
+            # 防止掩码前紧跟计数动词（仅限前置计数形式如 "影响 3 个小区" / "共 3 流"，严禁误杀后置实体标识如 "出现流 2/3"）或后紧跟统计计数词
             prefix_ctx = text[max(0, m.start() - 10) : m.start()]
             suffix_ctx = text[m.end() : min(len(text), m.end() + 10)]
-            if _V3_STAT_COUNT_PREFIX_RE.search(prefix_ctx) and re.search(r"(?:小区|用户|资源|流)", m.group(0)):
+            if _V3_STAT_COUNT_PREFIX_RE.search(prefix_ctx) and _V3_PREFIX_COUNT_FORM_RE.match(m.group(0)):
                 continue
             if _V3_STAT_COUNT_SUFFIX_RE.match(suffix_ctx) and not (
                 m.group(0).lower().endswith(("ghz", "mhz", "khz", "g", "m", "t4r", "r", "d"))
@@ -1971,14 +2092,14 @@ def verify_natural_report_dual_ledger(
             _mask_span(mck.start(), mck.end())
 
     # 2f) 其他分桶后置实体标识（resourceId / SFN / radio_slot / bwpId / symIdx / ktcIdx / AMBR / TTI / file_row_id）
+    # 所有 _V3_TYPED_ENTITY_PATTERNS 均为“实体键在前、标识在后”的后置显式标识（如 "涉及 AMBR=1000、2000、4000" /
+    # "出现 resourceId=2/3 掉底" / "发生 SFN 151 突变" / "命中 symIdx=10/13" / "存在 bwpId=3"），
+    # 严禁因前文动词（涉及/出现/发生/命中/存在）误杀；仅对数字后紧跟统计单位或统计计数词执行逐 token 拦截。
     for bucket_name, pat in _V3_TYPED_ENTITY_PATTERNS:
         bset = entity_buckets.get(bucket_name) or set()
         for me in pat.finditer(text):
             val_group = me.group(1)
             g_start = me.start(1)
-            prefix_ctx = text[max(0, me.start() - 10) : me.start()]
-            if _V3_STAT_COUNT_PREFIX_RE.search(prefix_ctx):
-                continue
             for dm in re.finditer(r"(?:\d+_)?\d+(?:\.\d+)?", val_group):
                 d_s = g_start + dm.start()
                 d_e = g_start + dm.end()

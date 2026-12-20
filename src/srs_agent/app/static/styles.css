@@ -988,7 +988,7 @@ button.subtle-btn {
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  scroll-margin-top: 10px;
+  scroll-margin-top: 12px;
   gap: 10px;
   transition: background-color var(--t-fast) var(--ease-out);
 }
@@ -1010,10 +1010,12 @@ button.subtle-btn {
   display: flex;
   align-items: baseline;
   gap: 10px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-radius: 6px;
   background: var(--bg-subtle);
   max-width: 64ch;
+  cursor: pointer;
+  scroll-margin-top: 10px;
 }
 
 .turn-q-marker {

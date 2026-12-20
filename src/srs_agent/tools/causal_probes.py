@@ -299,9 +299,10 @@ def _emit_anchor_chart(
     ys: list[float],
     anchor: ContrastAnchor,
     digest: str,
+    xs_ts_ms: list[float] | None = None,
 ) -> ToolArtifact | None:
     """产出带有 [W_ref | t0 | W_anom] 变点竖线的原生 ECharts 时序图。"""
-    if not xs_wall or not ys:
+    if (not xs_wall and not xs_ts_ms) or not ys:
         return None
     n = len(ys)
     max_pts = 1500
@@ -312,9 +313,44 @@ def _emit_anchor_chart(
         idxs = list(range(n))
 
     zh = rt.catalog.get_semantic_card(metric_name).get("zh_name") or metric_name
-    series_data = [[xs_wall[i], round(ys[i], 4)] for i in idxs]
-    t0_label = anchor.changepoint_wall_hms or xs_wall[len(xs_wall) // 2]
-    t0_x_slot = float(anchor.changepoint_ts_ms or 0.0)
+    t0_label = anchor.changepoint_wall_hms or (xs_wall[len(xs_wall) // 2] if xs_wall else "t0")
+
+    # ECharts scatter xAxis uses numeric type="value"; passing string wall-clock X causes all points to be dropped.
+    use_numeric_ts = False
+    parsed_ts: list[float] = []
+    if xs_ts_ms is not None and len(xs_ts_ms) == n:
+        try:
+            for v in xs_ts_ms:
+                if isinstance(v, bool):
+                    raise TypeError("bool is not a numeric timestamp")
+                fv = float(v)
+                if not math.isfinite(fv):
+                    raise ValueError("non-finite timestamp")
+                parsed_ts.append(fv)
+            use_numeric_ts = bool(parsed_ts)
+        except (TypeError, ValueError):
+            parsed_ts = []
+            use_numeric_ts = False
+
+    x_unit: Literal["slot", "epoch_ms"]
+    if use_numeric_ts:
+        series_data: list[list[Any]] = [[float(parsed_ts[i]), round(ys[i], 4)] for i in idxs]
+        x_unit = "epoch_ms"
+        cp_ts = anchor.changepoint_ts_ms
+        if cp_ts is not None and not isinstance(cp_ts, bool) and math.isfinite(float(cp_ts)):
+            t0_x_slot = float(cp_ts)
+        else:
+            t0_x_slot = float(parsed_ts[n // 2])
+        x_axis_name = "时间 (HH:MM:SS)"
+    else:
+        series_data = [[i, round(ys[i], 4)] for i in idxs]
+        x_unit = "slot"
+        if anchor.changepoint_wall_hms and xs_wall and anchor.changepoint_wall_hms in xs_wall:
+            t0_x_slot = float(xs_wall.index(anchor.changepoint_wall_hms))
+        else:
+            t0_x_slot = float(n // 2)
+        x_axis_name = "样本序号"
+
     mark_lines: list[ChartMarkLine] = [
         ChartMarkLine(
             x_slot=t0_x_slot,
@@ -331,7 +367,7 @@ def _emit_anchor_chart(
         chart_type=ChartType.SCATTER,
         title=f"{zh} 变点定锚时序图（t0={t0_label}）",
         subtitle=f"正常基线窗 {ref_lbl} vs 异常劣化窗 {anom_lbl} · {anchor.changepoint_sfn_slot or ''}".strip(" ·"),
-        x_axis_name="时间 (HH:MM:SS)",
+        x_axis_name=x_axis_name,
         y_axes=[{"name": f"{zh} ({unit})" if unit else zh}],
         series=[
             ChartSeriesSpec(
@@ -345,7 +381,7 @@ def _emit_anchor_chart(
         dataset_labels=labels,
         drill_level=DrillLevel.CELL,
         coverage_status="complete",
-        x_unit="epoch_ms",
+        x_unit=x_unit,
     )
     qfp = compute_query_fingerprint(
         {
@@ -626,6 +662,7 @@ def exec_anchor_anomaly_window(
             ys=best_bundle["y_list"],
             anchor=anchor,
             digest=digest,
+            xs_ts_ms=ts_list,
         )
         child_refs, child_ids = _pack_child_chart_refs([chart_art] if chart_art is not None else [])
 

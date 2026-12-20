@@ -1323,3 +1323,32 @@
   - `python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
   - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
   - `srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
+
+---
+
+### V-67：`BesaMaster v7.1` Wave 3 实网复测（V-66）4 项缺陷全量闭环热修
+
+- **实网来源**：基于 `ac09285`（V-66）实网 `deepseek-chat` 复测报告（`v71_wave3_v66_test_issues.md`）定位并修复全部 4 项实现缺陷（零设计分歧）。
+- **4 项根因修复清单**：
+  1. **Verifier 3.0 后置实体标识误报清零 + 修复提示词增量上下文补齐（问题 1）**（[`verifier.py`](../src/srs_agent/verifier.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - 新增 `_V3_PREFIX_COUNT_FORM_RE` 将 Pass 2a 的 `_V3_STAT_COUNT_PREFIX_RE` 拦截精准收窄为数字前置计数形式（如 `影响 3 个小区`、`共 3 小区`、`翻转 3 次`、`15 个用户`），并移除 Pass 2f 对后置显式实体标识（`涉及 AMBR=1000、2000、4000`、`在 09:20:16 出现流 2/3 暴跌`、`出现 resourceId=2/3 掉底`、`发生 SFN 151 突变`、`命中 symIdx=10/13`、`存在 bwpId=3`）的误杀，同步在 `_V3_TYPED_ENTITY_PATTERNS` / `_normalize_entity_buckets` 兼容多值 AMBR 档位（`K/M/G`）并修补 `_V3_STAT_COUNT_SUFFIX_RE` 对中文动词/名词（`处于`/`位于`/`条件`/`行为`）的边界冲突，反幻觉负例继续 100% 强拦截；
+     - `synthesizer.py::_build_v70_repair_prompts` 新增可选参数 `auto_derived_deltas` 并在修复载荷中透传 `derived_deltas`（上限 20 条），提升微修轮数值对齐稳定性。
+  2. **Holdout `BT-09` 跨账本小样本 `REFUTED` 强锁 + `OM-01` 全链路 `'10006'` 净化与精确 CRNTI 黑名单（问题 2）**（[`verifier.py`](../src/srs_agent/verifier.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `verifier.py::validate_premise_verdicts` 新增 `_PV_DEFECT_WORST_PREMISE_RE` 与跨整个 `by_id` 注册表的 `any_small_n_in_registry` 扫描（`0 < sample_size < 10` 或 `_is_small_sample_claim`）：当问句含缺陷/最差预设且注册表存在小样本证据时，即使 LLM 引用全量负差值断言（`sample_size=500`）或未解析别名，永不将 `REFUTED` 翻回 `CONFIRMED`，并自动锚定小样本断言强锁为 `REFUTED`；
+     - `synthesizer.py` 新增 `_collect_om01_excluded_crntis` 同时扫描 `claims` 与 `artifacts[*].summary_dict["rows"]`/`sql_rows`/`sample_rows` 计算低于最小样本门槛的被排除 CRNTI（`excluded_sub_crntis`），全链路剔除 `claims`、`registry`、`queried_entities["crnti"]`、`summary_points`、`leads`、`boundaries` 与确定性保底路径（含 `build_universal_deterministic_fallback_report`），并向 `forbidden_tainted_values` 写入 `"exact": True` 黑名单条目；`verifier.py` Pass 1 配套支持精确 CRNTI 匹配（`abs(nv - tv) <= 1e-6`，消除 0.5% 相对容差对邻近达标 CRNTI `10001`/`10002`/`10003` 的误伤）。
+  3. **`W3-F1 T1` 标量化数组列别名与 `preSinr_round_p50` 辛普森反转审计 + `W3-F1 T2` 弱场未过滤 L2 537 断言全链路剔除（问题 3）**（[`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+     - `_DEFAULT_CONFOUNDER_CANDIDATES` 补充 `preSinr_round_p50`、`usrRsrp_round_dbm`（保持 `freqUserRbNum` 首位不变），`_resolve_col_name` 支持 `[0]` 标量化数组列回退与简写别名（`postSinr`/`postSinrPerUe` → `postSinrPerUe[0]`、`bfgain` → `instBfSinrGain[0]`、`preSinr` → `preSinr_round_p50`、`usrRsrp` → `usrRsrp_round_dbm`），`_exec_audit_confounders` 在未传 `target_metric` 且检出强弱场失衡时自动探测默认主 KPI（`postSinrPerUe[0]` / `postSinr` / `instBfSinrGain[0]`）完成辛普森反转检测；
+     - `synthesize_v70_report` 在问句显式按 L1 `preSinr` 门限切分（如 `preSinr < 10`）且已存在 L1 过滤断言时，自动剔除未过滤的 `v_l2_537` 断言、注册表项与纯 L2 `summary_points`，并置顶标准边界说明（`观测边界：L2 537 视图不含 preSinr 列，无法按 preSinr 门限切分弱场样本，本轮弱场对比严格以 L1 实测为准。`）；
+     - `investigator.py::build_static_system_prompt` 保持字节锁定与 `"ORDER BY uwTime LIMIT 12"` 原样，补充双引号 `"postSinrPerUe[0]"` 与分 `resourceId` 散点图出图提示。
+  4. **`W3-C1 T1` 变点定锚图空白画布根治 + `W3-C1 T3` `BOTH_REFUTED` 横幅去重 + 长卡头部交互优化（问题 4）**（[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`styles.css`](../src/srs_agent/app/static/styles.css)）：
+     - `_emit_anchor_chart` 新增 `xs_ts_ms: list[float] | None = None` 并由 `exec_anchor_anomaly_window` 传入 `ts_list`，以有限数值 `epoch_ms` 作为 `series[0].data` 横坐标与 `x_unit="epoch_ms"` / `mark_lines[0].x_slot` 严格对齐（无数值时间戳时干净降级为整数索引 `x_unit="slot"`），彻底消除 ECharts 数值 X 轴丢弃字符串时间点导致的空白散点画布；
+     - `build_anti_sycophancy_banners` 在存在 `BOTH_REFUTED` 裁决时仅输出去重后的单条精简 `BOTH_REFUTED` 横幅（不再叠加单选项 `REFUTED` 冗余子句），并将常规 `chat_clauses` 上限收口至 2 条；
+     - `styles.css` 优化 `.turn-entry`（`scroll-margin-top: 12px`）与 `.turn-q-block`（`cursor: pointer; padding: 9px 12px; scroll-margin-top: 10px`）长卡点击定位体验。
+- **全量离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_wave3_v66_hotfixes.py`](../tests/test_v71_wave3_v66_hotfixes.py)（**7/7 PASS**）；
+  - Gate 1：`srs-agent validate` **知识资产契约校验 100% 通过**；Gate 2：`src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；
+  - 全量离线 `pytest`：Gate 3A `tests/test_v7*.py` **226 passed** + Gate 3B 非 `v7*` 存量与 v6.2 **121 passed** = **347 passed, 0 failed, 0 skipped**；
+  - Gate 4：`python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - Gate 5：`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
+
