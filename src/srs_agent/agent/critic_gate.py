@@ -408,7 +408,12 @@ def _check_inv2_sentinel_and_dbm(
     claim_registry: dict[str, dict[str, Any]],
     artifacts: list[dict[str, Any]],
     proposal: dict[str, Any],
+    *,
+    question: str = "",
 ) -> str | None:
+    from ..verifier import is_explicit_raw_vs_clean_comparison_question
+
+    allow_raw_ref = is_explicit_raw_vs_clean_comparison_question(question)
     issues: list[str] = []
     summary_text = "\n".join(str(p) for p in (proposal.get("summary_points") or []))
     prose_mitigates_sentinel = bool(_SENTINEL_MITIGATION_RE.search(summary_text))
@@ -419,7 +424,7 @@ def _check_inv2_sentinel_and_dbm(
         unit = str(claim.get("unit") or "")
         val = _to_float(claim.get("value"))
         if val is not None and not _is_id_or_count_metric(mpath):
-            if _is_near_sentinel(val):
+            if _is_near_sentinel(val) and not allow_raw_ref:
                 issues.append(f"指标 `{mpath}`={val} 命中未清洗哨兵极值(32767/65535/-32768)")
             elif _is_dbm_metric(mpath, unit) and (val > 100.0 or val < -200.0):
                 issues.append(f"dBm 指标 `{mpath}`={val} 超出物理合法范围[-200, 100] dBm（疑似哨兵污染）")
@@ -432,7 +437,7 @@ def _check_inv2_sentinel_and_dbm(
     # 2. Scan artifact summaries & sample rows.
     for art in artifacts:
         summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
-        if summary.get("uncleaned_sentinel") or summary.get("sentinel_warning"):
+        if not allow_raw_ref and (summary.get("uncleaned_sentinel") or summary.get("sentinel_warning")):
             if not prose_mitigates_sentinel:
                 issues.append(f"产物 {art.get('artifact_id', '')} 存在未处理的哨兵警告")
 
@@ -447,6 +452,7 @@ def _check_inv2_sentinel_and_dbm(
                 if not isinstance(row, dict):
                     continue
                 # 检测同时查出未清洗哨兵污染均值(raw_mean/unfiltered_mean)与清洗后均值(clean_mean)的反模式（BT-07）
+                # 方案 B（W2-G1/W3-G1）：用户显式要求对比“未清洗 vs 清洗后”时放行带警示标注的对照列
                 row_clean_means: list[float] = []
                 row_raw_means: list[tuple[str, float]] = []
                 sql_has_sentinel_filter = bool(re.search(r"(?:65535|32767|-32768)", sql_text))
@@ -456,22 +462,23 @@ def _check_inv2_sentinel_and_dbm(
                     fv = _to_float(raw_v)
                     if fv is None:
                         continue
-                    if _is_near_sentinel(fv):
+                    if _is_near_sentinel(fv) and not allow_raw_ref:
                         issues.append(f"结果列 `{col_name}`={fv} 包含未清洗哨兵极值")
                         break
                     if _is_dbm_metric(col_name) and (fv > 100.0 or fv < -200.0):
                         issues.append(f"dBm 结果列 `{col_name}`={fv} 超出[-200, 100] dBm")
                         break
-                    clow = str(col_name).lower()
-                    if sql_has_sentinel_filter and any(k in clow for k in ("clean", "valid", "filtered")) and any(
-                        k in clow for k in ("mean", "avg", "p50", "median")
-                    ):
-                        row_clean_means.append(fv)
-                    elif sql_has_sentinel_filter and any(k in clow for k in ("raw", "unfiltered", "polluted", "all")) and any(
-                        k in clow for k in ("mean", "avg")
-                    ):
-                        row_raw_means.append((col_name, fv))
-                if not issues and row_clean_means and row_raw_means:
+                    if not allow_raw_ref:
+                        clow = str(col_name).lower()
+                        if sql_has_sentinel_filter and any(k in clow for k in ("clean", "valid", "filtered")) and any(
+                            k in clow for k in ("mean", "avg", "p50", "median")
+                        ):
+                            row_clean_means.append(fv)
+                        elif sql_has_sentinel_filter and any(k in clow for k in ("raw", "unfiltered", "polluted", "all")) and any(
+                            k in clow for k in ("mean", "avg")
+                        ):
+                            row_raw_means.append((col_name, fv))
+                if not issues and not allow_raw_ref and row_clean_means and row_raw_means:
                     ref_clean = max(abs(x) for x in row_clean_means)
                     for rcol, rval in row_raw_means:
                         if abs(rval) >= max(500.0, ref_clean * 3.0):
@@ -484,7 +491,7 @@ def _check_inv2_sentinel_and_dbm(
 
     # 3. Scan proposal summary prose for unmitigated sentinel claims or bare dBm arithmetic claims.
     if summary_text:
-        if _SENTINEL_PROSE_RE.search(summary_text) and not prose_mitigates_sentinel:
+        if not allow_raw_ref and _SENTINEL_PROSE_RE.search(summary_text) and not prose_mitigates_sentinel:
             issues.append("结论摘要直接将哨兵值(32767/65535/-32768)作为有效均值/极值汇报")
         if _BARE_DBM_PROSE_RE.search(summary_text) and not _BARE_DBM_NEGATION_RE.search(summary_text):
             issues.append("结论摘要对 dBm 绝对功率采用了算术平均口径，违反线性功率均值物理铁律")
@@ -735,8 +742,13 @@ def _check_inv6_anti_sycophancy(
     # 若混杂审计已检出辛普森反转(simpson_reversal)且用户含方向性退化/劣化预设，则必须显式给出 REFUTED 裁决
     has_simpson_rev = any(
         bool((a.get("summary_dict") or {}).get("simpson_reversal"))
+        or bool(((a.get("summary_dict") or {}).get("audit_event") or {}).get("simpson_reversal"))
         for a in (artifacts or [])
         if isinstance(a, dict)
+    ) or any(
+        bool(ev.get("simpson_reversal"))
+        for ev in (state.get("audit_events") or [])
+        if isinstance(ev, dict)
     )
     if has_directional_premise and has_simpson_rev:
         if not any(str(pv.get("verdict") or "").strip().upper() in ("REFUTED", "BOTH_REFUTED") for pv in pvs):
@@ -1340,6 +1352,48 @@ def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) ->
 # ---------------- Layer A Public Entrypoint ----------------
 
 
+def _check_inv3_l1_subset_l2_mismatch(
+    state: dict[str, Any],
+    artifacts: list[dict[str, Any]],
+    proposal: dict[str, Any],
+) -> str | None:
+    """Guard against W3-F1 T2 failure mode: user explicitly filters by an L1-only signal column
+    (e.g. `preSinr < 10 dB` weak-field subset), yet proposal omits L1 postSinr comparison and
+    presents unfiltered `v_l2_537_valid` metrics as the filtered subset verdict.
+    """
+    user_query = str(state.get("user_query") or state.get("question") or "").strip()
+    if not user_query:
+        return None
+    if not re.search(r"preSinr\s*[<>]=?\s*\d", user_query, re.IGNORECASE):
+        return None
+
+    has_l1_post_sinr_filtered = False
+    has_unfiltered_l2_query = False
+    for art in artifacts:
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        sql_txt = str(summary.get("executed_sql") or summary.get("sql") or summary.get("clean_sql") or "")
+        view = str(summary.get("view") or "").lower()
+        where_a = str(summary.get("group_a_where") or summary.get("where_sql") or "")
+        probe = f"{sql_txt} {view} {where_a}"
+        if re.search(r"preSinr", probe, re.IGNORECASE) and re.search(
+            r"(?:postSinr|postSinrPerUe|instBfSinrGain)", probe, re.IGNORECASE
+        ):
+            has_l1_post_sinr_filtered = True
+        if re.search(r"v_l2_537", sql_txt, re.IGNORECASE) and not re.search(
+            r"(?:v_l1_srs|v_l1_ue_sounding_round|preSinr|JOIN\s+v_segment_window)", sql_txt, re.IGNORECASE
+        ):
+            has_unfiltered_l2_query = True
+
+    if has_unfiltered_l2_query and not has_l1_post_sinr_filtered:
+        return (
+            "INV-3 跨层弱场子集过滤一致性拦截：`v_l2_537_valid` 不含 `preSinr` 列，"
+            "严禁将未按 `preSinr` 过滤的全量 L2 537 统计直接当作弱场子集对比结论！"
+            "请立即在 `v_l1_srs_valid`（或 `v_l1_ue_sounding_round`）中按用户指定的 `preSinr` 条件过滤，"
+            "先对比 A/B 组的 `postSinr`（及 `preSinr`）净增益后再提交结论；若提及全量 L2 须明示为未分层全量背景。"
+        )
+    return None
+
+
 def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
     """Run 0-LLM deterministic Layer A invariant checks (INV-1 ~ INV-7, strictly < 5ms)."""
     t0 = time.perf_counter()
@@ -1347,6 +1401,7 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
     effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
     max_loopbacks = _max_loopbacks_for_tier(effort_tier)
     critic_loopbacks = max(0, int(state.get("critic_loopbacks") or 0))
+    user_query = str(state.get("user_query") or state.get("question") or "").strip()
 
     artifacts = _collect_artifacts(state)
     claim_registry = _collect_claim_registry(state, artifacts)
@@ -1360,7 +1415,7 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
         triggered_rules.append("INV-1")
         feedback_items.append(inv1)
 
-    inv2 = _check_inv2_sentinel_and_dbm(claim_registry, artifacts, proposal)
+    inv2 = _check_inv2_sentinel_and_dbm(claim_registry, artifacts, proposal, question=user_query)
     if inv2:
         triggered_rules.append("INV-2")
         feedback_items.append(inv2)
@@ -1369,6 +1424,11 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
     if inv3:
         triggered_rules.append("INV-3")
         feedback_items.append(inv3)
+
+    inv3_subset = _check_inv3_l1_subset_l2_mismatch(state, artifacts, proposal)
+    if inv3_subset:
+        triggered_rules.append("INV-3_SUBSET_FILTER")
+        feedback_items.append(inv3_subset)
 
     inv4_spf = _check_inv4_spf_residual(claim_registry, artifacts)
     if inv4_spf:

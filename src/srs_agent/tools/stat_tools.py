@@ -133,6 +133,11 @@ _NON_PHYSICAL_COORD_COLS_LOWER: frozenset[str] = frozenset(
         "subfrmnum",
         "slot_in_frame",
         "wall_time_ms",
+        "wall_time_hms",
+        "radio_time_label",
+        "ts_epoch_ms",
+        "ts_rel_sec",
+        "sounding_round_id",
         "uwtticnt1",
         "uwtime",
         "uwdate",
@@ -171,6 +176,9 @@ _DEFAULT_CONFOUNDER_CANDIDATES: tuple[str, ...] = (
     "rxAntNum",
     "ueLayerNum",
     "txAntNum",
+    "preSinr",
+    "spfPreSinr",
+    "preSinrUeCurr",
     "usrRsrp",
     "cell_key",
     "cell_id",
@@ -2037,7 +2045,7 @@ def _exec_decision_stump_scan(
 
         # Pairwise 2-特征 AND 组合挖掘（使用 C 级 int.bit_count，毫秒级完成）
         single_pool.sort(key=lambda d: (d["_score"], d["info_gain"], d["recall"] * d["lift"]), reverse=True)
-        pair_inputs = single_pool[:24]
+        pair_inputs = single_pool[:48]
         pair_candidates: list[dict[str, Any]] = []
         for i in range(len(pair_inputs)):
             r1 = pair_inputs[i]
@@ -2059,9 +2067,9 @@ def _exec_decision_stump_scan(
                 if ev_pair is None:
                     continue
                 # 仅保留相较两个单特征父规则均有实质 Lift 与信息增益/F1 提升的 2 维组合规则
-                if ev_pair["lift"] > max(r1["lift"], r2["lift"]) * 1.05 and (
-                    ev_pair["info_gain"] > max(r1["info_gain"], r2["info_gain"]) * 1.02
-                    or ev_pair["f1"] > max(r1["f1"], r2["f1"]) * 1.05
+                if ev_pair["lift"] > max(r1["lift"], r2["lift"]) * 1.03 and (
+                    ev_pair["info_gain"] > max(r1["info_gain"], r2["info_gain"]) * 1.01
+                    or ev_pair["f1"] > max(r1["f1"], r2["f1"]) * 1.03
                 ):
                     pair_candidates.append(ev_pair)
 
@@ -2075,21 +2083,21 @@ def _exec_decision_stump_scan(
                 continue
             seen_masks.add(m_bits)
             clean_rule = {k: v for k, v in item.items() if not k.startswith("_")}
-            # 检测与高纯度规则 95%+ 共现的必要协同特征条件（解决真复合门限下子集掩码被单特征吸收导致的协同特征遗漏，如 freqUserRbNum<32 AND ktcIdx=2）
+            # 检测与高纯度规则 90%+ 共现的必要协同特征条件（解决真复合门限下子集掩码被单特征吸收导致的协同特征遗漏，如 freqUserRbNum<32 AND ktcIdx=2）
             item_pos_mask = m_bits & y_mask
             item_pos_cnt = item_pos_mask.bit_count()
             co_exprs: list[str] = []
             co_feats: list[str] = []
-            if item_pos_cnt > 0 and float(item.get("hit_rate") or 0.0) >= 0.8:
+            if item_pos_cnt > 0 and float(item.get("hit_rate") or 0.0) >= 0.75:
                 item_feat_set = set(item["features"])
-                for peer in best_per_feature:
+                for peer in single_pool:
                     p_feat = peer["features"][0]
                     if p_feat in item_feat_set or p_feat in co_feats:
                         continue
-                    if float(peer.get("lift") or 0.0) < 1.3:
+                    if float(peer.get("lift") or 0.0) < 1.15:
                         continue
                     overlap = (item_pos_mask & peer["_mask"]).bit_count()
-                    if overlap / float(item_pos_cnt) >= 0.95:
+                    if overlap / float(item_pos_cnt) >= 0.90:
                         co_exprs.append(str(peer["rule_expr"]))
                         co_feats.append(p_feat)
                         if len(co_exprs) >= 2:
@@ -2176,8 +2184,9 @@ def _exec_decision_stump_scan(
         second_part = ""
         if len(top_rules) >= 2:
             r2 = top_rules[1]
+            r2_expr = str(r2.get("joint_rule_expr") or r2["rule_expr"])
             second_part = (
-                f"; Top-2 [{r2['rule_expr']}] 命中率={r2['hit_rate']:.3f}, Lift={r2['lift']:.2f}x"
+                f"; Top-2 [{r2_expr}] 命中率={r2['hit_rate']:.3f}, Lift={r2['lift']:.2f}x"
             )
         highlights = (
             f"decision_stump_scan(N={n_total}, pos={n_pos}, base={base_rate:.3f}): "

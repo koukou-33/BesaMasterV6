@@ -583,6 +583,10 @@ button.subtle-btn {
 /* ---------------- Center Column: Editorial Conversation Stream ---------------- */
 .chat-col .pane-bd {
   padding: 0;
+  position: relative;
+  z-index: 1;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 .chat-hd-meta {
@@ -601,6 +605,10 @@ button.subtle-btn {
   flex-direction: column;
   gap: 4px;
   flex-shrink: 0;
+  position: relative;
+  z-index: 3;
+  max-height: 220px;
+  overflow-y: auto;
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
 }
@@ -979,6 +987,8 @@ button.subtle-btn {
   cursor: pointer;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
+  scroll-margin-top: 10px;
   gap: 10px;
   transition: background-color var(--t-fast) var(--ease-out);
 }

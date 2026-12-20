@@ -1236,10 +1236,11 @@ def _build_regime_digest(
         group_keys = ["__all__"]
 
     est_series = len(group_keys) * len(target_y_cols)
-    eff_max_regimes = max_regimes if est_series <= 2 else (2 if est_series <= 4 else 1)
+    eff_max_regimes = max_regimes if est_series <= 2 else (2 if est_series <= 8 else 1)
 
     series_digests: list[dict[str, Any]] = []
     compact_parts: list[str] = []
+    step_alerts: list[str] = []
 
     for gk in group_keys:
         g_rows = grouped[gk]
@@ -1290,6 +1291,19 @@ def _build_regime_digest(
             regimes = _segment_piecewise_regimes(vals, times, sfns, max_segments=eff_max_regimes, is_dbm=is_dbm)
             s_label = (f"{gk}·{yc}" if len(target_y_cols) > 1 else gk) if use_facet else yc
 
+            step_note = ""
+            if len(regimes) >= 2:
+                r0_p50 = float(regimes[0].get("p50", p50_v))
+                r1_p50 = float(regimes[-1].get("p50", p50_v))
+                step_delta = round(r1_p50 - r0_p50, 2)
+                if abs(step_delta) >= 3.0 or (abs(step_delta) >= 1.5 and abs(step_delta) >= 0.25 * max(abs(r0_p50), 1.0)):
+                    t_turn = str(regimes[-1].get("start") or "").strip() or "?"
+                    step_note = f", 阶跃@{t_turn}: {round(r0_p50, 2)}->{round(r1_p50, 2)}({step_delta:+g})"
+                    if len(step_alerts) < 4:
+                        step_alerts.append(
+                            f"{s_label}@{t_turn}({round(r0_p50, 2)}->{round(r1_p50, 2)}, delta={step_delta:+g})"
+                        )
+
             series_entry: dict[str, Any] = {
                 "series": s_label,
                 "point_count": len(vals),
@@ -1308,14 +1322,22 @@ def _build_regime_digest(
             if len(compact_parts) < 4:
                 span_txt = f"[{times[0]}~{times[-1]}]" if (times[0] and times[-1]) else ""
                 compact_parts.append(
-                    f"{s_label}(N={len(vals)}{span_txt}, P50={p50_v}, min={round(vals[min_i], 2)}, max={round(vals[max_i], 2)}, {len(regimes)}段)"
+                    f"{s_label}(N={len(vals)}{span_txt}, P50={p50_v}, min={round(vals[min_i], 2)}, max={round(vals[max_i], 2)}, {len(regimes)}段{step_note})"
                 )
+
+    summary_line = "; ".join(compact_parts)
+    if step_alerts:
+        summary_line = (
+            f"{summary_line} | ⚠️ 时序阶跃警示({'; '.join(step_alerts)})："
+            "存在显著时序突变，严禁仅凭全窗分组中位数宣称平稳无漂移，请调用 anchor_anomaly_window 精确定位时刻与落差"
+        )
 
     return sanitize_json_value(
         {
             "series_count": len(series_digests),
             "series": series_digests,
-            "summary_line": "; ".join(compact_parts),
+            "step_alerts": step_alerts,
+            "summary_line": summary_line,
         }
     )
 

@@ -103,6 +103,13 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
         r"|(?:突变|变点|独立事件|同帧分歧)\s*#\s*\d+(?![0-9.])",
         re.IGNORECASE,
     ),
+    # 协议基数短语：如“5 条件”“5 项已知条件”“5 个必要条件”“c1~c5”“4 流”“4 端口”“4 个资源”“2 组/臂”（严禁豁免含统计单位或“次/个小区/用户/条/行/轮”）
+    re.compile(
+        rf"(?<![A-Za-z0-9_.+\-])\d{{1,2}}\s*(?:项|个|条)?(?:已知|必要|基础|前置|门限|生效|核心)?条件(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+        rf"|(?<![A-Za-z0-9_.+\-])c[1-5](?:\s*[~～\-/、]\s*c?[1-5])*(?![A-Za-z0-9_.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+        rf"|(?<![A-Za-z0-9_.+\-])[1-8]\s*(?:个)?(?:流|空间流|端口|天线端口|资源|臂)(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
+        re.IGNORECASE,
+    ),
     re.compile(r"命中\s*0\s*条(?:有效)?样本|产出\s*\d+\s*张(?:专向对比|拉齐对比|标准时序)?图|\d+\s*个历史归档调查计划"),
 ]
 
@@ -1493,6 +1500,11 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"[（(]\s*\d{1,2}\s*[）)]"),  # 中文括号序号（(1) / （2））
     re.compile(r"第\s*\d{1,2}\s*(?:名|位|步|轮|项|条|条件|阶段|组)(?![A-Za-z0-9_])"),  # 序数排名/步骤编号
     re.compile(r"\b[cC][1-5]\b|条件\s*[1-5](?:\s*[~～\-/、]\s*[1-5])*"),  # SPF 5 条件标签
+    re.compile(
+        rf"(?<![A-Za-z0-9_.+\-])\d{{1,2}}\s*(?:项|个|条)?(?:已知|必要|基础|前置|门限|生效|核心)?条件(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+        rf"|(?<![A-Za-z0-9_.+\-])[1-8]\s*(?:个)?(?:空间流|天线端口|资源|臂)(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?:流|层|端口|port)\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*", re.IGNORECASE),
     re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*|前\s*|后\s*)?[1-8]\s*(?:流|层|端口)(?![A-Za-z0-9_])"),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
@@ -2277,6 +2289,22 @@ def verify_natural_report_dual_ledger(
                     f"默认模式越界猜测拦截：严禁主动编造表外原因 {msp.group(0)!r}",
                     f"请删除表外无据推测 {msp.group(0)!r}，客观收口于当前已挂载表内的实测现象。",
                 )
+
+    # Pass 4d) 禁止泄露内部对齐时间坐标 ts_epoch_ms / ts_rel_sec 或 13 位毫秒级时间戳字面量
+    _internal_ts_re = re.compile(
+        r"(?:\b(?:ts_epoch_ms|ts_rel_sec)\b(?:\s*[=:：]?\s*[+\-]?\d+(?:\.\d+)?)?|\b1[6-9]\d{11}\b)",
+        re.IGNORECASE,
+    )
+    for mts in _internal_ts_re.finditer(text):
+        _add_diag(
+            "INTERNAL_TIME_COORD_LEAK",
+            mts.group(0),
+            mts.start(),
+            mts.end(),
+            f"严禁在面向用户的报告或摘要中暴露内部对齐坐标 {mts.group(0)!r}",
+            f"请将内部时间坐标 {mts.group(0)!r} 替换为原生整秒墙钟（HH:MM:SS）或无线帧/时隙（SFN/Slot）表述。",
+        )
+        break
 
     rendered = _render_claim_placeholders(text, claim_map) if _CLAIM_TAG_RE.search(text) else text
     is_valid = len(errors) == 0

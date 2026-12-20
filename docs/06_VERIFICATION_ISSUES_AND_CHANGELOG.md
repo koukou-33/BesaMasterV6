@@ -1293,3 +1293,33 @@
 
 
 
+---
+
+### V-66：`BesaMaster v7.1` Wave 3 实网复测（V-65）5 项缺陷全量闭环热修
+
+- **实网来源**：基于 `8e70785`（V-65）实网 `deepseek-chat` 复测报告（`v71_wave3_v65_test_issues.md`）定位并修复全部 5 项实现缺陷（零设计分歧）。
+- **5 项根因修复清单**：
+  1. **Critic Gate INV-2 方案 B 放行（`W3-G1` `PARTIAL_BUDGET` 根治）+ `W3-A4` 账本容量提升（问题 1）**（[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `_check_inv2_sentinel_and_dbm` 接入 `is_explicit_raw_vs_clean_comparison_question(question)`，在用户显式要求对比“未清洗原始 vs 清洗后净均值”时放行带哨兵警示标注的对照列（同时保持 dBm 裸 `AVG()` 100% 强拦截与常规问句污染均值强拦截），彻底消除 `W3-G1` 反复回环至 `PARTIAL_BUDGET`；
+     - `synthesize_v70_report` 首轮账本上限由 `72` 提升至 `108`（返修轮由 `44` 提升至 `56`），避免 `W3-A4` 多 AMBR 联合分析因指标截断引发返工降级。
+  2. **Holdout `BT-01` 全链路双峰中位数净化 + `OM-07` 协议基数词放行与 2D 联合树桩修复（问题 2）**（[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`verifier.py`](../src/srs_agent/verifier.py)、[`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)）：
+     - 提炼 `_filter_unrequested_bimodal_power_median` 并前移至 `synthesize_v70_report` 构表前，通过 `sql_or_op_digest` + 列名精准识别线性均值，将纯平均功率问句中未请求的偏离双峰中位数（`-85.0 dBm`）从 `FinalReport.verified_claims`、`registry`（含 `metric_path` 别名键）及 `summary_points` 全链路剔除并写入禁报表，同时兼容 `state["user_query"]` 回退；
+     - `_NON_PHYSICAL_COORD_COLS_LOWER` 补全 `ts_epoch_ms`、`ts_rel_sec`、`wall_time_hms`、`radio_time_label`、`sounding_round_id`，根治 `ts_epoch_ms`/`ts_rel_sec` 抢占 `decision_stump_scan` 协同特征槽位（`co_occurring_conditions`）导致 `OM-07` 漏报 `ktcIdx = 2` 及 `W3-A2` 泄漏 `ts_epoch_ms` 的双重根因；同步将 2D 成对组合候选池扩至 `48` 并放宽协同条件匹配阈值；
+     - `_V3_SAFE_PROTOCOL_PATTERNS` 补全 `5 条件` / `5 项已知条件` / `4 个资源` / `2 臂` 等无统计量纲协议基数词豁免（继续保持统计单位及“次/个小区/用户/条”反幻觉强拦截），消除 `OM-07` 3 处 `'5'` 误判并压降全局 `Verify-Repair` 返工率。
+  3. **`W3-F1` 辛普森悖论默认 `preSinr` 混杂审计 + 弱场 L1/L2 跨层过滤一致性护栏（问题 3）**（[`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)、[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+     - `_DEFAULT_CONFOUNDER_CANDIDATES` 补充 `preSinr`、`spfPreSinr`、`preSinrUeCurr`（置于 `freqUserRbNum` 之后以保持 `BT-03` 精确平局优先级），确保 `audit_confounders(target_metric='postSinr')` 在未显式指定 `strata_col` 时自动检出强弱场 `preSinr` 失衡与 `simpson_reversal=True`；`INV-6` 同步核查 `state["audit_events"]` 与嵌套 `audit_event`；
+     - 新增 `INV-3_SUBSET_FILTER` 跨层子集护栏及静态提示纪律：当问句限定 L1 独有条件（如 `preSinr < 10 dB`）时，禁止将未按 `preSinr` 过滤的全量 `v_l2_537_valid` 指标冒充弱场子集结论，强制优先输出过滤后的 L1 `postSinr` 对比。
+  4. **`W3-A2` SPF `c2/c3/c5` 完整定义入账 + `W3-C2` 绘图体制阶跃警示（问题 4）**（[`compute_stats.py`](../src/srs_agent/tools/compute_stats.py)、[`render_chart.py`](../src/srs_agent/tools/render_chart.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+     - `compute_stats.py` 注册 SPF `off_breakdown.reasons` 核验指标时直接拼入 `r_item['label']` 完整中文定义（如 `c2: SPF 模型未激活 (isAiranActInd=0)`、`c3: 历史频分 preSinr > spfPreSinrThd（信道好于门限，高 SINR 无需开启）`），杜绝合成器凭记忆反写高低门限与混淆 `c2`；
+     - `render_chart.py::_build_regime_digest` 将 2 段体制切分扩展至 `<= 8` 序列，并在检测到显著时序阶跃（如 4 流 `bfgain` `bf2/bf3` 中段暴跌）时向 `step_alerts` 与 `summary_line` 显式输出 `⚠️ 时序阶跃警示`，严禁仅凭全窗分组中位数宣称平稳无漂移并引导调用 `anchor_anomaly_window`。
+  5. **BLER `ratio`→`%` 全链路归一化、`ts_epoch_ms` 阻断脱敏与前端焦点栏层叠隔离（问题 5）**（[`drilldown_and_sql.py`](../src/srs_agent/tools/drilldown_and_sql.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`renderer.py`](../src/srs_agent/reporting/renderer.py)、[`verifier.py`](../src/srs_agent/verifier.py)、[`styles.css`](../src/srs_agent/app/static/styles.css)）：
+     - `_infer_sql_column_unit`、`_format_claim_value_for_display`、`_build_v70_synth_prompts`、保底表与 `reporting/renderer.py` 附录核验表统一将 `ratio`（含 `>1.0` 百分比口径 `bler` 如 `2`）归一化输出为 `%`，彻底根除 `2 ratio` 及 `W3-E1`/`W3-E2` 由此触发的返工保底；
+     - `sanitize_next_mining_leads` 新增 `_redact_internal_time_coords` 清洗建议芯片中的 `ts_epoch_ms`/`ts_rel_sec`/13 位毫秒时间戳；Verifier 3.0 新增 `INTERNAL_TIME_COORD_LEAK` 拦截正文内部时间戳泄漏；
+     - `styles.css` 为 `.context-plan-strip` 增设 `position: relative; z-index: 3; max-height: 220px; overflow-y: auto;`，为 `.chat-col .pane-bd` 增设独立层叠与 `overscroll-behavior: contain;`，为 `.turn-entry` 增设 `flex-shrink: 0; scroll-margin-top: 10px;`，消除滚动后焦点栏遮挡与卡片点击拦截。
+- **全量离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_wave3_v65_hotfixes.py`](../tests/test_v71_wave3_v65_hotfixes.py)（**9/9 PASS**）；
+  - Gate 1：`srs-agent validate` **知识资产契约校验 100% 通过**；`src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；
+  - 全量离线 `pytest`：`tests/test_v7*.py` **219 passed** + 非 `v7*` 存量与 v6.2 **121 passed** = **340 passed, 0 failed, 0 skipped**；
+  - `python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - `srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。

@@ -922,6 +922,23 @@ _EXPECTED_DIR_ZH: dict[str, str] = {
 }
 
 
+_INTERNAL_TIME_COORD_RE = re.compile(
+    r"(?:ts_epoch_ms|ts_rel_sec)\s*[=:：]?\s*[+\-]?\d+(?:\.\d+)?|\b1[6-9]\d{11}\b",
+    re.IGNORECASE,
+)
+
+
+def _redact_internal_time_coords(text: str) -> str:
+    """清除 next_mining_leads 或提示文本中可能残留的内部对齐坐标（ts_epoch_ms=1792... / ts_rel_sec=...）。"""
+    s = str(text or "")
+    if not s:
+        return s
+    s = re.sub(r"以\s*ts_epoch_ms\s*[=:：]?\s*\d{10,15}\s*为界", "以突变时刻为界", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?:ts_epoch_ms|ts_rel_sec)\s*[=:：]?\s*[+\-]?\d+(?:\.\d+)?", "对应墙钟时刻", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b1[6-9]\d{11}\b", "对应墙钟时刻", s)
+    return s
+
+
 def sanitize_next_mining_leads(
     raw_leads: Any,
     *,
@@ -935,8 +952,8 @@ def sanitize_next_mining_leads(
     for item in raw_leads:
         if not isinstance(item, dict):
             continue
-        label = _redact_local_paths(str(item.get("label") or "").strip())
-        question = _redact_local_paths(str(item.get("question") or "").strip())
+        label = _redact_internal_time_coords(_redact_local_paths(str(item.get("label") or "").strip()))
+        question = _redact_internal_time_coords(_redact_local_paths(str(item.get("question") or "").strip()))
         if not label or not question:
             continue
         norm_q = re.sub(r"\s+", " ", question).lower()
@@ -1008,8 +1025,8 @@ def _format_claim_value_for_display(
     u_low = u.lower()
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         fval = float(value)
-        if u_low == "ratio" and 0.0 <= abs(fval) <= 1.0:
-            pct = round(fval * 100.0, 2)
+        if u_low == "ratio":
+            pct = round(fval * 100.0, 2) if 0.0 <= abs(fval) <= 1.0 else round(fval, 4)
             sign = "+" if (force_plus_sign and pct > 0) else ""
             return f"{sign}{pct:g}%"
         val_s = f"+{fval:g}" if (force_plus_sign and fval > 0) else f"{fval:g}"
@@ -2064,8 +2081,15 @@ def build_universal_deterministic_fallback_report(
         for c in display_claims:
             zh_lbl = _humanize_claim_label_for_zh_fallback(c)
             metric_cell = _escape_md_cell(zh_lbl)
-            val_cell = f"{c.value:g}" if isinstance(c.value, float) else str(c.value)
-            clean_u_fb = "" if str(c.unit or "").strip().lower() in _DISPLAY_PSEUDO_UNITS_LOWER else str(c.unit or "").strip()
+            raw_u_fb = str(c.unit or "").strip()
+            if raw_u_fb.lower() == "ratio" and isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+                fval_fb = float(c.value)
+                pct_fb = round(fval_fb * 100.0, 2) if 0.0 <= abs(fval_fb) <= 1.0 else round(fval_fb, 4)
+                val_cell = f"{pct_fb:g}"
+                clean_u_fb = "%"
+            else:
+                val_cell = f"{c.value:g}" if isinstance(c.value, float) else str(c.value)
+                clean_u_fb = "" if raw_u_fb.lower() in _DISPLAY_PSEUDO_UNITS_LOWER else raw_u_fb
             unit_cell = _escape_md_cell(clean_u_fb or "—")
             prov_cell = f"`{c.provenance_kind}`"
             n_cell = str(c.sample_size) if isinstance(c.sample_size, int) and c.sample_size > 0 else "—"
@@ -2252,6 +2276,62 @@ def _derive_natural_chat_summary_from_report(report_text: str, *, max_chars: int
     return _trim_verified_chat_summary("\n".join(bullets), max_chars=max_chars)
 
 
+def _filter_unrequested_bimodal_power_median(
+    claims: Sequence[VerifiedClaim],
+    question: str,
+) -> tuple[list[VerifiedClaim], list[tuple[str, float]]]:
+    """BT-01 净化：当用户仅问“平均接收功率/均值”且未要求中位数/P50/分位时，
+    若已存在线性功率均值且存在偏离 >=5 dB 的未请求中位数（双峰陷阱重合），
+    全链路过滤该中位数并返回 `(filtered_claims, suppressed_id_val_pairs)`。
+    """
+    q_pure_avg_power = bool(
+        re.search(r"(?:平均|均值)", question)
+        and re.search(r"(?:接收功率|usrRsrp|RSRP|功率)", question, re.IGNORECASE)
+        and not re.search(r"(?:中位|P50|分位|median)", question, re.IGNORECASE)
+    )
+    if not q_pure_avg_power:
+        return list(claims), []
+
+    med_re = re.compile(r"(?:p50|median|中位)", re.IGNORECASE)
+    lin_name_re = re.compile(r"(?:rf_dbm_mean|linear_mean|线性(?:功率)?均值|lin_mean)", re.IGNORECASE)
+    avg_name_re = re.compile(r"(?:avg|mean|均值|平均)", re.IGNORECASE)
+
+    lin_means: list[float] = []
+    for c in claims:
+        if not isinstance(c.value, (int, float)) or isinstance(c.value, bool):
+            continue
+        name_txt = f"{c.metric_path} {c.claim_text}"
+        if med_re.search(name_txt):
+            continue
+        digest_txt = str(getattr(c, "sql_or_op_digest", "") or "")
+        if lin_name_re.search(name_txt) or (
+            re.search(r"rf_dbm_mean", digest_txt, re.IGNORECASE) and avg_name_re.search(name_txt)
+        ):
+            lin_means.append(float(c.value))
+
+    if not lin_means:
+        return list(claims), []
+
+    filtered: list[VerifiedClaim] = []
+    suppressed: list[tuple[str, float]] = []
+    for c in claims:
+        name_txt = f"{c.metric_path} {c.claim_text}"
+        is_med = bool(med_re.search(name_txt))
+        if (
+            is_med
+            and isinstance(c.value, (int, float))
+            and not isinstance(c.value, bool)
+            and all(abs(float(c.value) - lm) >= 5.0 for lm in lin_means)
+        ):
+            suppressed.append((c.claim_id, float(c.value)))
+            continue
+        filtered.append(c)
+
+    if not filtered:
+        return list(claims), []
+    return filtered, suppressed
+
+
 def _build_v70_synth_prompts(
     *,
     question: str,
@@ -2313,40 +2393,16 @@ def _build_v70_synth_prompts(
         for c in claims
         if allow_raw_ref or str(getattr(c, "status", "ACTIVE") or "ACTIVE").upper() != "SUPERSEDED_TAINTED"
     ]
-    # BT-01 净化：当用户仅问“平均接收功率/均值”且未要求中位数/P50/分位时，若已存在线性功率均值且某 p50/中位数值偏离 >=5 dB（双峰陷阱重合），从提示账本压制该未请求中位数
-    q_pure_avg_power = bool(
-        re.search(r"(?:平均|均值)", question)
-        and re.search(r"(?:接收功率|usrRsrp|RSRP|功率)", question, re.IGNORECASE)
-        and not re.search(r"(?:中位|P50|分位|median)", question, re.IGNORECASE)
-    )
-    if q_pure_avg_power:
-        lin_means = [
-            float(c.value)
-            for c in active_claims
-            if isinstance(c.value, (int, float))
-            and not isinstance(c.value, bool)
-            and re.search(r"(?:rf_dbm_mean|linear_mean|线性(?:功率)?均值|lin_mean)", f"{c.metric_path} {c.claim_text}", re.IGNORECASE)
-        ]
-        if lin_means:
-            filtered_bt01: list[VerifiedClaim] = []
-            for c in active_claims:
-                is_med = bool(re.search(r"(?:p50|median|中位)", f"{c.metric_path} {c.claim_text}", re.IGNORECASE))
-                if (
-                    is_med
-                    and isinstance(c.value, (int, float))
-                    and not isinstance(c.value, bool)
-                    and all(abs(float(c.value) - lm) >= 5.0 for lm in lin_means)
-                ):
-                    continue
-                filtered_bt01.append(c)
-            if filtered_bt01:
-                active_claims = filtered_bt01
+    active_claims, _ = _filter_unrequested_bimodal_power_median(active_claims, question)
 
     cap_n = max(24, min(int(max_ledger_claims), 120))
     ledger_rows: list[dict[str, Any]] = []
     for c in active_claims[:cap_n]:
         raw_u = str(c.unit or "").strip()
-        clean_u = "" if raw_u.lower() in _DISPLAY_PSEUDO_UNITS_LOWER else raw_u
+        if raw_u.lower() == "ratio" and isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+            clean_u = "%"
+        else:
+            clean_u = "" if raw_u.lower() in _DISPLAY_PSEUDO_UNITS_LOWER else raw_u
         ledger_rows.append(
             {
                 "claim_id": c.claim_id,
@@ -2354,7 +2410,7 @@ def _build_v70_synth_prompts(
                 "value": c.value,
                 "unit": clean_u,
                 "has_unit": bool(clean_u),
-                "renders_as": _format_claim_value_for_display(c.value, clean_u),
+                "renders_as": _format_claim_value_for_display(c.value, raw_u if raw_u.lower() == "ratio" else clean_u),
                 "provenance_kind": c.provenance_kind,
                 "sample_size": c.sample_size,
             }
@@ -2544,7 +2600,7 @@ def synthesize_v70_report(
         telemetry_out["repair_attempts"] = 0
 
     analysis_id = str(state.get("analysis_id") or "v70_analysis")
-    question = str(state.get("question") or "")
+    question = str(state.get("question") or state.get("user_query") or "")
     gate_out = state.get("gate_outcome") or {}
     is_frozen = bool(state.get("is_frozen") or (isinstance(gate_out, dict) and gate_out.get("verdict") == "BUDGET_FREEZE"))
     stop_reason = str(
@@ -2639,6 +2695,35 @@ def synthesize_v70_report(
                 for sp in summary_points
                 if not any(re.search(rf"(?<!\d){re.escape(cid_s)}(?!\d)", str(sp or "")) for cid_s in excluded_sub_crntis)
             ]
+    # BT-01 全链路净化：纯平均接收功率问句中，若存在线性功率均值且某未请求中位数偏离 >=5 dB（双峰陷阱），
+    # 同步从 FinalReport.verified_claims、registry（含 metric_path 别名键）与 summary_points 剔除并加入防泄漏禁报表
+    orig_claims_by_id = {c.claim_id: c for c in claims}
+    claims, bt01_suppressed = _filter_unrequested_bimodal_power_median(claims, question)
+    if bt01_suppressed:
+        sup_ids = {cid_s for cid_s, _ in bt01_suppressed}
+        sup_mpaths = {
+            orig_claims_by_id[cid_s].metric_path
+            for cid_s in sup_ids
+            if cid_s in orig_claims_by_id and orig_claims_by_id[cid_s].metric_path
+        }
+        sup_vals = [val_s for _, val_s in bt01_suppressed]
+        if isinstance(registry, dict):
+            registry = {
+                k: v
+                for k, v in registry.items()
+                if k not in sup_ids
+                and k not in sup_mpaths
+                and str(getattr(v, "metric_path", "") or "") not in sup_mpaths
+            }
+        for sv in sup_vals:
+            forbidden_tainted_values.append(
+                {"value": sv, "reason": "BT-01 未请求的偏离双峰中位数（纯平均功率问句仅汇报线性功率均值）"}
+            )
+            sv_tok = f"{sv:g}"
+            summary_points = [
+                sp for sp in summary_points if not re.search(rf"(?<![0-9.]){re.escape(sv_tok)}(?![0-9.])", str(sp or ""))
+            ]
+
     validated_verdicts: list[PremiseVerdict] = []
     if raw_verdicts:
         validated_verdicts, pv_violations = validate_premise_verdicts(
@@ -2725,7 +2810,7 @@ def synthesize_v70_report(
                 queried_entities=queried_entities,
                 auto_derived_deltas=auto_derived_deltas,
                 boundary_mode=boundary_mode,
-                max_ledger_claims=72 if attempt == 0 else 44,
+                max_ledger_claims=108 if attempt == 0 else 56,
             )
         else:
             sys_prompt, payload = _build_v70_repair_prompts(

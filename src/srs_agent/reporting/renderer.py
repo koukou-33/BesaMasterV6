@@ -36,8 +36,20 @@ def _build_report_sections(
             "| 编号 | 证据类型 | 来源产物 | 指标路径 | 核验值 | 说明 |",
             "| --- | --- | --- | --- | --- | --- |",
         ]
+        _pseudo_units = {"id", "raw", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "count"}
         for c in report.verified_claims:
-            val_s = f"{c.value} {c.unit}" if c.unit else f"{c.value}"
+            u_s = str(c.unit or "").strip()
+            u_low = u_s.lower()
+            if u_low == "ratio" and isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+                fv = float(c.value)
+                pct = round(fv * 100.0, 2) if 0.0 <= abs(fv) <= 1.0 else round(fv, 4)
+                val_s = f"{pct:g}%"
+            elif not u_s or u_low in _pseudo_units:
+                val_s = f"{c.value:g}" if isinstance(c.value, float) else f"{c.value}"
+            else:
+                sep = "" if u_s in ("%", "pp", "x") else " "
+                v_str = f"{c.value:g}" if isinstance(c.value, float) else f"{c.value}"
+                val_s = f"{v_str}{sep}{u_s}"
             claim_lines.append(
                 f"| `{c.claim_id}` | `{c.evidence_kind}` | `{c.artifact_id}` | `{c.metric_path}` | `{val_s}` | {c.claim_text} |"
             )

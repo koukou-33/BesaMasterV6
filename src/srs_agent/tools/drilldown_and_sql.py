@@ -366,6 +366,8 @@ def _infer_sql_column_unit(col_k: str, val: Any, *, catalog: Any | None = None) 
             u_norm = unit_c.strip()
             if u_norm.lower() == "dbm" and any(tok in col_low for tok in ("delta", "diff", "spread", "gap", "std", "iqr")):
                 return "dB"
+            if u_norm.lower() == "ratio" and abs(fval) > 1.0:
+                return "%"
             if u_norm.lower() not in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER:
                 return u_norm
 

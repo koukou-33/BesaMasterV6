@@ -1154,11 +1154,14 @@ def run_compute_stats(
                                     coverage_status=ds_cov,
                                 )
                         for r_idx, r_item in enumerate(ob.get("reasons") or []):
+                            cid_r = str(r_item.get("condition_id") or "").strip()
+                            rlbl_r = str(r_item.get("label") or "").strip()
+                            reason_tag = f"{cid_r}: {rlbl_r}" if rlbl_r else cid_r
                             claims[f"$.activation.{did}.off_breakdown.reasons[{r_idx}].cnt"] = ClaimableMetric(
                                 metric_path=f"$.activation.{did}.off_breakdown.reasons[{r_idx}].cnt",
                                 value=r_item["cnt"],
                                 unit="条",
-                                label=f"{labels[did]} 未生效原因[{r_item['condition_id']}]命中数",
+                                label=f"{labels[did]} 未生效原因[{reason_tag}]命中数",
                                 is_exact_ratio=False,
                                 coverage_status=ds_cov,
                             )
@@ -1166,7 +1169,7 @@ def run_compute_stats(
                                 metric_path=f"$.activation.{did}.off_breakdown.reasons[{r_idx}].pct_of_off",
                                 value=r_item["pct_of_off"],
                                 unit="%",
-                                label=f"{labels[did]} 未生效原因[{r_item['condition_id']}]占OFF内部比例",
+                                label=f"{labels[did]} 未生效原因[{reason_tag}]占OFF内部比例",
                                 is_exact_ratio=False,
                                 coverage_status=ds_cov,
                             )
