@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import collections
+import datetime as dt
 import math
 import re
 import time
@@ -367,15 +368,17 @@ def _emit_anchor_chart(
             use_numeric_ts = False
 
     x_unit: Literal["slot", "epoch_ms"]
+    is_short_win = False
     if use_numeric_ts:
         series_data: list[list[Any]] = [[float(parsed_ts[i]), round(ys[i], 4)] for i in idxs]
         x_unit = "epoch_ms"
+        is_short_win = (max(parsed_ts) - min(parsed_ts)) < 5000.0
         cp_ts = anchor.changepoint_ts_ms
         if cp_ts is not None and not isinstance(cp_ts, bool) and math.isfinite(float(cp_ts)):
             t0_x_slot = float(cp_ts)
         else:
             t0_x_slot = float(parsed_ts[n // 2])
-        x_axis_name = "时间 (HH:MM:SS)"
+        x_axis_name = "时间 (HH:MM:SS.mmm)" if is_short_win else "时间 (HH:MM:SS)"
     else:
         series_data = [[i, round(ys[i], 4)] for i in idxs]
         x_unit = "slot"
@@ -398,6 +401,12 @@ def _emit_anchor_chart(
     labels = rt.get_dataset_labels(dataset_ids, mounts)
     ref_lbl = f"{anchor.ref_wall_range[0]}~{anchor.ref_wall_range[1]}" if anchor.ref_wall_range else "W_ref"
     anom_lbl = f"{anchor.anom_wall_range[0]}~{anchor.anom_wall_range[1]}" if anchor.anom_wall_range else "W_anom"
+    if (ref_lbl == anom_lbl or is_short_win) and anchor.ref_ts_ms and anchor.anom_ts_ms:
+        def _fmt_ms(v: float) -> str:
+            d = dt.datetime.fromtimestamp(v / 1000.0, tz=dt.timezone.utc)
+            return f"{d.strftime('%H:%M:%S')}.{int(round(v % 1000)) % 1000:03d}"
+        ref_lbl = f"{_fmt_ms(anchor.ref_ts_ms[0])}~{_fmt_ms(anchor.ref_ts_ms[1])}"
+        anom_lbl = f"{_fmt_ms(anchor.anom_ts_ms[0])}~{_fmt_ms(anchor.anom_ts_ms[1])}"
     spec = ChartSpec(
         artifact_id="pending",
         chart_type=ChartType.SCATTER,
@@ -535,7 +544,8 @@ def _emit_multi_series_anchor_chart(
     t0_desc = _format_t0_desc(t0_label, anchor.changepoint_sfn_slot)
     clean_unit = _clean_display_unit(unit)
     eff_y_name = f"{y_axis_name} ({clean_unit})" if (clean_unit and f"({clean_unit})" not in y_axis_name) else y_axis_name
-    x_axis_name = "时间 (HH:MM:SS)" if x_unit == "epoch_ms" else "样本序号"
+    is_short_win = x_unit == "epoch_ms" and (max_x - min_x) < 5000.0
+    x_axis_name = "时间 (HH:MM:SS.mmm)" if is_short_win else ("时间 (HH:MM:SS)" if x_unit == "epoch_ms" else "样本序号")
 
     mark_lines: list[ChartMarkLine] = [
         ChartMarkLine(
@@ -548,6 +558,9 @@ def _emit_multi_series_anchor_chart(
     labels = rt.get_dataset_labels(dataset_ids, mounts)
     ref_lbl = f"{anchor.ref_wall_range[0]}~{anchor.ref_wall_range[1]}" if anchor.ref_wall_range else "W_ref"
     anom_lbl = f"{anchor.anom_wall_range[0]}~{anchor.anom_wall_range[1]}" if anchor.anom_wall_range else "W_anom"
+    if (ref_lbl == anom_lbl or is_short_win) and anchor.ref_ts_ms and anchor.anom_ts_ms:
+        ref_lbl = f"{_fmt_epoch_ms_hms(anchor.ref_ts_ms[0])}~{_fmt_epoch_ms_hms(anchor.ref_ts_ms[1])}"
+        anom_lbl = f"{_fmt_epoch_ms_hms(anchor.anom_ts_ms[0])}~{_fmt_epoch_ms_hms(anchor.anom_ts_ms[1])}"
     spec = ChartSpec(
         artifact_id="pending",
         chart_type=ChartType.SCATTER,
@@ -849,6 +862,568 @@ def _build_probe_entity_whitelist(
     return out
 
 
+def _fmt_epoch_ms_hms(ts_ms: float) -> str:
+    d = dt.datetime.fromtimestamp(float(ts_ms) / 1000.0, tz=dt.timezone.utc)
+    ms_part = int(round(float(ts_ms) % 1000.0)) % 1000
+    return f"{d.strftime('%H:%M:%S')}.{ms_part:03d}"
+
+
+def _emit_periodic_mutation_chart(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None,
+    scope: ScopeFilter | None,
+    metric_name: str,
+    unit: str,
+    dominant_dim: str,
+    dominant_dim_label: str,
+    pairing_level: str,
+    series_entries: Sequence[tuple[str, str, list[float], list[float]]],
+    sfn_range: tuple[int, int] | None,
+    ms_range: tuple[str, str] | None,
+    paired_count: int,
+    total_pairs: int,
+    persistence_ratio: float,
+    digest: str,
+    x_unit: Literal["slot", "epoch_ms"] = "epoch_ms",
+) -> ToolArtifact | None:
+    """产出周期性帧内/时隙内结构性突变的多系列散点图（按主突变维度着色，不画伪造单变点 t0 竖线）。"""
+    max_pts_per_series = 1000
+    series_specs: list[ChartSeriesSpec] = []
+    all_xs: list[float] = []
+    total_pts = 0
+
+    for sid, sname, xs_raw, ys_raw in series_entries:
+        pts: list[list[float]] = []
+        for xv, yv in zip(xs_raw, ys_raw):
+            if isinstance(xv, bool) or isinstance(yv, bool):
+                continue
+            try:
+                fx = float(xv)
+                fy = float(yv)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                continue
+            pts.append([fx, round(fy, 4)])
+        if not pts:
+            continue
+        if len(pts) > max_pts_per_series:
+            step = (len(pts) - 1) / float(max_pts_per_series - 1)
+            pts = [pts[int(round(i * step))] for i in range(max_pts_per_series)]
+        all_xs.extend(p[0] for p in pts)
+        total_pts += len(pts)
+        series_specs.append(
+            ChartSeriesSpec(
+                series_id=sid,
+                name=sname,
+                channel_role="normal",
+                data=pts,
+            )
+        )
+
+    if len(series_specs) < 2 or not all_xs:
+        return None
+
+    is_short_win = x_unit == "epoch_ms" and (max(all_xs) - min(all_xs)) < 5000.0
+    x_axis_name = "时间 (HH:MM:SS.mmm)" if is_short_win else ("时间 (HH:MM:SS)" if x_unit == "epoch_ms" else "空口帧-时隙 (SFN / Slot)")
+    zh = rt.catalog.get_semantic_card(metric_name, "l1_srs").get("zh_name") or metric_name
+    clean_unit = _clean_display_unit(unit)
+    eff_y_name = f"{zh} ({clean_unit})" if clean_unit else zh
+    pairing_zh = "时隙内" if pairing_level == "intra_slot" else "帧内"
+    sub_parts = [f"周期性{pairing_zh}结构性突变 · 主维度 {dominant_dim_label}"]
+    if ms_range:
+        sub_parts.append(f"{ms_range[0]}~{ms_range[1]}")
+    if sfn_range:
+        sub_parts.append(f"SFN {sfn_range[0]}~{sfn_range[1]}")
+    sub_parts.append(f"持续性 {paired_count}/{total_pairs} ({persistence_ratio * 100.0:.1f}%)")
+    subtitle = " · ".join(sub_parts)
+
+    labels = rt.get_dataset_labels(dataset_ids, mounts)
+    spec = ChartSpec(
+        artifact_id="pending",
+        chart_type=ChartType.SCATTER,
+        title=f"{zh} ({metric_name}) 周期性{pairing_zh}突变分层时序图（按 {dominant_dim} 着色）",
+        subtitle=subtitle,
+        x_axis_name=x_axis_name,
+        y_axes=[{"name": eff_y_name}],
+        series=series_specs,
+        mark_lines=[],
+        dataset_labels=labels,
+        drill_level=DrillLevel.RESOURCE,
+        coverage_status="complete",
+        x_unit=x_unit,
+    )
+    qfp = compute_query_fingerprint(
+        {
+            "tool": "render_chart",
+            "op": "anchor_periodic_mutation_chart",
+            "ds": sorted(dataset_ids),
+            "metric": metric_name,
+            "dim": dominant_dim,
+            "digest": digest,
+        }
+    )
+    if (cached := rt.get_cached(qfp)) is not None:
+        return cached
+    return rt.register_artifact(
+        tool_name="render_chart",
+        op="anchor_periodic_mutation",
+        evidence_type=CHART_TYPE_TO_EVIDENCE[spec.chart_type],
+        grain=DrillLevel.RESOURCE,
+        coverage_status="complete",
+        query_fingerprint=qfp,
+        semantic_fingerprint=compute_semantic_fingerprint(
+            tool_name="render_chart",
+            op="anchor_periodic_mutation",
+            dataset_ids=dataset_ids,
+            metrics=[metric_name],
+            evidence_type=CHART_TYPE_TO_EVIDENCE[spec.chart_type],
+            drill_level=DrillLevel.RESOURCE,
+            scope=scope,
+        ),
+        row_count=total_pts,
+        brief_highlights=f"已生成 {spec.title}（{len(series_specs)} 条分层曲线，共 {total_pts} 点，持续性 {persistence_ratio * 100.0:.1f}%）",
+        summary_dict={
+            "chart_mode": "anchor_periodic_mutation",
+            "metric": metric_name,
+            "dominant_dim": dominant_dim,
+            "pairing_level": pairing_level,
+            "series_count": len(series_specs),
+            "title": spec.title,
+        },
+        chart_spec=spec,
+        latency_ms=1.0,
+    )
+
+
+def _metric_periodic_threshold(rt: ToolRuntime, metric_col: str) -> float:
+    pol = rt.catalog.get_metric_polarity_and_deadband(metric_col, source_type="l1_srs", mode="changepoint")
+    db = float(pol.get("deadband") or 0.0)
+    ml = metric_col.lower()
+    if "rho" in ml or "ratio" in ml or "rate" in ml:
+        return max(db * 2.0, 0.15)
+    if ml == "ta" or ml.startswith("ta_") or "timingadvance" in ml:
+        return max(db * 2.0, 2.0)
+    return max(db * 2.0, 3.0)
+
+
+def _scan_periodic_intra_frame_mutation(
+    rt: ToolRuntime,
+    con: duckdb.DuckDBPyConnection,
+    *,
+    where_raw: str,
+    requested_metric: str,
+    anchor: ContrastAnchor,
+    pooled_n_ref: int,
+    pooled_n_anom: int,
+    pooled_delta: float,
+    pooled_cliffs_delta: float,
+    source_view: str,
+) -> dict[str, Any] | None:
+    """决策3方案A：在细粒度 v_l1_srs_valid 上扫描周期性帧内/时隙内结构性突变。
+
+    核心判别条件（严防误劫持正常单次阶跃变点）：
+    1. 同一 radio frame（帧内）或同一 (SFN, slot_in_frame)（时隙内）存在 ≥2 个分组共现（配对数 ≥4）；
+    2. 配对高-低组差值中位数 paired_jump >= 指标死区阈值，且逐帧/逐时隙持续性 >= 65%；
+    3. 组内时序平稳性验证：各主分组自身前后半程跳变 < 0.55 * paired_jump（排除全组同步跳变的单变点场景）；
+    4. 汇总时间轴单变点为边缘伪切分（min(n_ref, n_anom) <= max(10, 0.08*N)）或远弱于周期配对跳变，
+       或原视图为已平均稀释的 v_l1_ue_sounding_round。
+    """
+    if not _view_exists(con, "v_l1_srs_valid"):
+        return None
+    fine_cols = _describe_view_cols(con, "v_l1_srs_valid")
+    if not fine_cols:
+        return None
+
+    fine_where = _resolve_compatible_where_for_view(
+        con,
+        where_raw=where_raw,
+        target_view="v_l1_srs_valid",
+        target_cols=fine_cols,
+        anchor=anchor,
+    )
+
+    sym_col = _resolve_col_name("ueSymPos", fine_cols) or _resolve_col_name("symIdx", fine_cols)
+    res_col = _resolve_col_name("resourceId", fine_cols)
+    ktc_col = _resolve_col_name("ktcIdx", fine_cols)
+    frm_col = _resolve_col_name("frmNum", fine_cols)
+    unw_sfn_col = _resolve_col_name("unwrapped_sfn", fine_cols)
+    subfrm_col = _resolve_col_name("subFrmNum", fine_cols)
+    slot_id_col = _resolve_col_name("slotId", fine_cols)
+    slot_in_frm_col = _resolve_col_name("slot_in_frame", fine_cols)
+    rs_col = _resolve_col_name("radio_slot", fine_cols)
+    ts_col = "ts_epoch_ms" if "ts_epoch_ms" in fine_cols else (rs_col or "file_row_id")
+    wall_col = "wall_time_hms" if "wall_time_hms" in fine_cols else ("uwTime" if "uwTime" in fine_cols else None)
+
+    if slot_in_frm_col:
+        slot_expr = f"TRY_CAST({sql_ident(slot_in_frm_col)} AS BIGINT)"
+    elif subfrm_col and slot_id_col:
+        slot_expr = f"(TRY_CAST({sql_ident(subfrm_col)} AS BIGINT) * 2 + TRY_CAST({sql_ident(slot_id_col)} AS BIGINT))"
+    elif rs_col:
+        slot_expr = f"(TRY_CAST({sql_ident(rs_col)} AS BIGINT) % 20)"
+    else:
+        slot_expr = "NULL"
+
+    frm_parts: list[str] = []
+    if unw_sfn_col:
+        frm_parts.append(f"TRY_CAST({sql_ident(unw_sfn_col)} AS BIGINT)")
+    if rs_col:
+        frm_parts.append(f"CAST(FLOOR(TRY_CAST({sql_ident(rs_col)} AS DOUBLE) / 20.0) AS BIGINT)")
+    if frm_col:
+        frm_parts.append(f"TRY_CAST({sql_ident(frm_col)} AS BIGINT)")
+    frm_key_expr = f"COALESCE({', '.join(frm_parts)})" if frm_parts else "NULL"
+    frm_mod_expr = f"(TRY_CAST({sql_ident(frm_col)} AS BIGINT) % 1024)" if frm_col else f"({frm_key_expr} % 1024)"
+    sym_expr = f"TRY_CAST({sql_ident(sym_col)} AS BIGINT)" if sym_col else "NULL"
+    res_expr = f"TRY_CAST({sql_ident(res_col)} AS BIGINT)" if res_col else "NULL"
+    ktc_expr = f"TRY_CAST({sql_ident(ktc_col)} AS BIGINT)" if ktc_col else "NULL"
+    wall_expr = f"CAST({sql_ident(wall_col)} AS VARCHAR)" if wall_col else "''"
+
+    # 构建候选扫描指标（优先保留请求指标映射，再纳入关键 L1 伴随指标）
+    req_base = re.sub(r"_(mean|min|max|p50|p10|p90|std)$", "", requested_metric, flags=re.IGNORECASE)
+    scan_cands_raw: list[str] = []
+    if req_base:
+        scan_cands_raw.append(req_base)
+    if "bfgain" in requested_metric.lower() or "instbfsinrgain" in requested_metric.lower():
+        scan_cands_raw.extend(["instBfSinrGain[0]", "instBfSinrGain[1]", "instBfSinrGain[2]", "instBfSinrGain[3]"])
+    scan_cands_raw.extend(["srsUeNiDb", "preSinr", "instBfSinrGain[0]", "postSinrPerUe[0]", "usrRsrp", "cheReliaRho"])
+
+    scan_metrics: list[str] = []
+    seen_sm: set[str] = set()
+    for mc in scan_cands_raw:
+        real_mc = _resolve_col_name(mc, fine_cols)
+        if real_mc and real_mc.lower() not in seen_sm:
+            seen_sm.add(real_mc.lower())
+            scan_metrics.append(real_mc)
+    if not scan_metrics:
+        return None
+
+    m_selects = ", ".join(f"TRY_CAST({sql_ident(c)} AS DOUBLE)" for c in scan_metrics)
+    order_parts = [f"TRY_CAST({sql_ident(ts_col)} AS DOUBLE) ASC"]
+    if slot_expr != "NULL":
+        order_parts.append(f"{slot_expr} ASC NULLS LAST")
+    if sym_expr != "NULL":
+        order_parts.append(f"{sym_expr} ASC NULLS LAST")
+    order_clause = ", ".join(order_parts)
+    rows = con.execute(
+        f"""
+        SELECT TRY_CAST({sql_ident(ts_col)} AS DOUBLE), {wall_expr}, {frm_key_expr}, {frm_mod_expr},
+               {slot_expr}, {sym_expr}, {res_expr}, {ktc_expr}, {m_selects}
+        FROM v_l1_srs_valid
+        WHERE ({fine_where}) AND {sql_ident(ts_col)} IS NOT NULL
+        ORDER BY {order_clause}
+        LIMIT 20000
+        """
+    ).fetchall()
+    if len(rows) < 8:
+        return None
+
+    # 解析行数据
+    parsed_rows: list[dict[str, Any]] = []
+    sent_by_m = {mc: _get_sentinels_set(rt, mc, "v_l1_srs_valid") for mc in scan_metrics}
+    dbm_by_m = {mc: _detect_is_dbm(rt, mc, "v_l1_srs_valid", None) for mc in scan_metrics}
+    for row in rows:
+        r_ts = row[0]
+        if r_ts is None or isinstance(r_ts, bool) or not math.isfinite(float(r_ts)):
+            continue
+        m_vals: dict[str, float] = {}
+        for j, mc in enumerate(scan_metrics):
+            rv = row[8 + j]
+            if rv is None or isinstance(rv, bool):
+                continue
+            fv = float(rv)
+            if not math.isfinite(fv):
+                continue
+            if sent_by_m[mc] and fv in sent_by_m[mc]:
+                continue
+            if dbm_by_m[mc] and not (LINEAR_POWER_MIN_DBM <= fv <= LINEAR_POWER_MAX_DBM):
+                continue
+            m_vals[mc] = fv
+        if not m_vals:
+            continue
+        parsed_rows.append(
+            {
+                "ts": float(r_ts),
+                "wall": str(row[1] or "").strip(),
+                "frm_key": int(row[2]) if row[2] is not None else None,
+                "frm_mod": int(row[3]) % 1024 if row[3] is not None else None,
+                "slot_in_frame": int(row[4]) if row[4] is not None else None,
+                "sym_pos": int(row[5]) if row[5] is not None else None,
+                "resourceId": int(row[6]) if row[6] is not None else None,
+                "ktcIdx": int(row[7]) if row[7] is not None else None,
+                "metrics": m_vals,
+            }
+        )
+    if len(parsed_rows) < 8:
+        return None
+
+    # 维度优先级：时域精细度优先（ueSymPos/symIdx > slot_in_frame > resourceId > ktcIdx）
+    dim_specs: list[tuple[str, str, str, int]] = []
+    if sym_col:
+        dim_specs.append((sym_col, "sym_pos", f"时隙内符号 ({sym_col})", 4))
+    dim_specs.append(("slot_in_frame", "slot_in_frame", "帧内时隙 (slot_in_frame)", 3))
+    if res_col:
+        dim_specs.append(("resourceId", "resourceId", "SRS 资源 (resourceId)", 2))
+    if ktc_col:
+        dim_specs.append(("ktcIdx", "ktcIdx", "梳齿索引 (ktcIdx)", 1))
+
+    def _eval_dim_metric(dim_name: str, row_key: str, mc: str) -> dict[str, Any] | None:
+        is_dbm = dbm_by_m[mc]
+        thr = _metric_periodic_threshold(rt, mc)
+        by_grp: dict[int, list[float]] = {}
+        for pr in parsed_rows:
+            gv = pr[row_key]
+            mv = pr["metrics"].get(mc)
+            if gv is None or mv is None:
+                continue
+            by_grp.setdefault(int(gv), []).append(mv)
+        valid_grps = {g: vs for g, vs in by_grp.items() if len(vs) >= 4}
+        if len(valid_grps) < 2 or len(valid_grps) > 16:
+            return None
+
+        grp_centers: dict[int, tuple[float, float, int]] = {}
+        for g, vs in valid_grps.items():
+            c_val, p50_val = _summarize_group(vs, is_dbm=is_dbm)
+            grp_centers[g] = (c_val, p50_val, len(vs))
+
+        g_hi = max(grp_centers.keys(), key=lambda g: grp_centers[g][0])
+        g_lo = min(grp_centers.keys(), key=lambda g: grp_centers[g][0])
+        spread = grp_centers[g_hi][0] - grp_centers[g_lo][0]
+        if spread < thr:
+            return None
+
+        # 配对一致性检查：优先同 (frm_key, slot_in_frame) 时隙内配对（slot_in_frame 自身除外），否则同 frm_key 帧内配对
+        pairing_level = "intra_frame"
+        pair_buckets: dict[Any, dict[int, list[float]]] = {}
+        if row_key != "slot_in_frame":
+            slot_buckets: dict[tuple[int, int], dict[int, list[float]]] = {}
+            for pr in parsed_rows:
+                fk = pr["frm_key"]
+                sl = pr["slot_in_frame"]
+                gv = pr[row_key]
+                mv = pr["metrics"].get(mc)
+                if fk is None or sl is None or gv is None or mv is None or gv not in valid_grps:
+                    continue
+                slot_buckets.setdefault((fk, sl), {}).setdefault(int(gv), []).append(mv)
+            co_slot = [b for b in slot_buckets.values() if g_hi in b and g_lo in b]
+            if len(co_slot) >= 4:
+                pairing_level = "intra_slot"
+                pair_buckets = slot_buckets
+
+        if not pair_buckets:
+            frm_buckets: dict[int, dict[int, list[float]]] = {}
+            for pr in parsed_rows:
+                fk = pr["frm_key"]
+                gv = pr[row_key]
+                mv = pr["metrics"].get(mc)
+                if fk is None or gv is None or mv is None or gv not in valid_grps:
+                    continue
+                frm_buckets.setdefault(fk, {}).setdefault(int(gv), []).append(mv)
+            pair_buckets = frm_buckets
+
+        pair_jumps: list[float] = []
+        for b in pair_buckets.values():
+            if g_hi in b and g_lo in b:
+                hi_v = quantile_linear(b[g_hi], 0.5)
+                lo_v = quantile_linear(b[g_lo], 0.5)
+                pair_jumps.append(hi_v - lo_v)
+        total_pairs = len(pair_jumps)
+        if total_pairs < 4:
+            return None
+
+        paired_jump = quantile_linear(pair_jumps, 0.5)
+        hit_pairs = sum(1 for d in pair_jumps if d >= 0.5 * thr)
+        persistence = hit_pairs / float(total_pairs)
+        if persistence < 0.65 or paired_jump < thr:
+            return None
+
+        # 组内时序平稳性防误劫持：若高/低组各自前半 vs 后半存在 >= 0.55 * paired_jump 的时间阶跃，则属全局变点而非周期突变
+        for g_chk in (g_hi, g_lo):
+            g_series = valid_grps[g_chk]
+            half = len(g_series) // 2
+            if half >= 4:
+                v1, _ = _summarize_group(g_series[:half], is_dbm=is_dbm)
+                v2, _ = _summarize_group(g_series[half:], is_dbm=is_dbm)
+                if abs(v2 - v1) >= 0.55 * paired_jump:
+                    return None
+
+        norm_score = (paired_jump / max(thr, 1e-6)) * persistence
+        return {
+            "dim_name": dim_name,
+            "row_key": row_key,
+            "metric": mc,
+            "is_dbm": is_dbm,
+            "threshold": thr,
+            "pairing_level": pairing_level,
+            "g_hi": g_hi,
+            "g_lo": g_lo,
+            "val_hi": grp_centers[g_hi][0],
+            "val_lo": grp_centers[g_lo][0],
+            "p50_hi": grp_centers[g_hi][1],
+            "p50_lo": grp_centers[g_lo][1],
+            "n_hi": grp_centers[g_hi][2],
+            "n_lo": grp_centers[g_lo][2],
+            "group_stats": {
+                str(g): {"center": round(v[0], 4), "p50": round(v[1], 4), "sample_size": v[2]}
+                for g, v in sorted(grp_centers.items())
+            },
+            "spread": round(spread, 4),
+            "paired_jump": round(paired_jump, 4),
+            "hit_pairs": hit_pairs,
+            "total_pairs": total_pairs,
+            "persistence_ratio": round(persistence, 4),
+            "norm_score": norm_score,
+        }
+
+    # 评估所有 (维度, 指标) 组合
+    dim_hits: dict[str, list[dict[str, Any]]] = {}
+    dim_meta = {d[0]: (d[1], d[2], d[3]) for d in dim_specs}
+    for dim_name, row_key, _lbl, _prio in dim_specs:
+        for mc in scan_metrics:
+            res = _eval_dim_metric(dim_name, row_key, mc)
+            if res is not None:
+                dim_hits.setdefault(dim_name, []).append(res)
+
+    if not dim_hits:
+        return None
+
+    # 选择主突变维度（综合命中指标数、归一化强度、时域精细度优先级）
+    def _dim_rank(dname: str) -> tuple[float, int, int]:
+        hits = dim_hits[dname]
+        best_ns = max(h["norm_score"] for h in hits)
+        prio = dim_meta[dname][2]
+        # 若最佳强度相近（如 S2B 中 ueSymPos 与 resourceId 完全 1-to-1 共变），通过四舍五入分桶让时域优先级胜出
+        return (round(best_ns, 2), len(hits), prio)
+
+    dominant_dim = max(dim_hits.keys(), key=_dim_rank)
+    dom_row_key, dom_dim_label, _ = dim_meta[dominant_dim]
+    dom_hits = dim_hits[dominant_dim]
+    dom_best_score = max(h["norm_score"] for h in dom_hits)
+
+    # 检测共变维度（例如 S2B 中 ueSymPos=12/13 与 resourceId=0/1 100% 同步分裂）
+    co_splitting_dims: list[str] = []
+    for other_d, ohits in dim_hits.items():
+        if other_d == dominant_dim:
+            continue
+        o_best = max(h["norm_score"] for h in ohits)
+        if o_best >= 0.85 * dom_best_score:
+            co_splitting_dims.append(other_d)
+
+    # 选取主展示指标：若请求指标（或其基础列）在命中列表中优先用它，否则选 norm_score 最大指标
+    primary_hit = next((h for h in dom_hits if h["metric"].lower() == req_base.lower()), None)
+    if primary_hit is None:
+        primary_hit = max(dom_hits, key=lambda h: h["norm_score"])
+
+    # 最终防劫持守卫：若原单变点本身在细粒度视图上已非常均衡且强于周期跳变，不覆盖单变点
+    n_tot_pooled = pooled_n_ref + pooled_n_anom
+    is_edge_split = min(pooled_n_ref, pooled_n_anom) <= max(10, int(0.08 * n_tot_pooled))
+    from_diluted_view = (source_view.lower() == "v_l1_ue_sounding_round")
+    if (
+        not from_diluted_view
+        and not is_edge_split
+        and primary_hit["metric"].lower() == req_base.lower()
+        and abs(pooled_delta) >= 0.55 * primary_hit["paired_jump"]
+        and abs(pooled_cliffs_delta) >= 0.50
+    ):
+        return None
+
+    # 计算完整 SFN 范围与毫秒墙钟范围
+    sfn_mods = [pr["frm_mod"] for pr in parsed_rows if pr["frm_mod"] is not None]
+    sfn_range: tuple[int, int] | None = (min(sfn_mods), max(sfn_mods)) if sfn_mods else None
+    ts_vals = [pr["ts"] for pr in parsed_rows]
+    wall_vals = [pr["wall"] for pr in parsed_rows if pr["wall"]]
+    x_unit: Literal["slot", "epoch_ms"] = "epoch_ms" if ts_col == "ts_epoch_ms" else "slot"
+    ms_range: tuple[str, str] | None = (
+        (_fmt_epoch_ms_hms(min(ts_vals)), _fmt_epoch_ms_hms(max(ts_vals)))
+        if (x_unit == "epoch_ms" and ts_vals)
+        else None
+    )
+    wall_range: tuple[str, str] | None = (wall_vals[0], wall_vals[-1]) if wall_vals else None
+
+    # 为主展示指标按主维度（及共变维度辅助标签）构造多系列曲线数据
+    pm = primary_hit["metric"]
+    co_row_key = dim_meta[co_splitting_dims[0]][0] if co_splitting_dims else None
+    co_dim_name = co_splitting_dims[0] if co_splitting_dims else None
+    by_dom_pts: dict[int, tuple[list[float], list[float], set[int]]] = {}
+    for pr in parsed_rows:
+        gv = pr[dom_row_key]
+        mv = pr["metrics"].get(pm)
+        if gv is None or mv is None:
+            continue
+        gi = int(gv)
+        if gi not in by_dom_pts:
+            by_dom_pts[gi] = ([], [], set())
+        by_dom_pts[gi][0].append(pr["ts"])
+        by_dom_pts[gi][1].append(mv)
+        if co_row_key and pr[co_row_key] is not None:
+            by_dom_pts[gi][2].add(int(pr[co_row_key]))
+
+    series_entries: list[tuple[str, str, list[float], list[float]]] = []
+    for gi in sorted(by_dom_pts.keys())[:8]:
+        xs_g, ys_g, co_vals = by_dom_pts[gi]
+        if len(xs_g) < 2:
+            continue
+        lbl_base = f"Slot {gi}" if dominant_dim == "slot_in_frame" else f"{dominant_dim}={gi}"
+        if co_dim_name and len(co_vals) == 1:
+            co_v = next(iter(co_vals))
+            lbl_base = f"{lbl_base} ({co_dim_name}={co_v})"
+        series_entries.append((f"periodic_{dominant_dim}_{gi}", lbl_base, xs_g, ys_g))
+
+    # 整理全部受影响指标（按归一化跳变排序）
+    affected_metrics: list[dict[str, Any]] = []
+    for h in sorted(dom_hits, key=lambda x: x["norm_score"], reverse=True):
+        mc = h["metric"]
+        u_m = _clean_display_unit(_get_field_unit_safe(rt, mc, "v_l1_srs_valid")) or ("dBm" if h["is_dbm"] else "")
+        diff_u = "dB" if u_m.lower() == "dbm" else u_m
+        zh_m = rt.catalog.get_semantic_card(mc, "l1_srs").get("zh_name") or mc
+        affected_metrics.append(
+            {
+                "metric": mc,
+                "zh_name": zh_m,
+                "unit": u_m,
+                "diff_unit": diff_u,
+                "g_hi": h["g_hi"],
+                "g_lo": h["g_lo"],
+                "val_hi": round(h["val_hi"], 4),
+                "val_lo": round(h["val_lo"], 4),
+                "n_hi": h["n_hi"],
+                "n_lo": h["n_lo"],
+                "paired_jump": h["paired_jump"],
+                "hit_pairs": h["hit_pairs"],
+                "total_pairs": h["total_pairs"],
+                "persistence_ratio": h["persistence_ratio"],
+                "group_stats": h["group_stats"],
+            }
+        )
+
+    # 收集实体白名单字段
+    distinct_slots = sorted({int(pr["slot_in_frame"]) for pr in parsed_rows if pr["slot_in_frame"] is not None})
+    distinct_syms = sorted({int(pr["sym_pos"]) for pr in parsed_rows if pr["sym_pos"] is not None})
+    distinct_res = sorted({int(pr["resourceId"]) for pr in parsed_rows if pr["resourceId"] is not None})
+
+    return {
+        "dominant_dim": dominant_dim,
+        "dominant_dim_label": dom_dim_label,
+        "co_splitting_dims": co_splitting_dims,
+        "pairing_level": primary_hit["pairing_level"],
+        "primary_metric": pm,
+        "primary_unit": _clean_display_unit(_get_field_unit_safe(rt, pm, "v_l1_srs_valid")) or ("dBm" if primary_hit["is_dbm"] else ""),
+        "primary_hit": primary_hit,
+        "affected_metrics": affected_metrics,
+        "sfn_range": sfn_range,
+        "wall_range": wall_range,
+        "ms_range": ms_range,
+        "x_unit": x_unit,
+        "series_entries": series_entries,
+        "total_rows": len(parsed_rows),
+        "distinct_slots": distinct_slots,
+        "distinct_syms": distinct_syms,
+        "sym_col_name": sym_col or "symIdx",
+        "distinct_res": distinct_res,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Probe 1: anchor_anomaly_window
 # ---------------------------------------------------------------------------
@@ -865,7 +1440,7 @@ def exec_anchor_anomaly_window(
     digest: str,
     t0: float,
 ) -> ToolArtifact:
-    """现象定锚算子：在 ts_epoch_ms 轴上定位最优单变点 t0 与 [W_ref, W_anom]，返回 ContrastAnchor + 标记时序图。"""
+    """现象定锚算子（双模检测）：自动识别单次体制阶跃变点 (SINGLE_CHANGEPOINT) 或周期性帧内/时隙内结构性突变 (PERIODIC_INTRA_FRAME_MUTATION)。"""
     req_view = str(params.get("view") or "").strip().lower() or None
     req_metric = str(params.get("metric_col") or params.get("metric") or "").strip() or None
     where_raw = str(params.get("where_sql") or "").strip()
@@ -1035,6 +1610,211 @@ def exec_anchor_anomaly_window(
             trigger_metric=m_best,
         )
 
+        # ── 决策3方案A：细粒度周期性帧内/时隙内结构性突变双模扫描 ────────────
+        periodic_res = _scan_periodic_intra_frame_mutation(
+            rt,
+            con,
+            where_raw=where_raw,
+            requested_metric=req_metric or m_best,
+            anchor=anchor,
+            pooled_n_ref=len(best_bundle["ref_y"]),
+            pooled_n_anom=len(best_bundle["anom_y"]),
+            pooled_delta=(best_bundle["val_after"] - best_bundle["val_before"]),
+            pooled_cliffs_delta=best_bundle["cliffs_delta"],
+            source_view=view,
+        )
+        if periodic_res is not None:
+            dom_dim = periodic_res["dominant_dim"]
+            dom_lbl = periodic_res["dominant_dim_label"]
+            co_dims = periodic_res["co_splitting_dims"]
+            pairing_lvl = periodic_res["pairing_level"]
+            pairing_zh = "时隙内" if pairing_lvl == "intra_slot" else "帧内"
+            pm = periodic_res["primary_metric"]
+            pm_unit = periodic_res["primary_unit"]
+            pm_diff_unit = "dB" if pm_unit.lower() == "dbm" else pm_unit
+            pm_zh = rt.catalog.get_semantic_card(pm, "l1_srs").get("zh_name") or pm
+            ph = periodic_res["primary_hit"]
+            sfn_rng = periodic_res["sfn_range"]
+            ms_rng = periodic_res["ms_range"]
+            wall_rng = periodic_res["wall_range"]
+
+            # 覆盖 anchor 为全窗口元信息（不伪造尾部 N=5 单变点！）
+            sfn_span_txt = f"SFN {sfn_rng[0]}~{sfn_rng[1]}" if sfn_rng else (t0_rad or "")
+            periodic_anchor = ContrastAnchor(
+                anchor_id=f"anc_{digest[:8]}",
+                cell_keys=best_bundle["cell_keys"],
+                crntis=best_bundle["crntis"],
+                ambrs=best_bundle["ambrs"],
+                ref_ts_ms=(float(ts_list[0]), float(ts_list[-1])),
+                anom_ts_ms=(float(ts_list[0]), float(ts_list[-1])),
+                changepoint_ts_ms=None,
+                changepoint_wall_hms=wall_rng[0] if wall_rng else t0_wall,
+                changepoint_sfn_slot=sfn_span_txt or None,
+                ref_wall_range=wall_rng,
+                anom_wall_range=wall_rng,
+                trigger_metric=pm,
+            )
+
+            p_chart = _emit_periodic_mutation_chart(
+                rt,
+                dataset_ids=dataset_ids,
+                mounts=mounts,
+                scope=scope,
+                metric_name=pm,
+                unit=pm_unit,
+                dominant_dim=dom_dim,
+                dominant_dim_label=dom_lbl,
+                pairing_level=pairing_lvl,
+                series_entries=periodic_res["series_entries"],
+                sfn_range=sfn_rng,
+                ms_range=ms_rng,
+                paired_count=ph["hit_pairs"],
+                total_pairs=ph["total_pairs"],
+                persistence_ratio=ph["persistence_ratio"],
+                digest=digest,
+                x_unit=periodic_res["x_unit"],
+            )
+            emitted_p_charts = [p_chart] if p_chart is not None else []
+            child_refs, child_ids = _pack_child_chart_refs(emitted_p_charts)
+
+            p_claims: dict[str, ClaimableMetric] = {}
+            for am in periodic_res["affected_metrics"]:
+                mc = am["metric"]
+                zh_m = am["zh_name"]
+                u_m = am["unit"]
+                du_m = am["diff_unit"]
+                n_tot_m = am["n_hi"] + am["n_lo"]
+                p_claims[f"periodic.{mc}.val_hi"] = _make_claim(
+                    path=f"periodic.{mc}.val_hi",
+                    value=am["val_hi"],
+                    unit=u_m,
+                    label=f"{zh_m} 高值组 ({dom_dim}={am['g_hi']}) 中心值",
+                    digest=digest,
+                    sample_size=am["n_hi"],
+                    coverage_status=cov_status,
+                )
+                p_claims[f"periodic.{mc}.val_lo"] = _make_claim(
+                    path=f"periodic.{mc}.val_lo",
+                    value=am["val_lo"],
+                    unit=u_m,
+                    label=f"{zh_m} 低值组 ({dom_dim}={am['g_lo']}) 中心值",
+                    digest=digest,
+                    sample_size=am["n_lo"],
+                    coverage_status=cov_status,
+                )
+                p_claims[f"periodic.{mc}.paired_jump"] = _make_claim(
+                    path=f"periodic.{mc}.paired_jump",
+                    value=am["paired_jump"],
+                    unit=du_m,
+                    label=f"{zh_m} {pairing_zh}配对跳变幅度 ({dom_dim}={am['g_hi']} vs {am['g_lo']})",
+                    digest=digest,
+                    sample_size=am["total_pairs"],
+                    coverage_status=cov_status,
+                )
+                p_claims[f"periodic.{mc}.persistence_pct"] = _make_claim(
+                    path=f"periodic.{mc}.persistence_pct",
+                    value=round(am["persistence_ratio"] * 100.0, 2),
+                    unit="%",
+                    label=f"{zh_m} {pairing_zh}突变持续命中率 ({am['hit_pairs']}/{am['total_pairs']})",
+                    digest=digest,
+                    sample_size=am["total_pairs"],
+                    coverage_status=cov_status,
+                )
+
+            p_wl = _build_probe_entity_whitelist(
+                periodic_anchor,
+                resource_ids=periodic_res["distinct_res"],
+            )
+            if sfn_rng:
+                p_wl["frmNum"] = sorted({sfn_rng[0], sfn_rng[1]})
+            if periodic_res["distinct_slots"]:
+                p_wl["slot_in_frame"] = periodic_res["distinct_slots"]
+                p_wl["radio_slot"] = periodic_res["distinct_slots"]
+            if periodic_res["distinct_syms"]:
+                p_wl[periodic_res["sym_col_name"]] = periodic_res["distinct_syms"]
+                p_wl["symIdx"] = periodic_res["distinct_syms"]
+
+            co_txt = f"（与 {', '.join(co_dims)} 同步分裂）" if co_dims else ""
+            aff_brief = "；".join(
+                f"{am['metric']}: {dom_dim}={am['g_hi']}({am['val_hi']:.2f}{am['unit']}) vs {dom_dim}={am['g_lo']}({am['val_lo']:.2f}{am['unit']}), Δ={am['paired_jump']:.2f}{am['diff_unit']}"
+                for am in periodic_res["affected_metrics"][:4]
+            )
+            hl_p = (
+                f"检测到周期性{pairing_zh}结构性突变（PERIODIC_INTRA_FRAME_MUTATION，非单次阶跃变点）："
+                f"主突变维度 {dom_lbl}{co_txt}，覆盖 {sfn_span_txt or '全窗'}，"
+                f"配对持续性 {ph['hit_pairs']}/{ph['total_pairs']} ({ph['persistence_ratio'] * 100.0:.1f}%)。"
+                f"关键指标分裂：{aff_brief}。"
+            )
+            periodic_payload = {
+                "dominant_dim": dom_dim,
+                "dominant_dim_label": dom_lbl,
+                "co_splitting_dims": co_dims,
+                "pairing_level": pairing_lvl,
+                "primary_metric": pm,
+                "primary_unit": pm_unit,
+                "sfn_range": list(sfn_rng) if sfn_rng else None,
+                "wall_range": list(wall_rng) if wall_rng else None,
+                "ms_range": list(ms_rng) if ms_rng else None,
+                "g_hi": ph["g_hi"],
+                "g_lo": ph["g_lo"],
+                "val_hi": round(ph["val_hi"], 4),
+                "val_lo": round(ph["val_lo"], 4),
+                "paired_jump": ph["paired_jump"],
+                "hit_pairs": ph["hit_pairs"],
+                "total_pairs": ph["total_pairs"],
+                "persistence_ratio": ph["persistence_ratio"],
+                "group_stats": ph["group_stats"],
+                "affected_metrics": periodic_res["affected_metrics"],
+            }
+            summary_p = {
+                "op": "anchor_anomaly_window",
+                "mutation_regime": "PERIODIC_INTRA_FRAME_MUTATION",
+                "view": "v_l1_srs_valid",
+                "requested_view": view,
+                "metric": pm,
+                "unit": pm_unit,
+                "diff_unit": pm_diff_unit,
+                "anchor": periodic_anchor.model_dump(),
+                "periodic_mutation": periodic_payload,
+                "queried_entity_whitelist": p_wl,
+                "n_ref": ph["n_lo"],
+                "n_anom": ph["n_hi"],
+                "val_before": round(ph["val_lo"], 4),
+                "val_after": round(ph["val_hi"], 4),
+                "delta": round(ph["paired_jump"], 4),
+                "cliffs_delta": round(ph["persistence_ratio"], 4),
+                "shift_eval": {
+                    "verdict": "PERIODIC_MUTATION",
+                    "detail": f"{pairing_zh}周期性结构突变 ({dom_dim}={ph['g_hi']} vs {ph['g_lo']})",
+                },
+                "child_chart_refs": child_refs,
+                "child_chart_artifact_ids": child_ids,
+                "chart_artifact_ids": child_ids,
+            }
+            return rt.register_artifact(
+                tool_name="stat_tool",
+                op="anchor_anomaly_window",
+                evidence_type=EvidenceType.CHANGEPOINT_SCAN,
+                grain=DrillLevel.RESOURCE,
+                coverage_status=cov_status,
+                query_fingerprint=qfp,
+                semantic_fingerprint=compute_semantic_fingerprint(
+                    tool_name="stat_tool",
+                    op="anchor_anomaly_window",
+                    dataset_ids=dataset_ids,
+                    metrics=[pm],
+                    evidence_type=EvidenceType.CHANGEPOINT_SCAN,
+                    drill_level=DrillLevel.RESOURCE,
+                    scope=scope,
+                ),
+                row_count=periodic_res["total_rows"],
+                brief_highlights=hl_p,
+                summary_dict=summary_p,
+                claimable_metrics=p_claims,
+                limitations=limitations,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
         unit = _clean_display_unit(_get_field_unit_safe(rt, m_best, view)) or ("dBm" if best_bundle["is_dbm"] else "")
         diff_unit = "dB" if unit.lower() == "dbm" else unit
         zh = rt.catalog.get_semantic_card(m_best, st).get("zh_name") or m_best
@@ -1187,6 +1967,7 @@ def exec_anchor_anomaly_window(
 
         summary = {
             "op": "anchor_anomaly_window",
+            "mutation_regime": "SINGLE_CHANGEPOINT",
             "view": view,
             "metric": m_best,
             "unit": unit,
@@ -1796,9 +2577,9 @@ def exec_decompose_window_contrast(
                             coverage_status=cov_status,
                         )
 
-            # 3) 按 symIdx x ktcIdx 对比底噪分布（若存在）
+            # 3) 按 ueSymPos (回退 symIdx) x ktcIdx 对比底噪分布（若存在）
             tf_ni_contrast: list[dict[str, Any]] = []
-            sym_col = _resolve_col_name("symIdx", l1_cols)
+            sym_col = _resolve_col_name("ueSymPos", l1_cols) or _resolve_col_name("symIdx", l1_cols)
             ktc_col = _resolve_col_name("ktcIdx", l1_cols)
             if sym_col and ni_col:
                 sym_q = sql_ident(sym_col)

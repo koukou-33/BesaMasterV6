@@ -1586,6 +1586,30 @@ def run_emit_chart(
     eff_subtitle = str(subtitle or "").strip()
     if not rows and not eff_subtitle:
         eff_subtitle = limitations[0] if limitations else "暂无可绘制数据"
+    elif rows:
+        # 决策4方案A：短窗口(<5s)且副标题缺少毫秒/SFN信息时，自动补全精确毫秒跨度与模1024 SFN范围
+        ep_vals: list[float] = []
+        sfn_vals: list[int] = []
+        for _r in rows:
+            if not isinstance(_r, dict):
+                continue
+            _ep = _r.get("ts_epoch_ms")
+            if isinstance(_ep, (int, float)) and math.isfinite(float(_ep)):
+                ep_vals.append(float(_ep))
+            _fn = _r.get("frmNum")
+            if _fn is None:
+                _fn = _r.get("frmnum")
+            if isinstance(_fn, (int, float)) and math.isfinite(float(_fn)):
+                sfn_vals.append(int(_fn) % 1024)
+        if ep_vals and (max(ep_vals) - min(ep_vals)) < 5000.0:
+            _t0_dt = dt.datetime.fromtimestamp(min(ep_vals) / 1000.0, tz=dt.timezone.utc)
+            _t1_dt = dt.datetime.fromtimestamp(max(ep_vals) / 1000.0, tz=dt.timezone.utc)
+            _ms_span = f"{_t0_dt.strftime('%H:%M:%S')}.{int(round(min(ep_vals) % 1000)):03d}~{_t1_dt.strftime('%H:%M:%S')}.{int(round(max(ep_vals) % 1000)):03d}"
+            _sfn_tag = f" · SFN {min(sfn_vals)}~{max(sfn_vals)}" if sfn_vals else ""
+            if not eff_subtitle:
+                eff_subtitle = f"短窗口 {_ms_span}{_sfn_tag}"
+            elif "SFN" not in eff_subtitle and _sfn_tag:
+                eff_subtitle = f"{eff_subtitle} · {_ms_span}{_sfn_tag}"
 
     custom_spec = build_custom_chart_spec(
         rows,

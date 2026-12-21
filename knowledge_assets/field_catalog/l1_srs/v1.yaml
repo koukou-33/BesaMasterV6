@@ -401,14 +401,18 @@ fields:
     code_ref: null
     sentinels: []
   ueSymPos:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
-    scale: null
+    dtype: int32
+    valid_range:
+    - 0
+    - 13
+    physical_role: TIME_COORD
+    data_level: resource
+    never_drop: true
+    zh_name: UE SRS 时隙内符号位置 (0..13，时间符号维度优先坐标)
+    unit: symbol
+    scale: 1.0
     code_ref: null
     sentinels: []
   ktcIdx:

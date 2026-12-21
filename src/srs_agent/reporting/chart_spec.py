@@ -189,7 +189,14 @@ def build_scatter_chart_spec(
     3. 每子图内拆分为 normal / extreme / sentinel_top 独立序列。
     """
     mq = sql_ident(metric)
-    sym_expr = "COALESCE(symIdx, 0)" if "symIdx" in available_cols else "0"
+    if "ueSymPos" in available_cols and "symIdx" in available_cols:
+        sym_expr = "COALESCE(ueSymPos, symIdx, 0)"
+    elif "ueSymPos" in available_cols:
+        sym_expr = "COALESCE(ueSymPos, 0)"
+    elif "symIdx" in available_cols:
+        sym_expr = "COALESCE(symIdx, 0)"
+    else:
+        sym_expr = "0"
     bwp_expr = "bwpId" if "bwpId" in available_cols else "NULL"
     rb_expr = "freqUserRbNum" if "freqUserRbNum" in available_cols else "NULL"
     res_expr = "COALESCE(resourceId, 0)" if "resourceId" in available_cols else "0"
@@ -246,24 +253,28 @@ def build_scatter_chart_spec(
     prev_rb_by_cell: dict[str, Any] = {}
     min_slot: int | None = None
     max_slot: int | None = None
-    first_wall_ref: tuple[int, int, str] | None = None  # (radio_slot, epoch_ms, date_str)
+    min_x_val: float | None = None
+    max_x_val: float | None = None
+    wall_samples: list[tuple[float, int, str]] = []  # (x_slot_with_sym, epoch_ms, date_str)
 
     for rec_id, fid, row_id, r_slot, sym_idx, val, res_id, bwp, rb_num, cell_k, uw_date, uw_time in rows:
         ck = str(cell_k)
         g_idx = cell_to_grid[ck]
         rs = int(r_slot)
+        sym_pos = int(sym_idx) if sym_idx is not None else 0
         min_slot = rs if min_slot is None else min(min_slot, rs)
         max_slot = rs if max_slot is None else max(max_slot, rs)
 
-        if first_wall_ref is None:
-            w_ms = _parse_wall_utc_ms(uw_date, uw_time)
-            if w_ms is not None:
-                first_wall_ref = (rs, w_ms, str(uw_date).strip())
-
         f_idx = file_idx_map.setdefault(str(fid), len(file_idx_map))
-        x_val = round(float(rs) + float(sym_idx) / 14.0, 4)
-        ptr = [int(rec_id), f_idx, int(row_id), rs, int(sym_idx)]
+        x_val = round(float(rs) + float(sym_pos) / 14.0, 4)
+        min_x_val = x_val if min_x_val is None else min(min_x_val, x_val)
+        max_x_val = x_val if max_x_val is None else max(max_x_val, x_val)
+        ptr = [int(rec_id), f_idx, int(row_id), rs, sym_pos]
         fv = float(val)
+
+        w_ms = _parse_wall_utc_ms(uw_date, uw_time)
+        if w_ms is not None:
+            wall_samples.append((x_val, w_ms, str(uw_date).strip()))
 
         if ck in prev_bwp_by_cell and bwp != prev_bwp_by_cell[ck]:
             mark_lines.append(
@@ -297,7 +308,7 @@ def build_scatter_chart_spec(
             normal_buckets.setdefault(key, []).append([x_val, round(fv, 4)])
             normal_ptrs.setdefault(key, []).append(ptr)
 
-    # 计算帧级对齐的共享 X 轴边界 + 墙钟时间锚点（30 kHz 下 1 slot = 0.5 ms，每帧 20 slot = 10 ms）
+    # 计算帧级对齐的共享 X 轴边界 + 决策1方案A 全域整秒边界精确标定墙钟锚点（30 kHz 下 1 slot = 0.5 ms，每帧 20 slot = 10 ms）
     slots_per_subframe = max(1, scs_khz // 15)
     slots_per_frame = 10 * slots_per_subframe
     slot_ms = 1.0 / slots_per_subframe
@@ -311,19 +322,55 @@ def build_scatter_chart_spec(
         aligned_max = ((max_slot // slots_per_frame) + 1) * slots_per_frame
         shared_frame_bounds = (aligned_min, aligned_max)
         time_anchor_slot = aligned_min
-        if first_wall_ref is not None:
-            ref_slot, ref_ms, ref_date = first_wall_ref
-            time_anchor_epoch_ms = int(round(ref_ms - (ref_slot - aligned_min) * slot_ms))
-            end_ms = int(round(time_anchor_epoch_ms + (aligned_max - aligned_min) * slot_ms))
+        # 决策2方案A：副标题优先展示原始 CSV 可检索的 mod-1024 SFN，跨 10.24s 周期时附注周期跨度
+        start_sfn_raw = min_slot // slots_per_frame
+        end_sfn_raw = max_slot // slots_per_frame
+        start_sfn_mod = start_sfn_raw % 1024
+        end_sfn_mod = end_sfn_raw % 1024
+        cycle_span = (end_sfn_raw // 1024) - (start_sfn_raw // 1024)
+        if cycle_span > 0:
+            sfn_span_str = f"SFN {start_sfn_mod} → {end_sfn_mod} (跨 {cycle_span} 周期)"
+        else:
+            sfn_span_str = f"SFN {start_sfn_mod}~{end_sfn_mod}"
+
+        if wall_samples:
+            ref_date = wall_samples[0][2]
+            has_frac = any((w_ms % 1000) != 0 for _, w_ms, _ in wall_samples)
+            distinct_secs = {w_ms // 1000 for _, w_ms, _ in wall_samples}
+            if has_frac:
+                t0_cands = sorted(w_ms - (xv - aligned_min) * slot_ms for xv, w_ms, _ in wall_samples)
+                t0_f = t0_cands[len(t0_cands) // 2]
+            else:
+                lbs = [w_ms - (xv - aligned_min) * slot_ms for xv, w_ms, _ in wall_samples]
+                ubs = [w_ms + 1000.0 - (xv - aligned_min) * slot_ms for xv, w_ms, _ in wall_samples]
+                lb_ms = max(lbs)
+                ub_ms = min(ubs)
+                if len(distinct_secs) >= 2:
+                    if lb_ms < ub_ms:
+                        t0_f = 0.5 * (lb_ms + ub_ms)
+                    else:
+                        mid_cands = sorted(w_ms + 500.0 - (xv - aligned_min) * slot_ms for xv, w_ms, _ in wall_samples)
+                        med_t0 = mid_cands[len(mid_cands) // 2]
+                        first_x, first_w, _ = wall_samples[0]
+                        clamp_lo = first_w - (first_x - aligned_min) * slot_ms
+                        clamp_hi = first_w + 999.0 - (first_x - aligned_min) * slot_ms
+                        t0_f = max(clamp_lo, min(clamp_hi, med_t0))
+                else:
+                    t0_f = lb_ms
+            time_anchor_epoch_ms = int(round(t0_f))
+            eff_min_x = min_x_val if min_x_val is not None else float(min_slot)
+            eff_max_x = max_x_val if max_x_val is not None else float(max_slot)
+            start_ms = int(round(time_anchor_epoch_ms + (eff_min_x - aligned_min) * slot_ms))
+            end_ms = int(round(time_anchor_epoch_ms + (eff_max_x - aligned_min) * slot_ms))
             subtitle = (
-                f"{ref_date} {_format_utc_hms_ms(time_anchor_epoch_ms)} ~ {_format_utc_hms_ms(end_ms)}"
-                f" · SFN {aligned_min // slots_per_frame}~{aligned_max // slots_per_frame} · {scs_khz}kHz"
+                f"{ref_date} {_format_utc_hms_ms(start_ms)} ~ {_format_utc_hms_ms(end_ms)}"
+                f" · {sfn_span_str} · {scs_khz}kHz"
             )
         else:
             dur_s = (aligned_max - aligned_min) * slot_ms / 1000.0
             subtitle = (
                 f"相对时长 0.000s ~ +{dur_s:.3f}s"
-                f" · SFN {aligned_min // slots_per_frame}~{aligned_max // slots_per_frame} · {scs_khz}kHz"
+                f" · {sfn_span_str} · {scs_khz}kHz"
             )
 
     series: list[ChartSeriesSpec] = []
@@ -463,8 +510,15 @@ def build_heatmap_chart_spec(
     unit_suffix = f" ({clean_unit})" if clean_unit else ""
 
     if drill_level == DrillLevel.SYM_RB:
-        has_sym = "symIdx" in available_cols
-        sym_expr = "COALESCE(CAST(symIdx AS BIGINT), 0)" if has_sym else "CAST(0 AS BIGINT)"
+        has_sym = ("ueSymPos" in available_cols) or ("symIdx" in available_cols)
+        if "ueSymPos" in available_cols and "symIdx" in available_cols:
+            sym_expr = "COALESCE(CAST(ueSymPos AS BIGINT), CAST(symIdx AS BIGINT), 0)"
+        elif "ueSymPos" in available_cols:
+            sym_expr = "COALESCE(CAST(ueSymPos AS BIGINT), 0)"
+        elif "symIdx" in available_cols:
+            sym_expr = "COALESCE(CAST(symIdx AS BIGINT), 0)"
+        else:
+            sym_expr = "CAST(0 AS BIGINT)"
         ktc_expr = f"CAST({sql_ident(ktc_col)} AS VARCHAR)" if ktc_col else "NULL"
 
         rows = con.execute(
@@ -2283,6 +2337,28 @@ def _column_has_any_value(rows: list[dict[str, Any]], col: str) -> bool:
     return False
 
 
+_PHYSICAL_AXIS_LABELS: dict[str, str] = {
+    "ts_epoch_ms": "时间 (HH:MM:SS)",
+    "wall_time_hms": "墙钟时间 (HH:MM:SS)",
+    "ts_rel_sec": "相对时间 (秒)",
+    "radio_slot": "空口帧-时隙 (SFN / Slot)",
+    "slot_in_frame": "帧内时隙 (Slot 0~19)",
+    "uesympos": "时隙内符号位置 (ueSymPos)",
+    "symidx": "符号索引 (symIdx)",
+    "frmnum": "系统帧号 (SFN)",
+    "ktcidx": "梳齿索引 (ktcIdx)",
+    "resourceid": "SRS 资源 (resourceId)",
+}
+
+
+def _format_physical_axis_name(col_name: str, *, short_ms: bool = False) -> str:
+    clean = str(col_name or "").strip()
+    low = clean.lower()
+    if low == "ts_epoch_ms" and short_ms:
+        return "时间 (HH:MM:SS.mmm)"
+    return _PHYSICAL_AXIS_LABELS.get(low, clean)
+
+
 def _base_custom_option(
     *,
     title: str,
@@ -2300,6 +2376,7 @@ def _base_custom_option(
 
     option: dict[str, Any] = {
         "backgroundColor": "#0b1120",
+        "useUTC": True,
         "color": list(_CUSTOM_EDITORIAL_PALETTE),
         "title": {
             "text": str(title or ""),
@@ -2418,7 +2495,7 @@ def build_custom_chart_spec(
     spec_y_axes: list[dict[str, Any]] = []
     spec_facet_cells: list[str] = []
     series_point_counts: dict[str, dict[str, int]] = {}
-    x_axis_name = "时间 (HH:MM:SS)" if x_col_clean.lower() == "ts_epoch_ms" else x_col_clean
+    x_axis_name = _format_physical_axis_name(x_col_clean)
     is_dual_panel = False
     deduped_identical_facets: list[dict[str, Any]] = []
 
@@ -2428,6 +2505,17 @@ def build_custom_chart_spec(
     if ct_norm == "scatter":
         x_is_numeric = _detect_col_is_numeric(clean_rows, x_col_clean) if clean_rows else True
         x_is_epoch_ms = bool(x_is_numeric and x_col_clean.lower() == "ts_epoch_ms")
+        x_span_ms: float | None = None
+        if x_is_epoch_ms and clean_rows:
+            _ep_xs: list[float] = []
+            for _r in clean_rows:
+                _xv, _bad = _parse_finite_number(_resolve_row_col(_r, x_col_clean))
+                if not _bad and _xv is not None:
+                    _ep_xs.append(_xv)
+            if _ep_xs:
+                x_span_ms = max(_ep_xs) - min(_ep_xs)
+                if x_span_ms < 5000.0:
+                    x_axis_name = _format_physical_axis_name(x_col_clean, short_ms=True)
 
         x_categories: list[str] = []
         x_cat_index: dict[str, int] = {}
@@ -2566,6 +2654,9 @@ def build_custom_chart_spec(
 
         def _make_scatter_x_axis(grid_idx: int, show_name: bool) -> dict[str, Any]:
             if x_is_numeric:
+                axis_lbl: dict[str, Any] = {"color": "#94a3b8", "fontSize": 10.5, "hideOverlap": True}
+                if x_is_epoch_ms and x_span_ms is not None and x_span_ms < 5000.0:
+                    axis_lbl["formatter"] = "{HH}:{mm}:{ss}.{SSS}"
                 ax: dict[str, Any] = {
                     "type": "time" if x_is_epoch_ms else "value",
                     "gridIndex": grid_idx,
@@ -2576,7 +2667,7 @@ def build_custom_chart_spec(
                     "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
                     "axisLine": {"lineStyle": {"color": "#334155"}},
                     "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
-                    "axisLabel": {"color": "#94a3b8", "fontSize": 10.5, "hideOverlap": True},
+                    "axisLabel": axis_lbl,
                 }
                 if not x_is_epoch_ms and _is_integer_axis_metric(x_col_clean):
                     ax["minInterval"] = 1
@@ -2650,6 +2741,7 @@ def build_custom_chart_spec(
                         "yAxisIndex": g_idx,
                         "large": is_large,
                         "symbolSize": 5 if is_large else 7,
+                        "itemStyle": {"opacity": 0.85 if is_large else 0.92},
                         "data": ds_pts,
                     }
                 )
@@ -2770,6 +2862,7 @@ def build_custom_chart_spec(
                         "type": "scatter",
                         "large": is_large,
                         "symbolSize": 5 if is_large else 7,
+                        "itemStyle": {"opacity": 0.85 if is_large else 0.92},
                         "data": ds_pts,
                     }
                 )
@@ -2953,7 +3046,7 @@ def build_custom_chart_spec(
         option["xAxis"] = {
             "type": "category",
             "data": x_categories,
-            "name": x_col_clean,
+            "name": x_axis_name,
             "nameLocation": "middle",
             "nameGap": 42 if rotate_x else 28,
             "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
@@ -3291,7 +3384,7 @@ def build_custom_chart_spec(
                     "type": "category",
                     "gridIndex": pi,
                     "data": x_categories,
-                    "name": x_col_clean if pi == n_panels - 1 else "",
+                    "name": x_axis_name if pi == n_panels - 1 else "",
                     "nameLocation": "middle",
                     "nameGap": 34 if len(x_categories) > 10 else 26,
                     "nameTextStyle": {"fontSize": 11, "color": "#94a3b8"},

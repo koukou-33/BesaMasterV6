@@ -1765,13 +1765,23 @@ def _collect_v70_claims_and_registry(
             registry.setdefault(f"{norm_vc.artifact_id}::{inner_mp}", cm_equiv)
             registry.setdefault(norm_vc.metric_path, cm_equiv)
 
-    # INV-5 小样本风险边界自动注入（N < 10）
-    for c in claims:
-        if isinstance(c.sample_size, int) and 0 < c.sample_size < 10:
-            boundaries.append(
-                f"小样本风险提示：指标 `{c.claim_text}`（`{c.claim_id}`）有效样本量 N={c.sample_size}（样本量偏小），"
-                "结论仅供参考，严禁过度归因。"
-            )
+    # INV-5 小样本风险边界自动注入（N < 10；超过 5 条时折叠汇总，避免短窗/多指标场景刷屏 150+ 条）
+    small_sample_claims = [
+        c for c in claims if isinstance(c.sample_size, int) and 0 < c.sample_size < 10
+    ]
+    _MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS = 5
+    for c in small_sample_claims[:_MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS]:
+        boundaries.append(
+            f"小样本风险提示：指标 `{c.claim_text}`（`{c.claim_id}`）有效样本量 N={c.sample_size}（样本量偏小），"
+            "结论仅供参考，严禁过度归因。"
+        )
+    if len(small_sample_claims) > _MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS:
+        extra_cnt = len(small_sample_claims) - _MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS
+        min_n = min(int(c.sample_size) for c in small_sample_claims if isinstance(c.sample_size, int))
+        boundaries.append(
+            f"小样本风险汇总：另有 {extra_cnt} 项小样本指标（有效样本量 N<10，最小 N={min_n}）已自动折叠汇总，"
+            "相关明细均仅作参考，严禁过度归因。"
+        )
 
     return claims, registry, list(dict.fromkeys(b for b in boundaries if b.strip())), art_refs
 

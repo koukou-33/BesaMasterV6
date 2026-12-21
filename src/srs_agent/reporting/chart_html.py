@@ -87,22 +87,29 @@ function formatSlotTime(slotVal, spec, verbose) {{
   if (spec.x_unit === "epoch_ms") {{
     const d = new Date(Math.round(slotVal));
     const hms = `${{pad2(d.getUTCHours())}}:${{pad2(d.getUTCMinutes())}}:${{pad2(d.getUTCSeconds())}}`;
-    return verbose ? `${{hms}}.${{pad3(d.getUTCMilliseconds())}}` : hms;
+    const shortWin = spec._xSpanMs != null && spec._xSpanMs < 5000;
+    return (verbose || shortWin) ? `${{hms}}.${{pad3(d.getUTCMilliseconds())}}` : hms;
   }}
   const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
   const spf = 10 * sps;
   const slotMs = 1.0 / sps;
-  const sfn = Math.floor(slotVal / spf);
+  const totalSlot = Math.floor(slotVal);
+  const rawSfn = Math.floor(totalSlot / spf);
+  const sfnMod = ((rawSfn % 1024) + 1024) % 1024;
+  const cycleNo = Math.floor(rawSfn / 1024);
+  const slotInFrame = ((totalSlot % spf) + spf) % spf;
+  const subFrm = Math.floor(slotInFrame / sps);
+  const sfnDetail = `SFN ${{sfnMod}}, Subframe ${{subFrm}} / Slot ${{slotInFrame}}${{cycleNo > 0 ? `, Cycle #${{cycleNo}}` : ""}}`;
   if (spec.time_anchor_epoch_ms != null && spec.time_anchor_slot != null) {{
     const ms = Math.round(spec.time_anchor_epoch_ms + (slotVal - spec.time_anchor_slot) * slotMs);
     const d = new Date(ms);
     const hms = `${{pad2(d.getUTCHours())}}:${{pad2(d.getUTCMinutes())}}:${{pad2(d.getUTCSeconds())}}.${{pad3(d.getUTCMilliseconds())}}`;
-    return verbose ? `${{hms}} (SFN ${{sfn}}, slot ${{Math.floor(slotVal)}})` : hms;
+    return verbose ? `${{hms}} (${{sfnDetail}})` : hms;
   }}
   const anchor = spec.time_anchor_slot != null ? spec.time_anchor_slot : (spec.shared_x_frame_bounds ? spec.shared_x_frame_bounds[0] : 0);
   const relSec = ((slotVal - anchor) * slotMs) / 1000.0;
   const label = `+${{relSec.toFixed(3)}}s`;
-  return verbose ? `${{label}} (SFN ${{sfn}}, slot ${{Math.floor(slotVal)}})` : label;
+  return verbose ? `${{label}} (${{sfnDetail}})` : label;
 }}
 
 function buildCausalCouplingOption(spec, containerEl) {{
@@ -218,6 +225,9 @@ function buildCausalCouplingOption(spec, containerEl) {{
         }}
       }});
     }});
+  }}
+  if (spec.x_unit === "epoch_ms" && dataXMin != null && dataXMax != null) {{
+    spec._xSpanMs = Math.max(0, dataXMax - dataXMin);
   }}
 
   const seriesMeta = cb.series_meta || {{}};
@@ -556,6 +566,9 @@ function buildEChartsOption(spec, containerEl) {{
         }}
       }});
     }});
+    if (spec.x_unit === "epoch_ms" && scXMin != null && scXMax != null) {{
+      spec._xSpanMs = Math.max(0, scXMax - scXMin);
+    }}
 
     const mlAttached = {{}};
     option.series = spec.series.map((s) => {{
@@ -599,8 +612,8 @@ function buildEChartsOption(spec, containerEl) {{
         yAxisIndex: gi,
         large: s.large,
         symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-        symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : 6) : 10,
-        itemStyle: isSent ? {{ color: "#f43f5e" }} : (s.channel_role === "extreme" ? {{ color: "#f59e0b" }} : undefined),
+        symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : (data.length <= 500 ? 7 : 6)) : 10,
+        itemStyle: isSent ? {{ color: "#f43f5e" }} : (s.channel_role === "extreme" ? {{ color: "#f59e0b" }} : (data.length <= 500 ? {{ opacity: 0.92 }} : undefined)),
         data: data
       }});
       if (!isSent && !isFlag && !mlAttached[gi] && spec.mark_lines && spec.mark_lines.length) {{

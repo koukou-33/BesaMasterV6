@@ -341,22 +341,29 @@ function formatSlotTime(slotVal, spec, verbose) {
   if (spec.x_unit === "epoch_ms") {
     const d = new Date(Math.round(slotVal));
     const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
-    return verbose ? `${hms}.${pad3(d.getUTCMilliseconds())}` : hms;
+    const shortWin = spec._xSpanMs != null && spec._xSpanMs < 5000;
+    return (verbose || shortWin) ? `${hms}.${pad3(d.getUTCMilliseconds())}` : hms;
   }
   const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
   const spf = 10 * sps;
   const slotMs = 1.0 / sps;
-  const sfn = Math.floor(slotVal / spf);
+  const totalSlot = Math.floor(slotVal);
+  const rawSfn = Math.floor(totalSlot / spf);
+  const sfnMod = ((rawSfn % 1024) + 1024) % 1024;
+  const cycleNo = Math.floor(rawSfn / 1024);
+  const slotInFrame = ((totalSlot % spf) + spf) % spf;
+  const subFrm = Math.floor(slotInFrame / sps);
+  const sfnDetail = `SFN ${sfnMod}, Subframe ${subFrm} / Slot ${slotInFrame}${cycleNo > 0 ? `, Cycle #${cycleNo}` : ""}`;
   if (spec.time_anchor_epoch_ms != null && spec.time_anchor_slot != null) {
     const ms = Math.round(spec.time_anchor_epoch_ms + (slotVal - spec.time_anchor_slot) * slotMs);
     const d = new Date(ms);
     const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}.${pad3(d.getUTCMilliseconds())}`;
-    return verbose ? `${hms} (SFN ${sfn}, slot ${Math.floor(slotVal)})` : hms;
+    return verbose ? `${hms} (${sfnDetail})` : hms;
   }
   const anchor = spec.time_anchor_slot != null ? spec.time_anchor_slot : (spec.shared_x_frame_bounds ? spec.shared_x_frame_bounds[0] : 0);
   const relSec = ((slotVal - anchor) * slotMs) / 1000.0;
   const lbl = `+${relSec.toFixed(3)}s`;
-  return verbose ? `${lbl} (SFN ${sfn}, slot ${Math.floor(slotVal)})` : lbl;
+  return verbose ? `${lbl} (${sfnDetail})` : lbl;
 }
 
 function renderMarkdownSafe(md, opts = {}) {
@@ -4241,6 +4248,9 @@ function renderChartFromSpec(spec) {
         }
       });
     });
+    if (spec.x_unit === "epoch_ms" && scXMin != null && scXMax != null) {
+      spec._xSpanMs = Math.max(0, scXMax - scXMin);
+    }
 
     const isCausalMode = cbSpec.mode === "causal_coupling";
     const causalPanels = Array.isArray(cbSpec.panels) ? cbSpec.panels : [];
@@ -4361,8 +4371,8 @@ function renderChartFromSpec(spec) {
         yAxisIndex: gi,
         large: s.large,
         symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-        symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : 6) : 10,
-        itemStyle: isSent ? { color: "#e54865" } : (s.channel_role === "extreme" ? { color: "#f59e0b" } : undefined),
+        symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : (data.length <= 500 ? 7 : 6)) : 10,
+        itemStyle: isSent ? { color: "#e54865" } : (s.channel_role === "extreme" ? { color: "#f59e0b" } : (data.length <= 500 ? { opacity: 0.92 } : undefined)),
         data: data
       });
       if (!isSent && !isFlag && !mlAttached[gi]) {

@@ -1381,3 +1381,28 @@
   - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
 
 
+---
+
+### V-69：`BesaMaster v7.1` 时间-空口精确对齐 + 亚秒级周期性帧内/时隙内结构性突变双模检测
+
+- **专项测试来源**：基于两份专项实测报告（`v71_time_sfn_mismatch_repro_issue.md` 与 `v71_subsec_slot_sym_mutation_test_report.md`）并严格按用户拍板的 4 项**方案 A** 决策及 **`ueSymPos` 符号维度优先**要求完成全链路升级。
+- **核心架构与工程修复清单**：
+  1. **`ueSymPos` 符号维度一等公民晋升**（[`l1_srs/v1.yaml`](../knowledge_assets/field_catalog/l1_srs/v1.yaml)、[`time_align.py`](../src/srs_agent/data/time_align.py)、[`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py)、[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)、[`verifier.py`](../src/srs_agent/verifier.py)）：
+     - 将 `ueSymPos` 从 `UNMAPPED_FIELD` 晋升为 `VERIFIED`（`dtype: int32`，`valid_range: [0, 13]`，`physical_role: TIME_COORD`，`never_drop: true`），全链路符号级时间定位与微偏移计算优先采用 `ueSymPos`（回退 `symIdx`），同 `(SFN, Subframe, Slot)` 下 `ueSymPos=12` 与 `ueSymPos=13` 获得严格递增的亚时隙 `ts_epoch_ms`；Verifier 3.0 同步放行 `ueSymPos` 与 `slot_in_frame`/`Subframe` 坐标引用。
+  2. **决策 1（方案 A）全域整秒边界精确区间标定**（[`time_align.py`](../src/srs_agent/data/time_align.py)、[`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py)）：
+     - 在 `time_align.py::build_time_quadruple_cte_sql` 与 `chart_spec.py::build_scatter_chart_spec` 同步采用全域整秒边界交集标定（`max(wall_sec_ms - Δt) ≤ t0 < min(wall_sec_ms + 1000 - Δt)`，多秒域取可行区间中点、单秒域取下界、极端漂移/合成非实时时钟域回退为严格单调的秒内相对偏移），彻底根治 `-0.76s` 漂移、79.9% 整秒错位与 `01:31:58.996` 越界起点；复现 `T1`（4,907 行跨 18 周期）与 `T2`（15s 静默缺口）均实现 **100.0%（0 错位）** 整秒一致且完整保留 `0.5 ms/slot` 精度与 15s 缺口。
+  3. **决策 2（方案 A）原始 CSV 可检索的模 1024 SFN / Subframe / Slot 展示**（[`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py)、[`chart_html.py`](../src/srs_agent/reporting/chart_html.py)、[`index.html`](../src/srs_agent/app/static/index.html)）：
+     - 同步升级 `index.html`、`chart_html.py` 的 `formatSlotTime` 及 `chart_spec.py` 副标题生成器：Tooltip 与副标题优先展示原始 CSV 可直接检索的模 1024 坐标 `HH:MM:SS.mmm (SFN 151, Subframe 6 / Slot 12)`，跨 10.24s 周期时附注 `Cycle #N` / `(跨 N 周期)`，杜绝暴露 `SFN 18583 / slot 371672`。
+  4. **决策 3（方案 A）`anchor_anomaly_window` 双模周期性突变检测器**（[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+     - `exec_anchor_anomaly_window` 升级为双模检测（`SINGLE_CHANGEPOINT` vs `PERIODIC_INTRA_FRAME_MUTATION`），即使调用方传入稀释后的 `v_l1_ue_sounding_round` 亦自动在细粒度 `v_l1_srs_valid` 上跨 `ueSymPos`/`symIdx`、`slot_in_frame`、`resourceId`、`ktcIdx` 执行帧内/时隙内配对跳变与持续性（`>= 65%`）及组内平稳性扫描；
+     - 完整检出 `S1`（帧内 Slot 7 vs 17）、`S2A`（同时隙同资源 `ueSymPos=12 vs 13`）与 `S2B`（同时隙双资源 `ueSymPos=12/resourceId=0 vs ueSymPos=13/resourceId=1`，同步记录共变维度 `co_splitting_dims=["resourceId"]`），覆盖全窗 `SFN 100~199`、禁止伪造尾部 `N=5` 单变点、自动产出按主维度着色的无伪 `t0` 竖线多系列散点图，同时通过组内平稳性守卫确保真实中段单变点永不被误劫持。
+  5. **决策 4（方案 A）短窗毫秒刻度、物理中文轴名与 `N=1` 边界刷屏折叠**（[`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py)、[`chart_html.py`](../src/srs_agent/reporting/chart_html.py)、[`index.html`](../src/srs_agent/app/static/index.html)、[`render_chart.py`](../src/srs_agent/tools/render_chart.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `< 5s` 短窗自动切换 `HH:MM:SS.mmm` 刻度（自定义 ECharts 补齐 `useUTC: true` 与 `{HH}:{mm}:{ss}.{SSS}`）及副标题毫秒/SFN 范围；将 `ts_rel_sec`/`radio_slot`/`ts_epoch_ms`/`ueSymPos`/`slot_in_frame` 等内部列名映射为可读中文物理轴名；短系列（`N <= 500`）散点提升至 `symbolSize: 7` / `opacity: 0.92`；
+     - `synthesizer.py::_collect_v70_claims_and_registry` 将 `N < 10` 小样本风险边界提示上限收口为 5 条明细 + 1 条折叠汇总，消除短窗多指标场景 150+ 条刷屏。
+- **全量离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_v69_time_and_periodic_mutation.py`](../tests/test_v71_v69_time_and_periodic_mutation.py)（**10/10 PASS**，覆盖 `T1`/`T2`/`ueSymPos`/`S1`/`S2A`/`S2B`/单变点防劫持/短窗轴名/`N=1` 折叠/Verifier 3.0）；
+  - Gate 1：`srs-agent validate` **知识资产契约校验 100% 通过**；Gate 2：`src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；
+  - 全量离线 `pytest`：Gate 3A `tests/test_v7*.py` **244 passed** + Gate 3B 非 `v7*` 存量与 v6.2 **121 passed** = **365 passed, 0 failed, 0 skipped**；
+  - Gate 4：`python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - Gate 5：`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。

@@ -465,6 +465,8 @@ def build_time_quadruple_cte_sql(
     slotno_c = _col("slotNo")
     slot_in_f_c = _col("slot_in_frame")
     tti_c = _col("tti") or _col("uwTtiCnt1")
+    # 时间符号维度优先使用 ueSymPos，缺失时回退 symIdx
+    sym_c = _col("ueSymPos") or _col("symIdx")
 
     join_keys: list[str] = []
     if ds_c and rec_c:
@@ -554,6 +556,14 @@ def build_time_quadruple_cte_sql(
         slot_disp_expr = "CAST(NULL AS BIGINT)"
 
     tti_expr = f"TRY_CAST(src.{sql_ident(tti_c)} AS BIGINT)" if tti_c else "CAST(NULL AS BIGINT)"
+    if sym_c:
+        sym_pos_expr = (
+            f"CASE WHEN TRY_CAST(src.{sql_ident(sym_c)} AS DOUBLE) >= 0 "
+            f"AND TRY_CAST(src.{sql_ident(sym_c)} AS DOUBLE) < 14 "
+            f"THEN TRY_CAST(src.{sql_ident(sym_c)} AS DOUBLE) ELSE 0.0 END"
+        )
+    else:
+        sym_pos_expr = "0.0"
 
     if is_l2:
         # L2 537 若采用模 1024 SFN 展开（未跨 10.24s 解绕），利用墙钟差自动解绕 10240ms 周期，同时保留秒内单调性
@@ -605,19 +615,26 @@ def build_time_quadruple_cte_sql(
             {date_ms_expr} AS __date_ms,
             {frm_expr} AS __frm,
             {slot_disp_expr} AS __slot_disp,
-            {tti_expr} AS __tti
+            {tti_expr} AS __tti,
+            {sym_pos_expr} AS __sym_pos
         FROM {read_src_sql} AS src
         WHERE {where_sql}
     ),
     {p}_t1 AS (
         SELECT
             {key_pass}
-            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
+            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti, __sym_pos,
             CASE
                 WHEN __t_clean IS NOT NULL AND NULLIF(SPLIT_PART(__t_clean, '.', 1), '') IS NOT NULL
                 THEN LPAD(SPLIT_PART(__t_clean, '.', 1), 8, '0')
                 ELSE NULL
             END AS wall_time_hms,
+            CASE
+                WHEN __t_clean IS NOT NULL AND CONTAINS(__t_clean, '.') AND LENGTH(SPLIT_PART(__t_clean, '.', 2)) > 0
+                     AND COALESCE(TRY_CAST('0.' || SPLIT_PART(__t_clean, '.', 2) AS DOUBLE), 0.0) > 0.0
+                THEN TRUE
+                ELSE FALSE
+            END AS __has_frac_ms,
             CASE
                 WHEN __t_clean IS NOT NULL
                  AND TRY_CAST(SPLIT_PART(SPLIT_PART(__t_clean, '.', 1), ':', 1) AS DOUBLE) IS NOT NULL
@@ -637,8 +654,8 @@ def build_time_quadruple_cte_sql(
     {p}_t2 AS (
         SELECT
             {key_pass}
-            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
-            wall_time_hms, __raw_wall_ms,
+            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti, __sym_pos,
+            wall_time_hms, __has_frac_ms, __raw_wall_ms,
             CASE
                 WHEN __raw_wall_ms - LAG(__raw_wall_ms) OVER (PARTITION BY __fpart ORDER BY __ord) < -43200000.0
                     THEN 86400000.0
@@ -651,8 +668,8 @@ def build_time_quadruple_cte_sql(
     {p}_t3 AS (
         SELECT
             {key_pass}
-            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
-            wall_time_hms,
+            __ord, __fpart, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti, __sym_pos,
+            wall_time_hms, __has_frac_ms,
             __raw_wall_ms + SUM(__mid_step_ms) OVER (
                 PARTITION BY __fpart ORDER BY __ord ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
             ) AS __unwrapped_wall_ms
@@ -661,8 +678,8 @@ def build_time_quadruple_cte_sql(
     {p}_t4 AS (
         SELECT
             {key_pass}
-            __ord, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti,
-            wall_time_hms, __unwrapped_wall_ms,
+            __ord, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti, __sym_pos,
+            wall_time_hms, __has_frac_ms, __unwrapped_wall_ms,
             FIRST_VALUE(__rslot) OVER (
                 PARTITION BY __dom ORDER BY __rslot ASC NULLS LAST, __ord ASC
             ) AS __dom_anchor_slot,
@@ -670,23 +687,75 @@ def build_time_quadruple_cte_sql(
                 PARTITION BY __dom ORDER BY __rslot ASC NULLS LAST, __ord ASC
             ) AS __dom_anchor_ms,
             MAX(__rslot) OVER (PARTITION BY __dom) AS __dom_max_slot,
+            MIN(wall_time_hms) OVER (PARTITION BY __dom) AS __dom_min_hms,
+            MAX(wall_time_hms) OVER (PARTITION BY __dom) AS __dom_max_hms,
             ROW_NUMBER() OVER (PARTITION BY __fpart, wall_time_hms ORDER BY __ord ASC) - 1 AS __same_sec_rn
         FROM {p}_t3
+    ),
+    {p}_t4b AS (
+        SELECT
+            {key_pass}
+            __ord, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti, __sym_pos,
+            wall_time_hms, __has_frac_ms, __unwrapped_wall_ms,
+            __dom_anchor_slot, __dom_anchor_ms, __dom_min_hms, __dom_max_hms, __same_sec_rn,
+            CASE
+                WHEN __rslot IS NOT NULL AND __dom_anchor_slot IS NOT NULL
+                THEN (__rslot - __dom_anchor_slot) * __slot_ms
+                     + (__sym_pos / 14.0) * __slot_ms
+                     {l2_cycle_adj}
+                ELSE NULL
+            END AS __dt_ms
+        FROM {p}_t4
+    ),
+    {p}_t4c AS (
+        SELECT
+            {key_pass}
+            __ord, __dom, __rslot, __slot_ms, __frm, __slot_disp, __tti, __sym_pos,
+            wall_time_hms, __has_frac_ms, __unwrapped_wall_ms,
+            __dom_anchor_ms, __dom_min_hms, __dom_max_hms, __same_sec_rn, __dt_ms,
+            MAX(
+                CASE WHEN __unwrapped_wall_ms IS NOT NULL AND __dt_ms IS NOT NULL
+                THEN __unwrapped_wall_ms - __dt_ms ELSE NULL END
+            ) OVER (PARTITION BY __dom) AS __cal_lb_ms,
+            MIN(
+                CASE WHEN __unwrapped_wall_ms IS NOT NULL AND __dt_ms IS NOT NULL
+                THEN __unwrapped_wall_ms + (CASE WHEN __has_frac_ms THEN 1.0 ELSE 1000.0 END) - __dt_ms ELSE NULL END
+            ) OVER (PARTITION BY __dom) AS __cal_ub_ms,
+            MIN(__dt_ms) OVER (PARTITION BY __dom, __unwrapped_wall_ms) AS __sec_min_dt_ms,
+            MAX(__dt_ms) OVER (PARTITION BY __dom, __unwrapped_wall_ms) AS __sec_max_dt_ms
+        FROM {p}_t4b
     ),
     {p}_t5 AS (
         SELECT
             {key_pass}
             wall_time_hms, __frm, __slot_disp, __tti, __rslot,
             CASE
+                WHEN __dt_ms IS NOT NULL AND __cal_lb_ms IS NOT NULL AND __cal_ub_ms IS NOT NULL AND __cal_lb_ms < __cal_ub_ms
+                    THEN (
+                        CASE
+                            WHEN __dom_min_hms IS NOT NULL AND __dom_max_hms IS NOT NULL AND __dom_min_hms <> __dom_max_hms
+                            THEN LEAST(__cal_ub_ms - 0.001, GREATEST(__cal_lb_ms, 0.5 * (__cal_lb_ms + __cal_ub_ms)))
+                            ELSE __cal_lb_ms
+                        END
+                    ) + __dt_ms
+                WHEN __dt_ms IS NOT NULL AND __unwrapped_wall_ms IS NOT NULL
+                    THEN __unwrapped_wall_ms + (
+                        CASE
+                            WHEN __has_frac_ms THEN 0.0
+                            WHEN (__sec_max_dt_ms - __sec_min_dt_ms) > 999.0
+                                THEN (__dt_ms - __sec_min_dt_ms) * (999.0 / (__sec_max_dt_ms - __sec_min_dt_ms))
+                            ELSE (__dt_ms - __sec_min_dt_ms)
+                        END
+                    )
                 WHEN __rslot IS NOT NULL AND __dom_anchor_ms IS NOT NULL
-                    THEN __dom_anchor_ms + (__rslot - __dom_anchor_slot) * __slot_ms {l2_cycle_adj}
+                    THEN __dom_anchor_ms + COALESCE(__dt_ms, 0.0)
                 WHEN __rslot IS NOT NULL
-                    THEN __rslot * __slot_ms
+                    THEN __rslot * __slot_ms + (__sym_pos / 14.0) * __slot_ms
                 WHEN __unwrapped_wall_ms IS NOT NULL
                     THEN __unwrapped_wall_ms + CAST(__same_sec_rn AS DOUBLE) * 0.001
                 ELSE CAST(__ord AS DOUBLE) * __slot_ms
             END AS ts_epoch_ms
-        FROM {p}_t4
+        FROM {p}_t4c
     ),
     {p} AS (
         SELECT

@@ -457,8 +457,8 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "- **SOL-01 Dual-Arm Lock**: When A/B dual-arm lock is active (and the user did not explicitly restrict "
         "to a single arm), NEVER drop Arm B; include `role_arm` / `dataset_id` grouping covering all mounted arms.\n"
         "- **Time-Series Anomaly Window Discipline**: NEVER locate anomaly/dip/jump periods with `ORDER BY uwTime LIMIT 12` or `ORDER BY ts_epoch_ms LIMIT 50` "
-        "(which only sees the first few seconds and misses mid-timeline changepoints!). For ANY time-series evolution or stability question (e.g. \"bfgain 怎么变化/稳不稳\", \"usrRsrp 随时间变化\"), ALWAYS call `run_stat_tool(op='anchor_anomaly_window', ...)` "
-        "-> `decompose_window_contrast` -> `scan_t0_switches_and_comutations` (or `domain_workflow(workflow='changepoint')`) FIRST in Step 1-2 to lock true `[W_ref, t0, W_anom]` windows AND check `emit_chart` `regime_digest.step_alerts` — NEVER claim a curve is \"平稳无漂移\" solely from full-window per-`resourceId` medians!\n"
+        "(which only sees the first few seconds and misses mid-timeline changepoints!). For ANY time-series evolution, stability, or sub-second mutation question (e.g. \"bfgain 怎么变化/稳不稳\", \"usrRsrp 随时间变化\", \"这一秒内有什么变化/有没有突变\"), ALWAYS call `run_stat_tool(op='anchor_anomaly_window', ...)` "
+        "-> `decompose_window_contrast` -> `scan_t0_switches_and_comutations` (or `domain_workflow(workflow='changepoint')`) FIRST in Step 1-2 to lock true `[W_ref, t0, W_anom]` windows OR detect `PERIODIC_INTRA_FRAME_MUTATION` (across `slot_in_frame`, `ueSymPos`/`symIdx`, `resourceId` on `v_l1_srs_valid`) AND check `emit_chart` `regime_digest.step_alerts` — prefer `ueSymPos` (fallback `symIdx`) for symbol-level timing and NEVER claim a curve is \"平稳无漂移/无突变\" solely from full-window medians or `v_l1_ue_sounding_round` averages!\n"
         "- **Cross-Layer Subset Filter & SQL Hygiene**: `preSinr` exists ONLY on L1 views (`v_l1_srs_valid`, `v_l1_ue_sounding_round`) and NEVER on `v_l2_537_valid`; `bler`/`bler_pct`/`suRank`/`se_byte_per_rb` exist ONLY on L2 views (`v_l2_537_valid`, `v_l2_537_tti`). When the user restricts by an L1 condition (e.g. `preSinr < 10 dB` weak-field subset), ALWAYS report the filtered L1 `postSinr` & `preSinr` comparison FIRST — NEVER present unfiltered full-dataset `v_l2_537_valid` metrics as the weak-field subset verdict! Always verify exact column names against `Workspace Brief` per view, execute a single read-only SELECT/WITH statement (no semicolons, DDL, or non-whitelisted tables), and never append pseudo-unit `raw` to numbers in `summary_points`.\n"
         "- **Aggregation & Coverage Discipline**: Aggregate by physical entities/regimes via `GROUP BY` instead of dumping >15 raw rows "
         "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
@@ -490,7 +490,7 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
 _WIDE_VIEW_CORE_PRIORITY: tuple[str, ...] = (
     "role_arm", "alias_label", "dataset_id", "cell_key", "logicCellId", "cellId",
     "crnti", "ambr", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label",
-    "uwTime", "wall_time_ms", "frmNum", "slotIdx", "slotId", "symIdx",
+    "uwTime", "wall_time_ms", "frmNum", "slotIdx", "slotId", "ueSymPos", "symIdx",
     "ktcIdx", "radio_slot", "sounding_round_id", "domain_id", "bwpId", "bwpReConfigFlag", "resourceId",
     "taValue", "usrRsrp", "usrRsrp_round_dbm", "usrRsrp_res_spread_db", "active_resource_cnt",
     "preSinr", "preSinr_round_p50", "preSinr_res_min", "preSinrUeCurr",

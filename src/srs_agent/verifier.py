@@ -98,7 +98,7 @@ _EXEMPT_CONTEXT_PATTERNS: list[re.Pattern[str]] = [
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|symIdx|sym|符号|ktcIdx|ktcType|combIdx|combOffset|ktc|bwpId|BWP|crnti|AMBR|record_id|slotId|subFrmNum|frmNum|slot|时隙|SFN|TTI|freqUserRbStart|RB\s*起点|RB\s*起始|RB段|RB|流|层|条件|步|份|art_|ds_|ana_)"
+        r"(?:小区|logicCellId|l2PhyCellInst|resourceId|res|ueSymPos|symIdx|sym|符号|ktcIdx|ktcType|combIdx|combOffset|ktc|bwpId|BWP|crnti|AMBR|record_id|slot_in_frame|slotId|subFrmNum|frmNum|slot|时隙|SFN|TTI|freqUserRbStart|RB\s*起点|RB\s*起始|RB段|RB|流|层|条件|步|份|art_|ds_|ana_)"
         rf"\s*[=:：#\[~～\-`]*\s*\d+(?:\s*[~～:\-/、]\s*\d+)*(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))`?"
         r"|(?:突变|变点|独立事件|同帧分歧)\s*#\s*\d+(?![0-9.])",
         re.IGNORECASE,
@@ -1557,7 +1557,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "radio_slot",
         re.compile(
-            r"(?:radio_slot|slotId|slotIdx|slot|时隙)\s*[=:：#`]*\s*"
+            r"(?:radio_slot|slot_in_frame|subFrmNum|Subframe|slotId|slotIdx|slot|时隙)\s*[=:：#`]*\s*"
             r"(\d{1,8}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,8}`?)*)",
             re.IGNORECASE,
         ),
@@ -1573,7 +1573,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "symIdx",
         re.compile(
-            r"(?:symIdx|sym|符号)\s*[=:：#`]*\s*"
+            r"(?:ueSymPos|symIdx|sym|符号)\s*[=:：#`]*\s*"
             r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
@@ -1740,11 +1740,11 @@ _V3_TABLE_ENTITY_COL_HEADERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cell_key", re.compile(r"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区)", re.IGNORECASE)),
     ("resourceId", re.compile(r"(?:resourceId|res_id|资源|端口)", re.IGNORECASE)),
     ("bwpId", re.compile(r"(?:bwpId|BWP)", re.IGNORECASE)),
-    ("symIdx", re.compile(r"(?:symIdx|符号)", re.IGNORECASE)),
+    ("symIdx", re.compile(r"(?:ueSymPos|symIdx|符号)", re.IGNORECASE)),
     ("ktcIdx", re.compile(r"(?:ktcIdx|ktcType|combIdx|ktc|梳齿)", re.IGNORECASE)),
     ("ambr", re.compile(r"(?:AMBR)", re.IGNORECASE)),
     ("frmNum", re.compile(r"(?:frmNum|SFN|帧号|无线帧)", re.IGNORECASE)),
-    ("radio_slot", re.compile(r"(?:radio_slot|slotId|slotIdx|时隙)", re.IGNORECASE)),
+    ("radio_slot", re.compile(r"(?:radio_slot|slot_in_frame|slotId|slotIdx|时隙)", re.IGNORECASE)),
     ("tti", re.compile(r"(?:uwTtiCnt1|TTI)", re.IGNORECASE)),
 )
 
