@@ -1454,6 +1454,7 @@ def run_emit_chart(
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
     prior_artifacts: list[Any] | None = None,
+    scs_khz: int | None = None,
 ) -> ToolArtifact:
     """BesaMaster v7.1 高保真数图双通道原语（`emit_chart`）。
 
@@ -1611,6 +1612,45 @@ def run_emit_chart(
             elif "SFN" not in eff_subtitle and _sfn_tag:
                 eff_subtitle = f"{eff_subtitle} · {_ms_span}{_sfn_tag}"
 
+    eff_scs: int | None = None
+    if scs_khz is not None and not isinstance(scs_khz, bool):
+        try:
+            _sv = float(scs_khz)
+            if math.isfinite(_sv) and _sv > 0:
+                eff_scs = max(15, int(round(_sv)))
+        except (TypeError, ValueError):
+            eff_scs = None
+    if eff_scs is None:
+        for _r in rows[:20]:
+            if not isinstance(_r, dict):
+                continue
+            _raw_scs = _r.get("scs_khz")
+            if _raw_scs is None:
+                for _rk, _rv in _r.items():
+                    if str(_rk).lower() == "scs_khz":
+                        _raw_scs = _rv
+                        break
+            if _raw_scs is not None and not isinstance(_raw_scs, bool):
+                try:
+                    _sv = float(_raw_scs)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(_sv) and _sv > 0:
+                    eff_scs = max(15, int(round(_sv)))
+                    break
+    if eff_scs is None and ds_list and getattr(rt, "db", None) is not None and hasattr(rt.db, "get_dataset"):
+        try:
+            _ds_obj = rt.db.get_dataset(ds_list[0])
+            _ds_scs = getattr(_ds_obj, "scs_khz", None) if _ds_obj is not None else None
+            if _ds_scs is not None and not isinstance(_ds_scs, bool):
+                _sv = float(_ds_scs)
+                if math.isfinite(_sv) and _sv > 0:
+                    eff_scs = max(15, int(round(_sv)))
+        except Exception:
+            pass
+    if eff_scs is None:
+        eff_scs = 30
+
     custom_spec = build_custom_chart_spec(
         rows,
         chart_type=ct_norm,  # type: ignore[arg-type]
@@ -1623,6 +1663,7 @@ def run_emit_chart(
         global_max_points=GLOBAL_MAX_POINTS,
         active_vector_dims=active_vector_dims,
         dual_panel_metrics=dual_panel_metrics,
+        scs_khz=eff_scs,
     )
 
     # Channel B：构建紧凑体制分段认知摘要（<400 Tokens）
@@ -1695,6 +1736,7 @@ def run_emit_chart(
             "inline_sql": inline_sql,
             "rows_digest": rows_digest,
             "row_cnt": len(rows),
+            "scs_khz": eff_scs,
             "scope": scope.model_dump() if scope else {},
         }
     )

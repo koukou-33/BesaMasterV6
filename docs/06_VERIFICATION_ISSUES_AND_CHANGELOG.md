@@ -1440,3 +1440,29 @@
   - Gate 4：`python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
   - Gate 5：`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
   - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
+
+
+---
+
+### V-71：`BesaMaster v7.1` `006ea60`（V-70）独立全量验收 2 项图表管道缺陷与 `scs_khz` 参数化闭环收口
+
+- **实网来源**：基于 `006ea60`（V-70）独立全量验收与实网复测报告（`v71_v70_verification_report.md`），闭环修复检出的 **2 项图表管道缺陷（P1 / P2）** 与 **非阻塞优化建议 2（`scs_khz` 参数化）**。
+- **3 项根因修复清单**：
+  1. **图表净化穿透至 `turn.artifacts` / SQLite / SSE 与顺序无关 `HH:MM:SS` 优胜去重（缺陷 1，P1）**（[`graph.py`](../src/srs_agent/agent/graph.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `graph.py::_finalize_and_persist_turn` 在保留未过滤 `effective_full_arts` 供 `finalize_plan_after_turn` 工作记忆溯源的前提下，序列化 `art_dicts` 前对 `effective_refs` 统一调用 `_filter_empty_placeholder_charts(effective_refs, artifacts=effective_full_arts)`，确保 `run_turn()`/`resume_turn()` 返回载荷、SQLite `analysis_turns.artifacts_json`、SSE `report_ready` 与报告 `artifact_refs` 四端 100% 口径一致（同步剔除 0 行占位图、同轮真实突变旁的无关 `NO_SIGNIFICANT_MUTATION` 平稳探针图及重复突变图，100% 完整保留非图表 SQL/`stat_tool` 统计产物）；
+     - `synthesizer.py` 新增 `_art_field` 兼容 `ArtifactRef | ToolArtifact | dict` 三种形态并原样返回输入元素类型；`_inspect_chart_ref_meta` 引入 `_TRAILING_T0_SUFFIX_RE` 剥离尾部嵌套/重复全半角 `（t0=...）`/`(t0=...)` 后缀再归一化 `title_norm`，结合中文邻接安全（无 `\b`）的 `_REAL_HMS_RE` 与 `_LITERAL_T0_RE` 计算质量元组 `(has_real_hms_in_title, not_literal_t0_in_title, has_real_hms_in_summary)`；`_filter_empty_placeholder_charts` 将贪心 `set` 替换为索引映射 + `out_quality` 原地替换，确保无论顺序如何始终保留 `HH:MM:SS > 无后缀 > t0=t0` 优胜图表；同步在 `run_synthesis_superstep` 补齐 legacy v6.2 Markdown 口径对齐。
+  2. **`causal_probes.py` 根除字面量 `（t0=t0）`/`t0 t0` 与双份 `(t0=...)` + 安全 UTC 墙钟自动回填（缺陷 2，P2）**（[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)）：
+     - 新增 `_clean_wall_hms_candidate`、`_utc_hms_from_epoch_ms`（严格校验有限非 bool 且落于 `2000-01-01..2100-01-01` UTC 毫秒区间，拒绝 `radio_slot`/`file_row_id` 等小数值误转）、`_backfill_anchor_wall_hms` 与 `_resolve_anchor_wall_hms`；
+     - 在 `_parse_anchor_input` 与 `_ensure_anchor_for_probe` 自动清洗空串/`"t0"`/`"N/A"`/`"none"`/`"null"`/`"#..."` 并从 `changepoint_ts_ms`（或仅在 `ref_ts_ms != anom_ts_ms` 时从 `anom_ts_ms[0]`）回填 UTC `HH:MM:SS`，严格保持 `NO_SIGNIFICANT_MUTATION` 场景 `changepoint_wall_hms=None` 与 `mark_lines=[]`；
+     - 加固 `_format_t0_desc` / `_format_t0_markline_label` 杜绝 `"t0 t0"`，并更新 `_emit_anchor_chart`、`_emit_multi_series_anchor_chart`、`_query_and_emit_bfgain_streams_chart` 与 `_query_and_emit_resource_metric_chart`：无有效墙钟时彻底省略 `（t0=...）` 后缀且禁止将合成中点 `(min_x + max_x)/2.0` 伪造为墙钟时刻，`summary_dict["changepoint_wall_hms"]` 诚实落 `None`，`_emit_multi_series_anchor_chart` 检查 `has_t0_in_title` 避免在 `brief_highlights` 中重复叠加 `（t0=...）`。
+  3. **非 30 kHz 子载波间隔 `scs_khz` 全链路动态参数化与往返透传（非阻塞建议 2）**（[`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py)、[`render_chart.py`](../src/srs_agent/tools/render_chart.py)）：
+     - `chart_spec.py::build_custom_chart_spec` 新增 `scs_khz: int = 30`，动态计算 `slots_per_subframe = max(1, eff_scs // 15)` 与 `slots_per_frame = 10 * slots_per_subframe`，替换缺 `radio_slot` 回退由 `frmNum`/`subFrmNum`/`slotId` 推导时隙号时的硬编码 `* 2`/`* 20`，并在顶层结果与 `children_breakdown["meta"]` 显式写入 `"scs_khz": eff_scs`，保证 `ChartSpec.model_validate` 完整透传 15/30/60/120 kHz；
+     - `render_chart.py::run_emit_chart` 新增可选 `scs_khz: int | None = None`，按 `显式入参 -> rows[:20]["scs_khz"] -> rt.db.get_dataset(ds).scs_khz -> 默认 30` 优先级解析并透传至 `build_custom_chart_spec` 及指纹 `qfp`。
+- **全量离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_v71_closure_fixes.py`](../tests/test_v71_v71_closure_fixes.py)（**11/11 PASS**，全量覆盖缺陷 1 四端一致性与双序去重/形态兼容、缺陷 2 UTC 回填与四类绘图器 `(a)/(b)/(c)` 三场景及建议 2 `15/30/60 kHz` `slot_num` 推导、`ChartSpec` 往返与 `run_emit_chart` 优先级解析）；
+  - Gate 1：`srs-agent validate` **知识资产契约校验 100% 通过**；Gate 2：`src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；
+  - 全量离线 `pytest`：Gate 3A `tests/test_v7*.py` **261 passed** + Gate 3B 非 `v7*` 存量与 v6.2 **121 passed** = **382 passed, 0 failed, 0 skipped**；
+  - Gate 4：`python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - Gate 5：`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
+

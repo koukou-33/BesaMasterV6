@@ -2432,6 +2432,7 @@ def build_custom_chart_spec(
     global_max_points: int = GLOBAL_MAX_POINTS,
     active_vector_dims: dict[str, int] | None = None,
     dual_panel_metrics: Any | None = None,
+    scs_khz: int = 30,
 ) -> dict[str, Any]:
     """BesaMaster v7.1 通用动态 ECharts 5 图表规约构建器（Channel A 高保真保极值直出）。
 
@@ -2451,6 +2452,9 @@ def build_custom_chart_spec(
 
     cap = max(2, int(max_points_per_series or MAX_POINTS_PER_SERIES))
     global_cap = max(cap, int(global_max_points or GLOBAL_MAX_POINTS))
+    eff_scs = max(15, int(scs_khz or 30))
+    slots_per_subframe = max(1, eff_scs // 15)
+    slots_per_frame = 10 * slots_per_subframe
     clean_rows = [r for r in (rows or []) if isinstance(r, dict)]
     row_available_cols: list[str] = []
     if clean_rows:
@@ -2553,12 +2557,12 @@ def build_custom_chart_spec(
                         sf_v, _ = _parse_finite_number(_resolve_row_col(row, "subFrmNum"))
                         sid_v, _ = _parse_finite_number(_resolve_row_col(row, "slotId"))
                         if sf_v is not None and sid_v is not None:
-                            sl_i = int(round(sf_v)) * 2 + int(round(sid_v))
+                            sl_i = int(round(sf_v)) * slots_per_subframe + int(round(sid_v))
                         elif sid_v is not None:
                             sl_i = int(round(sid_v))
                         else:
                             sl_i = 0
-                    slot_num = float(sfn * 20 + sl_i)
+                    slot_num = float(sfn * slots_per_frame + sl_i)
             sym_num: int | None = None
             if slot_num is not None and can_encode_sym:
                 sv, _ = _parse_finite_number(_resolve_row_col(row, "ueSymPos"))
@@ -3661,6 +3665,7 @@ def build_custom_chart_spec(
         "x_span_ms": round(x_span_ms, 3) if x_span_ms is not None else None,
         "has_slot_dim": has_slot_dim,
         "has_sym_dim": has_sym_dim,
+        "scs_khz": eff_scs,
     }
 
     clean_option = sanitize_json_value(option)
@@ -3675,6 +3680,7 @@ def build_custom_chart_spec(
         "subtitle": subtitle_str,
         "chart_type": ct_norm,
         "drill_level": DrillLevel.RECORD.value,
+        "scs_khz": eff_scs,
         "coverage_status": "partial" if is_empty else "complete",
         "x_unit": "epoch_ms" if x_is_epoch_ms else "slot",
         "x_axis_name": x_axis_name,

@@ -79,10 +79,81 @@ def _clean_display_unit(unit: str | None) -> str:
     return u
 
 
+_UTC_EPOCH_MS_MIN: float = 946_684_800_000.0    # 2000-01-01T00:00:00Z
+_UTC_EPOCH_MS_MAX: float = 4_102_444_800_000.0  # 2100-01-01T00:00:00Z
+_INVALID_T0_WALL_TOKENS_LOWER: frozenset[str] = frozenset({"t0", "n/a", "none", "null"})
+
+
+def _clean_wall_hms_candidate(val: Any) -> str | None:
+    """清洗变点墙钟标签，剔除空串、占位词（t0/n/a/none/null）与样本序号占位（#...）。"""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in _INVALID_T0_WALL_TOKENS_LOWER or s.startswith("#"):
+        return None
+    return s
+
+
+def _utc_hms_from_epoch_ms(ts_ms: Any) -> str | None:
+    """仅当 ts_ms 为有限非 bool 且严格位于 2000-01-01..2100-01-01 UTC 毫秒域时转换为 HH:MM:SS。"""
+    if ts_ms is None or isinstance(ts_ms, bool):
+        return None
+    try:
+        fv = float(ts_ms)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv) or not (_UTC_EPOCH_MS_MIN <= fv <= _UTC_EPOCH_MS_MAX):
+        return None
+    try:
+        return dt.datetime.fromtimestamp(fv / 1000.0, tz=dt.timezone.utc).strftime("%H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _backfill_anchor_wall_hms(anchor: ContrastAnchor) -> ContrastAnchor:
+    """规范化并安全补齐 ContrastAnchor.changepoint_wall_hms（保留 NO_SIGNIFICANT_MUTATION 的 None）。"""
+    cleaned = _clean_wall_hms_candidate(anchor.changepoint_wall_hms)
+    if cleaned is not None:
+        if cleaned != anchor.changepoint_wall_hms:
+            return anchor.model_copy(update={"changepoint_wall_hms": cleaned})
+        return anchor
+
+    ts_hms = _utc_hms_from_epoch_ms(anchor.changepoint_ts_ms)
+    if ts_hms is None and anchor.ref_ts_ms != anchor.anom_ts_ms and anchor.anom_ts_ms:
+        ts_hms = _utc_hms_from_epoch_ms(anchor.anom_ts_ms[0])
+    if ts_hms is not None:
+        return anchor.model_copy(update={"changepoint_wall_hms": ts_hms})
+    if anchor.changepoint_wall_hms is not None:
+        return anchor.model_copy(update={"changepoint_wall_hms": None})
+    return anchor
+
+
+def _resolve_anchor_wall_hms(
+    anchor: ContrastAnchor,
+    *,
+    fallback_t0_x: float | None = None,
+    x_unit: str = "epoch_ms",
+) -> str | None:
+    """解析用于标题/markLine/摘要的有效变点墙钟 HH:MM:SS；不可得时返回 None（绝不返回 't0'）。"""
+    cleaned = _clean_wall_hms_candidate(anchor.changepoint_wall_hms)
+    if cleaned is not None:
+        return cleaned
+    from_cp = _utc_hms_from_epoch_ms(anchor.changepoint_ts_ms)
+    if from_cp is not None:
+        return from_cp
+    if x_unit == "epoch_ms":
+        from_fb = _utc_hms_from_epoch_ms(fallback_t0_x)
+        if from_fb is not None:
+            return from_fb
+    return None
+
+
 def _format_t0_desc(t0_wall: str | None, t0_rad: str | None) -> str:
     """去重拼接变点墙钟与空口 SFN/Slot（避免 09:20:16 / 09:20:16 (SFN 600, Slot 0) 重复）。"""
-    w = str(t0_wall or "").strip()
+    w = _clean_wall_hms_candidate(t0_wall) or ""
     r = str(t0_rad or "").strip()
+    if r.lower() in _INVALID_T0_WALL_TOKENS_LOWER:
+        r = ""
     if r:
         if w and r.startswith(w):
             return r
@@ -95,7 +166,7 @@ def _format_t0_desc(t0_wall: str | None, t0_rad: str | None) -> str:
 def _format_t0_markline_label(t0_label: str | None, sfn_slot: str | None) -> str:
     """生成简洁无重复的变点 t0 markLine 标签。"""
     desc = _format_t0_desc(t0_label, sfn_slot)
-    if not desc or desc == "N/A":
+    if not desc or desc.strip().lower() in ("", "n/a", "t0", "none", "null"):
         return "t0"
     return f"t0 {desc}"
 
@@ -196,10 +267,10 @@ def _detect_optimal_changepoint_idx(
 
 def _parse_anchor_input(raw_anchor: Any) -> ContrastAnchor | None:
     if isinstance(raw_anchor, ContrastAnchor):
-        return raw_anchor
+        return _backfill_anchor_wall_hms(raw_anchor)
     if isinstance(raw_anchor, dict) and raw_anchor.get("ref_ts_ms") and raw_anchor.get("anom_ts_ms"):
         try:
-            return ContrastAnchor.model_validate(raw_anchor)
+            return _backfill_anchor_wall_hms(ContrastAnchor.model_validate(raw_anchor))
         except Exception:
             return None
     return None
@@ -358,7 +429,6 @@ def _emit_anchor_chart(
         idxs = list(range(n))
 
     zh = rt.catalog.get_semantic_card(metric_name).get("zh_name") or metric_name
-    t0_label = anchor.changepoint_wall_hms or (xs_wall[len(xs_wall) // 2] if xs_wall else "t0")
 
     # ECharts scatter xAxis uses numeric type="value"; passing string wall-clock X causes all points to be dropped.
     use_numeric_ts = False
@@ -377,26 +447,41 @@ def _emit_anchor_chart(
             parsed_ts = []
             use_numeric_ts = False
 
+    cp_ts = anchor.changepoint_ts_ms
+    valid_cp_ts: float | None = (
+        float(cp_ts)
+        if (cp_ts is not None and not isinstance(cp_ts, bool) and math.isfinite(float(cp_ts)))
+        else None
+    )
+    clean_cp_wall = _clean_wall_hms_candidate(anchor.changepoint_wall_hms)
+
     x_unit: Literal["slot", "epoch_ms"]
     is_short_win = False
     if use_numeric_ts:
         series_data: list[list[Any]] = [[float(parsed_ts[i]), round(ys[i], 4)] for i in idxs]
         x_unit = "epoch_ms"
         is_short_win = (max(parsed_ts) - min(parsed_ts)) < 5000.0
-        cp_ts = anchor.changepoint_ts_ms
-        if cp_ts is not None and not isinstance(cp_ts, bool) and math.isfinite(float(cp_ts)):
-            t0_x_slot = float(cp_ts)
+        if valid_cp_ts is not None:
+            t0_x_slot = valid_cp_ts
         else:
             t0_x_slot = float(parsed_ts[n // 2])
         x_axis_name = "时间 (HH:MM:SS.mmm)" if is_short_win else "时间 (HH:MM:SS)"
     else:
         series_data = [[i, round(ys[i], 4)] for i in idxs]
         x_unit = "slot"
-        if anchor.changepoint_wall_hms and xs_wall and anchor.changepoint_wall_hms in xs_wall:
-            t0_x_slot = float(xs_wall.index(anchor.changepoint_wall_hms))
+        if clean_cp_wall and xs_wall and clean_cp_wall in xs_wall:
+            t0_x_slot = float(xs_wall.index(clean_cp_wall))
         else:
             t0_x_slot = float(n // 2)
         x_axis_name = "样本序号"
+
+    t0_wall = _resolve_anchor_wall_hms(
+        anchor,
+        fallback_t0_x=(valid_cp_ts if use_numeric_ts else None),
+        x_unit=x_unit,
+    )
+    if t0_wall is None and xs_wall:
+        t0_wall = _clean_wall_hms_candidate(xs_wall[len(xs_wall) // 2])
 
     clean_unit = _clean_display_unit(unit)
     labels = rt.get_dataset_labels(dataset_ids, mounts)
@@ -433,11 +518,11 @@ def _emit_anchor_chart(
             ChartMarkLine(
                 x_slot=t0_x_slot,
                 kind="changepoint",
-                label=_format_t0_markline_label(t0_label, anchor.changepoint_sfn_slot),
+                label=_format_t0_markline_label(t0_wall, anchor.changepoint_sfn_slot),
                 grid_index=0,
             )
         ]
-        t0_desc = _format_t0_desc(t0_label, anchor.changepoint_sfn_slot)
+        t0_desc = _format_t0_desc(t0_wall, anchor.changepoint_sfn_slot)
         ref_lbl = f"{anchor.ref_wall_range[0]}~{anchor.ref_wall_range[1]}" if anchor.ref_wall_range else "W_ref"
         anom_lbl = f"{anchor.anom_wall_range[0]}~{anchor.anom_wall_range[1]}" if anchor.anom_wall_range else "W_anom"
         if (ref_lbl == anom_lbl or is_short_win) and anchor.ref_ts_ms and anchor.anom_ts_ms:
@@ -446,14 +531,18 @@ def _emit_anchor_chart(
                 return f"{d.strftime('%H:%M:%S')}.{int(round(v % 1000)) % 1000:03d}"
             ref_lbl = f"{_fmt_ms(anchor.ref_ts_ms[0])}~{_fmt_ms(anchor.ref_ts_ms[1])}"
             anom_lbl = f"{_fmt_ms(anchor.anom_ts_ms[0])}~{_fmt_ms(anchor.anom_ts_ms[1])}"
-        chart_title = f"{zh} 变点定锚时序图（t0={t0_label}）"
+        chart_title = f"{zh} 变点定锚时序图（t0={t0_wall}）" if t0_wall else f"{zh} 变点定锚时序图"
         chart_subtitle = f"正常基线窗 {ref_lbl} vs 异常劣化窗 {anom_lbl} · {anchor.changepoint_sfn_slot or ''}".strip(" ·")
-        chart_brief = f"已生成 {zh} 变点定锚时序图（t0={t0_desc}，共 {len(series_data)} 点）"
+        chart_brief = (
+            f"已生成 {zh} 变点定锚时序图（t0={t0_desc}，共 {len(series_data)} 点）"
+            if (t0_desc and t0_desc != "N/A")
+            else f"已生成 {zh} 变点定锚时序图（共 {len(series_data)} 点）"
+        )
         chart_summary = {
             "chart_mode": "anchor_anomaly_window",
             "metric": metric_name,
             "anchor_id": anchor.anchor_id,
-            "changepoint_wall_hms": t0_label,
+            "changepoint_wall_hms": t0_wall,
             "changepoint_sfn_slot": anchor.changepoint_sfn_slot,
             "title": chart_title,
         }
@@ -585,8 +674,8 @@ def _emit_multi_series_anchor_chart(
     if t0_x_slot is None:
         t0_x_slot = (min_x + max_x) / 2.0
 
-    t0_label = anchor.changepoint_wall_hms or "t0"
-    t0_desc = _format_t0_desc(t0_label, anchor.changepoint_sfn_slot)
+    t0_wall = _resolve_anchor_wall_hms(anchor, fallback_t0_x=fallback_t0_x, x_unit=x_unit)
+    t0_desc = _format_t0_desc(t0_wall, anchor.changepoint_sfn_slot)
     clean_unit = _clean_display_unit(unit)
     eff_y_name = f"{y_axis_name} ({clean_unit})" if (clean_unit and f"({clean_unit})" not in y_axis_name) else y_axis_name
     is_short_win = x_unit == "epoch_ms" and (max_x - min_x) < 5000.0
@@ -596,7 +685,7 @@ def _emit_multi_series_anchor_chart(
         ChartMarkLine(
             x_slot=t0_x_slot,
             kind="changepoint",
-            label=_format_t0_markline_label(t0_label, anchor.changepoint_sfn_slot),
+            label=_format_t0_markline_label(t0_wall, anchor.changepoint_sfn_slot),
             grid_index=0,
         )
     ]
@@ -632,6 +721,12 @@ def _emit_multi_series_anchor_chart(
     )
     if (cached := rt.get_cached(qfp)) is not None:
         return cached
+    has_t0_in_title = bool(re.search(r"[（(]\s*t0\s*=", title, re.IGNORECASE))
+    hl_parts: list[str] = []
+    if not has_t0_in_title and t0_desc and t0_desc != "N/A":
+        hl_parts.append(f"t0={t0_desc}")
+    hl_parts.append(f"{len(series_specs)} 条曲线")
+    hl_parts.append(f"共 {total_pts} 点")
     return rt.register_artifact(
         tool_name="render_chart",
         op=op_tag,
@@ -649,13 +744,13 @@ def _emit_multi_series_anchor_chart(
             scope=scope,
         ),
         row_count=total_pts,
-        brief_highlights=f"已生成 {title}（t0={t0_desc}，{len(series_specs)} 条曲线，共 {total_pts} 点）",
+        brief_highlights=f"已生成 {title}（{'，'.join(hl_parts)}）",
         summary_dict={
             "chart_mode": op_tag,
             "metrics": metrics,
             "series_count": len(series_specs),
             "anchor_id": anchor.anchor_id,
-            "changepoint_wall_hms": t0_label,
+            "changepoint_wall_hms": t0_wall,
             "changepoint_sfn_slot": anchor.changepoint_sfn_slot,
             "title": spec.title,
         },
@@ -757,7 +852,8 @@ def _query_and_emit_bfgain_streams_chart(
     if len(series_entries) < 2:
         return None
 
-    t0_label = anchor.changepoint_wall_hms or "t0"
+    t0_wall = _resolve_anchor_wall_hms(anchor, fallback_t0_x=fallback_t0_x, x_unit=x_unit)
+    t0_sfx = f"（t0={t0_wall}）" if t0_wall else ""
     bf_unit = _clean_display_unit(_get_field_unit_safe(rt, bf_cols[0], view)) or "dB"
     k_cnt = len(series_entries)
     return _emit_multi_series_anchor_chart(
@@ -766,7 +862,7 @@ def _query_and_emit_bfgain_streams_chart(
         mounts=mounts,
         scope=scope,
         op_tag=op_tag,
-        title=f"各空间流赋形增益 instBfSinrGain[0..{k_cnt - 1}] 变点对比时序图（t0={t0_label}）",
+        title=f"各空间流赋形增益 instBfSinrGain[0..{k_cnt - 1}] 变点对比时序图{t0_sfx}",
         y_axis_name="赋形增益 instBfSinrGain",
         unit=bf_unit,
         series_entries=series_entries,
@@ -852,14 +948,15 @@ def _query_and_emit_resource_metric_chart(
     st = "l2_537" if "l2" in view else "l1_srs"
     zh = rt.catalog.get_semantic_card(real_m, st).get("zh_name") or real_m
     unit_m = _clean_display_unit(_get_field_unit_safe(rt, real_m, view)) or ("dBm" if is_dbm else "")
-    t0_label = anchor.changepoint_wall_hms or "t0"
+    t0_wall = _resolve_anchor_wall_hms(anchor, fallback_t0_x=fallback_t0_x, x_unit=x_unit)
+    t0_sfx = f"（t0={t0_wall}）" if t0_wall else ""
     return _emit_multi_series_anchor_chart(
         rt,
         dataset_ids=dataset_ids,
         mounts=mounts,
         scope=scope,
         op_tag=op_tag,
-        title=f"分 resourceId {zh} ({real_m}) 变点对比时序图（t0={t0_label}）",
+        title=f"分 resourceId {zh} ({real_m}) 变点对比时序图{t0_sfx}",
         y_axis_name=zh,
         unit=unit_m,
         series_entries=series_entries,
@@ -2315,14 +2412,16 @@ def _ensure_anchor_for_probe(
     if params.get("ref_ts_ms") and params.get("anom_ts_ms"):
         r0 = params["ref_ts_ms"]
         a0 = params["anom_ts_ms"]
-        return ContrastAnchor(
-            anchor_id=str(params.get("anchor_id") or "anc_inline"),
-            ref_ts_ms=(float(r0[0]), float(r0[1])),
-            anom_ts_ms=(float(a0[0]), float(a0[1])),
-            changepoint_ts_ms=float(params["changepoint_ts_ms"]) if params.get("changepoint_ts_ms") is not None else float(a0[0]),
-            changepoint_wall_hms=params.get("changepoint_wall_hms"),
-            changepoint_sfn_slot=params.get("changepoint_sfn_slot"),
-            trigger_metric=params.get("metric_col") or params.get("metric"),
+        return _backfill_anchor_wall_hms(
+            ContrastAnchor(
+                anchor_id=str(params.get("anchor_id") or "anc_inline"),
+                ref_ts_ms=(float(r0[0]), float(r0[1])),
+                anom_ts_ms=(float(a0[0]), float(a0[1])),
+                changepoint_ts_ms=float(params["changepoint_ts_ms"]) if params.get("changepoint_ts_ms") is not None else float(a0[0]),
+                changepoint_wall_hms=params.get("changepoint_wall_hms"),
+                changepoint_sfn_slot=params.get("changepoint_sfn_slot"),
+                trigger_metric=params.get("metric_col") or params.get("metric"),
+            )
         )
     # 自动执行一次轻量定锚
     sub_params = {
@@ -2341,7 +2440,7 @@ def _ensure_anchor_for_probe(
         digest=sub_qfp[:10],
         t0=time.perf_counter(),
     )
-    return ContrastAnchor.model_validate(anc_art.summary_dict["anchor"])
+    return _backfill_anchor_wall_hms(ContrastAnchor.model_validate(anc_art.summary_dict["anchor"]))
 
 
 def exec_decompose_window_contrast(

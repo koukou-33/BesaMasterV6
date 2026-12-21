@@ -71,6 +71,7 @@ from .state import (
     default_v70_state_fields,
     fold_and_append_messages,
 )
+from .synthesizer import _filter_empty_placeholder_charts
 
 _ALLOWED_MSGPACK_MODULES: list[tuple[str, str]] = [
     ("srs_agent.schemas", cls_name)
@@ -944,7 +945,11 @@ class SRSOrchestrator:
             self.rt.db.save_session_working_memory(memory, turn_status=turn_status)
 
         plan_id = memory.active_plan.plan_id if memory.active_plan is not None else ""
-        art_dicts = [r.model_dump(mode="json") for r in effective_refs]
+        filtered_refs = _filter_empty_placeholder_charts(
+            effective_refs,
+            artifacts=effective_full_arts,
+        )
+        art_dicts = [r.model_dump(mode="json") for r in filtered_refs]
 
         usage = get_turn_llm_usage()
         eff_llm_calls = max(int(usage.get("llm_calls") or 0), int(final_state.get("llm_calls_count") or 0))

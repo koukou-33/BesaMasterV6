@@ -14,7 +14,7 @@ from collections.abc import Sequence
 import json
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from ..llm.client import InternalLLMClient
 from ..reporting.renderer import render_final_report_markdown
@@ -1550,6 +1550,7 @@ def run_synthesis_superstep(
         premise_verdicts=validated_verdicts,
     )
     art_refs = [ArtifactRef.model_validate(a.model_dump()) for a in artifacts]
+    art_refs = _filter_empty_placeholder_charts(art_refs, artifacts=artifacts)
     report.rendered_markdown = render_final_report_markdown(report, art_refs)
 
     rt.logger.emit(
@@ -1795,14 +1796,32 @@ def _collect_v70_claims_and_registry(
     return claims, registry, list(dict.fromkeys(b for b in boundaries if b.strip())), art_refs
 
 
-def _is_empty_placeholder_chart_ref(ref: ArtifactRef) -> bool:
+_TArtRef = TypeVar("_TArtRef")
+_TRAILING_T0_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:（\s*t0\s*=(?:（[^）]*）|[^（）])*）|\(\s*t0\s*=(?:\([^)]*\)|[^()])*\)))+\s*$",
+    re.IGNORECASE,
+)
+_REAL_HMS_RE = re.compile(
+    r"(?:^|(?<!\d))(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?!\d)"
+)
+_LITERAL_T0_RE = re.compile(r"[（(]\s*t0\s*=\s*t0\s*[）)]", re.IGNORECASE)
+
+
+def _art_field(obj: Any, key: str, default: Any = None) -> Any:
+    """兼容 ArtifactRef / ToolArtifact / dict 的安全字段读取。"""
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _is_empty_placeholder_chart_ref(ref: ArtifactRef | ToolArtifact | dict[str, Any]) -> bool:
     """识别 0 行/无有效可绘制数据的诊断占位图，避免在同轮存在有效非空图时抢占默认 Tab 1。"""
-    if not getattr(ref, "chart_spec_path", None):
+    if not _art_field(ref, "chart_spec_path", None):
         return False
-    rc = getattr(ref, "row_count", None)
-    if isinstance(rc, int) and rc <= 0:
+    rc = _art_field(ref, "row_count", None)
+    if isinstance(rc, int) and not isinstance(rc, bool) and rc <= 0:
         return True
-    hl = str(getattr(ref, "brief_highlights", "") or "")
+    hl = str(_art_field(ref, "brief_highlights", "") or "")
     return ("无有效可绘制数据" in hl) or ("诊断占位图" in hl)
 
 
@@ -1845,34 +1864,39 @@ def _extract_echarts_title_and_series_cnt(spec: dict[str, Any]) -> tuple[str, in
 
 
 def _inspect_chart_ref_meta(
-    ref: ArtifactRef,
-    art_by_id: dict[str, ToolArtifact] | None = None,
+    ref: ArtifactRef | ToolArtifact | dict[str, Any],
+    art_by_id: dict[str, ToolArtifact | dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    art = (art_by_id or {}).get(ref.artifact_id)
+    aid = str(_art_field(ref, "artifact_id", "") or "")
+    art = (art_by_id or {}).get(aid) if aid else None
     sd: dict[str, Any] = {}
-    if isinstance(ref, ToolArtifact) and isinstance(ref.summary_dict, dict):
-        sd = ref.summary_dict
-    elif isinstance(art, ToolArtifact) and isinstance(art.summary_dict, dict):
-        sd = art.summary_dict
-    elif getattr(ref, "summary_json_path", None):
-        loaded_sum = _load_json_dict_safe(ref.summary_json_path)
+    ref_sd = _art_field(ref, "summary_dict", None)
+    art_sd = _art_field(art, "summary_dict", None) if art is not None else None
+    summary_json_path = _art_field(ref, "summary_json_path", None)
+    if isinstance(ref_sd, dict) and ref_sd:
+        sd = ref_sd
+    elif isinstance(art_sd, dict) and art_sd:
+        sd = art_sd
+    elif summary_json_path:
+        loaded_sum = _load_json_dict_safe(summary_json_path)
         if isinstance(loaded_sum.get("summary_dict"), dict):
             sd = loaded_sum["summary_dict"]
         elif loaded_sum:
             sd = loaded_sum
 
-    spec = _load_json_dict_safe(getattr(ref, "chart_spec_path", None))
+    spec = _load_json_dict_safe(_art_field(ref, "chart_spec_path", None))
     spec_title, series_cnt = _extract_echarts_title_and_series_cnt(spec)
     title = spec_title or str(sd.get("title") or "").strip()
-    title_norm = re.sub(r"\s+", " ", title).strip().lower()
+    title_base = _TRAILING_T0_SUFFIX_RE.sub("", title)
+    title_norm = re.sub(r"\s+", " ", title_base).strip().lower()
     sub = str(spec.get("subtitle") or "").strip()
-    hl = str(getattr(ref, "brief_highlights", "") or "").strip()
+    hl = str(_art_field(ref, "brief_highlights", "") or "").strip()
     op_raw = str(
         sd.get("chart_mode")
         or sd.get("op")
-        or getattr(art, "op", None)
-        or getattr(ref, "op", None)
-        or getattr(ref, "tool_name", "")
+        or (_art_field(art, "op", None) if art is not None else None)
+        or _art_field(ref, "op", None)
+        or _art_field(ref, "tool_name", "")
         or ""
     ).strip().lower()
 
@@ -1899,28 +1923,35 @@ def _inspect_chart_ref_meta(
         or ("周期性" in comb and "突变" in comb)
         or ("变点定锚" in comb and "无显著突变" not in comb and "无突变" not in comb)
     )
+    quality = (
+        1 if _REAL_HMS_RE.search(title) else 0,
+        0 if _LITERAL_T0_RE.search(title) else 1,
+        1 if _REAL_HMS_RE.search(str(sd.get("changepoint_wall_hms") or "")) else 0,
+    )
     return {
         "title_norm": title_norm,
         "series_cnt": series_cnt,
         "op_norm": op_raw,
         "is_no_sig_mut": is_no_sig_mut,
         "is_genuine_mut": is_genuine_mut,
+        "quality": quality,
     }
 
 
 def _filter_empty_placeholder_charts(
-    art_refs: list[ArtifactRef],
+    art_refs: Sequence[_TArtRef],
     *,
-    artifacts: Sequence[ToolArtifact] | None = None,
-) -> list[ArtifactRef]:
+    artifacts: Sequence[ToolArtifact | dict[str, Any]] | None = None,
+) -> list[_TArtRef]:
     """当本轮已产出至少 1 张非空有效图时：
     1. 自动剔除同轮重试留下的 0 行空白占位图；
     2. 当本轮同时存在真实 SINGLE_CHANGEPOINT / PERIODIC_INTRA_FRAME_MUTATION 图表与无关平稳探针的
        NO_SIGNIFICANT_MUTATION 图表时，抑制平稳探针图避免抢占默认 Tab 1；
-    3. 按 (op, title) 与 chart_spec (title, series_count) 去重同轮完全重复图表（防止 W3-C1 T1 渲染两张同名同内容图）。
+    3. 按 (op, title_norm) 与 chart_spec (title_norm, series_count) 去重同轮重复图表（支持剥离尾部 t0=... 后缀，
+       并按 HH:MM:SS > 无后缀 > t0=t0 的质量序原地替换，确保跨工具去重与顺序无关）。
     """
     has_valid_chart = any(
-        bool(getattr(r, "chart_spec_path", None)) and not _is_empty_placeholder_chart_ref(r)
+        bool(_art_field(r, "chart_spec_path", None)) and not _is_empty_placeholder_chart_ref(r)
         for r in art_refs
     )
     filtered = (
@@ -1929,23 +1960,28 @@ def _filter_empty_placeholder_charts(
         else list(art_refs)
     )
 
-    art_by_id: dict[str, ToolArtifact] = {
-        a.artifact_id: a for a in (artifacts or []) if isinstance(a, ToolArtifact)
-    }
-    meta_by_id: dict[str, dict[str, Any]] = {}
+    art_by_id: dict[str, ToolArtifact | dict[str, Any]] = {}
+    for a in artifacts or []:
+        if isinstance(a, (ToolArtifact, dict)):
+            aid = str(_art_field(a, "artifact_id", "") or "")
+            if aid:
+                art_by_id[aid] = a
+
+    meta_by_idx: dict[int, dict[str, Any]] = {}
     has_genuine_mutation_chart = False
-    for r in filtered:
-        if getattr(r, "chart_spec_path", None) or getattr(r, "chart_html_path", None):
+    for idx, r in enumerate(filtered):
+        if _art_field(r, "chart_spec_path", None) or _art_field(r, "chart_html_path", None):
             m = _inspect_chart_ref_meta(r, art_by_id)
-            meta_by_id[r.artifact_id] = m
+            meta_by_idx[idx] = m
             if m["is_genuine_mut"]:
                 has_genuine_mutation_chart = True
 
-    out: list[ArtifactRef] = []
-    seen_op_title: set[tuple[str, str]] = set()
-    seen_title_series: set[tuple[str, int | None]] = set()
-    for r in filtered:
-        m = meta_by_id.get(r.artifact_id)
+    out: list[_TArtRef] = []
+    out_quality: dict[int, tuple[int, int, int]] = {}
+    seen_op_title: dict[tuple[str, str], int] = {}
+    seen_title_series: dict[tuple[str, int | None], int] = {}
+    for idx, r in enumerate(filtered):
+        m = meta_by_idx.get(idx)
         if m is None:
             out.append(r)
             continue
@@ -1954,14 +1990,28 @@ def _filter_empty_placeholder_charts(
         tn = m["title_norm"]
         opn = m["op_norm"]
         scnt = m["series_cnt"]
+        quality: tuple[int, int, int] = m["quality"]
         if tn:
+            prev_idx: int | None = None
             if opn and (opn, tn) in seen_op_title:
+                prev_idx = seen_op_title[(opn, tn)]
+            elif (tn, scnt) in seen_title_series:
+                prev_idx = seen_title_series[(tn, scnt)]
+            if prev_idx is not None:
+                if quality > out_quality[prev_idx]:
+                    out[prev_idx] = r
+                    out_quality[prev_idx] = quality
+                    if opn:
+                        seen_op_title[(opn, tn)] = prev_idx
+                    seen_title_series[(tn, scnt)] = prev_idx
                 continue
-            if (tn, scnt) in seen_title_series:
-                continue
+            new_idx = len(out)
+            out.append(r)
+            out_quality[new_idx] = quality
             if opn:
-                seen_op_title.add((opn, tn))
-            seen_title_series.add((tn, scnt))
+                seen_op_title[(opn, tn)] = new_idx
+            seen_title_series[(tn, scnt)] = new_idx
+            continue
         out.append(r)
     return out
 
