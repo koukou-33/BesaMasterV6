@@ -50,6 +50,7 @@ from ..schemas import (
 from .drilldown_and_sql import (
     _AUTO_CLAIM_MAX_ROWS,
     _AUTO_CLAIM_SKIP_COLS_LOWER,
+    _PSEUDO_NON_MEASUREMENT_UNITS_LOWER,
     _RATIO_COL_RE,
     _SAMPLE_SIZE_COL_NAMES,
     _WIDE_VIEW_COL_THRESHOLD,
@@ -343,7 +344,8 @@ def run_render_chart(
             )
 
         elif req_ct == ChartType.HEATMAP:
-            metric_unit = rt.catalog.get_field_unit(eff_metric, active_src) or ""
+            raw_metric_unit = str(rt.catalog.get_field_unit(eff_metric, active_src) or "").strip()
+            metric_unit = "" if raw_metric_unit.lower() in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER else raw_metric_unit
             spec = build_heatmap_chart_spec(
                 con,
                 artifact_id="pending",

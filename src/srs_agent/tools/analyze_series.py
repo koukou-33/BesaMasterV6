@@ -23,6 +23,18 @@ from ..schemas import (
 )
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
 
+_PSEUDO_NON_MEASUREMENT_UNITS_LOWER: frozenset[str] = frozenset(
+    {"raw", "id", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "none", "null"}
+)
+
+
+def _sanitize_display_unit(unit: str | None) -> str:
+    """剥离伪单位（raw/id/flag/enum 等非物理量纲），防止泄漏至 ClaimableMetric 与摘要。"""
+    u = str(unit or "").strip()
+    if u.lower() in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER:
+        return ""
+    return u
+
 
 def run_analyze_series(
     rt: ToolRuntime,
@@ -94,7 +106,7 @@ def run_analyze_series(
                 p = extract_6d_waveform_profile(con, m, dataset_id=ds_target)
                 profs[m] = p
                 row_count = max(row_count, int(p.get("sample_count", 0)))
-                unit_m = rt.catalog.get_field_unit(m, active_src)
+                unit_m = _sanitize_display_unit(rt.catalog.get_field_unit(m, active_src))
                 if p.get("jitter_mean_abs_diff") is not None:
                     claims[f"$.profiles.{m}.jitter_mean_abs_diff"] = ClaimableMetric(
                         metric_path=f"$.profiles.{m}.jitter_mean_abs_diff",
@@ -136,7 +148,7 @@ def run_analyze_series(
                 sust_cnt = int(cp.get("sustained_step_episode_count") or 0)
                 spike_cnt = int(cp.get("isolated_spike_episode_count") or 0)
                 row_count = total_det
-                unit = rt.catalog.get_field_unit(m, active_src)
+                unit = _sanitize_display_unit(rt.catalog.get_field_unit(m, active_src))
 
                 # T2 双口径计数声明：独立突变事件簇（持续阶跃 + 孤立尖峰）与原始逐帧跳变总数
                 claims["$.changepoint_scan.event_cluster_count"] = ClaimableMetric(
@@ -336,7 +348,7 @@ def run_analyze_series(
                     claims[path] = ClaimableMetric(
                         metric_path=path,
                         value=val,
-                        unit=unit_s,
+                        unit=_sanitize_display_unit(unit_s),
                         label=label,
                     )
 
@@ -446,13 +458,18 @@ def run_analyze_series(
                 coup = analyze_metric_coupling(con, mx, my, dataset_id=ds_target, scs_khz=scs_khz)
                 summary_dict["coupling"] = coup
                 row_count = int(coup["paired_samples"])
-                ux = rt.catalog.get_field_unit(mx, active_src)
-                uy = rt.catalog.get_field_unit(my, active_src)
+                ux = _sanitize_display_unit(rt.catalog.get_field_unit(mx, active_src))
+                uy = _sanitize_display_unit(rt.catalog.get_field_unit(my, active_src))
 
                 def _reg_p(path: str, val: Any, label: str, unit_s: str = "") -> None:
                     if val is None:
                         return
-                    claims[path] = ClaimableMetric(metric_path=path, value=val, unit=unit_s, label=label)
+                    claims[path] = ClaimableMetric(
+                        metric_path=path,
+                        value=val,
+                        unit=_sanitize_display_unit(unit_s),
+                        label=label,
+                    )
 
                 _reg_p("$.coupling.spearman_rho", coup.get("spearman_rho"), f"{mx} 与 {my} Spearman 秩相关系数")
                 _reg_p("$.coupling.pearson_r", coup.get("pearson_r"), f"{mx} 与 {my} Pearson 相关系数")

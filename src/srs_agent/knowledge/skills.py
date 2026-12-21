@@ -429,7 +429,7 @@ class SkillRegistry:
 
         anti_bias: list[str] = [
             "双臂防丢锁（SOL-01 / INV-5）：查询必须保留 role_arm='A' 与 role_arm='B' 双组分组，严禁单边丢弃 B 组。",
-            "因果/优劣前强制混杂审计（INV-2）：输出 A/B 优劣结论前必须运行 audit_confounders，核查 freqUserRbNum/bwpId/compFlag/rxAntNum/ueLayerNum/usrRsrp 分布偏移。",
+            "因果/优劣前强制混杂审计（INV-3）：输出 A/B 优劣结论前必须运行 audit_confounders，核查 preSinr/freqUserRbNum/bwpId/compFlag/rxAntNum/ueLayerNum/usrRsrp 分布偏移与强弱场辛普森反转风险。",
             "dBm 物理量纲铁律（BIAS-01）：对 usrRsrp/srsUeNiDb 等 dBm 绝对功率列禁止裸 AVG()，必须用 rf_dbm_mean() 或 rf_p50()/rf_p95()。",
             "窄带跳频功率谱密度陷阱：若 freqUserRbNum 或 RSRP 分布失衡，必须在同 (freqUserRbNum, RSRP 分桶) 内分层对比，防止窄带单 RE 功率抬升 6~9 dB 误判为覆盖变好。",
             "差值引擎直出（BIAS-02）：B - A 差值与变化率必须在 SQL SELECT 或 compare_groups 中由引擎直接算出，严禁心算。",

@@ -185,6 +185,12 @@ _SAMPLE_SIZE_COL_NAMES: frozenset[str] = frozenset(
         "total_rows",
         "rows",
         "count",
+        "total",
+        "records",
+        "num_records",
+        "record_num",
+        "sample_num",
+        "row_num",
     }
 )
 

@@ -4088,7 +4088,7 @@ function renderChartFromSpec(spec) {
 
   // Pixel-exact non-overlapping vertical layout + dynamic scrollable height for >=3 panels or dense heatmaps
   const isHeatmap = spec.chart_type === "heatmap";
-  const topPx = isHeatmap ? (isNarrow ? 64 : 74) : (isNarrow ? 92 : 98);
+  const topPx = isHeatmap ? (isNarrow ? 64 : 74) : (isNarrow ? 92 : 108);
   const bottomPx = isHeatmap ? 74 : (isNarrow ? 48 : 62);
   const gapPx = nCells > 1 ? (isNarrow ? 38 : 48) : 0;
 
@@ -4269,7 +4269,7 @@ function renderChartFromSpec(spec) {
         axisLine: { lineStyle: { color: sliderBorder } },
         splitLine: { lineStyle: { color: gridLine } },
         name: ys.panel_title || ys.name || `小区 ${ck}`,
-        nameGap: 8,
+        nameGap: 14,
         nameTextStyle: { fontSize: 11.5, color: axisAccent, fontWeight: 600, align: "left" },
         axisLabel: { fontSize: 10.5, color: subColor }
       };
@@ -4375,25 +4375,32 @@ function renderChartFromSpec(spec) {
             gridMls.map(ml => ({ x: ml.x_slot, priority: ml.kind === "changepoint" })),
             scXMin, scXMax, 3, 0.08
           );
+          const hasXSpan = typeof scXMin === "number" && typeof scXMax === "number" && Number.isFinite(scXMin) && Number.isFinite(scXMax) && scXMax > scXMin;
+          const midX = hasXSpan ? (scXMin + scXMax) / 2 : null;
           const mlData = gridMls.map((ml, mIdx) => {
             const isCp = ml.kind === "changepoint";
             const lineCol = isCausalMode ? (isCp ? "#f43f5e" : "#22d3ee") : mlColor;
+            const isLeftHalf = (midX != null && typeof ml.x_slot === "number" && Number.isFinite(ml.x_slot)) ? (ml.x_slot < midX) : true;
+            const cpLabel = {
+              show: !isNarrow && visibleIdx.has(mIdx),
+              rotate: 0,
+              position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
+              distance: isCp ? [8, 18] : [6, 4],
+              formatter: String(ml.label || "").replace(/^突变\s*/, ""),
+              fontSize: 10,
+              color: lineCol,
+              backgroundColor: light ? "rgba(246,248,250,0.9)" : "rgba(9,16,26,0.85)",
+              padding: [2, 5],
+              borderRadius: 3
+            };
+            if (isCp) {
+              cpLabel.align = isLeftHalf ? "left" : "right";
+            }
             return {
               xAxis: ml.x_slot,
               name: ml.label,
               lineStyle: { type: "dashed", color: lineCol, width: isCp ? 1.5 : 1.2 },
-              label: {
-                show: !isNarrow && visibleIdx.has(mIdx),
-                rotate: 0,
-                position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
-                distance: [6, 4],
-                formatter: String(ml.label || "").replace(/^突变\s*/, ""),
-                fontSize: 10,
-                color: lineCol,
-                backgroundColor: light ? "rgba(246,248,250,0.9)" : "rgba(9,16,26,0.85)",
-                padding: [2, 5],
-                borderRadius: 3
-              }
+              label: cpLabel
             };
           });
           if (th && typeof th.value === "number" && Number.isFinite(th.value)) {

@@ -27,6 +27,19 @@ from ..schemas import (
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
 
 
+_PSEUDO_NON_MEASUREMENT_UNITS_LOWER: frozenset[str] = frozenset(
+    {"raw", "id", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "none", "null"}
+)
+
+
+def _sanitize_display_unit(unit: str | None) -> str:
+    """剥离伪单位（raw/id/flag/enum 等非物理量纲），防止泄漏至 ClaimableMetric 与摘要。"""
+    u = str(unit or "").strip()
+    if u.lower() in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER:
+        return ""
+    return u
+
+
 def _call_with_optional_unit(fn: Any, *args: Any, unit: str | None = None, **kwargs: Any) -> Any:
     """兼容式传递 unit 参数：当底层统计原语支持 unit 关键字时自动传入量纲（如 dBm）。"""
     if unit is not None and "unit" in inspect.signature(fn).parameters:
@@ -155,7 +168,7 @@ def run_compute_stats(
 
             per_metric: dict[str, Any] = {}
             for m in valid_metrics:
-                unit = rt.catalog.get_field_unit(m, active_src)
+                unit = _sanitize_display_unit(rt.catalog.get_field_unit(m, active_src))
                 st = _call_with_optional_unit(
                     compute_metric_summary, con, m, sentinels=sentinels_map.get(m), unit=unit
                 )
@@ -265,7 +278,7 @@ def run_compute_stats(
                 ds_a, ds_b = dataset_ids[0], dataset_ids[1]
                 comps: dict[str, Any] = {}
                 for m in valid_metrics:
-                    unit = rt.catalog.get_field_unit(m, active_src)
+                    unit = _sanitize_display_unit(rt.catalog.get_field_unit(m, active_src))
                     c_res = _call_with_optional_unit(
                         compute_ab_comparison,
                         con,
@@ -365,7 +378,7 @@ def run_compute_stats(
                 DrillLevel.FREQ_RB: "freqUserRbStart",
                 DrillLevel.SYM_RB: "symIdx",
             }.get(drill_level, "cell_key")
-            unit_sg = rt.catalog.get_field_unit(m, active_src) if m else ""
+            unit_sg = _sanitize_display_unit(rt.catalog.get_field_unit(m, active_src)) if m else ""
             if m and grp_col in avail:
                 ranked = rank_subgroups_by_effect(
                     con,

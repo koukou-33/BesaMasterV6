@@ -2857,10 +2857,77 @@ def supersede_tainted_claims(
             if any(abs(fval - cv) > max(1.0, 0.2 * abs(cv)) for cv in clean_vals):
                 is_tainted = True
         elif abs(fval) >= 1000.0:
-            # 即使未显式标记 suspect，若同指标出现 >=10x 且 >=1000 的断崖均值并已被同源小净值替代（如 5264.68 vs 23.78），亦自动作废
-            min_clean = min(abs(cv) for cv in clean_vals)
-            if abs(fval) >= max(1000.0, 10.0 * max(min_clean, 1.0)) and str(_get(entry, "unit", "") or "").strip() not in ("条",):
-                is_tainted = True
+            # V-68 (W3-E1): 启发式断崖哨兵作废严格限定于 L1 哨兵易感列（严禁误杀干净 L2 537 指标
+            # 如 tb_total_bytes / tb0TbByteLength / allocRbNum / bytes / v_l2_537 或显式 suspect_sentinel_unfiltered=False 产物）
+            digest_s = str(_get(entry, "sql_or_op_digest", "") or "").lower()
+            sig_s = " ".join(
+                str(_get(entry, k, "") or "")
+                for k in ("source_column", "metric_path", "label")
+            ).lower()
+            unit_low = str(_get(entry, "unit", "") or "").strip().lower()
+            explicit_clean_flag = (
+                ("suspect_sentinel_unfiltered" in entry and entry.get("suspect_sentinel_unfiltered") is False)
+                if isinstance(entry, dict)
+                else (
+                    hasattr(entry, "suspect_sentinel_unfiltered")
+                    and getattr(entry, "suspect_sentinel_unfiltered") is False
+                )
+            )
+            is_raw_l1_digest = (
+                ("v_l1_srs_raw" in digest_s)
+                and ("v_l2_537" not in digest_s)
+                and ("v_l1_srs_valid" not in digest_s)
+            )
+            is_l2_or_non_sentinel = bool(
+                "v_l2_537" in digest_s
+                or "v_l1_srs_valid" in digest_s
+                or "v_l1_srs_resource" in digest_s
+                or "v_l1_ue_sounding_round" in digest_s
+                or unit_low
+                in (
+                    "条",
+                    "个",
+                    "行",
+                    "次",
+                    "byte",
+                    "bytes",
+                    "b",
+                    "kb",
+                    "mb",
+                    "rb",
+                    "prb",
+                    "byte/rb",
+                    "b/rb",
+                    "mbps",
+                    "kbps",
+                    "bps",
+                )
+                or re.search(
+                    r"(?:tb_total_bytes|tb0tbbytelength|tb1tbbytelength|tb_bytes|allocRbNum|alloc_rb|"
+                    r"se_byte_per_rb|byte_per_rb|bytes?\b|bler|schmcs|sumcs|surank|schedrank|schrank|"
+                    r"acknack|harq|ambr|v_l2_537|throughput|tpt|"
+                    r"(?:^|_)(?:cnt|count|rows|total|records|num_records|record_num|samples|sample_num|row_num|users|ue_cnt)(?:$|_))",
+                    sig_s,
+                    re.IGNORECASE,
+                )
+            )
+            is_l1_sentinel_prone = bool(
+                is_raw_l1_digest
+                or re.search(
+                    r"(?:usrrsrp|srsuenidb|presinr|postsinr|instbfsinrgain|bfgain|chereliarho|"
+                    r"tavalue|ta_value|portfreqrsrp|freqantni|sinr|rsrp|nidb|delay|phase|extlongtail)",
+                    sig_s,
+                    re.IGNORECASE,
+                )
+            )
+            if (
+                not is_l2_or_non_sentinel
+                and is_l1_sentinel_prone
+                and (not explicit_clean_flag or is_raw_l1_digest)
+            ):
+                min_clean = min(abs(cv) for cv in clean_vals)
+                if abs(fval) >= max(1000.0, 10.0 * max(min_clean, 1.0)):
+                    is_tainted = True
 
         if is_tainted:
             _set_status(entry, "SUPERSEDED_TAINTED")
@@ -2900,6 +2967,11 @@ def merge_queried_entity_whitelists(
                     seen.add(sv)
                     cur.append(v)
     return out
+
+
+_HARNESS_PSEUDO_DISPLAY_UNITS_LOWER: frozenset[str] = frozenset(
+    {"raw", "id", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "none", "null"}
+)
 
 
 def _merge_artifact_claims_into_registry(
@@ -2942,15 +3014,18 @@ def _merge_artifact_claims_into_registry(
             mp_to_cid[scoped_mp] = cid
             added_cnt += 1
 
+        raw_unit = str(cm.unit or "").strip()
+        clean_unit = "" if raw_unit.lower() in _HARNESS_PSEUDO_DISPLAY_UNITS_LOWER else raw_unit
         dumped = cm.model_dump(mode="json")
         dumped["metric_path"] = scoped_mp
         dumped["artifact_id"] = art_id
+        dumped["unit"] = clean_unit
         claim_registry[cid] = dumped
         brief_item: dict[str, Any] = {
             "metric_path": base_mp,
             "label": cm.label,
             "value": cm.value,
-            "unit": cm.unit,
+            "unit": clean_unit,
             "sample_size": cm.sample_size,
             "coverage_status": cm.coverage_status,
         }
@@ -3904,6 +3979,76 @@ def v70_intake_node(
         "audit_row_count": 0,
     }
 
+    # V-68 (BT-08): 同会话 mount_config_hash 未变更时，从 working_memory 跨轮继承已通过的 confounder audit_events，
+    # 避免 Turn 2 / Turn 3 简单指标切片追问反复触发 INV-3 强制重跑 audit_confounders
+    carried_audit_events: list[dict[str, Any]] = []
+    if mount_hash:
+        seen_audit_keys: set[str] = set()
+        candidate_plans = ([memory.active_plan] if memory.active_plan is not None else []) + list(
+            memory.archived_plans or []
+        )
+        for plan_obj in candidate_plans:
+            for a_entry in getattr(plan_obj, "artifact_index", None) or []:
+                if not getattr(a_entry, "reusable", True):
+                    continue
+                if str(getattr(a_entry, "mount_config_hash", "") or "") != mount_hash:
+                    continue
+                ev_raw = getattr(a_entry, "evidence_type", None)
+                e_type = str(ev_raw.value if hasattr(ev_raw, "value") else (ev_raw or "")).strip().lower()
+                e_op = str(getattr(a_entry, "op", "") or "").strip().lower()
+                e_tool = str(getattr(a_entry, "tool_name", "") or "").strip().lower()
+                is_conf_entry = (
+                    e_type in ("confounder_check", "stratified_comparison", "joint_l1_l2_analysis")
+                    or e_op in ("audit_confounders", "check_confounders", "stratify_compare", "joint_ambr_5step", "joint_l1_l2")
+                    or e_tool == "joint_ambr_analysis"
+                )
+                if not is_conf_entry:
+                    continue
+                aid_str = str(getattr(a_entry, "artifact_id", "") or "").strip()
+                if not aid_str:
+                    continue
+                loaded_aud = rt.load_artifact(aid_str)
+                if loaded_aud is not None:
+                    sd_aud = loaded_aud.summary_dict if isinstance(loaded_aud.summary_dict, dict) else {}
+                    if isinstance(sd_aud.get("audit_event"), dict):
+                        ev_obj = dict(sanitize_json_value(sd_aud["audit_event"]))
+                        # 跨轮继承仅用于满足同挂载 INV-3 门禁，不把前轮的 simpson_reversal 强行带入新切片追问（如 W3-F1 T2）
+                        if bool(ev_obj.get("simpson_reversal")):
+                            ev_obj["prior_turn_simpson_reversal"] = True
+                            ev_obj["simpson_reversal"] = False
+                        ev_obj["carried_from_prior_turn"] = True
+                        ev_obj.setdefault("carried_from_artifact_id", aid_str)
+                        ev_obj.setdefault("mount_config_hash", mount_hash)
+                        dedup_k = f"{ev_obj.get('op')}|{ev_obj.get('view')}|{aid_str}"
+                        if dedup_k not in seen_audit_keys:
+                            seen_audit_keys.add(dedup_k)
+                            carried_audit_events.append(ev_obj)
+                    elif e_tool == "joint_ambr_analysis" or e_type == "joint_l1_l2_analysis":
+                        dedup_k = f"joint_ambr_5step|{aid_str}"
+                        if dedup_k not in seen_audit_keys:
+                            seen_audit_keys.add(dedup_k)
+                            carried_audit_events.append(
+                                {
+                                    "op": "joint_ambr_5step",
+                                    "dataset_ids": list(getattr(a_entry, "dataset_ids", None) or []),
+                                    "carried_from_prior_turn": True,
+                                    "carried_from_artifact_id": aid_str,
+                                    "mount_config_hash": mount_hash,
+                                }
+                            )
+                else:
+                    dedup_k = f"{e_op or e_type}|{aid_str}"
+                    if dedup_k not in seen_audit_keys:
+                        seen_audit_keys.add(dedup_k)
+                        carried_audit_events.append(
+                            {
+                                "op": e_op or ("joint_ambr_5step" if e_tool == "joint_ambr_analysis" else "audit_confounders"),
+                                "carried_from_prior_turn": True,
+                                "carried_from_artifact_id": aid_str,
+                                "mount_config_hash": mount_hash,
+                            }
+                        )
+
     rt.logger.emit(
         "agent_trace",
         "v70_intake_completed",
@@ -3922,6 +4067,7 @@ def v70_intake_node(
             "dispersion_resource_tearing": bool(subentity_dispersion_signal.get("resource_tearing_detected")),
             "dispersion_stream_tearing": bool(subentity_dispersion_signal.get("stream_tearing_detected")),
             "tier0_reused_artifacts": len(reused_artifact_ids),
+            "carried_audit_events_cnt": len(carried_audit_events),
             "llm_calls_in_intake": 0,
         },
     )
@@ -3929,6 +4075,7 @@ def v70_intake_node(
     usage = get_turn_llm_usage()
     return {
         **v70_defaults,
+        "audit_events": carried_audit_events,
         "has_ab_arms": has_ab_arms,
         "ab_arm_dataset_ids": ab_arm_dataset_ids,
         "user_restricted_single_arm": user_restricted,
@@ -4087,6 +4234,76 @@ def v70_investigator_node(
                             }
                         )
                         prop_out["premise_verdicts"] = pvs_now
+
+        # V-68 (W3-F1 T1) 兜底：若本轮 audit_confounders 已实证 simpson_reversal=True 且提案缺少 REFUTED/BOTH_REFUTED
+        # （例如预算耗尽走 _synthesize_fallback_proposal），自动注入锚定分层差值 Claim 的 REFUTED 裁决，避免误落 BUDGET_FREEZE
+        pvs_simpson = list(prop_out.get("premise_verdicts") or [])
+        has_ref_for_simpson = any(
+            isinstance(pv, dict) and str(pv.get("verdict") or "").strip().upper() in ("REFUTED", "BOTH_REFUTED")
+            for pv in pvs_simpson
+        )
+        if not has_ref_for_simpson:
+            simpson_ev: dict[str, Any] | None = None
+            simpson_aid: str | None = None
+            for ev in state.get("audit_events") or []:
+                if isinstance(ev, dict) and bool(ev.get("simpson_reversal")) and not bool(ev.get("carried_from_prior_turn")):
+                    simpson_ev = ev
+                    break
+            for t_ref in state.get("turn_artifacts") or []:
+                aid = t_ref.artifact_id if isinstance(t_ref, ArtifactRef) else (
+                    str(t_ref.get("artifact_id") or "") if isinstance(t_ref, dict) else ""
+                )
+                if not aid:
+                    continue
+                loaded_a = rt.load_artifact(aid)
+                if loaded_a is None or not isinstance(loaded_a.summary_dict, dict):
+                    continue
+                sd_a = loaded_a.summary_dict
+                nested_a = sd_a.get("audit_event") if isinstance(sd_a.get("audit_event"), dict) else {}
+                if bool(sd_a.get("simpson_reversal")) or bool(nested_a.get("simpson_reversal")):
+                    simpson_ev = nested_a if nested_a else sd_a
+                    simpson_aid = aid
+                    break
+            if simpson_ev is not None:
+                creg = asm_ctx.get("claim_registry") if isinstance(asm_ctx.get("claim_registry"), dict) else {}
+                strat_cands: list[tuple[int, str, float]] = []
+                for cid, cdict in creg.items():
+                    if not isinstance(cdict, dict):
+                        continue
+                    mp = str(cdict.get("metric_path") or "")
+                    aid_c = str(cdict.get("artifact_id") or "")
+                    aid_bonus = 0 if (simpson_aid and aid_c == simpson_aid) else 10
+                    val_c = cdict.get("value")
+                    if not isinstance(val_c, (int, float)) or isinstance(val_c, bool):
+                        continue
+                    fval = float(val_c)
+                    if not (abs(fval) < float("inf")):
+                        continue
+                    if "stratified_diff_p50" in mp:
+                        strat_cands.append((aid_bonus + 0, str(cid), fval))
+                    elif "stratified_diff_mean" in mp:
+                        strat_cands.append((aid_bonus + 1, str(cid), fval))
+                    elif "$.strata." in mp and ".diff_" in mp:
+                        strat_cands.append((aid_bonus + 2, str(cid), fval))
+                if strat_cands:
+                    strat_cands.sort(key=lambda x: x[0])
+                    _, strat_cid, strat_val = strat_cands[0]
+                    strata_col = str(simpson_ev.get("strata_col") or "preSinr")
+                    prop_out = dict(prop_out)
+                    pvs_simpson.append(
+                        {
+                            "premise_id": "p_simpson_refutation",
+                            "premise_text": str(
+                                state.get("question")
+                                or f"未分层总体趋势存在辛普森反转（按 {strata_col} 分层后方向相反）"
+                            )[:80],
+                            "expected_direction": "DOWN" if strat_val > 0.0 else "UP",
+                            "verified_claim_id": strat_cid,
+                            "actual_numeric_value": strat_val,
+                            "verdict": "REFUTED",
+                        }
+                    )
+                    prop_out["premise_verdicts"] = pvs_simpson
 
     updates: dict[str, Any] = {
         "investigator_messages": step_out["investigator_messages"],

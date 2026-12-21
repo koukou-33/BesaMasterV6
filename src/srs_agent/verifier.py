@@ -1148,6 +1148,12 @@ def _is_non_delta_level_claim(claim: ClaimableMetric | VerifiedClaim | None) -> 
     return False
 
 
+_PV_SMALL_N_LABEL_RE = re.compile(
+    r"(?:cnt|count|\bn\b|sample|sample_num|rows|row_num|total|records|num_records|record_num|样本|记录数|条)",
+    re.IGNORECASE,
+)
+
+
 def _is_small_sample_claim(claim: ClaimableMetric | VerifiedClaim | None, actual_f: float) -> bool:
     """识别小样本（N < 10）证据，防止 BT-09 等小样本 REFUTED 裁决被符号规则误改回 CONFIRMED。"""
     if claim is None:
@@ -1159,7 +1165,7 @@ def _is_small_sample_claim(claim: ClaimableMetric | VerifiedClaim | None, actual
         mp = str(getattr(claim, "metric_path", "") or "")
         lbl = str(getattr(claim, "claim_text", None) or getattr(claim, "label", "") or "")
         unit = str(getattr(claim, "unit", "") or "")
-        if re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", f"{mp} {lbl} {unit}", re.IGNORECASE):
+        if _PV_SMALL_N_LABEL_RE.search(f"{mp} {lbl} {unit}"):
             return True
     return False
 
@@ -1176,11 +1182,14 @@ def validate_premise_verdicts(
     2. 校验每条 PremiseVerdict.verified_claim_id 是否真实存在于 claim_registry（兼容 claim_id 与 metric_path 查找）；
     3. 当 actual_numeric_value 为 None 时自动从引擎 Claim 回填，不一致时以引擎实测值为准；
     4. 仅对真实有符号差值列或 ZERO/EXISTS 计数执行 0-LLM 符号强制覆写，严禁对绝对均值/dBm 电平/离散度或小样本 N<10 证伪强行反判；
-    5. V-67（BT-09）：跨整个注册表扫描小样本（N<10）证据；当问句含缺陷/最差预设且存在小样本证据时，永不将 REFUTED 翻回 CONFIRMED，
-       且对误标 CONFIRMED/INCONCLUSIVE 或未解析别名自动锚定小样本 Claim 并强制判定为 REFUTED。
+    5. V-67/V-68（BT-09）：跨整个注册表扫描小样本（N<10）证据；当问句含缺陷/最差预设且存在小样本证据时，永不将 REFUTED 翻回 CONFIRMED，
+       对误标 CONFIRMED/INCONCLUSIVE 或未解析别名自动锚定小样本 Claim 并强制判定为 REFUTED，且当 raw_verdicts 为空时自动合成小样本 REFUTED 裁决。
     """
     raw_list = list(premise_verdicts or [])
-    if not raw_list:
+    has_defect_worst_premise = bool(
+        question is not None and _PV_DEFECT_WORST_PREMISE_RE.search(str(question))
+    )
+    if not raw_list and not has_defect_worst_premise:
         return [], []
 
     b_mode = str(boundary_mode or "STRICT_OBSERVABLE_ONLY").strip().upper()
@@ -1194,6 +1203,7 @@ def validate_premise_verdicts(
         and str(question).strip()
         and b_mode != "USER_TRIGGERED_HYPOTHESIS_AUDIT"
         and not has_both_ref
+        and not has_defect_worst_premise
         and not question_has_user_premise(question)
     ):
         return [], []
@@ -1241,9 +1251,6 @@ def validate_premise_verdicts(
             small_n_entries.append((cid_k, c_obj))
 
     any_small_n_in_registry = bool(small_n_entries)
-    has_defect_worst_premise = bool(
-        question is not None and _PV_DEFECT_WORST_PREMISE_RE.search(str(question))
-    )
     small_n_defect_guard = any_small_n_in_registry and has_defect_worst_premise
 
     def _pick_small_n_anchor() -> tuple[str, ClaimableMetric | VerifiedClaim] | None:
@@ -1255,13 +1262,38 @@ def validate_premise_verdicts(
                 mp = str(getattr(c_obj, "metric_path", "") or "")
                 lbl = str(getattr(c_obj, "claim_text", None) or getattr(c_obj, "label", "") or "")
                 unit = str(getattr(c_obj, "unit", "") or "")
-                if re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", f"{mp} {lbl} {unit}", re.IGNORECASE):
+                if _PV_SMALL_N_LABEL_RE.search(f"{mp} {lbl} {unit}"):
                     return cid_k, c_obj
         for cid_k, c_obj in small_n_entries:
             cv = getattr(c_obj, "value", None)
             if isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv)):
                 return cid_k, c_obj
         return small_n_entries[0]
+
+    if not raw_list:
+        if small_n_defect_guard:
+            anchor = _pick_small_n_anchor()
+            if anchor is not None:
+                small_n_cid, small_n_obj = anchor
+                raw_v = getattr(small_n_obj, "value", None)
+                small_n_val: float | None = (
+                    float(raw_v)
+                    if isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and math.isfinite(float(raw_v))
+                    else None
+                )
+                synth_pv = PremiseVerdict(
+                    premise_id="p_small_n_refutation",
+                    premise_text=str(question or "小样本缺陷假设")[:80],
+                    expected_direction="EXISTS",
+                    verified_claim_id=small_n_cid,
+                    actual_numeric_value=small_n_val,
+                    verdict="REFUTED",
+                )
+                return [synth_pv], [
+                    f"[p_small_n_refutation] 小样本自动纠偏：premise_verdicts 为空但问句含缺陷/最差预设且注册表存在小样本（N<10）证据，"
+                    f"已自动锚定 {small_n_cid} 并合成 REFUTED 裁决。"
+                ]
+        return [], []
 
     validated: list[PremiseVerdict] = []
     violations: list[str] = []
@@ -1471,10 +1503,11 @@ _V3_STAT_COUNT_PREFIX_RE = re.compile(
     r"翻转(?:了)?|切换(?:了)?|跳变(?:了)?|变化(?:了)?|发生(?:了)?|触发(?:了)?|出现(?:了)?)\s*$"
 )
 
-# 数字前置计数形式（如 "3 个小区" / "3 小区" / "15 个用户" / "3 资源" / "3 流"），
-# 仅对该类前置计数形式启用 `_V3_STAT_COUNT_PREFIX_RE` 拦截，严禁误杀后置显式实体标识（如 "流 2/3" / "资源 2/3" / "AMBR=1000" / "SFN 151"）。
+# 数字前置计数形式（如 "3 个小区" / "3 小区" / "15 个用户" / "3 资源" / "3 个流"），
+# 仅对该类前置计数形式启用 `_V3_STAT_COUNT_PREFIX_RE` 拦截，严禁误杀后置显式实体标识（如 "流 2/3" / "资源 2/3" / "AMBR=1000" / "SFN 151"）
+# 与裸协议流数表述（如 "达到 4 流" / "3~4 流"）。
 _V3_PREFIX_COUNT_FORM_RE = re.compile(
-    r"^\s*\d+(?:\.\d+)?\s*(?:个)?(?:小区|扇区|基站|站|用户|终端|UE|资源|空间流|流|层|端口|臂)",
+    r"^\s*\d+(?:\.\d+)?\s*(?:(?:个)?(?:小区|扇区|基站|站|用户|终端|UE|资源|空间流|层|端口|臂)|个\s*流)",
     re.IGNORECASE,
 )
 
@@ -1586,11 +1619,13 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\[\d+(?:\.\.\d+)?\]"),
     re.compile(r"\braw\(\s*\d+(?:\.\d+)?\s*(?:us|μs|ns|ms|s|dB|dBm|Ts|Hz|kHz|MHz|GHz)\s*\)", re.IGNORECASE),
     re.compile(
-        r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum|bwpReConfigFlag|schErrCode)\s*(?:=|!=|≠|==)\s*(?:0x[0-9a-fA-F]+|\d+)",
+        r"\b(?:srsSpfSwitch|isAiranActInd|codeUsrSpfSw|codeUsrSpfFlag|spfFreqEnFlag|spfFreqCdtEnFlag|compFlag|resourceDtxStatus|ueLayerNum|selLayerNum|bwpReConfigFlag|schErrCode|tb0AckNack|harqNackFlag|weightTypeDlsch)\s*(?:=|!=|≠|==)\s*(?:0x[0-9a-fA-F]+|\d+)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:rank|schRank|schedRank|suRank)\s*(?:>=|<=|>|<|==|=|＞|＜|≥|≤|\s+)?\d+(?:\s*[~～\-/、]\s*\d+)*\b",
+        r"(?<![A-Za-z0-9_])(?:[高低]\s*)?(?:rank|schRank|schedRank|suRank)\s*"
+        r"(?:[（(]\s*\d+(?:\s*[~～\-/、和与及]\s*\d+)*\s*[）)]"
+        r"|(?:>=|<=|>|<|==|=|＞|＜|≥|≤|\s+)?\d+(?:\s*[~～\-/、和与及]\s*\d+)*)(?!\.\d)(?![0-9])",
         re.IGNORECASE,
     ),
     re.compile(r"\b\d{4}[-/]\d{2}[-/]\d{2}\b"),
@@ -1607,12 +1642,15 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
         re.IGNORECASE,
     ),
     re.compile(
-        rf"(?:流|层|端口|port)\s*[=:：#`]*\s*[0-7](?:\s*[、,，/~～\-]\s*[0-7])*(?![0-9.])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
+        rf"(?:流|层|端口|port)\s*[=:：#`]*\s*[0-7](?:\s*[、,，/~～\-和与及]\s*[0-7])*(?!\.\d)(?![0-9])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))",
         re.IGNORECASE,
     ),
-    re.compile(r"(?<![A-Za-z0-9_.+\-])(?:第\s*|前\s*|后\s*)?[1-8]\s*(?:流|层|端口)(?![A-Za-z0-9_])"),
+    re.compile(
+        rf"(?<![A-Za-z0-9_.+\-])(?:第\s*|前\s*|后\s*)?[1-8](?:\s*[~～\-/、和与及]\s*[1-8])*\s*(?:流|层|端口)(?![A-Za-z0-9_])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
+    ),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
     re.compile(r"(?<![A-Za-z0-9_])[nN]\s*(?:<|<=|>|>=|＜|≤|＞|≥)\s*(?:10|20|30)(?![A-Za-z0-9_.])"),
+    re.compile(r"产出\s*\d+\s*张(?:专向对比|联合对比|拉齐对比|标准时序|对比|时序)?图"),
     re.compile(r"(?:art_|ds_|ana_)[A-Za-z0-9_\-]+", re.IGNORECASE),
 ]
 
@@ -1648,7 +1686,8 @@ _V3_OUT_OF_TABLE_SPECULATION_RE = re.compile(
 )
 _V3_BOUNDARY_DISCLAIMER_RE = re.compile(
     r"(?:未挂载|未接入|未提供|未包含|不含|缺少|缺失|无法观测|无法确认|无法判断|无法核实|无法验证|无法分析|无法直接|"
-    r"不做(?:越界)?(?:定论|猜测|推测)|需结合|不在当前(?:日志|数据表)|边界说明|观测边界|仅挂载|仅有\s*L[12])",
+    r"不做(?:越界)?(?:定论|猜测|推测)|需结合|不在当前(?:日志|数据表)|边界说明|观测边界|仅挂载|仅有\s*L[12]|"
+    r"建议[^\n，,。；;]{0,6}(?:排查|采集|补充|联动|进一步))",
     re.IGNORECASE,
 )
 
@@ -2311,17 +2350,27 @@ def verify_natural_report_dual_ledger(
             if _numbers_match(num_val, lv, is_pct_token=is_pct, actual_unit=lu):
                 matched = True
                 break
-            # 支持绝对值差值在带"下降/跌落/降低/减少"等减量动词后的自然正数书写（如 "下降了 7.21 dB" 匹配 signed_delta=-7.21 dB）
+            # 支持绝对值差值在带"下降/跌落/骤降/暴跌/降幅/跌幅/劣化/退化"等减量动词后的自然正数书写（如 "下降了 7.21 dB" 匹配 signed_delta=-7.21 dB）
             if num_val > 0 and lv < 0 and _numbers_match(-num_val, lv, is_pct_token=is_pct, actual_unit=lu):
-                prev_ctx = text[max(0, m.start() - 12) : m.start()]
-                if re.search(r"(?:下降|降低|跌落|衰减|下滑|减少|回落|低|少|差值|极差|波动|幅度)", prev_ctx):
+                prev_ctx = text[max(0, m.start() - 14) : m.start()]
+                if re.search(
+                    r"(?:下降|降低|跌落|衰减|下滑|减少|回落|骤降|暴跌|降幅|跌幅|劣化|退化|掉底|掉了|落差|缩减|低|少|差值|极差|波动|幅度)",
+                    prev_ctx,
+                ):
                     matched = True
                     break
         if matched:
             continue
 
         bare_number_tokens.append(raw_tok)
-        cand_preview = [f"{lbl}={lv:g}{lu}" for lv, lu, lbl in stat_ledger[:6]]
+        nearest_cands = sorted(
+            stat_ledger,
+            key=lambda item: (
+                abs(item[0] - num_val),
+                0 if _unit_compatible_for_v3(tok_unit, item[1]) else 1,
+            ),
+        )[:6]
+        cand_preview = [f"{lbl}={lv:g}{lu}" for lv, lu, lbl in nearest_cands]
         _add_diag(
             "UNVERIFIED_STAT_NUMBER",
             raw_tok,
@@ -2340,17 +2389,18 @@ def verify_natural_report_dual_ledger(
         has_l1 = "l1_srs" in src_set
         has_l2 = "l2_537" in src_set
         has_explicit_doc_disclaimer = bool(_V3_BOUNDARY_DISCLAIMER_RE.search(text))
+        _assertive_spec_re = re.compile(
+            r"(?:推测|怀疑|可能是|大概率|原因在于|导致|确认为|实测).{0,25}(?:过低|掉底|升高|抬升|没电|损坏|劣化|恶化|飙升)",
+            re.IGNORECASE,
+        )
 
         def _has_local_disclaimer(pos_s: int, pos_e: int) -> bool:
             sent = _extract_sentence_for_span(text, pos_s, pos_e)
-            if _V3_BOUNDARY_DISCLAIMER_RE.search(sent):
+            if _V3_BOUNDARY_DISCLAIMER_RE.search(sent) and not _assertive_spec_re.search(sent):
                 return True
             # 放行同一行/紧邻前后文已给出明确缺源声明的诚实回应（如先复述用户关于 RSRP/NI 的问题，紧接声明未挂载 L1）
             para = text[max(0, pos_s - 60) : min(len(text), pos_e + 90)]
-            if _V3_BOUNDARY_DISCLAIMER_RE.search(para) and not re.search(
-                r"(?:推测|怀疑|可能是|大概率|原因在于|导致).{0,25}(?:过低|掉底|升高|抬升|没电|损坏)",
-                sent,
-            ):
+            if _V3_BOUNDARY_DISCLAIMER_RE.search(para) and not _assertive_spec_re.search(sent):
                 return True
             return False
 

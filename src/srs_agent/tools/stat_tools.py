@@ -192,6 +192,28 @@ _DEFAULT_CONFOUNDER_CANDIDATES: tuple[str, ...] = (
     "srsUeNiDb",
 )
 
+# V-68 (W3-F1 T1): 无论调用方是否显式指定 candidate_confounders，始终并入当前视图存在的核心强弱场/带宽混杂列
+_CORE_FIELD_CONFOUNDERS: tuple[str, ...] = (
+    "preSinr",
+    "preSinr_round_p50",
+    "spfPreSinr",
+    "usrRsrp",
+    "usrRsrp_round_dbm",
+    "freqUserRbNum",
+)
+
+_PSEUDO_NON_MEASUREMENT_UNITS_LOWER: frozenset[str] = frozenset(
+    {"raw", "id", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "none", "null"}
+)
+
+
+def _sanitize_display_unit(unit: str | None) -> str:
+    """剥离伪单位（raw/id/flag/enum 等非物理量纲），防止泄漏至 ClaimableMetric 与摘要。"""
+    u = str(unit or "").strip()
+    if u.lower() in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER:
+        return ""
+    return u
+
 _CATEGORICAL_CONFOUNDER_LOWER: frozenset[str] = frozenset(
     {
         "bwpid",
@@ -771,7 +793,8 @@ def _detect_is_dbm(rt: ToolRuntime, col: str, view: str, explicit: bool | None) 
 
 def _get_field_unit_safe(rt: ToolRuntime, col: str, view: str) -> str:
     st = _source_type_for_view(view)
-    return rt.catalog.get_field_unit(col, st) or rt.catalog.get_field_unit(col, "l1_srs") or ""
+    u = rt.catalog.get_field_unit(col, st) or rt.catalog.get_field_unit(col, "l1_srs") or ""
+    return _sanitize_display_unit(u)
 
 
 def _get_sentinels_set(rt: ToolRuntime, col: str, view: str) -> set[float]:
@@ -812,7 +835,7 @@ def _make_claim(
     return ClaimableMetric(
         metric_path=path,
         value=clean_val,
-        unit=unit,
+        unit=_sanitize_display_unit(unit),
         label=label,
         is_exact_ratio=is_exact_ratio,
         coverage_status=coverage_status,
@@ -1204,10 +1227,11 @@ def _exec_compare_groups(
                 coverage_status=cov_status,
             )
 
+    _du_sfx = f" {diff_unit}" if diff_unit else ""
     highlights = (
         f"compare_groups({real_metric}, {label_b} vs {label_a}): "
-        f"N_A={n_a}, N_B={n_b}, P50={st_a['p50']}→{st_b['p50']} (Δ={diff_p50} {diff_unit}), "
-        f"{mean_label}={st_a['mean']}→{st_b['mean']} (Δ={diff_mean} {diff_unit}, 95% CI [{ci_low}, {ci_high}]), "
+        f"N_A={n_a}, N_B={n_b}, P50={st_a['p50']}→{st_b['p50']} (Δ={diff_p50}{_du_sfx}), "
+        f"{mean_label}={st_a['mean']}→{st_b['mean']} (Δ={diff_mean}{_du_sfx}, 95% CI [{ci_low}, {ci_high}]), "
         f"MW p={mw_p}, Cliff's δ={cliffs_d}, KS D={ks_d}"
     )
     if simpson_reversal:
@@ -1342,6 +1366,12 @@ def _exec_audit_confounders(
                 for c in cand_raw
                 if (rc := _resolve_col_name(str(c), col_types)) is not None
             ]
+            # V-68 (W3-F1 T1): 即使显式指定 candidate_confounders（如 ["srsUeNiDb"]），
+            # 仍强制并入当前视图存在的核心强弱场/带宽混杂列，防止漏检 preSinr 辛普森反转
+            for core_c in _CORE_FIELD_CONFOUNDERS:
+                rc = _resolve_col_name(core_c, col_types)
+                if rc is not None and (real_target is None or rc.lower() != real_target.lower()):
+                    candidates.append(rc)
         else:
             candidates = [
                 rc
@@ -1363,30 +1393,35 @@ def _exec_audit_confounders(
         imbalanced_confounders: list[str] = []
         confounders_checked: list[str] = []
 
-        for col in candidates:
+        def _audit_single_confounder(
+            cur_view: str,
+            cur_col_types: dict[str, str],
+            cur_where_a: str,
+            cur_where_b: str,
+            col: str,
+        ) -> dict[str, Any] | None:
             cq = sql_ident(col)
-            dtype = col_types[col]
+            dtype = cur_col_types[col]
             is_num_type = _is_numeric_duckdb_type(dtype)
             is_cat_hint = col.lower() in _CATEGORICAL_CONFOUNDER_LOWER or not is_num_type
 
             rows_a = [
                 r[0]
                 for r in con.execute(
-                    f"SELECT {cq} FROM {view} WHERE ({where_a}) AND {cq} IS NOT NULL"
+                    f"SELECT {cq} FROM {cur_view} WHERE ({cur_where_a}) AND {cq} IS NOT NULL"
                 ).fetchall()
             ]
             rows_b = [
                 r[0]
                 for r in con.execute(
-                    f"SELECT {cq} FROM {view} WHERE ({where_b}) AND {cq} IS NOT NULL"
+                    f"SELECT {cq} FROM {cur_view} WHERE ({cur_where_b}) AND {cq} IS NOT NULL"
                 ).fetchall()
             ]
             if not rows_a or not rows_b:
-                continue
+                return None
 
-            confounders_checked.append(col)
-            sent_c = _get_sentinels_set(rt, col, view)
-            is_dbm_c = _detect_is_dbm(rt, col, view, None)
+            sent_c = _get_sentinels_set(rt, col, cur_view)
+            is_dbm_c = _detect_is_dbm(rt, col, cur_view, None)
 
             smd_val: float | None = None
             ks_d_val: float | None = None
@@ -1448,33 +1483,36 @@ def _exec_audit_confounders(
                 if tvd_val >= tvd_threshold or max_prop_delta >= tvd_threshold:
                     imbalanced = True
 
-            if imbalanced:
-                imbalanced_confounders.append(col)
+            return {
+                "column": col,
+                "kind": "categorical" if (is_cat_hint and not is_num_type) else ("discrete_numeric" if len(uniq_vals) <= 20 else "numeric"),
+                "n_a": len(rows_a),
+                "n_b": len(rows_b),
+                "mean_a": mean_a_c,
+                "mean_b": mean_b_c,
+                "smd": smd_val,
+                "ks_d": ks_d_val,
+                "ks_p": ks_p_val,
+                "tvd": tvd_val,
+                "max_prop_delta": max_prop_delta,
+                "imbalanced": imbalanced,
+                "_score": round(imbalance_score, 4),
+            }
 
-            confounder_details.append(
-                {
-                    "column": col,
-                    "kind": "categorical" if (is_cat_hint and not is_num_type) else ("discrete_numeric" if len(uniq_vals) <= 20 else "numeric"),
-                    "n_a": len(rows_a),
-                    "n_b": len(rows_b),
-                    "mean_a": mean_a_c,
-                    "mean_b": mean_b_c,
-                    "smd": smd_val,
-                    "ks_d": ks_d_val,
-                    "ks_p": ks_p_val,
-                    "tvd": tvd_val,
-                    "max_prop_delta": max_prop_delta,
-                    "imbalanced": imbalanced,
-                    "_score": imbalance_score,
-                }
-            )
+        for col in candidates:
+            detail = _audit_single_confounder(view, col_types, where_a, where_b, col)
+            if detail is None:
+                continue
+            confounders_checked.append(col)
+            confounder_details.append(detail)
 
-        # 按失衡严重度降序排列
-        confounder_details.sort(key=lambda d: (1 if d["imbalanced"] else 0, d["_score"]), reverse=True)
+        # 按失衡严重度降序排列（Python Timsort 稳定：精确并列时保留原序，确保 freqUserRbNum 精确并列时胜出）
+        confounder_details.sort(key=lambda d: (1 if d["imbalanced"] else 0, round(float(d["_score"]), 4)), reverse=True)
+        imbalanced_confounders = [d["column"] for d in confounder_details if d["imbalanced"]]
         for d in confounder_details:
             d.pop("_score", None)
 
-        # 若指定了 target_metric，执行辛普森悖论分层反转审计
+        # 若指定了 target_metric（或回退探测出主 KPI），执行辛普森悖论分层反转审计
         simpson_reversal = False
         strata_summary: list[dict[str, Any]] = []
         eff_strata_col: str | None = real_strata_req
@@ -1483,168 +1521,339 @@ def _exec_audit_confounders(
         stratified_diff_p50: float | None = None
         stratified_diff_mean: float | None = None
         target_unit = ""
+        strat_sample_size = n_total
+        companion_l1_simpson: dict[str, Any] | None = None
 
-        # 若未显式指定 target_metric 但检出强弱场混杂因子失衡，自动探测默认主 KPI 以完成辛普森悖论分层反转审计
-        if real_target is None and not target_metric_raw:
+        # V-68 (W3-F1 T1): 无论是否传入了不可解析的跨层 target_metric（如在 L1 视图传 L2 指标），
+        # 只要 real_target 为空且检出强弱场混杂因子失衡，即自动回退主 KPI 完成辛普森反转审计
+        if real_target is None:
             _field_conf_lower = {"presinr", "presinr_round_p50", "spfpresinr"}
             if any(c.lower() in _field_conf_lower for c in imbalanced_confounders):
-                for _fallback_kpi in ("postSinrPerUe[0]", "postSinr", "instBfSinrGain[0]"):
+                for _fallback_kpi in ("postSinrPerUe[0]", "postSinr", "instBfSinrGain[0]", "bfgain_min_stream_val"):
                     _cand_t = _resolve_col_name(_fallback_kpi, col_types)
                     if _cand_t and _is_numeric_duckdb_type(col_types[_cand_t]):
                         real_target = _cand_t
                         break
 
+        def _run_stratified_check(
+            cur_view: str,
+            cur_col_types: dict[str, str],
+            cur_where_a: str,
+            cur_where_b: str,
+            cur_target: str,
+            cur_strata: str,
+        ) -> dict[str, Any] | None:
+            cur_target_is_dbm = _detect_is_dbm(rt, cur_target, cur_view, None)
+            cur_target_unit = _get_field_unit_safe(rt, cur_target, cur_view) or ("dBm" if cur_target_is_dbm else "")
+            cur_target_sent = _get_sentinels_set(rt, cur_target, cur_view)
+            tq = sql_ident(cur_target)
+            sq = sql_ident(cur_strata)
+            s_is_num = _is_numeric_duckdb_type(cur_col_types[cur_strata])
+
+            def _fetch_target_strata(where_frag: str) -> list[tuple[float, Any]]:
+                qrows = con.execute(
+                    f"SELECT TRY_CAST({tq} AS DOUBLE), {sq} FROM {cur_view} "
+                    f"WHERE ({where_frag}) AND {tq} IS NOT NULL AND {sq} IS NOT NULL"
+                ).fetchall()
+                out_pairs: list[tuple[float, Any]] = []
+                for tv, sv in qrows:
+                    if tv is None:
+                        continue
+                    fv = float(tv)
+                    if not math.isfinite(fv) or (cur_target_sent and fv in cur_target_sent):
+                        continue
+                    if cur_target_is_dbm and not (LINEAR_POWER_MIN_DBM <= fv <= LINEAR_POWER_MAX_DBM):
+                        continue
+                    out_pairs.append((fv, sv))
+                return out_pairs
+
+            pairs_a = _fetch_target_strata(cur_where_a)
+            pairs_b = _fetch_target_strata(cur_where_b)
+            if not pairs_a or not pairs_b:
+                return None
+
+            all_va = [p[0] for p in pairs_a]
+            all_vb = [p[0] for p in pairs_b]
+            sa_all = sorted(all_va)
+            sb_all = sorted(all_vb)
+            overall_p50_a = quantile_linear(sa_all, 0.5)
+            overall_p50_b = quantile_linear(sb_all, 0.5)
+            overall_mean_a = rf_linear_power_mean(all_va) if cur_target_is_dbm else (sum(all_va) / len(all_va))
+            overall_mean_b = rf_linear_power_mean(all_vb) if cur_target_is_dbm else (sum(all_vb) / len(all_vb))
+            ov_dp = round(overall_p50_b - overall_p50_a, 4)
+            ov_dm = round(overall_mean_b - overall_mean_a, 4) if (overall_mean_a is not None and overall_mean_b is not None) else None
+
+            # 连续高基数分层列按四分位分桶，低基数直接按精确值分层
+            all_s_raw = [p[1] for p in pairs_a] + [p[1] for p in pairs_b]
+            uniq_s = {str(x) for x in all_s_raw}
+            bin_edges: list[float] | None = None
+            if s_is_num and len(uniq_s) > 8:
+                s_nums = sorted(float(x) for x in all_s_raw if math.isfinite(float(x)))
+                if len(s_nums) >= 8:
+                    bin_edges = [
+                        quantile_linear(s_nums, 0.25),
+                        quantile_linear(s_nums, 0.50),
+                        quantile_linear(s_nums, 0.75),
+                    ]
+
+            def _stratum_label(sv: Any) -> str:
+                if bin_edges is None:
+                    return str(sv)
+                fv = float(sv)
+                if fv <= bin_edges[0]:
+                    return f"Q1(<={bin_edges[0]:.2f})"
+                if fv <= bin_edges[1]:
+                    return f"Q2({bin_edges[0]:.2f}~{bin_edges[1]:.2f}]"
+                if fv <= bin_edges[2]:
+                    return f"Q3({bin_edges[1]:.2f}~{bin_edges[2]:.2f}]"
+                return f"Q4(>{bin_edges[2]:.2f})"
+
+            ga_map: dict[str, list[float]] = collections.defaultdict(list)
+            gb_map: dict[str, list[float]] = collections.defaultdict(list)
+            for tv, sv in pairs_a:
+                ga_map[_stratum_label(sv)].append(tv)
+            for tv, sv in pairs_b:
+                gb_map[_stratum_label(sv)].append(tv)
+
+            cur_strata_summary: list[dict[str, Any]] = []
+            w_tot = 0.0
+            dp_acc = 0.0
+            dm_acc = 0.0
+            rev_w_p50 = 0.0
+            rev_c_p50 = 0
+            rev_w_mean = 0.0
+            rev_c_mean = 0
+            for sk in sorted(set(ga_map.keys()) & set(gb_map.keys())):
+                va_s = ga_map[sk]
+                vb_s = gb_map[sk]
+                if len(va_s) < 2 or len(vb_s) < 2:
+                    continue
+                p50_a_s = quantile_linear(sorted(va_s), 0.5)
+                p50_b_s = quantile_linear(sorted(vb_s), 0.5)
+                m_a_s = rf_linear_power_mean(va_s) if cur_target_is_dbm else (sum(va_s) / len(va_s))
+                m_b_s = rf_linear_power_mean(vb_s) if cur_target_is_dbm else (sum(vb_s) / len(vb_s))
+                dp_s = round(p50_b_s - p50_a_s, 4)
+                dm_s = round(m_b_s - m_a_s, 4) if (m_a_s is not None and m_b_s is not None) else dp_s
+                w_s = float(len(va_s) + len(vb_s))
+                w_tot += w_s
+                dp_acc += w_s * dp_s
+                dm_acc += w_s * dm_s
+                if ov_dp is not None and abs(ov_dp) > 1e-6 and (dp_s * ov_dp < 0):
+                    rev_w_p50 += w_s
+                    rev_c_p50 += 1
+                if ov_dm is not None and abs(ov_dm) > 1e-6 and (dm_s * ov_dm < 0):
+                    rev_w_mean += w_s
+                    rev_c_mean += 1
+                cur_strata_summary.append(
+                    {
+                        "stratum": sk,
+                        "n_a": len(va_s),
+                        "n_b": len(vb_s),
+                        "p50_a": round(p50_a_s, 4),
+                        "p50_b": round(p50_b_s, 4),
+                        "mean_a": _round_opt(m_a_s, 4),
+                        "mean_b": _round_opt(m_b_s, 4),
+                        "diff_p50": dp_s,
+                        "diff_mean": dm_s,
+                    }
+                )
+
+            st_dp: float | None = None
+            st_dm: float | None = None
+            is_rev = False
+            if w_tot > 0:
+                st_dp = round(dp_acc / w_tot, 4)
+                st_dm = round(dm_acc / w_tot, 4)
+                n_st = len(cur_strata_summary)
+                maj_cnt = max(1, (n_st + 1) // 2)
+                p50_rev = (
+                    ov_dp is not None
+                    and abs(ov_dp) > 1e-6
+                    and abs(st_dp) > 1e-6
+                    and (st_dp * ov_dp < 0)
+                    and rev_w_p50 > 0.5 * w_tot
+                    and rev_c_p50 >= maj_cnt
+                )
+                mean_rev = (
+                    ov_dm is not None
+                    and abs(ov_dm) > 1e-6
+                    and abs(st_dm) > 1e-6
+                    and (st_dm * ov_dm < 0)
+                    and rev_w_mean > 0.5 * w_tot
+                    and rev_c_mean >= maj_cnt
+                )
+                is_rev = bool(p50_rev or mean_rev)
+
+            return {
+                "strata_col": cur_strata,
+                "target_metric": cur_target,
+                "target_unit": cur_target_unit,
+                "overall_diff_p50": ov_dp,
+                "overall_diff_mean": ov_dm,
+                "stratified_diff_p50": st_dp,
+                "stratified_diff_mean": st_dm,
+                "strata_summary": cur_strata_summary,
+                "simpson_reversal": is_rev,
+                "n_total": len(pairs_a) + len(pairs_b),
+            }
+
         if real_target:
             target_is_dbm = _detect_is_dbm(rt, real_target, view, None)
             target_unit = _get_field_unit_safe(rt, real_target, view) or ("dBm" if target_is_dbm else "")
-            target_sent = _get_sentinels_set(rt, real_target, view)
 
-            if eff_strata_col is None:
-                if imbalanced_confounders:
-                    eff_strata_col = imbalanced_confounders[0]
-                elif confounders_checked:
-                    eff_strata_col = confounders_checked[0]
+            # V-68 (W3-F1 T1): 按 [请求 strata_col, *按失衡严重度排序的 imbalanced_confounders] 依次分层扫描；
+            # 任一候选触发辛普森反转即锁定该胜出分层列，杜绝单列盲区
+            strata_candidates: list[str] = []
+            seen_st: set[str] = set()
+            for sc in ([real_strata_req] if real_strata_req else []) + list(imbalanced_confounders):
+                if sc and sc in col_types and sc.lower() != real_target.lower() and sc.lower() not in seen_st:
+                    seen_st.add(sc.lower())
+                    strata_candidates.append(sc)
+            if not strata_candidates and confounders_checked:
+                for sc in confounders_checked:
+                    if sc in col_types and sc.lower() != real_target.lower():
+                        strata_candidates.append(sc)
+                        break
 
-            if eff_strata_col:
-                tq = sql_ident(real_target)
-                sq = sql_ident(eff_strata_col)
-                s_is_num = _is_numeric_duckdb_type(col_types[eff_strata_col])
+            first_res: dict[str, Any] | None = None
+            winning_res: dict[str, Any] | None = None
+            for sc in strata_candidates:
+                res_sc = _run_stratified_check(view, col_types, where_a, where_b, real_target, sc)
+                if res_sc is None:
+                    continue
+                if first_res is None:
+                    first_res = res_sc
+                if res_sc["simpson_reversal"]:
+                    winning_res = res_sc
+                    break
 
-                def _fetch_target_strata(where_frag: str) -> list[tuple[float, Any]]:
-                    qrows = con.execute(
-                        f"SELECT TRY_CAST({tq} AS DOUBLE), {sq} FROM {view} "
-                        f"WHERE ({where_frag}) AND {tq} IS NOT NULL AND {sq} IS NOT NULL"
-                    ).fetchall()
-                    out_pairs: list[tuple[float, Any]] = []
-                    for tv, sv in qrows:
-                        if tv is None:
-                            continue
-                        fv = float(tv)
-                        if not math.isfinite(fv) or (target_sent and fv in target_sent):
-                            continue
-                        if target_is_dbm and not (LINEAR_POWER_MIN_DBM <= fv <= LINEAR_POWER_MAX_DBM):
-                            continue
-                        out_pairs.append((fv, sv))
-                    return out_pairs
+            chosen_res = winning_res or first_res
+            if chosen_res is not None:
+                eff_strata_col = chosen_res["strata_col"]
+                target_unit = chosen_res["target_unit"] or target_unit
+                overall_diff_p50 = chosen_res["overall_diff_p50"]
+                overall_diff_mean = chosen_res["overall_diff_mean"]
+                stratified_diff_p50 = chosen_res["stratified_diff_p50"]
+                stratified_diff_mean = chosen_res["stratified_diff_mean"]
+                strata_summary = chosen_res["strata_summary"]
+                simpson_reversal = bool(chosen_res["simpson_reversal"])
+                if simpson_reversal:
+                    limitations.append(
+                        f"[SIMPSON_PARADOX] 目标指标 {real_target} 总体差值(P50={overall_diff_p50}, Mean={overall_diff_mean}) "
+                        f"与按 {eff_strata_col} 分层加权差值(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) "
+                        "发生方向反转！严禁直接依据未分层总体均值下达优劣定论。"
+                    )
+            elif eff_strata_col is None and strata_candidates:
+                eff_strata_col = strata_candidates[0]
 
-                pairs_a = _fetch_target_strata(where_a)
-                pairs_b = _fetch_target_strata(where_b)
+        # V-68 (W3-F1 T1): 当在 L2 视图 (v_l2_537_valid / v_l2_537_tti) 上审计且同库存在 L1 (v_l1_srs_valid) 时，
+        # 自动执行伴随 L1 preSinr -> postSinrPerUe[0]/postSinr 辛普森反转检查，防止纯 L2 审计漏报强弱场混杂！
+        if view in ("v_l2_537_valid", "v_l2_537_tti") and not simpson_reversal and _view_exists(con, "v_l1_srs_valid"):
+            l1_view = "v_l1_srs_valid"
+            l1_col_types = _describe_view_cols(con, l1_view)
+            l1_pre_col: str | None = None
+            for _cand_pre in ("preSinr", "preSinr_round_p50", "spfPreSinr"):
+                _rc_pre = _resolve_col_name(_cand_pre, l1_col_types)
+                if _rc_pre and _is_numeric_duckdb_type(l1_col_types[_rc_pre]):
+                    l1_pre_col = _rc_pre
+                    break
+            l1_target_col: str | None = None
+            for _cand_tgt in ("postSinrPerUe[0]", "postSinr", "instBfSinrGain[0]"):
+                _rc_tgt = _resolve_col_name(_cand_tgt, l1_col_types)
+                if _rc_tgt and _is_numeric_duckdb_type(l1_col_types[_rc_tgt]):
+                    l1_target_col = _rc_tgt
+                    break
 
-                if pairs_a and pairs_b:
-                    all_va = [p[0] for p in pairs_a]
-                    all_vb = [p[0] for p in pairs_b]
-                    sa_all = sorted(all_va)
-                    sb_all = sorted(all_vb)
-                    overall_p50_a = quantile_linear(sa_all, 0.5)
-                    overall_p50_b = quantile_linear(sb_all, 0.5)
-                    overall_mean_a = rf_linear_power_mean(all_va) if target_is_dbm else (sum(all_va) / len(all_va))
-                    overall_mean_b = rf_linear_power_mean(all_vb) if target_is_dbm else (sum(all_vb) / len(all_vb))
-                    overall_diff_p50 = round(overall_p50_b - overall_p50_a, 4)
-                    if overall_mean_a is not None and overall_mean_b is not None:
-                        overall_diff_mean = round(overall_mean_b - overall_mean_a, 4)
+            l1_where_a: str | None = None
+            l1_where_b: str | None = None
+            if group_a_raw and group_b_raw:
+                try:
+                    _wa = validate_where_fragment(str(group_a_raw), view=l1_view)
+                    _wb = validate_where_fragment(str(group_b_raw), view=l1_view)
+                    _ca = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wa})").fetchone()
+                    _cb = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wb})").fetchone()
+                    if _ca and _cb and int(_ca[0] or 0) > 0 and int(_cb[0] or 0) > 0:
+                        l1_where_a, l1_where_b = _wa, _wb
+                except Exception:
+                    l1_where_a, l1_where_b = None, None
+            if l1_where_a is None or l1_where_b is None:
+                l1_gcol: str | None = None
+                if "role_arm" in l1_col_types:
+                    try:
+                        _arms = [
+                            str(r[0])
+                            for r in con.execute(
+                                f"SELECT DISTINCT CAST(role_arm AS VARCHAR) FROM {l1_view} WHERE role_arm IS NOT NULL"
+                            ).fetchall()
+                        ]
+                        if "A" in _arms and "B" in _arms:
+                            l1_gcol = "role_arm"
+                    except Exception:
+                        pass
+                if l1_gcol is None and "dataset_id" in l1_col_types and len(dataset_ids) >= 2:
+                    l1_gcol = "dataset_id"
+                if l1_gcol:
+                    _gq = sql_ident(l1_gcol)
+                    try:
+                        _dvals = [
+                            str(r[0])
+                            for r in con.execute(
+                                f"SELECT DISTINCT CAST({_gq} AS VARCHAR) FROM {l1_view} WHERE {_gq} IS NOT NULL ORDER BY 1 LIMIT 8"
+                            ).fetchall()
+                        ]
+                        if "A" in _dvals and "B" in _dvals:
+                            _va, _vb = "A", "B"
+                        elif len(_dvals) >= 2:
+                            _va, _vb = _dvals[0], _dvals[1]
+                        else:
+                            _va, _vb = None, None
+                        if _va is not None and _vb is not None:
+                            l1_where_a = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_va.replace(chr(39), chr(39)*2)}'", view=l1_view)
+                            l1_where_b = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_vb.replace(chr(39), chr(39)*2)}'", view=l1_view)
+                    except Exception:
+                        l1_where_a, l1_where_b = None, None
 
-                    # 连续高基数分层列按四分位分桶，低基数直接按精确值分层
-                    all_s_raw = [p[1] for p in pairs_a] + [p[1] for p in pairs_b]
-                    uniq_s = {str(x) for x in all_s_raw}
-                    bin_edges: list[float] | None = None
-                    if s_is_num and len(uniq_s) > 8:
-                        s_nums = sorted(float(x) for x in all_s_raw if math.isfinite(float(x)))
-                        if len(s_nums) >= 8:
-                            bin_edges = [
-                                quantile_linear(s_nums, 0.25),
-                                quantile_linear(s_nums, 0.50),
-                                quantile_linear(s_nums, 0.75),
-                            ]
+            if l1_pre_col and l1_target_col and l1_where_a and l1_where_b:
+                l1_res = _run_stratified_check(l1_view, l1_col_types, l1_where_a, l1_where_b, l1_target_col, l1_pre_col)
+                if l1_res and l1_res["simpson_reversal"]:
+                    l1_pre_detail = _audit_single_confounder(l1_view, l1_col_types, l1_where_a, l1_where_b, l1_pre_col)
+                    if l1_pre_detail is not None:
+                        l1_pre_detail.pop("_score", None)
+                        l1_pre_detail["imbalanced"] = True
+                        l1_pre_detail["source_view"] = l1_view
+                        if not any(d["column"].lower() == l1_pre_col.lower() for d in confounder_details):
+                            confounder_details.insert(0, l1_pre_detail)
+                    if not any(c.lower() == l1_pre_col.lower() for c in confounders_checked):
+                        confounders_checked.append(l1_pre_col)
+                    if not any(c.lower() == l1_pre_col.lower() for c in imbalanced_confounders):
+                        imbalanced_confounders.insert(0, l1_pre_col)
 
-                    def _stratum_label(sv: Any) -> str:
-                        if bin_edges is None:
-                            return str(sv)
-                        fv = float(sv)
-                        if fv <= bin_edges[0]:
-                            return f"Q1(<={bin_edges[0]:.2f})"
-                        if fv <= bin_edges[1]:
-                            return f"Q2({bin_edges[0]:.2f}~{bin_edges[1]:.2f}]"
-                        if fv <= bin_edges[2]:
-                            return f"Q3({bin_edges[1]:.2f}~{bin_edges[2]:.2f}]"
-                        return f"Q4(>{bin_edges[2]:.2f})"
-
-                    ga_map: dict[str, list[float]] = collections.defaultdict(list)
-                    gb_map: dict[str, list[float]] = collections.defaultdict(list)
-                    for tv, sv in pairs_a:
-                        ga_map[_stratum_label(sv)].append(tv)
-                    for tv, sv in pairs_b:
-                        gb_map[_stratum_label(sv)].append(tv)
-
-                    w_tot = 0.0
-                    dp_acc = 0.0
-                    dm_acc = 0.0
-                    rev_w_p50 = 0.0
-                    rev_c_p50 = 0
-                    rev_w_mean = 0.0
-                    rev_c_mean = 0
-                    for sk in sorted(set(ga_map.keys()) & set(gb_map.keys())):
-                        va_s = ga_map[sk]
-                        vb_s = gb_map[sk]
-                        if len(va_s) < 2 or len(vb_s) < 2:
-                            continue
-                        p50_a_s = quantile_linear(sorted(va_s), 0.5)
-                        p50_b_s = quantile_linear(sorted(vb_s), 0.5)
-                        m_a_s = rf_linear_power_mean(va_s) if target_is_dbm else (sum(va_s) / len(va_s))
-                        m_b_s = rf_linear_power_mean(vb_s) if target_is_dbm else (sum(vb_s) / len(vb_s))
-                        dp_s = round(p50_b_s - p50_a_s, 4)
-                        dm_s = round(m_b_s - m_a_s, 4) if (m_a_s is not None and m_b_s is not None) else dp_s
-                        w_s = float(len(va_s) + len(vb_s))
-                        w_tot += w_s
-                        dp_acc += w_s * dp_s
-                        dm_acc += w_s * dm_s
-                        if overall_diff_p50 is not None and abs(overall_diff_p50) > 1e-6 and (dp_s * overall_diff_p50 < 0):
-                            rev_w_p50 += w_s
-                            rev_c_p50 += 1
-                        if overall_diff_mean is not None and abs(overall_diff_mean) > 1e-6 and (dm_s * overall_diff_mean < 0):
-                            rev_w_mean += w_s
-                            rev_c_mean += 1
-                        strata_summary.append(
-                            {
-                                "stratum": sk,
-                                "n_a": len(va_s),
-                                "n_b": len(vb_s),
-                                "p50_a": round(p50_a_s, 4),
-                                "p50_b": round(p50_b_s, 4),
-                                "mean_a": _round_opt(m_a_s, 4),
-                                "mean_b": _round_opt(m_b_s, 4),
-                                "diff_p50": dp_s,
-                                "diff_mean": dm_s,
-                            }
-                        )
-
-                    if w_tot > 0:
-                        stratified_diff_p50 = round(dp_acc / w_tot, 4)
-                        stratified_diff_mean = round(dm_acc / w_tot, 4)
-                        n_st = len(strata_summary)
-                        maj_cnt = max(1, (n_st + 1) // 2)
-                        p50_rev = (
-                            overall_diff_p50 is not None
-                            and abs(overall_diff_p50) > 1e-6
-                            and abs(stratified_diff_p50) > 1e-6
-                            and (stratified_diff_p50 * overall_diff_p50 < 0)
-                            and rev_w_p50 > 0.5 * w_tot
-                            and rev_c_p50 >= maj_cnt
-                        )
-                        mean_rev = (
-                            overall_diff_mean is not None
-                            and abs(overall_diff_mean) > 1e-6
-                            and abs(stratified_diff_mean) > 1e-6
-                            and (stratified_diff_mean * overall_diff_mean < 0)
-                            and rev_w_mean > 0.5 * w_tot
-                            and rev_c_mean >= maj_cnt
-                        )
-                        simpson_reversal = bool(p50_rev or mean_rev)
-                        if simpson_reversal:
-                            limitations.append(
-                                f"[SIMPSON_PARADOX] 目标指标 {real_target} 总体差值(P50={overall_diff_p50}, Mean={overall_diff_mean}) "
-                                f"与按 {eff_strata_col} 分层加权差值(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) "
-                                "发生方向反转！严禁直接依据未分层总体均值下达优劣定论。"
-                            )
+                    simpson_reversal = True
+                    eff_strata_col = l1_pre_col
+                    real_target = l1_target_col
+                    target_unit = l1_res["target_unit"]
+                    overall_diff_p50 = l1_res["overall_diff_p50"]
+                    overall_diff_mean = l1_res["overall_diff_mean"]
+                    stratified_diff_p50 = l1_res["stratified_diff_p50"]
+                    stratified_diff_mean = l1_res["stratified_diff_mean"]
+                    strata_summary = l1_res["strata_summary"]
+                    strat_sample_size = l1_res["n_total"]
+                    companion_l1_simpson = {
+                        "view": l1_view,
+                        "target_metric": l1_target_col,
+                        "strata_col": l1_pre_col,
+                        "overall_diff_p50": overall_diff_p50,
+                        "overall_diff_mean": overall_diff_mean,
+                        "stratified_diff_p50": stratified_diff_p50,
+                        "stratified_diff_mean": stratified_diff_mean,
+                        "n_total": l1_res["n_total"],
+                    }
+                    limitations.append(
+                        f"[SIMPSON_PARADOX] 伴随 L1 ({l1_view}) 审计检出目标指标 {l1_target_col} 总体差值"
+                        f"(P50={overall_diff_p50}, Mean={overall_diff_mean}) 与按 {l1_pre_col} 分层加权差值"
+                        f"(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) 发生方向反转！"
+                        "严禁直接依据未分层总体均值下达优劣定论。"
+                    )
 
     if imbalanced_confounders:
         limitations.append(
@@ -1685,8 +1894,10 @@ def _exec_audit_confounders(
         "audit_event": audit_event,
         "rows": confounder_details,
     }
+    if companion_l1_simpson is not None:
+        summary_dict["companion_l1_simpson"] = companion_l1_simpson
 
-    diff_u = "dB" if target_unit.lower() == "dbm" else target_unit
+    diff_u = "dB" if target_unit.lower() == "dbm" else _sanitize_display_unit(target_unit)
     claims["$.confounders_checked_cnt"] = _make_claim(
         path="$.confounders_checked_cnt",
         value=len(confounders_checked),
@@ -1744,7 +1955,7 @@ def _exec_audit_confounders(
                     unit=diff_u,
                     label=clbl,
                     digest=digest,
-                    sample_size=n_total,
+                    sample_size=strat_sample_size,
                     coverage_status=cov_status,
                 )
         for st_item in strata_summary[:3]:
@@ -3038,6 +3249,7 @@ def _select_top_claims(
     for k, cm in ordered[:max_claims]:
         out[k] = cm.model_copy(
             update={
+                "unit": _sanitize_display_unit(cm.unit),
                 "provenance_kind": "stat_tool",
                 "sql_or_op_digest": digest,
                 "sample_size": cm.sample_size if cm.sample_size is not None else default_sample_size,
@@ -4065,6 +4277,48 @@ def _exec_domain_workflow(
         norm_summary["child_chart_refs"] = child_refs
         norm_summary["child_chart_artifact_ids"] = child_ids
         norm_summary["chart_artifact_ids"] = child_ids
+        _joint_wl = delegated.summary_dict.get("queried_entity_whitelist")
+        if not isinstance(_joint_wl, dict):
+            _joint_wl = {}
+            _ds_map = delegated.summary_dict.get("datasets")
+            if isinstance(_ds_map, dict):
+                _wl_sets: dict[str, list[Any]] = {
+                    "ambr": [],
+                    "crnti": [],
+                    "cell_key": [],
+                    "bwpId": [],
+                    "wall_time_hms": [],
+                }
+                _wl_seen: dict[str, set[str]] = {k: set() for k in _wl_sets}
+
+                def _wl_add(bk: str, rv: Any) -> None:
+                    if rv is None or isinstance(rv, bool):
+                        return
+                    s = str(rv).strip()
+                    if s and s not in _wl_seen[bk] and len(_wl_sets[bk]) < 500:
+                        _wl_seen[bk].add(s)
+                        _wl_sets[bk].append(rv)
+
+                for _dobj in _ds_map.values():
+                    if not isinstance(_dobj, dict):
+                        continue
+                    for _ak, _ainfo in ((_dobj.get("ambr_mapping") or {}).get("ambrs") or {}).items():
+                        _wl_add("ambr", _ak)
+                        if isinstance(_ainfo, dict):
+                            for _ck in _ainfo.get("crnti_list") or []:
+                                _wl_add("crnti", _ck)
+                            for _tf in ("start_time", "end_time"):
+                                _mt = re.search(r"\b(\d{1,2}:\d{2}:\d{2})\b", str(_ainfo.get(_tf) or ""))
+                                if _mt:
+                                    _wl_add("wall_time_hms", ":".join(p.zfill(2) for p in _mt.group(1).split(":")))
+                    for _sa in (_dobj.get("l1_summary") or {}).values():
+                        if isinstance(_sa, dict):
+                            for _cell in _sa.get("cells") or []:
+                                _wl_add("cell_key", _cell)
+                            for _bwp in _sa.get("bwp_values") or []:
+                                _wl_add("bwpId", _bwp)
+                _joint_wl = {k: v for k, v in _wl_sets.items() if v}
+        norm_summary["queried_entity_whitelist"] = dict(_joint_wl)
         norm_claims = _select_top_claims(
             delegated.claimable_metrics,
             digest=digest,
@@ -4076,6 +4330,11 @@ def _exec_domain_workflow(
                 "mean_schrank",
                 "on_ratio",
                 "total_ambr_count",
+                "instbfsinrgain",
+                "chereliarho",
+                "usrrsrp",
+                "presinr",
+                "tb0schmcs",
             ),
             max_claims=max(MAX_DOMAIN_WORKFLOW_CLAIMS, len(delegated.claimable_metrics)),
         )
@@ -4258,7 +4517,7 @@ def _exec_domain_workflow(
                 except Exception:
                     pass
                 try:
-                    m_unit = rt.catalog.get_field_unit(rm, "l1_srs") or ""
+                    m_unit = _sanitize_display_unit(rt.catalog.get_field_unit(rm, "l1_srs"))
                     hm_spec = build_heatmap_chart_spec(
                         con,
                         artifact_id="pending",

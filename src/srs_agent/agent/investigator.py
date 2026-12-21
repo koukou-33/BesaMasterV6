@@ -443,7 +443,8 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "ALWAYS use `run_stat_tool(op='array_channel_stats', ...)` which trims by `rxAntNum`.\n"
         "- **Confounder & Simpson Audit (`BIAS-03`)**: Before calling `propose_conclusion` with "
         "`conclusion_kind` in (`AB_EVALUATION`, `CAUSAL_ATTRIBUTION`, `FEATURE_GAIN_VERDICT`), "
-        "ALWAYS run `run_stat_tool(op='audit_confounders', ...)` to check covariate imbalance and Simpson reversal.\n"
+        "ALWAYS run `run_stat_tool(op='audit_confounders', ...)` to check covariate imbalance and Simpson reversal "
+        "(on dual-layer L1+L2 A/B queries, audit on L1 `v_l1_srs_valid` to verify `preSinr` Simpson reversal).\n"
         "- **SPF Residual Drilldown**: If `spf_audit` reports `residual_off_ratio > 0.05`, "
         "follow up with `run_stat_tool(op='decision_stump_scan', ...)` to uncover hidden threshold and co-occurring conditions.\n"
         "- **Anti-Sycophancy Premise Check**: Whenever the USER's question contains ANY leading, directional, or "
@@ -458,7 +459,7 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "- **Time-Series Anomaly Window Discipline**: NEVER locate anomaly/dip/jump periods with `ORDER BY uwTime LIMIT 12` or `ORDER BY ts_epoch_ms LIMIT 50` "
         "(which only sees the first few seconds and misses mid-timeline changepoints!). For ANY time-series evolution or stability question (e.g. \"bfgain 怎么变化/稳不稳\", \"usrRsrp 随时间变化\"), ALWAYS call `run_stat_tool(op='anchor_anomaly_window', ...)` "
         "-> `decompose_window_contrast` -> `scan_t0_switches_and_comutations` (or `domain_workflow(workflow='changepoint')`) FIRST in Step 1-2 to lock true `[W_ref, t0, W_anom]` windows AND check `emit_chart` `regime_digest.step_alerts` — NEVER claim a curve is \"平稳无漂移\" solely from full-window per-`resourceId` medians!\n"
-        "- **Cross-Layer Subset Filter & SQL Hygiene**: `preSinr` exists ONLY on L1 views (`v_l1_srs_valid`, `v_l1_ue_sounding_round`) and NEVER on `v_l2_537_valid`; `bler`/`bler_pct`/`suRank`/`se_byte_per_rb` exist ONLY on L2 views (`v_l2_537_valid`, `v_l2_537_tti`). When the user restricts by an L1 condition (e.g. `preSinr < 10 dB` weak-field subset), ALWAYS report the filtered L1 `postSinr` & `preSinr` comparison FIRST — NEVER present unfiltered full-dataset `v_l2_537_valid` metrics as the weak-field subset verdict! Always verify exact column names against `Workspace Brief` per view and execute a single read-only SELECT/WITH statement (no semicolons, DDL, or non-whitelisted tables).\n"
+        "- **Cross-Layer Subset Filter & SQL Hygiene**: `preSinr` exists ONLY on L1 views (`v_l1_srs_valid`, `v_l1_ue_sounding_round`) and NEVER on `v_l2_537_valid`; `bler`/`bler_pct`/`suRank`/`se_byte_per_rb` exist ONLY on L2 views (`v_l2_537_valid`, `v_l2_537_tti`). When the user restricts by an L1 condition (e.g. `preSinr < 10 dB` weak-field subset), ALWAYS report the filtered L1 `postSinr` & `preSinr` comparison FIRST — NEVER present unfiltered full-dataset `v_l2_537_valid` metrics as the weak-field subset verdict! Always verify exact column names against `Workspace Brief` per view, execute a single read-only SELECT/WITH statement (no semicolons, DDL, or non-whitelisted tables), and never append pseudo-unit `raw` to numbers in `summary_points`.\n"
         "- **Aggregation & Coverage Discipline**: Aggregate by physical entities/regimes via `GROUP BY` instead of dumping >15 raw rows "
         "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
         "(`v_audit_rows > 0`), never claim 100% or exact global totals without disclosing flow-control loss.\n"
@@ -1264,6 +1265,78 @@ def _validate_and_normalize_proposal(raw_args: dict[str, Any]) -> dict[str, Any]
     return validated.model_dump(mode="json")
 
 
+def _extract_preserved_premise_verdicts(state: dict[str, Any]) -> list[PremiseVerdict]:
+    """Preserve prior valid `premise_verdicts` from `conclusion_proposal`, `state`, or prior `propose_conclusion` messages."""
+    raw_candidates: list[Any] = []
+    prev_prop = state.get("conclusion_proposal")
+    if isinstance(prev_prop, ConclusionProposal):
+        raw_candidates.extend(prev_prop.premise_verdicts)
+    elif isinstance(prev_prop, dict) and isinstance(prev_prop.get("premise_verdicts"), list):
+        raw_candidates.extend(prev_prop["premise_verdicts"])
+
+    if not raw_candidates and isinstance(state.get("premise_verdicts"), list):
+        raw_candidates.extend(state["premise_verdicts"])
+
+    if not raw_candidates:
+        import json
+
+        for msg in reversed(state.get("investigator_messages") or []):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                if str(fn.get("name") or "").strip() != "propose_conclusion":
+                    continue
+                raw_args = fn.get("arguments")
+                args_dict: dict[str, Any] | None = None
+                if isinstance(raw_args, dict):
+                    args_dict = raw_args
+                elif isinstance(raw_args, str) and raw_args.strip():
+                    try:
+                        parsed = json.loads(raw_args)
+                        if isinstance(parsed, dict):
+                            args_dict = parsed
+                    except Exception:
+                        args_dict = None
+                if isinstance(args_dict, dict) and isinstance(args_dict.get("premise_verdicts"), list) and args_dict["premise_verdicts"]:
+                    raw_candidates.extend(args_dict["premise_verdicts"])
+                    break
+            if raw_candidates:
+                break
+
+    valid_dirs = {"UP", "DOWN", "HIGHER", "LOWER", "EXISTS", "ZERO"}
+    valid_verdicts = {"CONFIRMED", "REFUTED", "BOTH_REFUTED", "INCONCLUSIVE"}
+    preserved: list[PremiseVerdict] = []
+    for idx, pv in enumerate(raw_candidates):
+        if isinstance(pv, PremiseVerdict):
+            preserved.append(pv.model_copy(deep=True))
+            continue
+        if not isinstance(pv, dict):
+            continue
+        direction = str(pv.get("expected_direction") or "EXISTS").strip().upper()
+        if direction not in valid_dirs:
+            direction = "EXISTS"
+        verdict = str(pv.get("verdict") or "INCONCLUSIVE").strip().upper()
+        if verdict not in valid_verdicts:
+            verdict = "INCONCLUSIVE"
+        try:
+            preserved.append(
+                PremiseVerdict(
+                    premise_id=str(pv.get("premise_id") or f"p{idx + 1}"),
+                    premise_text=str(pv.get("premise_text") or "").strip() or f"premise_{idx + 1}",
+                    expected_direction=direction,  # type: ignore[arg-type]
+                    verified_claim_id=str(pv.get("verified_claim_id") or "").strip(),
+                    actual_numeric_value=pv.get("actual_numeric_value"),
+                    verdict=verdict,  # type: ignore[arg-type]
+                )
+            )
+        except Exception:
+            continue
+    return preserved
+
+
 def _synthesize_fallback_proposal(
     state: dict[str, Any],
     *,
@@ -1297,10 +1370,11 @@ def _synthesize_fallback_proposal(
         if state.get("has_ab_arms") and not state.get("user_restricted_single_arm")
         else ConclusionKind.DESCRIPTIVE_OBSERVATION
     )
+    preserved_verdicts = _extract_preserved_premise_verdicts(state)
     proposal = ConclusionProposal(
         conclusion_kind=kind,
         summary_points=points,
-        premise_verdicts=[],
+        premise_verdicts=preserved_verdicts,
         memory_facts_to_upsert=[],
         next_mining_leads=_sanitize_mining_leads(state.get("next_mining_leads")),
     )

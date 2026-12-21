@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -27,6 +28,77 @@ from ..schemas import (
     ToolArtifact,
 )
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+
+_HMS_EXTRACT_RE = re.compile(r"\b(\d{1,2}:\d{2}:\d{2})\b")
+
+
+def _extract_joint_entity_whitelist(
+    per_ds_results: dict[str, Any],
+    *,
+    max_per_bucket: int = 500,
+) -> dict[str, list[Any]]:
+    """提取联合分析中真实观测到的 ambr / crnti / cell_key / bwpId / wall_time_hms 实体白名单（供 Verifier 3.0 Pass 2 核验）。"""
+    buckets: dict[str, list[Any]] = {}
+    seen: dict[str, set[str]] = {}
+
+    def _add(bname: str, raw_v: Any) -> None:
+        if raw_v is None or isinstance(raw_v, bool):
+            return
+        cur = buckets.setdefault(bname, [])
+        b_seen = seen.setdefault(bname, set())
+        if len(cur) >= max_per_bucket:
+            return
+        if bname == "wall_time_hms":
+            s_raw = str(raw_v).strip()
+            mh = _HMS_EXTRACT_RE.search(s_raw)
+            if not mh:
+                return
+            val_norm: Any = ":".join(p.zfill(2) for p in mh.group(1).split(":"))
+        elif isinstance(raw_v, float) and raw_v.is_integer():
+            val_norm = int(raw_v)
+        else:
+            val_norm = str(raw_v).strip() if isinstance(raw_v, str) else raw_v
+        sv = str(val_norm).strip()
+        if not sv or sv in b_seen:
+            return
+        b_seen.add(sv)
+        cur.append(val_norm)
+
+    for obj in (per_ds_results or {}).values():
+        if not isinstance(obj, dict):
+            continue
+        mapping = obj.get("ambr_mapping") or {}
+        ambrs_map = mapping.get("ambrs") or {}
+        for ak, ainfo in ambrs_map.items():
+            _add("ambr", ak)
+            if not isinstance(ainfo, dict):
+                continue
+            for ck in ainfo.get("crnti_list") or []:
+                _add("crnti", ck)
+            _add("wall_time_hms", ainfo.get("start_time"))
+            _add("wall_time_hms", ainfo.get("end_time"))
+            for cinfo in ainfo.get("crntis") or []:
+                if not isinstance(cinfo, dict):
+                    continue
+                _add("crnti", cinfo.get("crnti"))
+                _add("wall_time_hms", cinfo.get("start_time"))
+                _add("wall_time_hms", cinfo.get("end_time"))
+
+        l1_per_ambr = obj.get("l1_per_ambr") or {}
+        for l1_obj in l1_per_ambr.values():
+            if not isinstance(l1_obj, dict):
+                continue
+            sa = l1_obj.get("summary") or {}
+            for cell_k in sa.get("cells") or []:
+                _add("cell_key", cell_k)
+            for bwp_v in sa.get("bwp_values") or []:
+                _add("bwpId", bwp_v)
+            for ml in l1_obj.get("bwp_mark_lines") or []:
+                if isinstance(ml, dict):
+                    _add("cell_key", ml.get("cell_key"))
+                    _add("wall_time_hms", ml.get("wall_time"))
+
+    return {k: v for k, v in buckets.items() if v}
 
 
 def _sort_ambr_keys(keys: list[str] | set[str]) -> list[str]:
@@ -214,7 +286,15 @@ def run_joint_ambr_analysis(
                 "l1_coverage_audit": l1_cov_audit,
             }
 
-            # 注册数据集级 L1 覆盖审计计数断言
+            # 注册数据集级 L1 覆盖审计计数断言与 AMBR 总数
+            if mapping.get("ambr_count") is not None:
+                claims[f"$.datasets.{did}.ambr_mapping.ambr_count"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.ambr_mapping.ambr_count",
+                    value=int(mapping["ambr_count"]),
+                    unit="个",
+                    label=f"{d_lbl} 识别 AMBR 用户数",
+                    is_exact_ratio=False,
+                )
             for ck_name, ck_lbl in (
                 ("total_ambr_count", "AMBR 总数"),
                 ("matched_with_flag_count", "具备有效非空标志位 AMBR 数"),
@@ -234,6 +314,9 @@ def run_joint_ambr_analysis(
                 ka = (kpis.get("per_ambr") or {}).get(ak) or {}
                 for mk, unit, mlbl in (
                     ("spectral_efficiency", "Byte/RB", "谱效"),
+                    ("valid_drb_rows", "条", "有效 DRB 调度行数"),
+                    ("total_tb_bytes", "Byte", "累计 TB 字节数"),
+                    ("total_alloc_rb", "RB", "累计分配 RB 数"),
                     ("srs_weight_ratio_pct", "%", "SRS权占比"),
                     ("pmi_weight_ratio_pct", "%", "PMI权占比"),
                     ("openloop_weight_ratio_pct", "%", "开环权占比"),
@@ -283,19 +366,31 @@ def run_joint_ambr_analysis(
                             is_exact_ratio=False,
                             coverage_status=str(sa.get("coverage_status") or "complete"),
                         )
-                for mk, unit, mlbl in (
-                    ("mean_usrRsrp", "dBm", "均值 usrRsrp"),
-                    ("mean_preSinr", "dB", "均值 preSinr"),
-                    ("mean_srsUeNiDb", "dBm", "均值 srsUeNiDb"),
-                    ("mean_cheReliaRho_0_norm", "", "均值 cheReliaRho[0] (归一化)"),
-                    ("mean_cheReliaRho_1_norm", "", "均值 cheReliaRho[1] (归一化)"),
-                    ("mean_cheReliaRho_2_norm", "", "均值 cheReliaRho[2] (归一化)"),
-                    ("mean_cheReliaRho_3_norm", "", "均值 cheReliaRho[3] (归一化)"),
-                    ("mean_instBfSinrGain_0", "dB", "均值 instBfSinrGain[0]"),
-                    ("mean_instBfSinrGain_1", "dB", "均值 instBfSinrGain[1]"),
-                    ("mean_instBfSinrGain_2", "dB", "均值 instBfSinrGain[2]"),
-                    ("mean_instBfSinrGain_3", "dB", "均值 instBfSinrGain[3]"),
-                ):
+                # V-68 (W3-A4): dBm 功率场强/干扰优先注册线性功率均值，无线性值时再回退算术均值
+                l1_metric_specs: list[tuple[str, str, str]] = []
+                if sa.get("linear_mean_usrRsrp") is not None:
+                    l1_metric_specs.append(("linear_mean_usrRsrp", "dBm", "线性功率均值 usrRsrp"))
+                elif sa.get("mean_usrRsrp") is not None:
+                    l1_metric_specs.append(("mean_usrRsrp", "dBm", "均值 usrRsrp"))
+                l1_metric_specs.append(("mean_preSinr", "dB", "均值 preSinr"))
+                if sa.get("linear_mean_srsUeNiDb") is not None:
+                    l1_metric_specs.append(("linear_mean_srsUeNiDb", "dBm", "线性功率均值 srsUeNiDb"))
+                elif sa.get("mean_srsUeNiDb") is not None:
+                    l1_metric_specs.append(("mean_srsUeNiDb", "dBm", "均值 srsUeNiDb"))
+                l1_metric_specs.extend(
+                    [
+                        ("bwp_switch_count", "次", "BWP 切换次数"),
+                        ("mean_cheReliaRho_0_norm", "", "均值 cheReliaRho[0] (归一化)"),
+                        ("mean_cheReliaRho_1_norm", "", "均值 cheReliaRho[1] (归一化)"),
+                        ("mean_cheReliaRho_2_norm", "", "均值 cheReliaRho[2] (归一化)"),
+                        ("mean_cheReliaRho_3_norm", "", "均值 cheReliaRho[3] (归一化)"),
+                        ("mean_instBfSinrGain_0", "dB", "均值 instBfSinrGain[0]"),
+                        ("mean_instBfSinrGain_1", "dB", "均值 instBfSinrGain[1]"),
+                        ("mean_instBfSinrGain_2", "dB", "均值 instBfSinrGain[2]"),
+                        ("mean_instBfSinrGain_3", "dB", "均值 instBfSinrGain[3]"),
+                    ]
+                )
+                for mk, unit, mlbl in l1_metric_specs:
                     if sa.get(mk) is not None:
                         claims[f"$.datasets.{did}.l1_summary.{ak}.{mk}"] = ClaimableMetric(
                             metric_path=f"$.datasets.{did}.l1_summary.{ak}.{mk}",
@@ -869,6 +964,8 @@ def run_joint_ambr_analysis(
             f"识别 {n_ambr} 个 AMBR 用户，产出 {len(chart_artifacts)} 张标准时序图（含 BWP 切换/重配竖虚线）"
         )
 
+    queried_entity_whitelist = _extract_joint_entity_whitelist(per_ds_results)
+
     summary_art = rt.register_artifact(
         tool_name="joint_analysis",
         op=op_name,
@@ -897,6 +994,7 @@ def run_joint_ambr_analysis(
             "dataset_labels": labels,
             "datasets": compact_datasets,
             "ab_comparison": ab_comparison,
+            "queried_entity_whitelist": queried_entity_whitelist,
             "generated_chart_artifact_ids": [a.artifact_id for a in chart_artifacts],
             "chart_artifacts_by_ambr": chart_artifacts_by_ambr,
             "max_ambr_charts": max_ambr_charts,

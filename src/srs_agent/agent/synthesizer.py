@@ -42,9 +42,11 @@ from ..schemas import (
 )
 from ..tools.registry import ToolRuntime
 from ..verifier import (
+    _PV_DEFECT_WORST_PREMISE_RE,
     claimable_metric_to_verified_claim,
     clone_or_normalize_verified_claim,
     diagnose_template_against_claims,
+    question_has_user_premise,
     render_and_verify_direct_answer,
     validate_premise_verdicts,
     verify_claims_against_artifacts,
@@ -1011,6 +1013,29 @@ def _extract_proposal_fields(
 _DISPLAY_PSEUDO_UNITS_LOWER: frozenset[str] = frozenset(
     {"id", "raw", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "count"}
 )
+_RAW_PSEUDO_UNIT_RE = re.compile(r"(?<=\d)\s+raw\b", re.IGNORECASE)
+
+
+def _strip_raw_pseudo_unit(text: str) -> str:
+    """Issue 4.2: 剥离数值后方的伪单位 `raw`（如 `Δ=+33 raw` / `1 raw`），严禁误伤 `v_l1_srs_raw` 等标识符。"""
+    return _RAW_PSEUDO_UNIT_RE.sub("", str(text or ""))
+
+
+def _sanitize_derived_deltas(deltas: Sequence[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """剥离 auto_derived_deltas 中的伪单位（如 `raw`）及文本字段里的 `\\d raw` 伪单位。"""
+    cleaned: list[dict[str, Any]] = []
+    for item in deltas or []:
+        if not isinstance(item, dict):
+            continue
+        nd = dict(item)
+        u_raw = str(nd.get("unit") or "").strip()
+        if u_raw and u_raw.lower() in _DISPLAY_PSEUDO_UNITS_LOWER:
+            nd["unit"] = ""
+        for k in ("label", "text", "summary", "group_a", "group_b"):
+            if isinstance(nd.get(k), str) and nd[k]:
+                nd[k] = _strip_raw_pseudo_unit(nd[k])
+        cleaned.append(nd)
+    return cleaned
 
 
 def _format_claim_value_for_display(
@@ -1575,12 +1600,39 @@ def _is_workspace_metadata_claim(claim: VerifiedClaim) -> bool:
     return False
 
 
+_BULK_JOINT_CLAIM_RE = re.compile(r"(?:joint_l1_l2|ambr_mapping)", re.IGNORECASE)
+
+
 def _prioritize_claims_for_display(claims: Sequence[VerifiedClaim]) -> list[VerifiedClaim]:
-    """将业务分析指标（sandbox_sql / stat_tool / KPI）排在工作区元数据指标之前。"""
+    """将业务分析指标排在工作区元数据之前，且优先保留定向 sandbox_sql（如 Top-N 异常 CRNTI / 4 流拆解）
+    及聚焦 stat_tool 探针指标，避免大体积 joint_l1_l2 批量断言将其挤出合成/修复账本上限（W3-A4）。"""
+    art_counts: dict[str, int] = {}
+    pos_by_idx: list[int] = []
+    for c in claims:
+        aid = str(getattr(c, "artifact_id", "") or "")
+        pos = art_counts.get(aid, 0)
+        pos_by_idx.append(pos)
+        art_counts[aid] = pos + 1
+
     def _sort_key(item: tuple[int, VerifiedClaim]) -> tuple[int, int, int]:
         idx, c = item
         is_meta = 1 if _is_workspace_metadata_claim(c) else 0
-        prov_rank = 0 if c.provenance_kind in ("sandbox_sql", "stat_tool") else 1
+        aid = str(getattr(c, "artifact_id", "") or "")
+        sig = f"{aid} {c.metric_path or ''} {c.sql_or_op_digest or ''}"
+        is_bulk_joint = (
+            c.provenance_kind != "sandbox_sql"
+            and (bool(_BULK_JOINT_CLAIM_RE.search(sig)) or art_counts.get(aid, 0) > 48)
+        )
+        if c.provenance_kind == "sandbox_sql":
+            prov_rank = 0
+        elif c.provenance_kind == "stat_tool" and not is_bulk_joint:
+            prov_rank = 1
+        elif is_bulk_joint and pos_by_idx[idx] < 48:
+            prov_rank = 2
+        elif not is_bulk_joint:
+            prov_rank = 3
+        else:
+            prov_rank = 4
         return (is_meta, prov_rank, idx)
 
     return [c for _, c in sorted(enumerate(claims), key=_sort_key)]
@@ -2085,6 +2137,70 @@ def _collect_om01_excluded_crntis(
     return below_crntis - qual_crntis
 
 
+def _has_simpson_reversal_in_context(
+    state: dict[str, Any] | None = None,
+    artifacts: Sequence[Any] | None = None,
+) -> bool:
+    """检查 state / artifacts 中是否存在 `simpson_reversal == True` 的混杂分层翻转证据（W3-F1 T1）。"""
+    for art in artifacts or []:
+        sd = (
+            art.summary_dict
+            if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
+            else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
+        )
+        if sd.get("simpson_reversal") is True:
+            return True
+    if isinstance(state, dict):
+        for ev in state.get("audit_events") or []:
+            if isinstance(ev, dict) and ev.get("simpson_reversal") is True:
+                return True
+        for key in ("turn_artifacts", "artifacts"):
+            for art in state.get(key) or []:
+                sd = (
+                    art.summary_dict
+                    if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
+                    else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
+                )
+                if sd.get("simpson_reversal") is True:
+                    return True
+        ctx = state.get("assembled_context")
+        if isinstance(ctx, dict) and ctx.get("simpson_reversal") is True:
+            return True
+    return False
+
+
+def _synthesize_simpson_fallback_verdicts(
+    question: str,
+    claims: Sequence[VerifiedClaim],
+) -> list[PremiseVerdict]:
+    """当 `simpson_reversal == True` 且 `premise_verdicts` 为空时，基于分层差值 Claim 确定性合成 REFUTED 裁决。"""
+    if not question_has_user_premise(question):
+        return []
+    strat_re = re.compile(r"(?:stratified_diff|stratified_delta|分层.{0,6}(?:差|均值|净变))", re.IGNORECASE)
+    cand: VerifiedClaim | None = None
+    for c in claims:
+        if not isinstance(c.value, (int, float)) or isinstance(c.value, bool):
+            continue
+        sig = f"{c.metric_path or ''} {c.claim_text or ''}"
+        if strat_re.search(sig):
+            cand = c
+            break
+    if cand is None:
+        return []
+    fval = float(cand.value)
+    exp_dir: Literal["UP", "DOWN", "HIGHER", "LOWER", "EXISTS", "ZERO"] = "DOWN" if fval > 0 else "UP"
+    return [
+        PremiseVerdict(
+            premise_id="p_simpson_refutation",
+            premise_text=str(question or "整体退化假设").strip()[:80] or "整体退化假设",
+            expected_direction=exp_dir,
+            verified_claim_id=cand.claim_id,
+            actual_numeric_value=fval,
+            verdict="REFUTED",
+        )
+    ]
+
+
 def build_universal_deterministic_fallback_report(
     *,
     analysis_id: str,
@@ -2172,15 +2288,20 @@ def build_universal_deterministic_fallback_report(
         all_bounds = [b for b in all_bounds if not _text_mentions_any_crnti(b, excluded_fb_crntis)]
 
     validated_verdicts: list[PremiseVerdict] = []
-    if premise_verdicts:
+    fb_raw_verdicts: list[PremiseVerdict | dict[str, Any]] = list(premise_verdicts or [])
+    fb_has_defect_premise = bool(question and _PV_DEFECT_WORST_PREMISE_RE.search(question))
+    fb_has_simpson_rev = _has_simpson_reversal_in_context(None, tool_arts)
+    if not fb_raw_verdicts and fb_has_simpson_rev:
+        fb_raw_verdicts = list(_synthesize_simpson_fallback_verdicts(question, final_claims))
+    if fb_raw_verdicts or fb_has_defect_premise or fb_has_simpson_rev:
         validated_verdicts, pv_violations = validate_premise_verdicts(
-            premise_verdicts,
+            fb_raw_verdicts,
             registry or final_claims,
             question=question or None,
         )
         all_bounds.extend(_redact_local_paths(v) for v in pv_violations)
 
-    all_bounds = list(dict.fromkeys(b for b in all_bounds if b.strip()))
+    all_bounds = list(dict.fromkeys(_strip_raw_pseudo_unit(b) for b in all_bounds if b.strip()))
     sanitized_leads = sanitize_next_mining_leads(list(next_mining_leads or []), max_items=4)
     if excluded_fb_crntis:
         sanitized_leads = [
@@ -2285,12 +2406,18 @@ def build_universal_deterministic_fallback_report(
             ch_lines.append(f"- 已生成交互图表产物 `{cr.artifact_id}`（`{cr.evidence_type.value}`），可在图表区查看。")
         md_blocks.append("\n".join(ch_lines))
 
-    direct_answer = _normalize_direct_answer_headings(_redact_local_paths("\n\n".join(md_blocks)))
-    direct_answer_template = _normalize_direct_answer_headings(_redact_local_paths("\n\n".join(tpl_blocks)))
-    chat_summary = _build_deterministic_compact_chat_summary(
-        claims=display_claims,
-        boundaries=all_bounds,
-        chat_banner=chat_banner,
+    direct_answer = _strip_raw_pseudo_unit(
+        _normalize_direct_answer_headings(_redact_local_paths("\n\n".join(md_blocks)))
+    )
+    direct_answer_template = _strip_raw_pseudo_unit(
+        _normalize_direct_answer_headings(_redact_local_paths("\n\n".join(tpl_blocks)))
+    )
+    chat_summary = _strip_raw_pseudo_unit(
+        _build_deterministic_compact_chat_summary(
+            claims=display_claims,
+            boundaries=all_bounds,
+            chat_banner=chat_banner,
+        )
     )
 
     suggested_actions = [lead["question"] for lead in sanitized_leads[:3]]
@@ -2311,7 +2438,9 @@ def build_universal_deterministic_fallback_report(
         next_mining_leads=sanitized_leads,
         premise_verdicts=validated_verdicts,
     )
-    report.rendered_markdown = _redact_local_paths(render_final_report_markdown(report, art_refs))
+    report.rendered_markdown = _strip_raw_pseudo_unit(
+        _redact_local_paths(render_final_report_markdown(report, art_refs))
+    )
     return report
 
 
@@ -2524,7 +2653,7 @@ def _build_v70_synth_prompts(
         "你是 BesaMaster v7.1 5G NR L1 SRS 与 L2 537 零幻觉无线诊断报告合成专家。"
         '请严格基于 claim_table 与 queried_entities 直接输出流畅自然的中文 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
         "铁律（Verifier 3.0 后台双账本静默核验，自然中文直写一次通过）：\n"
-        "1) **直接参照 claim_table 中 renders_as 写出真实中文数值与单位**（若 has_unit=true 则 renders_as 已含单位，切勿重复叠加单位；严禁手写 `{{claim:cX}}` 内部标签！），所有统计数值、差值、比率、样本量、计数必须 100% 源自 claim_table 或 derived_deltas，严禁编造或虚构任何未查出的数字或虚假 CRNTI！\n"
+        "1) **直接参照 claim_table 中 renders_as 写出真实中文数值与单位**（若 has_unit=true 则 renders_as 已含单位，切勿重复叠加单位，严禁输出 `raw` 等伪单位；严禁手写 `{{claim:cX}}` 内部标签！），所有统计数值、差值、比率、样本量、计数必须 100% 源自 claim_table 或 derived_deltas，严禁编造或虚构任何未查出的数字或虚假 CRNTI！\n"
         "2) 真实查出的实体标识（crnti、小区号、resourceId、SFN、原生墙钟 HH:MM:SS）可在对应实体语境或表格中自然直写；严禁借帧号/行号伪造“翻转 3 次 / 影响 3 个小区 / 15 个用户”等未实测计数；若问句要求 Top-N（带最低样本门槛），仅列达标 Top-N 实体，**切勿在正文点名列举被阈值排除的具体 CRNTI 编号**；共变扫描报告中勿拼写被排除的纯坐标列名（如 `radio_slot`/`record_id`）。\n"
         "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表；严禁泄露本地文件路径与英文 SQL purpose。\n"
         "4) chat_summary 面向左侧对话栏（3~5 行精炼中文无序列表，<= 400 字，禁破折号 —— / —，纯中文表述）。\n"
@@ -2541,7 +2670,7 @@ def _build_v70_synth_prompts(
     ]
     active_claims, _ = _filter_unrequested_bimodal_power_median(active_claims, question)
 
-    cap_n = max(24, min(int(max_ledger_claims), 120))
+    cap_n = max(24, min(int(max_ledger_claims), 140))
     ledger_rows: list[dict[str, Any]] = []
     for c in active_claims[:cap_n]:
         raw_u = str(c.unit or "").strip()
@@ -2565,9 +2694,9 @@ def _build_v70_synth_prompts(
         "question": question,
         "conclusion_kind": conclusion_kind,
         "boundary_mode": boundary_mode,
-        "summary_points": list(summary_points)[:8],
+        "summary_points": [_strip_raw_pseudo_unit(sp) for sp in list(summary_points)[:8]],
         "premise_verdicts": [pv.model_dump(mode="json") for pv in premise_verdicts],
-        "boundaries": list(boundaries)[:12],
+        "boundaries": [_strip_raw_pseudo_unit(b) for b in list(boundaries)[:12]],
         "domain_facts": [
             (
                 str(f.get("display_text") or f.get("raw_statement") or "")
@@ -2580,7 +2709,7 @@ def _build_v70_synth_prompts(
         "queried_entities": {
             k: list(v)[:24] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
         },
-        "derived_deltas": list(auto_derived_deltas or [])[:20],
+        "derived_deltas": _sanitize_derived_deltas(auto_derived_deltas)[:20],
         "claim_table": ledger_rows,
     }
     return sys_prompt, payload
@@ -2628,13 +2757,13 @@ def _build_v70_repair_prompts(
         "queried_entities": {
             k: list(v)[:20] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
         },
-        "derived_deltas": list(auto_derived_deltas or [])[:20],
+        "derived_deltas": _sanitize_derived_deltas(auto_derived_deltas)[:20],
         "claim_table": [
             {
                 "v": _format_claim_value_for_display(c.value, c.unit),
                 "label": _humanize_claim_label_for_zh_fallback(c)[:64],
             }
-            for c in active_claims[:80]
+            for c in active_claims[:140]
         ],
     }
     return sys_prompt, payload
@@ -2895,10 +3024,17 @@ def synthesize_v70_report(
                     }
                 )
 
-    # W3-F1 T2 弱场未过滤 L2 537 指标全链路剔除：当问句显式按 L1 preSinr 门限切分且已存在 L1 过滤断言时，
-    # 剔除未按 preSinr / L1 视图 / JOIN v_segment_window 过滤的 L2 537 全量断言与对应 summary_points，并置顶观测边界
-    if re.search(r"preSinr\s*[<>]=?\s*-?\d", question, re.IGNORECASE) and claims:
-        art_sql_by_id: dict[str, str] = {}
+    # Issue 4.2: 提前清洗 summary_points 与 auto_derived_deltas 中的伪单位 raw
+    summary_points = [_strip_raw_pseudo_unit(sp) for sp in summary_points]
+    auto_derived_deltas = _sanitize_derived_deltas(auto_derived_deltas)
+
+    # W3-F1 T2 弱场未过滤 L2 537 指标全链路剔除：当问句显式按 L1 preSinr 门限切分时，
+    # 合并完整 artifact 元数据（sql/executed_sql/view/op）与 claim digest（严禁 or 短路截断！），
+    # 剔除未按 preSinr / L1 视图 / JOIN v_segment_window 过滤的 L2 537 全量断言、deltas 与对应 summary_points，
+    # 将剔除的 L2 数值加入禁报表防 Verifier 3.0 放行，并在挂载 L2 的 preSinr < X 问句上始终置顶弱场观测边界
+    if re.search(r"preSinr\s*[<>]=?\s*-?\d", question, re.IGNORECASE):
+        art_meta_by_id: dict[str, str] = {}
+        any_l2_artifact = False
         for art in artifacts or []:
             aid = getattr(art, "artifact_id", None) or (art.get("artifact_id") if isinstance(art, dict) else None)
             sd = (
@@ -2906,65 +3042,187 @@ def synthesize_v70_report(
                 if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
                 else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
             )
-            sql_s = str(sd.get("sql") or sd.get("executed_sql") or "").strip()
-            if aid and sql_s:
-                art_sql_by_id[str(aid)] = sql_s
+            exec_sql_attr = str(
+                getattr(art, "executed_sql", "")
+                if not isinstance(art, dict)
+                else (art.get("executed_sql") or "")
+            ).strip()
+            meta_parts = [
+                str(sd.get("sql") or "").strip(),
+                str(sd.get("executed_sql") or "").strip(),
+                exec_sql_attr,
+                str(sd.get("view") or "").strip(),
+                str(sd.get("op") or "").strip(),
+            ]
+            meta_str = " ".join(p for p in meta_parts if p).strip()
+            if aid and meta_str:
+                art_meta_by_id[str(aid)] = meta_str
+            if re.search(r"v_l2_537", meta_str, re.IGNORECASE):
+                any_l2_artifact = True
 
         def _claim_digest_str(c: VerifiedClaim) -> str:
-            return str(getattr(c, "sql_or_op_digest", "") or "").strip() or art_sql_by_id.get(str(c.artifact_id), "")
+            aid_s = str(getattr(c, "artifact_id", "") or "").strip()
+            mp_s = str(getattr(c, "metric_path", "") or "").strip()
+            parts: list[str] = []
+            if aid_s and aid_s in art_meta_by_id:
+                parts.append(art_meta_by_id[aid_s])
+            elif "::" in mp_s:
+                pref_aid = mp_s.split("::", 1)[0].strip()
+                if pref_aid in art_meta_by_id:
+                    parts.append(art_meta_by_id[pref_aid])
+            dig_s = str(getattr(c, "sql_or_op_digest", "") or "").strip()
+            if dig_s:
+                parts.append(dig_s)
+            return " ".join(parts).strip()
 
         _l1_filtered_re = re.compile(r"(?:preSinr|v_l1_srs|v_l1_ue_sounding_round)", re.IGNORECASE)
         _l2_view_re = re.compile(r"v_l2_537", re.IGNORECASE)
         _l2_filtered_guard_re = re.compile(
             r"(?:preSinr|v_l1_srs|v_l1_ue_sounding_round|JOIN\s+v_segment_window)", re.IGNORECASE
         )
+        _l2_only_metric_re = re.compile(
+            r"(?:tb_total_bytes|tb0tbbytelength|se_byte_per_rb|byte_per_rb|bler_pct|bler|"
+            r"surank|schedrank|schrank|cw0sumcs|tb0schmcs|allocrbnum|传输块|频谱效率|误块率)",
+            re.IGNORECASE,
+        )
 
-        has_l1_filtered_claim = any(_l1_filtered_re.search(_claim_digest_str(c)) for c in claims)
-        if has_l1_filtered_claim:
-            unfiltered_l2_claims = [
-                c
+        def _is_unfiltered_l2_claim(c: VerifiedClaim) -> bool:
+            dig = _claim_digest_str(c)
+            txt = f"{c.metric_path or ''} {c.claim_text or ''}"
+            is_l2 = bool(_l2_view_re.search(dig) or _l2_only_metric_re.search(txt))
+            return is_l2 and not bool(_l2_filtered_guard_re.search(dig))
+
+        unfiltered_l2_claims: list[VerifiedClaim] = []
+        if claims:
+            has_l1_filtered_claim = any(
+                _l1_filtered_re.search(_claim_digest_str(c))
+                or (
+                    bool(re.search(r"(?:preSinr|postSinr|instBfSinrGain)", f"{c.metric_path or ''} {c.claim_text or ''}", re.IGNORECASE))
+                    and not _l2_view_re.search(_claim_digest_str(c))
+                )
                 for c in claims
-                if _l2_view_re.search(_claim_digest_str(c))
-                and not _l2_filtered_guard_re.search(_claim_digest_str(c))
-            ]
-            if unfiltered_l2_claims:
-                removed_l2_cids = {c.claim_id for c in unfiltered_l2_claims}
-                removed_l2_mpaths = {c.metric_path for c in unfiltered_l2_claims if c.metric_path}
-                claims = [c for c in claims if c.claim_id not in removed_l2_cids]
-                if isinstance(registry, dict):
-                    def _reg_entry_unfiltered_l2(rk: str, rv: Any) -> bool:
-                        rv_mp = str(
-                            getattr(rv, "metric_path", "")
-                            if not isinstance(rv, dict)
-                            else (rv.get("metric_path") or "")
-                        )
-                        if rk in removed_l2_cids or rk in removed_l2_mpaths or (rv_mp and rv_mp in removed_l2_mpaths):
-                            return True
-                        rv_dig = str(
-                            getattr(rv, "sql_or_op_digest", "")
-                            if not isinstance(rv, dict)
-                            else (rv.get("sql_or_op_digest") or "")
-                        )
-                        return bool(_l2_view_re.search(rv_dig) and not _l2_filtered_guard_re.search(rv_dig))
+            )
+            if has_l1_filtered_claim:
+                unfiltered_l2_claims = [c for c in claims if _is_unfiltered_l2_claim(c)]
+                if unfiltered_l2_claims:
+                    removed_l2_cids = {c.claim_id for c in unfiltered_l2_claims}
+                    removed_l2_mpaths = {c.metric_path for c in unfiltered_l2_claims if c.metric_path}
+                    claims = [c for c in claims if c.claim_id not in removed_l2_cids]
+                    if isinstance(registry, dict):
+                        def _reg_entry_unfiltered_l2(rk: str, rv: Any) -> bool:
+                            rv_mp = str(
+                                getattr(rv, "metric_path", "")
+                                if not isinstance(rv, dict)
+                                else (rv.get("metric_path") or "")
+                            )
+                            rv_lbl = str(
+                                getattr(rv, "label", "")
+                                if not isinstance(rv, dict)
+                                else (rv.get("label") or "")
+                            )
+                            if rk in removed_l2_cids or rk in removed_l2_mpaths or (rv_mp and rv_mp in removed_l2_mpaths):
+                                return True
+                            rv_dig_parts: list[str] = []
+                            if "::" in rv_mp:
+                                pref_aid = rv_mp.split("::", 1)[0].strip()
+                                if pref_aid in art_meta_by_id:
+                                    rv_dig_parts.append(art_meta_by_id[pref_aid])
+                            rv_raw_dig = str(
+                                getattr(rv, "sql_or_op_digest", "")
+                                if not isinstance(rv, dict)
+                                else (rv.get("sql_or_op_digest") or "")
+                            ).strip()
+                            if rv_raw_dig:
+                                rv_dig_parts.append(rv_raw_dig)
+                            rv_dig = " ".join(rv_dig_parts)
+                            is_rv_l2 = bool(
+                                _l2_view_re.search(rv_dig)
+                                or _l2_only_metric_re.search(f"{rv_mp} {rv_lbl}")
+                            )
+                            return bool(is_rv_l2 and not _l2_filtered_guard_re.search(rv_dig))
 
-                    registry = {k: v for k, v in registry.items() if not _reg_entry_unfiltered_l2(k, v)}
-                _unfiltered_l2_sp_re = re.compile(
-                    r"(?:(?<![A-Za-z0-9_])(?:bler|bler_pct|se|se_byte_per_rb|rank|surank|schedrank|tb|tb_total_bytes|mcs|cw0sumcs|tb0schmcs|v_l2_537)(?![A-Za-z0-9_])|L2\s*537|误块|频谱效率|吞吐)",
-                    re.IGNORECASE,
-                )
-                _l1_sp_anchor_re = re.compile(r"(?:postSinr|preSinr|bfgain|instBfSinrGain)", re.IGNORECASE)
-                summary_points = [
-                    sp
-                    for sp in summary_points
-                    if not (
-                        _unfiltered_l2_sp_re.search(str(sp or ""))
-                        and not _l1_sp_anchor_re.search(str(sp or ""))
+                        registry = {k: v for k, v in registry.items() if not _reg_entry_unfiltered_l2(k, v)}
+
+                    # 同步清洗 auto_derived_deltas 中的 L2 指标列
+                    filtered_deltas: list[dict[str, Any]] = []
+                    for d_item in auto_derived_deltas:
+                        d_sig = f"{d_item.get('column', '')} {d_item.get('metric', '')} {d_item.get('label', '')}"
+                        if (
+                            (_l2_only_metric_re.search(d_sig) or _l2_view_re.search(d_sig))
+                            and not _l2_filtered_guard_re.search(d_sig)
+                        ):
+                            continue
+                        filtered_deltas.append(d_item)
+                    auto_derived_deltas = filtered_deltas
+
+                    # 将被剔除的 L2 数值加入禁报表（保护保留的 L1 数值、问句字面数字及 0..4/537 协议编号，避免误杀）
+                    protected_nums: list[float] = [0.0, 1.0, 2.0, 3.0, 4.0, 537.0]
+                    for kc in claims:
+                        if isinstance(kc.value, (int, float)) and not isinstance(kc.value, bool):
+                            protected_nums.append(float(kc.value))
+                        if isinstance(kc.sample_size, int) and kc.sample_size > 0:
+                            protected_nums.append(float(kc.sample_size))
+                    for kd in auto_derived_deltas:
+                        for dk in ("val_a", "val_b", "signed_delta", "abs_delta"):
+                            dv = kd.get(dk)
+                            if isinstance(dv, (int, float)) and not isinstance(dv, bool):
+                                protected_nums.append(float(dv))
+                    for qm in re.finditer(r"-?\d+(?:\.\d+)?", question):
+                        try:
+                            protected_nums.append(float(qm.group(0)))
+                        except ValueError:
+                            pass
+
+                    def _is_protected_num(v: float) -> bool:
+                        return any(abs(v - p) <= 0.05 for p in protected_nums)
+
+                    pushed_l2_vals: set[float] = set()
+                    for uc in unfiltered_l2_claims:
+                        if not isinstance(uc.value, (int, float)) or isinstance(uc.value, bool):
+                            continue
+                        cand_vals = [float(uc.value)]
+                        if str(uc.unit or "").strip().lower() == "ratio" and 0.0 < abs(float(uc.value)) <= 1.0:
+                            cand_vals.append(round(float(uc.value) * 100.0, 4))
+                        for fv in cand_vals:
+                            rfv = round(fv, 4)
+                            if rfv in pushed_l2_vals or _is_protected_num(fv):
+                                continue
+                            pushed_l2_vals.add(rfv)
+                            forbidden_tainted_values.append(
+                                {
+                                    "value": fv,
+                                    "reason": "W3-F1 T2 未按 preSinr 过滤的 L2 537 全量指标（严禁作为弱场子集结论引用）",
+                                }
+                            )
+
+                    # 清洗 summary_points 中的 L2 整条要点或夹杂子句（不因提及 preSinr 而豁免 L2 要点！）
+                    _unfiltered_l2_sp_re = re.compile(
+                        r"(?:(?<![A-Za-z0-9_])(?:bler|bler_pct|se|se_byte_per_rb|byte_per_rb|rank|surank|schedrank|schrank|"
+                        r"tb|tb_total_bytes|tb0tbbytelength|mcs|cw0sumcs|tb0schmcs|allocrbnum|v_l2_537)(?![A-Za-z0-9_])"
+                        r"|L2\s*537|L2\s*侧|误块|误码|频谱效率|吞吐|传输块|字节数)",
+                        re.IGNORECASE,
                     )
-                ]
-                _weak_l2_boundary_note = (
-                    "观测边界：L2 537 视图不含 preSinr 列，无法按 preSinr 门限切分弱场样本，本轮弱场对比严格以 L1 实测为准。"
-                )
-                boundaries = list(dict.fromkeys([_weak_l2_boundary_note, *boundaries]))
+                    cleaned_sps: list[str] = []
+                    for sp in summary_points:
+                        sp_s = str(sp or "").strip()
+                        if not sp_s:
+                            continue
+                        if not _unfiltered_l2_sp_re.search(sp_s):
+                            cleaned_sps.append(sp_s)
+                            continue
+                        clauses = [cl.strip() for cl in re.split(r"(?<=[；;。])", sp_s) if cl.strip()]
+                        kept_clauses = [cl for cl in clauses if not _unfiltered_l2_sp_re.search(cl)]
+                        if kept_clauses:
+                            cleaned_sps.append("".join(kept_clauses).strip())
+                    summary_points = cleaned_sps
+
+        _weak_l2_boundary_note = (
+            "观测边界：L2 537 视图不含 preSinr 列，无法按 preSinr 门限切分弱场样本，本轮弱场对比严格以 L1 实测为准。"
+        )
+        _is_weak_field_lt = bool(re.search(r"preSinr\s*<=?\s*-?\d", question, re.IGNORECASE))
+        _l2_mounted = ("l2_537" in mounted_sources) or any_l2_artifact
+        if unfiltered_l2_claims or (_is_weak_field_lt and _l2_mounted):
+            boundaries = list(dict.fromkeys([_weak_l2_boundary_note, *boundaries]))
 
     # BT-01 全链路净化：纯平均接收功率问句中，若存在线性功率均值且某未请求中位数偏离 >=5 dB（双峰陷阱），
     # 同步从 FinalReport.verified_claims、registry（含 metric_path 别名键）与 summary_points 剔除并加入防泄漏禁报表
@@ -2996,7 +3254,11 @@ def synthesize_v70_report(
             ]
 
     validated_verdicts: list[PremiseVerdict] = []
-    if raw_verdicts:
+    has_defect_premise = bool(_PV_DEFECT_WORST_PREMISE_RE.search(question))
+    has_simpson_rev = _has_simpson_reversal_in_context(state, artifacts)
+    if not raw_verdicts and has_simpson_rev:
+        raw_verdicts = list(_synthesize_simpson_fallback_verdicts(question, claims))
+    if raw_verdicts or has_defect_premise or has_simpson_rev:
         validated_verdicts, pv_violations = validate_premise_verdicts(
             raw_verdicts,
             registry or claims,
@@ -3004,7 +3266,7 @@ def synthesize_v70_report(
             boundary_mode=boundary_mode,
         )
         boundaries.extend(_redact_local_paths(v) for v in pv_violations)
-    boundaries = list(dict.fromkeys(b for b in boundaries if b.strip()))
+    boundaries = list(dict.fromkeys(_strip_raw_pseudo_unit(b) for b in boundaries if b.strip()))
 
     claim_map = {c.claim_id: c for c in claims}
     report_banner, chat_banner = build_anti_sycophancy_banners(validated_verdicts, claim_map)
@@ -3081,7 +3343,7 @@ def synthesize_v70_report(
                 queried_entities=queried_entities,
                 auto_derived_deltas=auto_derived_deltas,
                 boundary_mode=boundary_mode,
-                max_ledger_claims=108 if attempt == 0 else 56,
+                max_ledger_claims=140 if attempt == 0 else 80,
             )
         else:
             sys_prompt, payload = _build_v70_repair_prompts(
@@ -3138,9 +3400,11 @@ def synthesize_v70_report(
                 continue
             break
 
+        cand_rep_clean = _strip_raw_pseudo_unit(cand_rep.strip())
+
         # Verifier 3.0 四道静默双账本核验（自然中文直写 0 返工，兼容传统 {{claim:id}}）
         rep_diag = verify_natural_report_dual_ledger(
-            cand_rep.strip(),
+            cand_rep_clean,
             claims,
             queried_entities=queried_entities,
             auto_derived_deltas=auto_derived_deltas,
@@ -3161,7 +3425,7 @@ def synthesize_v70_report(
         cleaned_cs: str | None = None
         cs_diag: dict[str, Any] | None = None
         if cs_provided and cand_cs is not None:
-            cleaned_cs = sanitize_chat_summary_text(cand_cs)
+            cleaned_cs = _strip_raw_pseudo_unit(sanitize_chat_summary_text(cand_cs))
             cs_diag = verify_natural_report_dual_ledger(
                 cleaned_cs,
                 claims,
@@ -3212,17 +3476,17 @@ def synthesize_v70_report(
                 )
 
         if rep_ok:
-            best_report_tpl = cand_rep.strip()
-            best_report_rendered = str(rep_diag.get("rendered_text") or cand_rep.strip())
+            best_report_tpl = cand_rep_clean
+            best_report_rendered = _strip_raw_pseudo_unit(str(rep_diag.get("rendered_text") or cand_rep_clean))
         if cs_provided and cs_ok and cleaned_cs is not None and cs_diag is not None:
             best_chat_tpl = cleaned_cs
-            best_chat_rendered = str(cs_diag.get("rendered_text") or cleaned_cs)
+            best_chat_rendered = _strip_raw_pseudo_unit(str(cs_diag.get("rendered_text") or cleaned_cs))
 
         if rep_ok and (not cs_provided or cs_ok):
             fallback_reason = None
             break
 
-        prev_draft_report = cand_rep.strip()
+        prev_draft_report = cand_rep_clean
         prev_draft_chat = cleaned_cs
         prev_diagnostics = all_diags
         fallback_reason = "自由文本未通过双账本真值核验，微修耗尽后已自动切换纯中文引擎真值表保底。"
@@ -3249,12 +3513,14 @@ def synthesize_v70_report(
             summary_points=summary_points,
         )
 
-    rendered_ans = _normalize_direct_answer_headings(_redact_local_paths(best_report_rendered or best_report_tpl))
+    rendered_ans = _strip_raw_pseudo_unit(
+        _normalize_direct_answer_headings(_redact_local_paths(best_report_rendered or best_report_tpl))
+    )
     if report_banner:
         rendered_ans = _prepend_anti_sycophancy_banner(rendered_ans, report_banner, is_chat=False)
 
     if best_chat_rendered and best_chat_rendered.strip():
-        rendered_chat = sanitize_chat_summary_text(_redact_local_paths(best_chat_rendered))
+        rendered_chat = _strip_raw_pseudo_unit(sanitize_chat_summary_text(_redact_local_paths(best_chat_rendered)))
         if chat_banner:
             rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
     else:
@@ -3276,14 +3542,16 @@ def synthesize_v70_report(
             )
             derived_ok = bool(d_diag["is_valid"])
         if derived_ok and derived_chat:
-            rendered_chat = sanitize_chat_summary_text(_redact_local_paths(derived_chat))
+            rendered_chat = _strip_raw_pseudo_unit(sanitize_chat_summary_text(_redact_local_paths(derived_chat)))
             if chat_banner:
                 rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
         else:
-            rendered_chat = _build_deterministic_compact_chat_summary(
-                claims=claims,
-                boundaries=boundaries,
-                chat_banner=chat_banner,
+            rendered_chat = _strip_raw_pseudo_unit(
+                _build_deterministic_compact_chat_summary(
+                    claims=claims,
+                    boundaries=boundaries,
+                    chat_banner=chat_banner,
+                )
             )
 
     output_mode: Literal["CONCLUSIVE", "FACT_ONLY_NEED_EXPERT", "PARTIAL_BUDGET"] = (
@@ -3304,7 +3572,7 @@ def synthesize_v70_report(
         analysis_id=analysis_id,
         output_mode=output_mode,
         stop_reason=stop_reason,
-        direct_answer_template=best_report_tpl,
+        direct_answer_template=_strip_raw_pseudo_unit(best_report_tpl),
         direct_answer=rendered_ans,
         chat_summary=rendered_chat,
         verified_claims=claims,
@@ -3313,6 +3581,8 @@ def synthesize_v70_report(
         next_mining_leads=leads,
         premise_verdicts=validated_verdicts,
     )
-    report.rendered_markdown = _redact_local_paths(render_final_report_markdown(report, art_refs))
+    report.rendered_markdown = _strip_raw_pseudo_unit(
+        _redact_local_paths(render_final_report_markdown(report, art_refs))
+    )
     return report
 

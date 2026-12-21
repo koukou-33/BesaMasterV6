@@ -64,6 +64,40 @@ from .stat_tools import (
 _MAX_CLIF_SAMPLES: int = 360
 _DEFAULT_TOP_K: int = 20
 _DEFAULT_MAX_SCAN_COLS: int = 160
+_MAX_PROBE_CLAIMS: int = 160
+_PSEUDO_NON_MEASUREMENT_UNITS_LOWER: frozenset[str] = frozenset(
+    {"raw", "id", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "none", "null"}
+)
+
+
+def _clean_display_unit(unit: str | None) -> str:
+    """剔除非物理量纲伪单位（如 raw/id/flag/enum），避免污染图表坐标轴、摘要与账本。"""
+    u = str(unit or "").strip()
+    if not u or u.lower() in _PSEUDO_NON_MEASUREMENT_UNITS_LOWER:
+        return ""
+    return u
+
+
+def _format_t0_desc(t0_wall: str | None, t0_rad: str | None) -> str:
+    """去重拼接变点墙钟与空口 SFN/Slot（避免 09:20:16 / 09:20:16 (SFN 600, Slot 0) 重复）。"""
+    w = str(t0_wall or "").strip()
+    r = str(t0_rad or "").strip()
+    if r:
+        if w and r.startswith(w):
+            return r
+        if w and w not in r:
+            return f"{w} ({r})"
+        return r
+    return w or "N/A"
+
+
+def _format_t0_markline_label(t0_label: str | None, sfn_slot: str | None) -> str:
+    """生成简洁无重复的变点 t0 markLine 标签。"""
+    desc = _format_t0_desc(t0_label, sfn_slot)
+    if not desc or desc == "N/A":
+        return "t0"
+    return f"t0 {desc}"
+
 
 
 def _subsample_evenly(vals: list[float], max_n: int = _MAX_CLIF_SAMPLES) -> list[float]:
@@ -355,10 +389,12 @@ def _emit_anchor_chart(
         ChartMarkLine(
             x_slot=t0_x_slot,
             kind="changepoint",
-            label=f"变点 t0 ({t0_label} / {anchor.changepoint_sfn_slot or ''})".strip(),
+            label=_format_t0_markline_label(t0_label, anchor.changepoint_sfn_slot),
             grid_index=0,
         )
     ]
+    clean_unit = _clean_display_unit(unit)
+    t0_desc = _format_t0_desc(t0_label, anchor.changepoint_sfn_slot)
     labels = rt.get_dataset_labels(dataset_ids, mounts)
     ref_lbl = f"{anchor.ref_wall_range[0]}~{anchor.ref_wall_range[1]}" if anchor.ref_wall_range else "W_ref"
     anom_lbl = f"{anchor.anom_wall_range[0]}~{anchor.anom_wall_range[1]}" if anchor.anom_wall_range else "W_anom"
@@ -368,7 +404,7 @@ def _emit_anchor_chart(
         title=f"{zh} 变点定锚时序图（t0={t0_label}）",
         subtitle=f"正常基线窗 {ref_lbl} vs 异常劣化窗 {anom_lbl} · {anchor.changepoint_sfn_slot or ''}".strip(" ·"),
         x_axis_name=x_axis_name,
-        y_axes=[{"name": f"{zh} ({unit})" if unit else zh}],
+        y_axes=[{"name": f"{zh} ({clean_unit})" if clean_unit else zh}],
         series=[
             ChartSeriesSpec(
                 series_id=f"anchor_{metric_name}",
@@ -410,7 +446,7 @@ def _emit_anchor_chart(
             scope=scope,
         ),
         row_count=len(series_data),
-        brief_highlights=f"已生成 {zh} 变点定锚时序图（t0={t0_label}, {anchor.changepoint_sfn_slot or '空口帧对齐'}，共 {len(series_data)} 点）",
+        brief_highlights=f"已生成 {zh} 变点定锚时序图（t0={t0_desc}，共 {len(series_data)} 点）",
         summary_dict={
             "chart_mode": "anchor_anomaly_window",
             "metric": metric_name,
@@ -422,6 +458,361 @@ def _emit_anchor_chart(
         chart_spec=spec,
         latency_ms=1.0,
     )
+
+
+def _emit_multi_series_anchor_chart(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None,
+    scope: ScopeFilter | None,
+    op_tag: str,
+    title: str,
+    y_axis_name: str,
+    unit: str,
+    series_entries: Sequence[tuple[str, str, list[float], list[float]]],
+    anchor: ContrastAnchor,
+    digest: str,
+    metrics: list[str],
+    x_unit: Literal["slot", "epoch_ms"] = "epoch_ms",
+    fallback_t0_x: float | None = None,
+    drill_level: DrillLevel = DrillLevel.CELL,
+) -> ToolArtifact | None:
+    """产出带有 t0 变点竖线的原生 ECharts 多曲线时序散点图（用于 4-stream bfgain 或分 resourceId 对比）。"""
+    max_pts_per_series = 1000
+    series_specs: list[ChartSeriesSpec] = []
+    all_xs: list[float] = []
+    total_pts = 0
+
+    for sid, sname, xs_raw, ys_raw in series_entries:
+        pts: list[list[float]] = []
+        for xv, yv in zip(xs_raw, ys_raw):
+            if isinstance(xv, bool) or isinstance(yv, bool):
+                continue
+            try:
+                fx = float(xv)
+                fy = float(yv)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(fx) and math.isfinite(fy)):
+                continue
+            pts.append([fx, round(fy, 4)])
+        if not pts:
+            continue
+        if len(pts) > max_pts_per_series:
+            step = (len(pts) - 1) / float(max_pts_per_series - 1)
+            pts = [pts[int(round(i * step))] for i in range(max_pts_per_series)]
+        all_xs.extend(p[0] for p in pts)
+        total_pts += len(pts)
+        series_specs.append(
+            ChartSeriesSpec(
+                series_id=sid,
+                name=sname,
+                channel_role="normal",
+                data=pts,
+            )
+        )
+
+    if len(series_specs) < 2 or not all_xs:
+        return None
+
+    min_x = min(all_xs)
+    max_x = max(all_xs)
+    t0_x_slot: float | None = None
+    cp_ts = anchor.changepoint_ts_ms
+    if cp_ts is not None and not isinstance(cp_ts, bool) and math.isfinite(float(cp_ts)):
+        fcp = float(cp_ts)
+        if min_x <= fcp <= max_x:
+            t0_x_slot = fcp
+    if t0_x_slot is None and fallback_t0_x is not None and not isinstance(fallback_t0_x, bool) and math.isfinite(float(fallback_t0_x)):
+        ffb = float(fallback_t0_x)
+        if min_x <= ffb <= max_x:
+            t0_x_slot = ffb
+    if t0_x_slot is None:
+        t0_x_slot = (min_x + max_x) / 2.0
+
+    t0_label = anchor.changepoint_wall_hms or "t0"
+    t0_desc = _format_t0_desc(t0_label, anchor.changepoint_sfn_slot)
+    clean_unit = _clean_display_unit(unit)
+    eff_y_name = f"{y_axis_name} ({clean_unit})" if (clean_unit and f"({clean_unit})" not in y_axis_name) else y_axis_name
+    x_axis_name = "时间 (HH:MM:SS)" if x_unit == "epoch_ms" else "样本序号"
+
+    mark_lines: list[ChartMarkLine] = [
+        ChartMarkLine(
+            x_slot=t0_x_slot,
+            kind="changepoint",
+            label=_format_t0_markline_label(t0_label, anchor.changepoint_sfn_slot),
+            grid_index=0,
+        )
+    ]
+    labels = rt.get_dataset_labels(dataset_ids, mounts)
+    ref_lbl = f"{anchor.ref_wall_range[0]}~{anchor.ref_wall_range[1]}" if anchor.ref_wall_range else "W_ref"
+    anom_lbl = f"{anchor.anom_wall_range[0]}~{anchor.anom_wall_range[1]}" if anchor.anom_wall_range else "W_anom"
+    spec = ChartSpec(
+        artifact_id="pending",
+        chart_type=ChartType.SCATTER,
+        title=title,
+        subtitle=f"正常基线窗 {ref_lbl} vs 异常劣化窗 {anom_lbl} · {anchor.changepoint_sfn_slot or ''}".strip(" ·"),
+        x_axis_name=x_axis_name,
+        y_axes=[{"name": eff_y_name}],
+        series=series_specs,
+        mark_lines=mark_lines,
+        dataset_labels=labels,
+        drill_level=drill_level,
+        coverage_status="complete",
+        x_unit=x_unit,
+    )
+    qfp = compute_query_fingerprint(
+        {
+            "tool": "render_chart",
+            "op": op_tag,
+            "ds": sorted(dataset_ids),
+            "metrics": metrics,
+            "anchor_id": anchor.anchor_id,
+            "digest": digest,
+        }
+    )
+    if (cached := rt.get_cached(qfp)) is not None:
+        return cached
+    return rt.register_artifact(
+        tool_name="render_chart",
+        op=op_tag,
+        evidence_type=CHART_TYPE_TO_EVIDENCE[spec.chart_type],
+        grain=drill_level,
+        coverage_status="complete",
+        query_fingerprint=qfp,
+        semantic_fingerprint=compute_semantic_fingerprint(
+            tool_name="render_chart",
+            op=op_tag,
+            dataset_ids=dataset_ids,
+            metrics=metrics,
+            evidence_type=CHART_TYPE_TO_EVIDENCE[spec.chart_type],
+            drill_level=drill_level,
+            scope=scope,
+        ),
+        row_count=total_pts,
+        brief_highlights=f"已生成 {title}（t0={t0_desc}，{len(series_specs)} 条曲线，共 {total_pts} 点）",
+        summary_dict={
+            "chart_mode": op_tag,
+            "metrics": metrics,
+            "series_count": len(series_specs),
+            "anchor_id": anchor.anchor_id,
+            "changepoint_wall_hms": t0_label,
+            "changepoint_sfn_slot": anchor.changepoint_sfn_slot,
+            "title": spec.title,
+        },
+        chart_spec=spec,
+        latency_ms=1.0,
+    )
+
+
+def _resolve_compatible_where_for_view(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    where_raw: str,
+    target_view: str,
+    target_cols: dict[str, str],
+    anchor: ContrastAnchor,
+) -> str:
+    """将用户 WHERE 条件适配到目标视图；若跨视图引用了不存在列则安全回退到 anchor 实体过滤或 TRUE。"""
+    if where_raw:
+        try:
+            cand = validate_where_fragment(where_raw, view=target_view)
+            con.execute(f"SELECT 1 FROM {target_view} WHERE ({cand}) LIMIT 0")
+            return cand
+        except Exception:
+            parts: list[str] = []
+            if anchor.crntis and "crnti" in target_cols:
+                in_u = ", ".join(str(int(u)) for u in anchor.crntis[:16])
+                parts.append(f"TRY_CAST(crnti AS BIGINT) IN ({in_u})")
+            if anchor.cell_keys and "cell_key" in target_cols:
+                in_c = ", ".join("'" + str(c).replace("'", "''") + "'" for c in anchor.cell_keys[:8])
+                parts.append(f"CAST(cell_key AS VARCHAR) IN ({in_c})")
+            if parts:
+                return " AND ".join(parts)
+    return "TRUE"
+
+
+def _query_and_emit_bfgain_streams_chart(
+    rt: ToolRuntime,
+    con: duckdb.DuckDBPyConnection,
+    *,
+    view: str,
+    col_types: dict[str, str],
+    where_sql: str,
+    anchor: ContrastAnchor,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None,
+    scope: ScopeFilter | None,
+    digest: str,
+    op_tag: str,
+    fallback_t0_x: float | None = None,
+) -> ToolArtifact | None:
+    """查询并产出 instBfSinrGain[0..K-1] 多流时序散点图（带 t0 变点竖线）。"""
+    bf_cols = sorted(
+        (c for c in col_types if re.fullmatch(r"instBfSinrGain\[\d+\]", c, re.IGNORECASE)),
+        key=lambda x: int(re.search(r"\[(\d+)\]", x).group(1)),  # type: ignore[union-attr]
+    )
+    if len(bf_cols) < 2:
+        return None
+    ts_col = "ts_epoch_ms" if "ts_epoch_ms" in col_types else ("radio_slot" if "radio_slot" in col_types else "file_row_id")
+    x_unit: Literal["slot", "epoch_ms"] = "epoch_ms" if ts_col == "ts_epoch_ms" else "slot"
+    tsq = sql_ident(ts_col)
+    sel_cols = ", ".join(f"TRY_CAST({sql_ident(c)} AS DOUBLE)" for c in bf_cols)
+    rows = con.execute(
+        f"""
+        SELECT TRY_CAST({tsq} AS DOUBLE), {sel_cols}
+        FROM {view}
+        WHERE ({where_sql}) AND {tsq} IS NOT NULL
+        ORDER BY TRY_CAST({tsq} AS DOUBLE) ASC
+        """
+    ).fetchall()
+    if not rows:
+        return None
+
+    sent_sets = [_get_sentinels_set(rt, c, view) for c in bf_cols]
+    per_xs: list[list[float]] = [[] for _ in bf_cols]
+    per_ys: list[list[float]] = [[] for _ in bf_cols]
+    for row in rows:
+        r_ts = row[0]
+        if r_ts is None or isinstance(r_ts, bool):
+            continue
+        fts = float(r_ts)
+        if not math.isfinite(fts):
+            continue
+        for j, s_set in enumerate(sent_sets):
+            yv = row[j + 1]
+            if yv is None or isinstance(yv, bool):
+                continue
+            fy = float(yv)
+            if not math.isfinite(fy) or (s_set and fy in s_set):
+                continue
+            per_xs[j].append(fts)
+            per_ys[j].append(fy)
+
+    series_entries: list[tuple[str, str, list[float], list[float]]] = []
+    for j, col in enumerate(bf_cols):
+        if not per_ys[j]:
+            continue
+        s_idx = int(re.search(r"\[(\d+)\]", col).group(1))  # type: ignore[union-attr]
+        series_entries.append((f"stream_{s_idx}_{col}", f"流 {s_idx} ({col})", per_xs[j], per_ys[j]))
+    if len(series_entries) < 2:
+        return None
+
+    t0_label = anchor.changepoint_wall_hms or "t0"
+    bf_unit = _clean_display_unit(_get_field_unit_safe(rt, bf_cols[0], view)) or "dB"
+    k_cnt = len(series_entries)
+    return _emit_multi_series_anchor_chart(
+        rt,
+        dataset_ids=dataset_ids,
+        mounts=mounts,
+        scope=scope,
+        op_tag=op_tag,
+        title=f"各空间流赋形增益 instBfSinrGain[0..{k_cnt - 1}] 变点对比时序图（t0={t0_label}）",
+        y_axis_name="赋形增益 instBfSinrGain",
+        unit=bf_unit,
+        series_entries=series_entries,
+        anchor=anchor,
+        digest=digest,
+        metrics=bf_cols,
+        x_unit=x_unit,
+        fallback_t0_x=fallback_t0_x,
+        drill_level=DrillLevel.CELL,
+    )
+
+
+def _query_and_emit_resource_metric_chart(
+    rt: ToolRuntime,
+    con: duckdb.DuckDBPyConnection,
+    *,
+    view: str,
+    col_types: dict[str, str],
+    metric_col: str,
+    where_sql: str,
+    anchor: ContrastAnchor,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None,
+    scope: ScopeFilter | None,
+    digest: str,
+    op_tag: str,
+    fallback_t0_x: float | None = None,
+) -> ToolArtifact | None:
+    """查询并产出按 resourceId 分组着色的多曲线时序散点图（带 t0 变点竖线）。"""
+    res_col = _resolve_col_name("resourceId", col_types)
+    real_m = _resolve_col_name(metric_col, col_types)
+    if not res_col or not real_m:
+        return None
+    ts_col = "ts_epoch_ms" if "ts_epoch_ms" in col_types else ("radio_slot" if "radio_slot" in col_types else "file_row_id")
+    x_unit: Literal["slot", "epoch_ms"] = "epoch_ms" if ts_col == "ts_epoch_ms" else "slot"
+    tsq = sql_ident(ts_col)
+    rq = sql_ident(res_col)
+    mq = sql_ident(real_m)
+    rows = con.execute(
+        f"""
+        SELECT TRY_CAST({tsq} AS DOUBLE), CAST({rq} AS INTEGER), TRY_CAST({mq} AS DOUBLE)
+        FROM {view}
+        WHERE ({where_sql}) AND {tsq} IS NOT NULL AND {rq} IS NOT NULL AND {mq} IS NOT NULL
+        ORDER BY TRY_CAST({tsq} AS DOUBLE) ASC
+        """
+    ).fetchall()
+    if not rows:
+        return None
+
+    is_dbm = _detect_is_dbm(rt, real_m, view, None)
+    sent_s = _get_sentinels_set(rt, real_m, view)
+    by_rid: dict[int, tuple[list[float], list[float]]] = {}
+    for r_ts, r_rid, r_val in rows:
+        if r_ts is None or r_rid is None or r_val is None:
+            continue
+        if isinstance(r_ts, bool) or isinstance(r_val, bool):
+            continue
+        fts = float(r_ts)
+        fy = float(r_val)
+        if not (math.isfinite(fts) and math.isfinite(fy)):
+            continue
+        if sent_s and fy in sent_s:
+            continue
+        if is_dbm and not (LINEAR_POWER_MIN_DBM <= fy <= LINEAR_POWER_MAX_DBM):
+            continue
+        rid = int(r_rid)
+        if rid not in by_rid:
+            by_rid[rid] = ([], [])
+        by_rid[rid][0].append(fts)
+        by_rid[rid][1].append(fy)
+
+    if len(by_rid) < 2:
+        return None
+
+    series_entries: list[tuple[str, str, list[float], list[float]]] = []
+    for rid in sorted(by_rid.keys())[:8]:
+        xs_r, ys_r = by_rid[rid]
+        if xs_r:
+            series_entries.append((f"res_{rid}_{real_m}", f"resourceId={rid}", xs_r, ys_r))
+    if len(series_entries) < 2:
+        return None
+
+    st = "l2_537" if "l2" in view else "l1_srs"
+    zh = rt.catalog.get_semantic_card(real_m, st).get("zh_name") or real_m
+    unit_m = _clean_display_unit(_get_field_unit_safe(rt, real_m, view)) or ("dBm" if is_dbm else "")
+    t0_label = anchor.changepoint_wall_hms or "t0"
+    return _emit_multi_series_anchor_chart(
+        rt,
+        dataset_ids=dataset_ids,
+        mounts=mounts,
+        scope=scope,
+        op_tag=op_tag,
+        title=f"分 resourceId {zh} ({real_m}) 变点对比时序图（t0={t0_label}）",
+        y_axis_name=zh,
+        unit=unit_m,
+        series_entries=series_entries,
+        anchor=anchor,
+        digest=digest,
+        metrics=[real_m],
+        x_unit=x_unit,
+        fallback_t0_x=fallback_t0_x,
+        drill_level=DrillLevel.RESOURCE,
+    )
+
 
 
 def _build_probe_entity_whitelist(
@@ -644,7 +1035,7 @@ def exec_anchor_anomaly_window(
             trigger_metric=m_best,
         )
 
-        unit = _get_field_unit_safe(rt, m_best, view) or ("dBm" if best_bundle["is_dbm"] else "")
+        unit = _clean_display_unit(_get_field_unit_safe(rt, m_best, view)) or ("dBm" if best_bundle["is_dbm"] else "")
         diff_unit = "dB" if unit.lower() == "dbm" else unit
         zh = rt.catalog.get_semantic_card(m_best, st).get("zh_name") or m_best
         vb = best_bundle["val_before"]
@@ -664,7 +1055,75 @@ def exec_anchor_anomaly_window(
             digest=digest,
             xs_ts_ms=ts_list,
         )
-        child_refs, child_ids = _pack_child_chart_refs([chart_art] if chart_art is not None else [])
+        emitted_charts: list[ToolArtifact] = [chart_art] if chart_art is not None else []
+
+        # V-68: 针对 bfgain*/instBfSinrGain* 自动补发 4-stream 多曲线时序散点图；
+        # 针对 usrRsrp/srsUeNiDb/preSinr 自动补发分 resourceId 着色多曲线时序散点图
+        m_low = m_best.lower()
+        req_m_low = (req_metric or "").lower()
+        is_bf_metric = any(tok in m_low or tok in req_m_low for tok in ("bfgain", "instbfsinrgain"))
+        res_base_metric: str | None = None
+        for cand_base in ("usrRsrp", "srsUeNiDb", "preSinr"):
+            cl = cand_base.lower()
+            if m_low == cl or m_low.startswith(cl + "_") or req_m_low == cl or req_m_low.startswith(cl + "_"):
+                res_base_metric = cand_base
+                break
+
+        if is_bf_metric:
+            bf_view = view
+            bf_cols = col_types
+            bf_where = clean_where
+            if not any(re.fullmatch(r"instBfSinrGain\[\d+\]", c, re.IGNORECASE) for c in bf_cols):
+                if _view_exists(con, "v_l1_srs_valid"):
+                    bf_view = "v_l1_srs_valid"
+                    bf_cols = _describe_view_cols(con, bf_view)
+                    bf_where = _resolve_compatible_where_for_view(
+                        con, where_raw=where_raw, target_view=bf_view, target_cols=bf_cols, anchor=anchor
+                    )
+            bf_multi_art = _query_and_emit_bfgain_streams_chart(
+                rt,
+                con,
+                view=bf_view,
+                col_types=bf_cols,
+                where_sql=bf_where,
+                anchor=anchor,
+                dataset_ids=dataset_ids,
+                mounts=mounts,
+                scope=scope,
+                digest=digest,
+                op_tag="anchor_bfgain_streams",
+            )
+            if bf_multi_art is not None:
+                emitted_charts.append(bf_multi_art)
+        elif res_base_metric is not None:
+            res_view = view
+            res_cols = col_types
+            res_where = clean_where
+            if not (_resolve_col_name("resourceId", res_cols) and _resolve_col_name(res_base_metric, res_cols)):
+                if _view_exists(con, "v_l1_srs_valid"):
+                    res_view = "v_l1_srs_valid"
+                    res_cols = _describe_view_cols(con, res_view)
+                    res_where = _resolve_compatible_where_for_view(
+                        con, where_raw=where_raw, target_view=res_view, target_cols=res_cols, anchor=anchor
+                    )
+            res_multi_art = _query_and_emit_resource_metric_chart(
+                rt,
+                con,
+                view=res_view,
+                col_types=res_cols,
+                metric_col=res_base_metric,
+                where_sql=res_where,
+                anchor=anchor,
+                dataset_ids=dataset_ids,
+                mounts=mounts,
+                scope=scope,
+                digest=digest,
+                op_tag=f"anchor_{res_base_metric}_by_resource",
+            )
+            if res_multi_art is not None:
+                emitted_charts.append(res_multi_art)
+
+        child_refs, child_ids = _pack_child_chart_refs(emitted_charts)
 
         n_ref = len(best_bundle["ref_y"])
         n_anom = len(best_bundle["anom_y"])
@@ -720,7 +1179,7 @@ def exec_anchor_anomaly_window(
         }
 
         hl = (
-            f"定锚 {zh}({m_best}) 变点 t0={t0_wall or 'N/A'} ({t0_rad or '空口对齐'})："
+            f"定锚 {zh}({m_best}) 变点 t0={_format_t0_desc(t0_wall, t0_rad)}："
             f"W_ref={vb:.2f}{unit} (n={n_ref}) → W_anom={va:.2f}{unit} (n={n_anom})，"
             f"Δ={delta:+.2f}{diff_unit}，Cliff's δ={best_bundle['cliffs_delta']:+.3f}，"
             f"极性裁决={best_bundle['shift_eval']['verdict']}。"
@@ -842,6 +1301,7 @@ def exec_decompose_window_contrast(
 
     l2_section: dict[str, Any] = {}
     l1_section: dict[str, Any] = {}
+    decomp_charts: list[ToolArtifact] = []
     total_rows = 0
 
     with _open_session_duckdb_compat(
@@ -888,7 +1348,8 @@ def exec_decompose_window_contrast(
                 p50_b = quantile_linear(sorted(rb), 0.5)
                 cd = _fast_cliffs_delta(ra, rb)
                 ev = rt.catalog.evaluate_metric_shift(canonical, ma, mb, cliffs_delta=cd, source_type="l2_537", mode="changepoint")
-                unit_c = ev["unit"] or _get_field_unit_safe(rt, real_c, "v_l2_537_valid")
+                unit_c = _clean_display_unit(ev["unit"]) or _clean_display_unit(_get_field_unit_safe(rt, real_c, "v_l2_537_valid"))
+                pct_val = round(((mb - ma) / abs(ma)) * 100.0, 2) if abs(ma) > 1e-9 else None
                 l2_contrasts.append(
                     {
                         "metric": canonical,
@@ -900,40 +1361,51 @@ def exec_decompose_window_contrast(
                         "p50_ref": round(p50_a, 4),
                         "p50_anom": round(p50_b, 4),
                         "delta": round(mb - ma, 4),
-                        "pct_change": round(((mb - ma) / abs(ma)) * 100.0, 2) if abs(ma) > 1e-9 else None,
+                        "pct_change": pct_val,
                         "cliffs_delta": round(cd, 4),
                         "verdict": ev["verdict"],
                         "unit": unit_c,
                     }
                 )
                 zh = rt.catalog.get_semantic_card(canonical, "l2_537").get("zh_name") or canonical
-                claims[f"l2.{canonical}.ref"] = _make_claim(
-                    path=f"l2.{canonical}.ref",
-                    value=round(ma, 4),
-                    unit=unit_c,
-                    label=f"L2 {zh} 正常窗均值",
-                    digest=digest,
-                    sample_size=len(ra),
-                    coverage_status=cov_status,
-                )
-                claims[f"l2.{canonical}.anom"] = _make_claim(
-                    path=f"l2.{canonical}.anom",
-                    value=round(mb, 4),
-                    unit=unit_c,
-                    label=f"L2 {zh} 异常窗均值",
-                    digest=digest,
-                    sample_size=len(rb),
-                    coverage_status=cov_status,
-                )
-                claims[f"l2.{canonical}.delta"] = _make_claim(
-                    path=f"l2.{canonical}.delta",
-                    value=round(mb - ma, 4),
-                    unit=unit_c,
-                    label=f"L2 {zh} 前后差值",
-                    digest=digest,
-                    sample_size=len(ra) + len(rb),
-                    coverage_status=cov_status,
-                )
+                if len(claims) < _MAX_PROBE_CLAIMS:
+                    claims[f"l2.{canonical}.ref"] = _make_claim(
+                        path=f"l2.{canonical}.ref",
+                        value=round(ma, 4),
+                        unit=unit_c,
+                        label=f"L2 {zh} 正常窗均值",
+                        digest=digest,
+                        sample_size=len(ra),
+                        coverage_status=cov_status,
+                    )
+                    claims[f"l2.{canonical}.anom"] = _make_claim(
+                        path=f"l2.{canonical}.anom",
+                        value=round(mb, 4),
+                        unit=unit_c,
+                        label=f"L2 {zh} 异常窗均值",
+                        digest=digest,
+                        sample_size=len(rb),
+                        coverage_status=cov_status,
+                    )
+                    claims[f"l2.{canonical}.delta"] = _make_claim(
+                        path=f"l2.{canonical}.delta",
+                        value=round(mb - ma, 4),
+                        unit=unit_c,
+                        label=f"L2 {zh} 前后差值",
+                        digest=digest,
+                        sample_size=len(ra) + len(rb),
+                        coverage_status=cov_status,
+                    )
+                    if pct_val is not None and len(claims) < _MAX_PROBE_CLAIMS:
+                        claims[f"l2.{canonical}.pct_change"] = _make_claim(
+                            path=f"l2.{canonical}.pct_change",
+                            value=pct_val,
+                            unit="%",
+                            label=f"L2 {zh} 前后变化百分比",
+                            digest=digest,
+                            sample_size=len(ra) + len(rb),
+                            coverage_status=cov_status,
+                        )
 
             # 按 schRank 分层的 dlMcs & bler_pct 交叉矩阵（抓出 INV-PHY-2 单码字高 Rank 误码暴增）
             rank_matrix: list[dict[str, Any]] = []
@@ -944,8 +1416,6 @@ def exec_decompose_window_contrast(
                 rq = sql_ident(r_col)
                 mq = sql_ident(m_col) if m_col else "NULL"
                 bq = sql_ident(b_col) if b_col else "NULL"
-                for win_name, w_ts in (("ref", w_ref), ("anom", w_anom)):
-                    pass
                 ref_by_r: dict[int, tuple[int, float | None, float | None]] = {}
                 anom_by_r: dict[int, tuple[int, float | None, float | None]] = {}
                 for target_map, w_ts in ((ref_by_r, w_ref), (anom_by_r, w_anom)):
@@ -970,28 +1440,61 @@ def exec_decompose_window_contrast(
                 for rk in sorted(set(ref_by_r.keys()) | set(anom_by_r.keys())):
                     nr, mr, br = ref_by_r.get(rk, (0, None, None))
                     na, ma_, ba = anom_by_r.get(rk, (0, None, None))
+                    mcs_d = round(ma_ - mr, 4) if (mr is not None and ma_ is not None) else None
+                    bler_d = round(ba - br, 4) if (br is not None and ba is not None) else None
                     row_entry = {
                         "schRank": rk,
                         "n_ref": nr,
                         "n_anom": na,
                         "mcs_ref": mr,
                         "mcs_anom": ma_,
-                        "mcs_delta": round(ma_ - mr, 4) if (mr is not None and ma_ is not None) else None,
+                        "mcs_delta": mcs_d,
                         "bler_ref": br,
                         "bler_anom": ba,
-                        "bler_delta": round(ba - br, 4) if (br is not None and ba is not None) else None,
+                        "bler_delta": bler_d,
                     }
                     rank_matrix.append(row_entry)
-                    if rk >= 2 and na >= 3 and ba is not None and (br is None or ba - br >= 3.0 or ba >= 15.0):
-                        claims[f"l2.rank{rk}.bler_anom"] = _make_claim(
-                            path=f"l2.rank{rk}.bler_anom",
-                            value=ba,
-                            unit="%",
-                            label=f"L2 schRank={rk} 异常窗平均 BLER",
-                            digest=digest,
-                            sample_size=na,
-                            coverage_status=cov_status,
-                        )
+                    if len(claims) < _MAX_PROBE_CLAIMS:
+                        if br is not None:
+                            claims[f"l2.rank{rk}.bler_ref"] = _make_claim(
+                                path=f"l2.rank{rk}.bler_ref",
+                                value=br,
+                                unit="%",
+                                label=f"L2 schRank={rk} 正常窗平均 BLER",
+                                digest=digest,
+                                sample_size=nr,
+                                coverage_status=cov_status,
+                            )
+                        if ba is not None:
+                            claims[f"l2.rank{rk}.bler_anom"] = _make_claim(
+                                path=f"l2.rank{rk}.bler_anom",
+                                value=ba,
+                                unit="%",
+                                label=f"L2 schRank={rk} 异常窗平均 BLER",
+                                digest=digest,
+                                sample_size=na,
+                                coverage_status=cov_status,
+                            )
+                        if bler_d is not None:
+                            claims[f"l2.rank{rk}.bler_delta"] = _make_claim(
+                                path=f"l2.rank{rk}.bler_delta",
+                                value=bler_d,
+                                unit="%",
+                                label=f"L2 schRank={rk} 平均 BLER 前后差值",
+                                digest=digest,
+                                sample_size=nr + na,
+                                coverage_status=cov_status,
+                            )
+                        if mr is not None:
+                            claims[f"l2.rank{rk}.mcs_ref"] = _make_claim(
+                                path=f"l2.rank{rk}.mcs_ref",
+                                value=mr,
+                                unit="",
+                                label=f"L2 schRank={rk} 正常窗平均 MCS",
+                                digest=digest,
+                                sample_size=nr,
+                                coverage_status=cov_status,
+                            )
                         if ma_ is not None:
                             claims[f"l2.rank{rk}.mcs_anom"] = _make_claim(
                                 path=f"l2.rank{rk}.mcs_anom",
@@ -1000,6 +1503,16 @@ def exec_decompose_window_contrast(
                                 label=f"L2 schRank={rk} 异常窗平均 MCS",
                                 digest=digest,
                                 sample_size=na,
+                                coverage_status=cov_status,
+                            )
+                        if mcs_d is not None:
+                            claims[f"l2.rank{rk}.mcs_delta"] = _make_claim(
+                                path=f"l2.rank{rk}.mcs_delta",
+                                value=mcs_d,
+                                unit="",
+                                label=f"L2 schRank={rk} 平均 MCS 前后差值",
+                                digest=digest,
+                                sample_size=nr + na,
                                 coverage_status=cov_status,
                             )
 
@@ -1054,7 +1567,7 @@ def exec_decompose_window_contrast(
                     p50_b = quantile_linear(sorted(rb), 0.5)
                     cd = _fast_cliffs_delta(ra, rb)
                     ev = rt.catalog.evaluate_metric_shift(col, p50_a, p50_b, cliffs_delta=cd, source_type="l1_srs", mode="changepoint")
-                    unit_c = ev["unit"] or _get_field_unit_safe(rt, col, "v_l1_srs_valid")
+                    unit_c = _clean_display_unit(ev["unit"]) or _clean_display_unit(_get_field_unit_safe(rt, col, "v_l1_srs_valid"))
                     items.append(
                         {
                             "stream_idx": s_idx,
@@ -1071,7 +1584,8 @@ def exec_decompose_window_contrast(
                     )
                     if ev["verdict"] == "DEGRADED" and s_idx not in anomalous_streams:
                         anomalous_streams.append(s_idx)
-                    if fam == "instBfSinrGain" or ev["verdict"] == "DEGRADED":
+                    # V-68: 全流注册 instBfSinrGain / postSinrPerUe / cheReliaRho [0..K-1]（含完好流，防 Verifier 3.0 误杀完好流对比数值）
+                    if len(claims) + 3 <= _MAX_PROBE_CLAIMS:
                         claims[f"l1.stream.{col}.ref"] = _make_claim(
                             path=f"l1.stream.{col}.ref",
                             value=round(p50_a, 4),
@@ -1187,7 +1701,7 @@ def exec_decompose_window_contrast(
                             "resourceDtxStatus_anom_pct": dtx_anom,
                         }
                     )
-                    if rsrp_ref_lin is not None and rsrp_anom_lin is not None:
+                    if rsrp_ref_lin is not None and rsrp_anom_lin is not None and len(claims) + 3 <= _MAX_PROBE_CLAIMS:
                         claims[f"l1.res{rid}.usrRsrp_ref"] = _make_claim(
                             path=f"l1.res{rid}.usrRsrp_ref",
                             value=round(rsrp_ref_lin, 4),
@@ -1215,7 +1729,7 @@ def exec_decompose_window_contrast(
                             sample_size=len(b_ref["rsrp"]) + len(b_anom["rsrp"]),
                             coverage_status=cov_status,
                         )
-                    if ni_ref_lin is not None and ni_anom_lin is not None:
+                    if ni_ref_lin is not None and ni_anom_lin is not None and len(claims) + 3 <= _MAX_PROBE_CLAIMS:
                         claims[f"l1.res{rid}.ni_ref"] = _make_claim(
                             path=f"l1.res{rid}.ni_ref",
                             value=round(ni_ref_lin, 4),
@@ -1243,7 +1757,7 @@ def exec_decompose_window_contrast(
                             sample_size=len(b_ref["ni"]) + len(b_anom["ni"]),
                             coverage_status=cov_status,
                         )
-                    if sinr_ref_p50 is not None and sinr_anom_p50 is not None:
+                    if sinr_ref_p50 is not None and sinr_anom_p50 is not None and len(claims) + 3 <= _MAX_PROBE_CLAIMS:
                         claims[f"l1.res{rid}.sinr_ref"] = _make_claim(
                             path=f"l1.res{rid}.sinr_ref",
                             value=round(sinr_ref_p50, 4),
@@ -1271,7 +1785,7 @@ def exec_decompose_window_contrast(
                             sample_size=len(b_ref["sinr"]) + len(b_anom["sinr"]),
                             coverage_status=cov_status,
                         )
-                    if dtx_ref is not None and dtx_anom is not None:
+                    if dtx_ref is not None and dtx_anom is not None and len(claims) < _MAX_PROBE_CLAIMS:
                         claims[f"l1.res{rid}.dtx_anom_pct"] = _make_claim(
                             path=f"l1.res{rid}.dtx_anom_pct",
                             value=round(dtx_anom, 2),
@@ -1318,6 +1832,57 @@ def exec_decompose_window_contrast(
                         }
                     )
 
+            # 4) V-68: 自动产出最多 2 张原生多曲线时序图（4-stream instBfSinrGain + 分 resourceId usrRsrp）
+            w_l1_win = f"(({w_l1}) AND (({w_ref}) OR ({w_anom})))"
+            ts_col_l1 = "ts_epoch_ms" if "ts_epoch_ms" in l1_cols else ("radio_slot" if "radio_slot" in l1_cols else "file_row_id")
+            l1_t0_x: float | None = None
+            try:
+                t0_row = con.execute(
+                    f"SELECT MIN(TRY_CAST({sql_ident(ts_col_l1)} AS DOUBLE)) FROM v_l1_srs_valid "
+                    f"WHERE ({w_l1}) AND ({w_anom}) AND {sql_ident(ts_col_l1)} IS NOT NULL"
+                ).fetchone()
+                if t0_row and t0_row[0] is not None and math.isfinite(float(t0_row[0])):
+                    l1_t0_x = float(t0_row[0])
+            except Exception:
+                l1_t0_x = None
+
+            if len(stream_contrasts.get("instBfSinrGain") or []) >= 2:
+                bf_chart = _query_and_emit_bfgain_streams_chart(
+                    rt,
+                    con,
+                    view="v_l1_srs_valid",
+                    col_types=l1_cols,
+                    where_sql=w_l1_win,
+                    anchor=anchor,
+                    dataset_ids=dataset_ids,
+                    mounts=mounts,
+                    scope=scope,
+                    digest=digest,
+                    op_tag="decompose_bfgain_streams",
+                    fallback_t0_x=l1_t0_x,
+                )
+                if bf_chart is not None:
+                    decomp_charts.append(bf_chart)
+
+            if len(resource_contrasts) >= 2 and rsrp_col:
+                res_chart = _query_and_emit_resource_metric_chart(
+                    rt,
+                    con,
+                    view="v_l1_srs_valid",
+                    col_types=l1_cols,
+                    metric_col=rsrp_col,
+                    where_sql=w_l1_win,
+                    anchor=anchor,
+                    dataset_ids=dataset_ids,
+                    mounts=mounts,
+                    scope=scope,
+                    digest=digest,
+                    op_tag="decompose_usrRsrp_by_resource",
+                    fallback_t0_x=l1_t0_x,
+                )
+                if res_chart is not None:
+                    decomp_charts.append(res_chart)
+
             l1_section = {
                 "stream_contrasts": stream_contrasts,
                 "resource_contrasts": resource_contrasts,
@@ -1326,6 +1891,8 @@ def exec_decompose_window_contrast(
                 "anomalous_resource_ids": sorted(anomalous_resource_ids),
                 "intact_resource_ids": sorted(intact_resource_ids),
             }
+
+    child_refs, child_ids = _pack_child_chart_refs(decomp_charts[:2])
 
     active_sub_entities = {
         "cell_keys": list(anchor.cell_keys),
@@ -1372,6 +1939,9 @@ def exec_decompose_window_contrast(
             "l2_decomposition": l2_section,
             "l1_decomposition": l1_section,
             "active_sub_entities": active_sub_entities,
+            "child_chart_refs": child_refs,
+            "child_chart_artifact_ids": child_ids,
+            "chart_artifact_ids": child_ids,
         },
         claimable_metrics=claims,
         limitations=limitations,
@@ -1680,7 +2250,7 @@ def exec_scan_t0_switches_and_comutations(
                 rz = _robust_z_shift(rv, av)
                 ev = rt.catalog.evaluate_metric_shift(col, vb, va, cliffs_delta=cd, source_type=st, mode="changepoint")
                 card = rt.catalog.get_semantic_card(col, st)
-                unit_c = card["unit"] or ev["unit"] or ("dBm" if is_dbm_c else "")
+                unit_c = _clean_display_unit(card["unit"]) or _clean_display_unit(ev["unit"]) or ("dBm" if is_dbm_c else "")
                 diff_unit_c = "dB" if unit_c.lower() == "dbm" else unit_c
 
                 entry = {
@@ -1884,6 +2454,38 @@ def exec_scan_t0_switches_and_comutations(
                     sample_size=item["n_anom"],
                     coverage_status=cov_status,
                 )
+        # V-68: 注册 Top-6 关键恒定不变量前后实测值与差值进真值账本（供证伪/稳态对照引用）
+        for inv in key_invariants[:6]:
+            col = inv["column"]
+            zh = inv["zh_name"]
+            n_tot_i = inv["n_ref"] + inv["n_anom"]
+            claims[f"invariant.{col}.val_before"] = _make_claim(
+                path=f"invariant.{col}.val_before",
+                value=inv["val_before"],
+                unit=inv["unit"],
+                label=f"{zh} 正常窗实测值 (恒定不变量)",
+                digest=digest,
+                sample_size=inv["n_ref"],
+                coverage_status=cov_status,
+            )
+            claims[f"invariant.{col}.val_after"] = _make_claim(
+                path=f"invariant.{col}.val_after",
+                value=inv["val_after"],
+                unit=inv["unit"],
+                label=f"{zh} 异常窗实测值 (恒定不变量)",
+                digest=digest,
+                sample_size=inv["n_anom"],
+                coverage_status=cov_status,
+            )
+            claims[f"invariant.{col}.delta"] = _make_claim(
+                path=f"invariant.{col}.delta",
+                value=inv["delta"],
+                unit=inv["diff_unit"],
+                label=f"{zh} 变点前后差值 (恒定不变量)",
+                digest=digest,
+                sample_size=n_tot_i,
+                coverage_status=cov_status,
+            )
         if peer_ue_audit.get("total_ue_count", 0) >= 2:
             claims["peer_ue.total_ue_count"] = _make_claim(
                 path="peer_ue.total_ue_count",

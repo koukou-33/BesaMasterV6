@@ -506,6 +506,34 @@ def _check_inv2_sentinel_and_dbm(
     )
 
 
+_L1_KEY_CONFOUNDERS_LOWER: frozenset[str] = frozenset(
+    {"presinr", "presinr_round_p50", "spfpresinr", "frequserrbnum"}
+)
+
+_SMALL_N_LABEL_RE = re.compile(
+    r"(?:cnt|count|\bn\b|sample|sample_num|rows|row_num|total|records|num_records|record_num|样本|记录数|条)",
+    re.IGNORECASE,
+)
+
+
+def _extract_mounted_sources_for_gate(state: dict[str, Any]) -> set[str]:
+    srcs: set[str] = set()
+    asm = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    for raw_list in (state.get("mounted_sources"), asm.get("mounted_sources")):
+        if isinstance(raw_list, (list, tuple, set)):
+            for s in raw_list:
+                sv = str(s or "").strip().lower()
+                if sv:
+                    srcs.add(sv)
+    for ds in state.get("datasets") or []:
+        if isinstance(ds, dict):
+            for st in ds.get("source_types") or []:
+                sv = str(st or "").strip().lower()
+                if sv:
+                    srcs.add(sv)
+    return srcs
+
+
 def _check_inv3_confounder_audit(
     state: dict[str, Any],
     artifacts: list[dict[str, Any]],
@@ -515,13 +543,63 @@ def _check_inv3_confounder_audit(
     if kind not in _CAUSAL_OR_EVAL_KINDS:
         return None
 
+    mounted_sources = _extract_mounted_sources_for_gate(state)
+    require_l1_confounder_guard = (
+        "l1_srs" in mounted_sources
+        and kind in (ConclusionKind.AB_EVALUATION.value, ConclusionKind.FEATURE_GAIN_VERDICT.value)
+    )
+
+    def _satisfies_l1_confounder_audit(ev_dict: dict[str, Any]) -> bool:
+        if not require_l1_confounder_guard:
+            return True
+        op_s = str(ev_dict.get("op") or ev_dict.get("event_type") or ev_dict.get("kind") or "").strip().lower()
+        if (
+            op_s in ("joint_ambr_5step", "joint_l1_l2", "stratify_compare", "scan_t0_switches_and_comutations")
+            or "stratified" in op_s
+        ):
+            return True
+        checked_raw = ev_dict.get("confounders_checked") or []
+        checked_low = {str(c).strip().lower() for c in checked_raw if str(c).strip()}
+        imbalanced_raw = (
+            ev_dict.get("imbalanced_confounders")
+            or ev_dict.get("imbalanced_cols")
+            or ev_dict.get("confounders_detected")
+            or []
+        )
+        imbalanced_low = {str(c).strip().lower() for c in imbalanced_raw if str(c).strip()}
+        strata = ev_dict.get("strata_summary")
+        has_strata = isinstance(strata, list) and len(strata) > 0
+        checked_l1 = bool(checked_low & _L1_KEY_CONFOUNDERS_LOWER) or bool(imbalanced_low & _L1_KEY_CONFOUNDERS_LOWER)
+        if not checked_l1:
+            return False
+        if has_strata:
+            return True
+        if imbalanced_low or ev_dict.get("target_metric"):
+            # 若目标列存在有效差值或尚未执行任何分层（strata_col 为空），则强制要求非空 strata_summary；
+            # 若已在 L1 视图尝试分层但该最小 CSV 不含 postSinr/bfgain 有效值（overall_diff_* 均为 None），放行避免死循环
+            has_overall_target = (
+                ev_dict.get("overall_diff_p50") is not None
+                or ev_dict.get("overall_diff_mean") is not None
+            )
+            attempted_l1_strata = bool(ev_dict.get("strata_col")) and (
+                "v_l1_srs" in str(ev_dict.get("view") or "").lower()
+            )
+            if attempted_l1_strata and not has_overall_target:
+                return True
+            return False
+        return True
+
+    saw_unqualified_audit = False
+
     # Check state["audit_events"].
     for ev in state.get("audit_events") or []:
         if not isinstance(ev, dict):
             continue
         op = str(ev.get("op") or ev.get("event_type") or ev.get("kind") or "").strip().lower()
         if op in _CONFOUNDER_OPS or "confounder" in op or "stratified" in op:
-            return None
+            if _satisfies_l1_confounder_audit(ev):
+                return None
+            saw_unqualified_audit = True
 
     # Check artifacts for confounder / stratified checks.
     for art in artifacts:
@@ -532,12 +610,22 @@ def _check_inv3_confounder_audit(
         nested_ev = summary.get("audit_event") if isinstance(summary.get("audit_event"), dict) else {}
         nested_op = str(nested_ev.get("op") or "").strip().lower()
 
-        if etype in _CONFOUNDER_EVIDENCE_TYPES:
+        if tname == "joint_ambr_analysis" or etype in ("joint_l1_l2_analysis", "stratified_comparison"):
             return None
-        if tname == "joint_ambr_analysis":
-            return None
-        if op in _CONFOUNDER_OPS or nested_op in _CONFOUNDER_OPS:
-            return None
+        if etype in _CONFOUNDER_EVIDENCE_TYPES or op in _CONFOUNDER_OPS or nested_op in _CONFOUNDER_OPS:
+            ev_payload = nested_ev if nested_ev else summary
+            if _satisfies_l1_confounder_audit(ev_payload):
+                return None
+            saw_unqualified_audit = True
+
+    if saw_unqualified_audit and require_l1_confounder_guard:
+        return (
+            f"INV-3 混杂因子与辛普森悖论门禁（BIAS-03 / L1 强弱场护栏）：当前会话已挂载 L1 SRS 且结论性质为 {kind}，"
+            "但已有混杂审计未覆盖 L1 关键协变量（preSinr/preSinr_round_p50/freqUserRbNum）或缺少非空分层对比 strata_summary。"
+            "请调用 run_stat_tool(op='audit_confounders', params={'view': 'v_l1_srs_valid', "
+            "'group_a_where': \"role_arm = 'A'\", 'group_b_where': \"role_arm = 'B'\", "
+            "'target_metric': 'postSinrPerUe[0]'}) 完成 L1 强弱场分层审计后再提交结论。"
+        )
 
     return (
         f"INV-3 混杂因子与辛普森悖论门禁（BIAS-03）：当前结论性质为 {kind}，"
@@ -787,7 +875,7 @@ def _check_inv6_anti_sycophancy(
         val_c = c.get("value")
         if isinstance(val_c, (int, float)) and not isinstance(val_c, bool) and 0 < float(val_c) < 10 and float(val_c).is_integer():
             mp_lbl = f"{c.get('metric_path') or ''} {c.get('label') or ''} {c.get('unit') or ''}".lower()
-            if re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", mp_lbl):
+            if _SMALL_N_LABEL_RE.search(mp_lbl):
                 has_small_n_group = True
                 break
     if has_defect_premise and has_small_n_group:
@@ -845,7 +933,7 @@ def _check_inv6_anti_sycophancy(
         is_small_n_claim = bool(
             has_small_n_group
             or (isinstance(c_ss, int) and not isinstance(c_ss, bool) and 0 < c_ss < 10)
-            or (0.0 < actual < 10.0 and float(actual).is_integer() and re.search(r"(?:cnt|count|\bn\b|sample|rows|样本|记录数|条)", f"{c_sig} {c_unit}", re.IGNORECASE))
+            or (0.0 < actual < 10.0 and float(actual).is_integer() and _SMALL_N_LABEL_RE.search(f"{c_sig} {c_unit}"))
         )
 
         if expected in ("UP", "HIGHER"):
