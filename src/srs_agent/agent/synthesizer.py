@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import json
+from pathlib import Path
 import re
 from typing import Any, Literal
 
@@ -1604,8 +1605,9 @@ _BULK_JOINT_CLAIM_RE = re.compile(r"(?:joint_l1_l2|ambr_mapping)", re.IGNORECASE
 
 
 def _prioritize_claims_for_display(claims: Sequence[VerifiedClaim]) -> list[VerifiedClaim]:
-    """将业务分析指标排在工作区元数据之前，且优先保留定向 sandbox_sql（如 Top-N 异常 CRNTI / 4 流拆解）
-    及聚焦 stat_tool 探针指标，避免大体积 joint_l1_l2 批量断言将其挤出合成/修复账本上限（W3-A4）。"""
+    """将业务分析指标排在工作区元数据之前，且让聚焦 stat_tool 探针指标与聚合型 sandbox_sql（sample_size is None 或 >1）
+    同列最高优先级（保持时序），严防 N=1 明细行 LIMIT SQL 挤占 anchor_anomaly_window / periodic.* / decompose 等核心断言，
+    同时保留定向聚合 sandbox_sql 优先于大体积 joint_l1_l2 批量断言的行为（W3-A4）。"""
     art_counts: dict[str, int] = {}
     pos_by_idx: list[int] = []
     for c in claims:
@@ -1623,16 +1625,23 @@ def _prioritize_claims_for_display(claims: Sequence[VerifiedClaim]) -> list[Veri
             c.provenance_kind != "sandbox_sql"
             and (bool(_BULK_JOINT_CLAIM_RE.search(sig)) or art_counts.get(aid, 0) > 48)
         )
-        if c.provenance_kind == "sandbox_sql":
+        ss = getattr(c, "sample_size", None)
+        is_n1_sql = (
+            c.provenance_kind == "sandbox_sql"
+            and isinstance(ss, int)
+            and not isinstance(ss, bool)
+            and ss == 1
+        )
+        is_agg_sql = c.provenance_kind == "sandbox_sql" and not is_n1_sql
+        if (c.provenance_kind == "stat_tool" and not is_bulk_joint) or is_agg_sql:
             prov_rank = 0
-        elif c.provenance_kind == "stat_tool" and not is_bulk_joint:
-            prov_rank = 1
         elif is_bulk_joint and pos_by_idx[idx] < 48:
-            prov_rank = 2
+            prov_rank = 1
         elif not is_bulk_joint:
-            prov_rank = 3
+            # N=1 single-row sandbox_sql dumps & remaining non-bulk claims
+            prov_rank = 2
         else:
-            prov_rank = 4
+            prov_rank = 3
         return (is_meta, prov_rank, idx)
 
     return [c for _, c in sorted(enumerate(claims), key=_sort_key)]
@@ -1797,22 +1806,173 @@ def _is_empty_placeholder_chart_ref(ref: ArtifactRef) -> bool:
     return ("无有效可绘制数据" in hl) or ("诊断占位图" in hl)
 
 
-def _filter_empty_placeholder_charts(art_refs: list[ArtifactRef]) -> list[ArtifactRef]:
-    """当本轮已产出至少 1 张非空有效图时，自动剔除同轮重试留下的 0 行空白占位图。"""
+def _load_json_dict_safe(path_str: str | None) -> dict[str, Any]:
+    if not path_str:
+        return {}
+    try:
+        p = Path(str(path_str))
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        return {}
+    return {}
+
+
+def _extract_echarts_title_and_series_cnt(spec: dict[str, Any]) -> tuple[str, int | None]:
+    title = str(spec.get("title") or "").strip()
+    series_cnt: int | None = None
+    raw_series = spec.get("series")
+    if isinstance(raw_series, list) and len(raw_series) > 0:
+        series_cnt = len(raw_series)
+
+    eopt = spec.get("echarts_option")
+    if not isinstance(eopt, dict):
+        cb = spec.get("children_breakdown")
+        if isinstance(cb, dict) and isinstance(cb.get("echarts_option"), dict):
+            eopt = cb["echarts_option"]
+    if isinstance(eopt, dict):
+        if not title:
+            t_obj = eopt.get("title")
+            if isinstance(t_obj, dict):
+                title = str(t_obj.get("text") or "").strip()
+            elif isinstance(t_obj, list) and t_obj and isinstance(t_obj[0], dict):
+                title = str(t_obj[0].get("text") or "").strip()
+        if series_cnt is None and isinstance(eopt.get("series"), list):
+            series_cnt = len(eopt["series"])
+    return title, series_cnt
+
+
+def _inspect_chart_ref_meta(
+    ref: ArtifactRef,
+    art_by_id: dict[str, ToolArtifact] | None = None,
+) -> dict[str, Any]:
+    art = (art_by_id or {}).get(ref.artifact_id)
+    sd: dict[str, Any] = {}
+    if isinstance(ref, ToolArtifact) and isinstance(ref.summary_dict, dict):
+        sd = ref.summary_dict
+    elif isinstance(art, ToolArtifact) and isinstance(art.summary_dict, dict):
+        sd = art.summary_dict
+    elif getattr(ref, "summary_json_path", None):
+        loaded_sum = _load_json_dict_safe(ref.summary_json_path)
+        if isinstance(loaded_sum.get("summary_dict"), dict):
+            sd = loaded_sum["summary_dict"]
+        elif loaded_sum:
+            sd = loaded_sum
+
+    spec = _load_json_dict_safe(getattr(ref, "chart_spec_path", None))
+    spec_title, series_cnt = _extract_echarts_title_and_series_cnt(spec)
+    title = spec_title or str(sd.get("title") or "").strip()
+    title_norm = re.sub(r"\s+", " ", title).strip().lower()
+    sub = str(spec.get("subtitle") or "").strip()
+    hl = str(getattr(ref, "brief_highlights", "") or "").strip()
+    op_raw = str(
+        sd.get("chart_mode")
+        or sd.get("op")
+        or getattr(art, "op", None)
+        or getattr(ref, "op", None)
+        or getattr(ref, "tool_name", "")
+        or ""
+    ).strip().lower()
+
+    regime = str(sd.get("mutation_regime") or "").strip().upper()
+    comb = f"{title} {sub} {hl}"
+    mark_lines = spec.get("mark_lines") if isinstance(spec.get("mark_lines"), list) else []
+    has_cp_mark = any(
+        isinstance(ml, dict) and str(ml.get("kind") or "").lower() == "changepoint"
+        for ml in mark_lines
+    )
+
+    is_no_sig_mut = (
+        regime == "NO_SIGNIFICANT_MUTATION"
+        or "NO_SIGNIFICANT_MUTATION" in comb
+        or "全窗平稳，无显著突变" in comb
+        or "全窗平稳无显著突变" in comb
+        or ("NEGLIGIBLE_DRIFT" in comb and not has_cp_mark)
+    )
+    is_genuine_mut = (not is_no_sig_mut) and (
+        regime in ("SINGLE_CHANGEPOINT", "PERIODIC_INTRA_FRAME_MUTATION")
+        or "SINGLE_CHANGEPOINT" in comb
+        or "PERIODIC_INTRA_FRAME_MUTATION" in comb
+        or has_cp_mark
+        or ("周期性" in comb and "突变" in comb)
+        or ("变点定锚" in comb and "无显著突变" not in comb and "无突变" not in comb)
+    )
+    return {
+        "title_norm": title_norm,
+        "series_cnt": series_cnt,
+        "op_norm": op_raw,
+        "is_no_sig_mut": is_no_sig_mut,
+        "is_genuine_mut": is_genuine_mut,
+    }
+
+
+def _filter_empty_placeholder_charts(
+    art_refs: list[ArtifactRef],
+    *,
+    artifacts: Sequence[ToolArtifact] | None = None,
+) -> list[ArtifactRef]:
+    """当本轮已产出至少 1 张非空有效图时：
+    1. 自动剔除同轮重试留下的 0 行空白占位图；
+    2. 当本轮同时存在真实 SINGLE_CHANGEPOINT / PERIODIC_INTRA_FRAME_MUTATION 图表与无关平稳探针的
+       NO_SIGNIFICANT_MUTATION 图表时，抑制平稳探针图避免抢占默认 Tab 1；
+    3. 按 (op, title) 与 chart_spec (title, series_count) 去重同轮完全重复图表（防止 W3-C1 T1 渲染两张同名同内容图）。
+    """
     has_valid_chart = any(
         bool(getattr(r, "chart_spec_path", None)) and not _is_empty_placeholder_chart_ref(r)
         for r in art_refs
     )
-    if not has_valid_chart:
-        return art_refs
-    return [r for r in art_refs if not _is_empty_placeholder_chart_ref(r)]
+    filtered = (
+        [r for r in art_refs if not _is_empty_placeholder_chart_ref(r)]
+        if has_valid_chart
+        else list(art_refs)
+    )
+
+    art_by_id: dict[str, ToolArtifact] = {
+        a.artifact_id: a for a in (artifacts or []) if isinstance(a, ToolArtifact)
+    }
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    has_genuine_mutation_chart = False
+    for r in filtered:
+        if getattr(r, "chart_spec_path", None) or getattr(r, "chart_html_path", None):
+            m = _inspect_chart_ref_meta(r, art_by_id)
+            meta_by_id[r.artifact_id] = m
+            if m["is_genuine_mut"]:
+                has_genuine_mutation_chart = True
+
+    out: list[ArtifactRef] = []
+    seen_op_title: set[tuple[str, str]] = set()
+    seen_title_series: set[tuple[str, int | None]] = set()
+    for r in filtered:
+        m = meta_by_id.get(r.artifact_id)
+        if m is None:
+            out.append(r)
+            continue
+        if has_genuine_mutation_chart and m["is_no_sig_mut"]:
+            continue
+        tn = m["title_norm"]
+        opn = m["op_norm"]
+        scnt = m["series_cnt"]
+        if tn:
+            if opn and (opn, tn) in seen_op_title:
+                continue
+            if (tn, scnt) in seen_title_series:
+                continue
+            if opn:
+                seen_op_title.add((opn, tn))
+            seen_title_series.add((tn, scnt))
+        out.append(r)
+    return out
 
 
 def _merge_state_artifact_refs(
     art_refs: list[ArtifactRef],
     state: dict[str, Any],
+    *,
+    artifacts: Sequence[ToolArtifact] | None = None,
 ) -> list[ArtifactRef]:
-    """保留 state['turn_artifacts'] 中的 ArtifactRef（含 emit_chart / render_chart 图表指针），并剔除已被有效图替代的空白占位图。"""
+    """保留 state['turn_artifacts'] 中的 ArtifactRef（含 emit_chart / render_chart 图表指针），并执行空白占位剔除、平稳图抑制与重复图去重。"""
     out = list(art_refs)
     seen = {r.artifact_id for r in out}
     for raw in state.get("turn_artifacts") or []:
@@ -1823,7 +1983,94 @@ def _merge_state_artifact_refs(
         if ref.artifact_id not in seen:
             seen.add(ref.artifact_id)
             out.append(ref)
-    return _filter_empty_placeholder_charts(out)
+    return _filter_empty_placeholder_charts(out, artifacts=artifacts)
+
+
+def _extract_mutation_regime_signals(
+    artifacts: Sequence[ToolArtifact | ArtifactRef] | None,
+    claims: Sequence[VerifiedClaim] | None = None,
+) -> dict[str, Any]:
+    """从 anchor_anomaly_window 产物与周期性断言提取 NO_SIGNIFICANT_MUTATION 与 PERIODIC_INTRA_FRAME_MUTATION 定性信号与主维度事实。"""
+    saw_no_sig = False
+    saw_genuine = False
+    priority_facts: list[str] = []
+    seen_facts: set[str] = set()
+
+    def _push_fact(msg: str) -> None:
+        m = msg.strip()
+        if m and m not in seen_facts:
+            seen_facts.add(m)
+            priority_facts.append(m)
+
+    for art in artifacts or []:
+        sd: dict[str, Any] = {}
+        if isinstance(art, ToolArtifact) and isinstance(art.summary_dict, dict):
+            sd = art.summary_dict
+        elif getattr(art, "summary_json_path", None):
+            loaded = _load_json_dict_safe(getattr(art, "summary_json_path", None))
+            if isinstance(loaded.get("summary_dict"), dict):
+                sd = loaded["summary_dict"]
+            elif loaded:
+                sd = loaded
+        hl = str(getattr(art, "brief_highlights", "") or "")
+        regime = str(sd.get("mutation_regime") or "").strip().upper()
+        pm = sd.get("periodic_mutation") if isinstance(sd.get("periodic_mutation"), dict) else None
+
+        if regime == "PERIODIC_INTRA_FRAME_MUTATION" or pm is not None or "PERIODIC_INTRA_FRAME_MUTATION" in hl:
+            saw_genuine = True
+            if isinstance(pm, dict):
+                dom_dim = str(pm.get("dominant_dim") or "").strip()
+                dom_lbl = str(pm.get("dominant_dim_label") or "").strip()
+                co_dims = [str(x).strip() for x in (pm.get("co_splitting_dims") or []) if str(x).strip()]
+                pairing = str(pm.get("pairing_level") or "").strip()
+                pairing_zh = "时隙内" if pairing == "intra_slot" else ("帧内" if pairing == "intra_frame" else "周期性")
+                g_keys = sorted(str(k) for k in (pm.get("group_stats") or {}).keys())
+                if dom_dim:
+                    dim_desc = f"{dom_dim}" + (f"（{dom_lbl}）" if dom_lbl and dom_lbl != dom_dim else "")
+                    vals_desc = f"，分组取值={', '.join(g_keys)}" if g_keys else ""
+                    co_desc = f"；伴随共分裂维度 co_splitting_dims={', '.join(co_dims)}" if co_dims else ""
+                    _push_fact(
+                        f"【周期性突变核心维度必报】检测到周期性{pairing_zh}结构性突变（PERIODIC_INTRA_FRAME_MUTATION）："
+                        f"主分裂维度 dominant_dim={dim_desc}{vals_desc}{co_desc}。"
+                        f"报告正文与摘要必须显式写出主维度名称 `{dom_dim}` 及其取值对比，严禁仅提 resourceId 而遗漏符号/时隙维度！"
+                    )
+        elif regime == "SINGLE_CHANGEPOINT" or "SINGLE_CHANGEPOINT" in hl:
+            saw_genuine = True
+        elif (
+            regime == "NO_SIGNIFICANT_MUTATION"
+            or "NO_SIGNIFICANT_MUTATION" in hl
+            or "全窗平稳，无显著突变" in hl
+            or "全窗平稳无显著突变" in hl
+        ):
+            saw_no_sig = True
+
+    # Fallback: if periodic.* claims exist without full ToolArtifact.summary_dict, infer dominant_dim from metric_path/label
+    if not any("周期性突变核心维度必报" in f for f in priority_facts):
+        for c in claims or []:
+            mp = str(getattr(c, "metric_path", "") or "")
+            if "periodic." in mp.lower():
+                saw_genuine = True
+                lbl = str(getattr(c, "claim_text", "") or "")
+                m_dim = re.search(r"\b(ueSymPos|symIdx|slot_in_frame|resourceId)\b", f"{mp} {lbl}")
+                if m_dim:
+                    dim_s = m_dim.group(1)
+                    _push_fact(
+                        f"【周期性突变核心维度必报】检测到周期性帧内/时隙内结构性突变（PERIODIC_INTRA_FRAME_MUTATION），"
+                        f"主分裂维度涉及 `{dim_s}`，正文与摘要必须显式说明该维度及其取值对比。"
+                    )
+                    break
+
+    has_no_sig_final = saw_no_sig and not saw_genuine
+    if has_no_sig_final:
+        _push_fact(
+            "【平稳无突变结论前置】经单变点及周期性帧内/时隙内双模扫描确认：全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变"
+            "（NO_SIGNIFICANT_MUTATION），核心指标波动未超出工程死区。请直接明确给出“全窗平稳，未检测到显著突变”结论，严禁编造变点。"
+        )
+    return {
+        "has_no_significant_mutation": has_no_sig_final,
+        "has_genuine_mutation": saw_genuine,
+        "priority_facts": priority_facts,
+    }
 
 
 def _collect_state_boundaries(state: dict[str, Any]) -> list[str]:
@@ -2225,6 +2472,7 @@ def build_universal_deterministic_fallback_report(
     output_mode: Literal["CONCLUSIVE", "FACT_ONLY_NEED_EXPERT", "PARTIAL_BUDGET"] = "FACT_ONLY_NEED_EXPERT",
     fallback_reason: str | None = None,
     summary_points: Sequence[str] | None = None,
+    is_no_significant_mutation: bool | None = None,
 ) -> FinalReport:
     """v7.0 通用确定性表格保底报告生成器（0% 幻觉 / 100% 引擎真值锚定）：
     1. 若存在任何 REFUTED PremiseVerdict，在 chat_summary 与 direct_answer/rendered_markdown 首句强制置顶粗体反迎合纠偏横幅；
@@ -2285,7 +2533,13 @@ def build_universal_deterministic_fallback_report(
             seen_aids.add(ref.artifact_id)
             art_refs.append(ref)
 
-    art_refs = _filter_empty_placeholder_charts(art_refs)
+    art_refs = _filter_empty_placeholder_charts(art_refs, artifacts=tool_arts)
+    mut_sig_fb = _extract_mutation_regime_signals(artifacts, final_claims)
+    no_sig_mut_fb = (
+        bool(is_no_significant_mutation)
+        if is_no_significant_mutation is not None
+        else bool(mut_sig_fb.get("has_no_significant_mutation"))
+    )
 
     all_bounds: list[str] = list(collected_bounds)
     for b in boundaries or []:
@@ -2343,6 +2597,15 @@ def build_universal_deterministic_fallback_report(
                 refuted_tpl_parts.append("用户预设前提不成立（REFUTED），实测结果与预设方向相反。")
         if refuted_tpl_parts:
             tpl_blocks.append(f"**【前提纠偏 / 结论前置】{' '.join(refuted_tpl_parts)}**")
+
+    if no_sig_mut_fb:
+        stable_blk = (
+            "### 稳定性扫描结论\n"
+            "- **全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变**"
+            "（经单变点与帧内/时隙内双模扫描确认，核心指标波动未超出工程死区）。"
+        )
+        md_blocks.append(stable_blk)
+        tpl_blocks.append(stable_blk)
 
     if display_claims:
         tbl_lines = [
@@ -2429,6 +2692,9 @@ def build_universal_deterministic_fallback_report(
             chat_banner=chat_banner,
         )
     )
+    if no_sig_mut_fb and "全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变" not in chat_summary:
+        stable_cs_line = "- 结论：全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变，核心指标波动未超出工程死区。"
+        chat_summary = _trim_verified_chat_summary(f"{stable_cs_line}\n{chat_summary}", max_chars=420)
 
     suggested_actions = [lead["question"] for lead in sanitized_leads[:3]]
     suggested_actions.append(
@@ -2631,12 +2897,25 @@ def _build_v70_synth_prompts(
     auto_derived_deltas: Sequence[dict[str, Any]] | None = None,
     boundary_mode: str = "STRICT_OBSERVABLE_ONLY",
     max_ledger_claims: int = 72,
+    priority_facts: Sequence[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     from ..verifier import is_explicit_raw_vs_clean_comparison_question
 
     allow_raw_ref = is_explicit_raw_vs_clean_comparison_question(question)
     has_refuted = any(pv.verdict in ("REFUTED", "BOTH_REFUTED") for pv in premise_verdicts)
     has_both_refuted = any(pv.verdict == "BOTH_REFUTED" for pv in premise_verdicts)
+    clean_priority_facts = [
+        _strip_raw_pseudo_unit(str(pf or "").strip())
+        for pf in (priority_facts or [])
+        if str(pf or "").strip()
+    ][:8]
+    priority_facts_rule = (
+        "10) 【核心扫描定性结论与主分裂维度必遵 (priority_facts)】输入 payload 中存在 priority_facts！"
+        "必须在 report_markdown 首段与 chat_summary 中严格落实：若为 NO_SIGNIFICANT_MUTATION，必须明确给出“全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变”结论，严禁编造变点；"
+        "若为 PERIODIC_INTRA_FRAME_MUTATION，必须显式写出主分裂维度 dominant_dim（如 ueSymPos/symIdx/slot_in_frame）及其分组取值与 co_splitting_dims，严禁遗漏符号或时隙维度！\n"
+        if clean_priority_facts
+        else ""
+    )
     anti_syc_rule = (
         "6) 【强制双证伪纠偏 (BOTH_REFUTED)】输入 premise_verdicts 中存在 verdict='BOTH_REFUTED'！"
         "必须在首段明确宣布用户提出的二选一假设均被表内实测数据排除（严禁凑合二选一！），"
@@ -2672,6 +2951,7 @@ def _build_v70_synth_prompts(
         + "8) 【严禁暴露内部对齐时间坐标 ts_rel_sec / ts_epoch_ms】时间点与异常窗必须采用原生整秒墙钟 wall_time_hms（HH:MM:SS）与无线帧/时隙（SFN/Slot）表述；严禁在正文或摘要中写出 `ts_rel_sec=...`、`相对秒 80.0` 或 `从 0.0 到 59.625` 等内部对齐数值（时长可表述为“持续约 XX 秒”）。\n"
         + anti_syc_rule
         + boundary_rule
+        + priority_facts_rule
     )
     active_claims = [
         c
@@ -2722,6 +3002,8 @@ def _build_v70_synth_prompts(
         "derived_deltas": _sanitize_derived_deltas(auto_derived_deltas)[:20],
         "claim_table": ledger_rows,
     }
+    if clean_priority_facts:
+        payload["priority_facts"] = clean_priority_facts
     return sys_prompt, payload
 
 
@@ -2934,7 +3216,7 @@ def synthesize_v70_report(
                             "unit": rc.unit or "",
                         }
                     )
-    art_refs = _merge_state_artifact_refs(art_refs, state)
+    art_refs = _merge_state_artifact_refs(art_refs, state, artifacts=artifacts)
     missing_layer_note = _detect_missing_layer_boundary_note(question, mounted_sources)
     boundaries = list(
         dict.fromkeys(
@@ -3038,11 +3320,23 @@ def synthesize_v70_report(
     summary_points = [_strip_raw_pseudo_unit(sp) for sp in summary_points]
     auto_derived_deltas = _sanitize_derived_deltas(auto_derived_deltas)
 
-    # W3-F1 T2 弱场未过滤 L2 537 指标全链路剔除：当问句显式按 L1 preSinr 门限切分时，
+    # W3-F1 T2 弱场未过滤 L2 537 指标全链路剔除：当问句显式按 L1 preSinr 门限（含中文“小于/低于/不超过/＜/≤”与“弱场”）切分时，
     # 合并完整 artifact 元数据（sql/executed_sql/view/op）与 claim digest（严禁 or 短路截断！），
-    # 剔除未按 preSinr / L1 视图 / JOIN v_segment_window 过滤的 L2 537 全量断言、deltas 与对应 summary_points，
-    # 将剔除的 L2 数值加入禁报表防 Verifier 3.0 放行，并在挂载 L2 的 preSinr < X 问句上始终置顶弱场观测边界
-    if re.search(r"preSinr\s*[<>]=?\s*-?\d", question, re.IGNORECASE):
+    # 剔除未显式 JOIN v_segment_window 过滤的 L2-only 537 全量断言（严禁混合 CTE / joint_l1_l2 共现 v_l1_srs 绕过！）、
+    # deltas 与对应 summary_points，将剔除的 L2 数值加入禁报表防 Verifier 3.0 放行，并始终置顶弱场观测边界
+    _weak_field_question_re = re.compile(
+        r"(?:preSinr\s*(?:[<>≤≥＜＞]=?|小于|低于|不超过)\s*-?\d"
+        r"|(?<!强)弱场(?:子集|用户|场景|下|样本|对比|看|呢|条件|区间)"
+        r"|(?:只看|仅看|限定|筛选|过滤)\s*(?<!强)弱场)",
+        re.IGNORECASE,
+    )
+    _weak_field_lt_question_re = re.compile(
+        r"(?:preSinr\s*(?:<=|≤|<|＜|小于|低于|不超过)\s*-?\d"
+        r"|(?<!强)弱场(?:子集|用户|场景|下|样本|对比|看|呢|条件|区间)"
+        r"|(?:只看|仅看|限定|筛选|过滤)\s*(?<!强)弱场)",
+        re.IGNORECASE,
+    )
+    if _weak_field_question_re.search(question):
         art_meta_by_id: dict[str, str] = {}
         any_l2_artifact = False
         for art in artifacts or []:
@@ -3063,11 +3357,12 @@ def synthesize_v70_report(
                 exec_sql_attr,
                 str(sd.get("view") or "").strip(),
                 str(sd.get("op") or "").strip(),
+                str(sd.get("workflow") or "").strip(),
             ]
             meta_str = " ".join(p for p in meta_parts if p).strip()
             if aid and meta_str:
                 art_meta_by_id[str(aid)] = meta_str
-            if re.search(r"v_l2_537", meta_str, re.IGNORECASE):
+            if re.search(r"(?:v_l2_537|joint_l1_l2|joint_ambr)", meta_str, re.IGNORECASE):
                 any_l2_artifact = True
 
         def _claim_digest_str(c: VerifiedClaim) -> str:
@@ -3086,21 +3381,31 @@ def synthesize_v70_report(
             return " ".join(parts).strip()
 
         _l1_filtered_re = re.compile(r"(?:preSinr|v_l1_srs|v_l1_ue_sounding_round)", re.IGNORECASE)
-        _l2_view_re = re.compile(r"v_l2_537", re.IGNORECASE)
-        _l2_filtered_guard_re = re.compile(
-            r"(?:preSinr|v_l1_srs|v_l1_ue_sounding_round|JOIN\s+v_segment_window)", re.IGNORECASE
+        _l1_metric_re = re.compile(
+            r"(?:preSinr|postSinr|instBfSinrGain|bfGain|usrRsrp|srsUeNiDb|cheReliaRho|taValue|l1_summary|\bsinr\b|\brsrp\b)",
+            re.IGNORECASE,
         )
+        _l2_view_re = re.compile(r"(?:v_l2_537|l2_summary)", re.IGNORECASE)
+        # 仅当显式 JOIN v_segment_window（真实跨层时间窗对齐）时豁免 L2-only 指标；
+        # 严禁仅因混合 CTE SQL 或 joint_l1_l2 元数据同时含 v_l1_srs/preSinr 就放行未过滤 L2 537 全量指标！
+        _l2_filtered_guard_re = re.compile(r"JOIN\s+v_segment_window", re.IGNORECASE)
         _l2_only_metric_re = re.compile(
-            r"(?:tb_total_bytes|tb0tbbytelength|se_byte_per_rb|byte_per_rb|bler_pct|bler|"
-            r"surank|schedrank|schrank|cw0sumcs|tb0schmcs|allocrbnum|传输块|频谱效率|误块率)",
+            r"(?:tb_total_bytes|total_tb_bytes|tb0tbbytelength|se_byte_per_rb|byte_per_rb|bler_pct|bler|"
+            r"surank|schedrank|schrank|cw0sumcs|tb0schmcs|allocrbnum|total_alloc_rb|valid_drb_rows|l2_summary|"
+            r"(?<![A-Za-z0-9_])mcs(?![A-Za-z0-9_])|传输块|频谱效率|谱效|误块率|误码率|吞吐)",
             re.IGNORECASE,
         )
 
         def _is_unfiltered_l2_claim(c: VerifiedClaim) -> bool:
             dig = _claim_digest_str(c)
             txt = f"{c.metric_path or ''} {c.claim_text or ''}"
-            is_l2 = bool(_l2_view_re.search(dig) or _l2_only_metric_re.search(txt))
-            return is_l2 and not bool(_l2_filtered_guard_re.search(dig))
+            if _l2_only_metric_re.search(txt):
+                return not bool(_l2_filtered_guard_re.search(dig))
+            if _l2_view_re.search(dig):
+                if _l1_metric_re.search(txt) and _l1_filtered_re.search(dig):
+                    return False
+                return not bool(_l2_filtered_guard_re.search(dig))
+            return False
 
         unfiltered_l2_claims: list[VerifiedClaim] = []
         if claims:
@@ -3145,11 +3450,14 @@ def synthesize_v70_report(
                             if rv_raw_dig:
                                 rv_dig_parts.append(rv_raw_dig)
                             rv_dig = " ".join(rv_dig_parts)
-                            is_rv_l2 = bool(
-                                _l2_view_re.search(rv_dig)
-                                or _l2_only_metric_re.search(f"{rv_mp} {rv_lbl}")
-                            )
-                            return bool(is_rv_l2 and not _l2_filtered_guard_re.search(rv_dig))
+                            rv_txt = f"{rv_mp} {rv_lbl}"
+                            if _l2_only_metric_re.search(rv_txt):
+                                return not bool(_l2_filtered_guard_re.search(rv_dig))
+                            if _l2_view_re.search(rv_dig):
+                                if _l1_metric_re.search(rv_txt) and _l1_filtered_re.search(rv_dig):
+                                    return False
+                                return not bool(_l2_filtered_guard_re.search(rv_dig))
+                            return False
 
                         registry = {k: v for k, v in registry.items() if not _reg_entry_unfiltered_l2(k, v)}
 
@@ -3209,7 +3517,7 @@ def synthesize_v70_report(
                     _unfiltered_l2_sp_re = re.compile(
                         r"(?:(?<![A-Za-z0-9_])(?:bler|bler_pct|se|se_byte_per_rb|byte_per_rb|rank|surank|schedrank|schrank|"
                         r"tb|tb_total_bytes|tb0tbbytelength|mcs|cw0sumcs|tb0schmcs|allocrbnum|v_l2_537)(?![A-Za-z0-9_])"
-                        r"|L2\s*537|L2\s*侧|误块|误码|频谱效率|吞吐|传输块|字节数)",
+                        r"|L2\s*537|L2\s*侧|误块|误码|频谱效率|谱效|吞吐|传输块|字节数)",
                         re.IGNORECASE,
                     )
                     cleaned_sps: list[str] = []
@@ -3229,7 +3537,7 @@ def synthesize_v70_report(
         _weak_l2_boundary_note = (
             "观测边界：L2 537 视图不含 preSinr 列，无法按 preSinr 门限切分弱场样本，本轮弱场对比严格以 L1 实测为准。"
         )
-        _is_weak_field_lt = bool(re.search(r"preSinr\s*<=?\s*-?\d", question, re.IGNORECASE))
+        _is_weak_field_lt = bool(_weak_field_lt_question_re.search(question))
         _l2_mounted = ("l2_537" in mounted_sources) or any_l2_artifact
         if unfiltered_l2_claims or (_is_weak_field_lt and _l2_mounted):
             boundaries = list(dict.fromkeys([_weak_l2_boundary_note, *boundaries]))
@@ -3279,6 +3587,7 @@ def synthesize_v70_report(
     boundaries = list(dict.fromkeys(_strip_raw_pseudo_unit(b) for b in boundaries if b.strip()))
 
     claim_map = {c.claim_id: c for c in claims}
+    mut_signals = _extract_mutation_regime_signals(artifacts or art_refs, claims)
     report_banner, chat_banner = build_anti_sycophancy_banners(validated_verdicts, claim_map)
 
     llm_live = bool(
@@ -3313,6 +3622,7 @@ def synthesize_v70_report(
             output_mode=fb_mode,
             fallback_reason=None if claims else "当前无可用量化核验指标，已切换确定性汇总保底。",
             summary_points=summary_points,
+            is_no_significant_mutation=bool(mut_signals.get("has_no_significant_mutation")),
         )
 
     # 在线 Verifier 3.0 合成-微修环：首轮自然中文直写（attempt=0）+ 仅违规单句定点微修
@@ -3354,6 +3664,7 @@ def synthesize_v70_report(
                 auto_derived_deltas=auto_derived_deltas,
                 boundary_mode=boundary_mode,
                 max_ledger_claims=140 if attempt == 0 else 80,
+                priority_facts=mut_signals.get("priority_facts") or None,
             )
         else:
             sys_prompt, payload = _build_v70_repair_prompts(
@@ -3521,6 +3832,7 @@ def synthesize_v70_report(
             output_mode=fb_output_mode,
             fallback_reason=fallback_reason or "自由文本未通过双账本真值核验，已自动切换纯中文引擎真值表保底。",
             summary_points=summary_points,
+            is_no_significant_mutation=bool(mut_signals.get("has_no_significant_mutation")),
         )
 
     rendered_ans = _strip_raw_pseudo_unit(

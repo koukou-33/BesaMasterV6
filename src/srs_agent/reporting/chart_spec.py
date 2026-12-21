@@ -357,11 +357,15 @@ def build_scatter_chart_spec(
                         t0_f = max(clamp_lo, min(clamp_hi, med_t0))
                 else:
                     t0_f = lb_ms
+            if not has_frac:
+                earliest_wall_ms = float(min(w_ms for _, w_ms, _ in wall_samples))
+                if t0_f < earliest_wall_ms and (earliest_wall_ms < ub_ms or len(distinct_secs) == 1):
+                    t0_f = earliest_wall_ms
             time_anchor_epoch_ms = int(round(t0_f))
             eff_min_x = min_x_val if min_x_val is not None else float(min_slot)
             eff_max_x = max_x_val if max_x_val is not None else float(max_slot)
-            start_ms = int(round(time_anchor_epoch_ms + (eff_min_x - aligned_min) * slot_ms))
-            end_ms = int(round(time_anchor_epoch_ms + (eff_max_x - aligned_min) * slot_ms))
+            start_ms = int(round(time_anchor_epoch_ms + (eff_min_x - time_anchor_slot) * slot_ms))
+            end_ms = int(round(time_anchor_epoch_ms + (eff_max_x - time_anchor_slot) * slot_ms))
             subtitle = (
                 f"{ref_date} {_format_utc_hms_ms(start_ms)} ~ {_format_utc_hms_ms(end_ms)}"
                 f" · {sfn_span_str} · {scs_khz}kHz"
@@ -2403,6 +2407,7 @@ def _base_custom_option(
             "right": 24,
             "itemWidth": 14,
             "itemHeight": 10,
+            "itemGap": 16,
             "textStyle": {"fontSize": 11.5, "color": "#cbd5e1"},
             "pageTextStyle": {"color": "#94a3b8"},
         }
@@ -2498,6 +2503,10 @@ def build_custom_chart_spec(
     x_axis_name = _format_physical_axis_name(x_col_clean)
     is_dual_panel = False
     deduped_identical_facets: list[dict[str, Any]] = []
+    x_is_epoch_ms = False
+    x_span_ms: float | None = None
+    has_slot_dim = False
+    has_sym_dim = False
 
     # ------------------------------------------------------------------
     # 1. SCATTER (Single-Panel Multi-Stream/Facet OR Stacked Dual-Panel)
@@ -2505,7 +2514,6 @@ def build_custom_chart_spec(
     if ct_norm == "scatter":
         x_is_numeric = _detect_col_is_numeric(clean_rows, x_col_clean) if clean_rows else True
         x_is_epoch_ms = bool(x_is_numeric and x_col_clean.lower() == "ts_epoch_ms")
-        x_span_ms: float | None = None
         if x_is_epoch_ms and clean_rows:
             _ep_xs: list[float] = []
             for _r in clean_rows:
@@ -2516,6 +2524,49 @@ def build_custom_chart_spec(
                 x_span_ms = max(_ep_xs) - min(_ep_xs)
                 if x_span_ms < 5000.0:
                     x_axis_name = _format_physical_axis_name(x_col_clean, short_ms=True)
+
+        can_encode_slot = bool(
+            x_is_epoch_ms
+            and clean_rows
+            and (_column_has_any_value(clean_rows, "radio_slot") or _column_has_any_value(clean_rows, "frmNum"))
+        )
+        can_encode_sym = bool(
+            can_encode_slot
+            and (_column_has_any_value(clean_rows, "ueSymPos") or _column_has_any_value(clean_rows, "symIdx"))
+        )
+
+        def _extract_row_slot_sym(row: dict[str, Any]) -> tuple[float | None, int | None]:
+            if not can_encode_slot:
+                return None, None
+            rs_val, _ = _parse_finite_number(_resolve_row_col(row, "radio_slot"))
+            slot_num: float | None = None
+            if rs_val is not None:
+                slot_num = round(rs_val, 4)
+            else:
+                frm_val, _ = _parse_finite_number(_resolve_row_col(row, "frmNum"))
+                if frm_val is not None:
+                    sfn = int(round(frm_val)) % 1024
+                    sl_in_frm, _ = _parse_finite_number(_resolve_row_col(row, "slot_in_frame"))
+                    if sl_in_frm is not None:
+                        sl_i = int(round(sl_in_frm))
+                    else:
+                        sf_v, _ = _parse_finite_number(_resolve_row_col(row, "subFrmNum"))
+                        sid_v, _ = _parse_finite_number(_resolve_row_col(row, "slotId"))
+                        if sf_v is not None and sid_v is not None:
+                            sl_i = int(round(sf_v)) * 2 + int(round(sid_v))
+                        elif sid_v is not None:
+                            sl_i = int(round(sid_v))
+                        else:
+                            sl_i = 0
+                    slot_num = float(sfn * 20 + sl_i)
+            sym_num: int | None = None
+            if slot_num is not None and can_encode_sym:
+                sv, _ = _parse_finite_number(_resolve_row_col(row, "ueSymPos"))
+                if sv is None:
+                    sv, _ = _parse_finite_number(_resolve_row_col(row, "symIdx"))
+                if sv is not None:
+                    sym_num = int(round(sv))
+            return slot_num, sym_num
 
         x_categories: list[str] = []
         x_cat_index: dict[str, int] = {}
@@ -2550,7 +2601,7 @@ def build_custom_chart_spec(
             panel_facet: str | None,
             grid_idx: int,
         ) -> tuple[list[tuple[int, str, str, list[list[Any]], list[list[Any]]]], list[str]]:
-            nonlocal non_finite_cnt
+            nonlocal non_finite_cnt, has_slot_dim, has_sym_dim
             use_f = bool(panel_facet and _column_has_any_value(clean_rows, panel_facet))
             grps: dict[str, list[dict[str, Any]]] = {}
             f_vals: list[str] = []
@@ -2595,7 +2646,16 @@ def build_custom_chart_spec(
                             if xv is None:
                                 continue
                             x_round = round(xv, 6)
-                            pts.append([x_round, y_round])
+                            slot_num, sym_num = _extract_row_slot_sym(r)
+                            if slot_num is not None:
+                                has_slot_dim = True
+                                if sym_num is not None:
+                                    has_sym_dim = True
+                                    pts.append([x_round, y_round, slot_num, sym_num])
+                                else:
+                                    pts.append([x_round, y_round, slot_num])
+                            else:
+                                pts.append([x_round, y_round])
                             s_pts.append([x_round, y_round])
                         else:
                             xc, bad_x = _clean_category_value(_resolve_row_col(r, x_col_clean))
@@ -2655,8 +2715,12 @@ def build_custom_chart_spec(
         def _make_scatter_x_axis(grid_idx: int, show_name: bool) -> dict[str, Any]:
             if x_is_numeric:
                 axis_lbl: dict[str, Any] = {"color": "#94a3b8", "fontSize": 10.5, "hideOverlap": True}
-                if x_is_epoch_ms and x_span_ms is not None and x_span_ms < 5000.0:
-                    axis_lbl["formatter"] = "{HH}:{mm}:{ss}.{SSS}"
+                if x_is_epoch_ms:
+                    axis_lbl["formatter"] = (
+                        "{HH}:{mm}:{ss}.{SSS}"
+                        if (x_span_ms is not None and x_span_ms < 5000.0)
+                        else "{HH}:{mm}:{ss}"
+                    )
                 ax: dict[str, Any] = {
                     "type": "time" if x_is_epoch_ms else "value",
                     "gridIndex": grid_idx,
@@ -2773,8 +2837,8 @@ def build_custom_chart_spec(
             }
             option["axisPointer"] = {"link": [{"xAxisIndex": "all"}]}
             option["grid"] = [
-                {"left": 74, "right": 28, "top": grid_top, "height": "28%"},
-                {"left": 74, "right": 28, "top": "57%", "bottom": 82},
+                {"left": 74, "right": 48, "top": grid_top, "height": "28%"},
+                {"left": 74, "right": 48, "top": "57%", "bottom": 82},
             ]
 
             x_axes_dp = [
@@ -2888,7 +2952,7 @@ def build_custom_chart_spec(
             y_name = eff_y_cols[0] if len(eff_y_cols) == 1 else "数值"
             use_zoom = bool(x_is_numeric and points_after > 200)
             grid_bottom = 84 if use_zoom else 52
-            option["grid"] = {"left": 74, "right": 28, "top": grid_top, "bottom": grid_bottom}
+            option["grid"] = {"left": 74, "right": 48, "top": grid_top, "bottom": grid_bottom}
 
             x_axis_opt = _make_scatter_x_axis(0, show_name=True)
             x_axis_opt.pop("gridIndex", None)
@@ -3594,6 +3658,9 @@ def build_custom_chart_spec(
         "points_after": points_after,
         "sanitized_non_finite_count": non_finite_cnt,
         "empty": is_empty,
+        "x_span_ms": round(x_span_ms, 3) if x_span_ms is not None else None,
+        "has_slot_dim": has_slot_dim,
+        "has_sym_dim": has_sym_dim,
     }
 
     clean_option = sanitize_json_value(option)
@@ -3609,6 +3676,7 @@ def build_custom_chart_spec(
         "chart_type": ct_norm,
         "drill_level": DrillLevel.RECORD.value,
         "coverage_status": "partial" if is_empty else "complete",
+        "x_unit": "epoch_ms" if x_is_epoch_ms else "slot",
         "x_axis_name": x_axis_name,
         "y_axes": sanitize_json_value(spec_y_axes),
         "facet_cells": spec_facet_cells or [title_str],

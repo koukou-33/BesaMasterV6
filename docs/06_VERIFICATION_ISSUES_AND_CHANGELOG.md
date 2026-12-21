@@ -1406,3 +1406,37 @@
   - Gate 4：`python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
   - Gate 5：`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
   - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
+
+
+---
+
+### V-70：`BesaMaster v7.1` `d4d8abb`（V-68 + V-69）全链路 QA 验收 6 项问题全量闭环热修
+
+- **实网来源**：基于 `d4d8abb`（V-68 + V-69）全链路 QA 验收报告（`v71_v68_v69_qa_verification_report.md`），由 3 条并行研发轨（`chart-ui` / `probes-simpson` / `synth-gate`）与独立 QA 回归验收完成全部 6 项问题的根因闭环修复。
+- **6 项根因修复清单**：
+  1. **`export-html` 自定义 ECharts 透传与 Workbench/导出页 UTC 时间 + 模 1024 SFN 悬停恢复（问题 1，严重）**（[`chart_html.py`](../src/srs_agent/reporting/chart_html.py)、[`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py)、[`index.html`](../src/srs_agent/app/static/index.html)）：
+     - `chart_html.py` 新增 `buildCustomEChartsOption` 并在 `buildEChartsOption` 优先透传 `spec.echarts_option` / `children_breakdown.mode === "custom_echarts"`，补齐 `isCustomEcharts` 刷选光标隔离、双面板高度分配及 `grid.right >= 48`（散点图同步升至 `48`/`64` + `hideOverlap: true`），彻底消除离线导出页左侧 99.5% 空白与 `+900000000s` 坍缩畸变；
+     - `chart_spec.py::build_custom_chart_spec` 在 `x_is_epoch_ms=True` 时显式设置 `x_unit="epoch_ms"`、编码可选 `radio_slot`/`frmNum` 与 `ueSymPos`/`symIdx` 维度，并为所有 `xAxis.type == "time"` 显式写入纯文本 `axisLabel.formatter`（`<5000ms` 为 `"{HH}:{mm}:{ss}.{SSS}"`，`>=5000ms` 为 `"{HH}:{mm}:{ss}"`，杜绝 ECharts 5 `{primary|...}` 模板泄漏），同步将 `_base_custom_option` 图例 `itemGap` 调至 `16`；
+     - `chart_html.py` 与 `index.html` 同步挂载 `useUTC = true`、UTC `HH:MM:SS.mmm` + 模 1024 `SFN / Subframe / Slot` + `sym` 悬停格式化器以及 `radio_slot` 模 1024 SFN 轴/悬停/滑块格式化器。
+  2. **1 秒平稳无突变阴性对照 `S0-Neg` 闭环（问题 2）**（[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`verifier.py`](../src/srs_agent/verifier.py)）：
+     - `causal_probes.py::exec_anchor_anomaly_window` 升级为三模检测，新增 `mutation_regime="NO_SIGNIFICANT_MUTATION"`（当 `periodic_res is None` 且 `NEGLIGIBLE_DRIFT` 未超工程死区时触发）：将 `changepoint_ts_ms`/`changepoint_wall_hms`/`changepoint_sfn_slot` 置为 `None`，输出单张无伪 `t0` 竖线（`mark_lines=[]`）的 `时序稳定性扫描（全窗平稳，无显著突变）` 图表并跳过冗余伴随变点图，注册 `anchor.<m>.overall_val/ref_val/anom_val/delta/abs_delta/cliffs_delta` 与明确“无显著突变”摘要；
+     - `synthesizer.py` 新增 `_extract_mutation_regime_signals`，在提示词 `priority_facts` 与确定性保底报告 `build_universal_deterministic_fallback_report` 中直接前置“全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变”；`verifier.py` 同步支持问句单秒窗（`1 秒内`）与空口网格精确基数核验（如 `2 个 Slot`/`2 个符号`，继续强拦截虚构 `4 个符号`）。
+  3. **断言优先级倒挂修复、同轮重复图去重、多流主跌落锁定与 `S2B-Q1` 符号维度必报（问题 3 & 4）**（[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)、[`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)、[`verifier.py`](../src/srs_agent/verifier.py)、[`investigator.py`](../src/srs_agent/agent/investigator.py)）：
+     - `synthesizer.py::_prioritize_claims_for_display` 修复 V-68 排序退化：将聚焦 `stat_tool` 探针（非大体积 `joint_l1_l2`）与聚合 `sandbox_sql`（`sample_size is None` 或 `> 1`）并列 `prov_rank=0`（保序），`joint_l1_l2` 前 48 条为 `prov_rank=1`，`N=1` 单行 `sandbox_sql` 退居 `prov_rank=2`，大体积 `> 48` 为 `prov_rank=3`，杜绝单行样本挤出主变点与周期性断言；
+     - `causal_probes.py` 在未指定 `metric_col` 或传入未锁定流号的向量族基名（如 `instBfSinrGain`/`instBfSinrGain[*]`）时扫描全部展开流 `[0..K-1]`（并支持核心 L1 指标回退），精准锁定 `W3-D1` `instBfSinrGain[0]` 在 `01:33:52` 的 `-7.21 dB` 真实跌落，而显式锁定平稳流 `[2]` 时干净落入 `NO_SIGNIFICANT_MUTATION`；
+     - `synthesizer.py::_filter_empty_placeholder_charts` 按 `(op, title)` 与 `(title, series_count)` 去重同轮重复图表，并在同轮存在真实单变点/周期性突变图时抑制无关平稳探针图；`_extract_mutation_regime_signals` 与 `_build_v70_synth_prompts` 显式透传 `PERIODIC_INTRA_FRAME_MUTATION` 的 `dominant_dim`（`ueSymPos`/`symIdx`/`slot_in_frame`）与 `co_splitting_dims`；
+     - `verifier.py` 修复 Pass 2b 亚秒时间戳 `HH:MM:SS.mmm` 未掩码 `.mmm` 导致的批量误报，新增 `vs`/`对比` 实体分隔符、`Cycle #N` 豁免、`s/sec/秒`/`ms/毫秒`/`byte/bytes/字节` 单位等价及中文阈值比较符放行；`investigator.py` 在保持静态提示词字节锁定与 `"ORDER BY uwTime LIMIT 12"` 原样的前提下补充 1 行突变体制与弱场出图纪律。
+  4. **`W3-F1` 辛普森悖论跨视图伴随检测 + Critic Gate 收紧 + 中文弱场 L2 全链路净化（问题 5）**（[`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)、[`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)、[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)）：
+     - `stat_tools.py::_exec_audit_confounders` 放宽伴随 L1 `v_l1_srs_valid` `preSinr -> postSinrPerUe[0]` 辛普森复核触发条件：即使调用方在 `v_l1_ue_sounding_round` 或以非反转指标（`srsUeNiDb`/`usrRsrp`/`instBfSinrGain[0]`）调用，只要尚未覆盖该精确组合即自动补跑伴随检测并提升 `simpson_reversal=True` 与分层断言；
+     - `critic_gate.py::_check_inv3_confounder_audit` 取消 `joint_ambr_analysis`/`joint_l1_l2_analysis` 在缺少 L1 `preSinr` 混杂覆盖时对 `require_l1_confounder_guard` 的绕过；`critic_gate.py` 与 `synthesizer.py` 同步将弱场问句正则扩展至中文表达（`如果只看弱场呢`、`preSinr 小于 10 dB`、`弱场下对比` 等），并将 L2 专属指标豁免严格收窄至显式 `JOIN v_segment_window`，彻底杜绝混合 CTE 或 `joint_l1_l2` 产物泄漏未过滤 L2 `se_byte_per_rb`/`bler`/`tb_total_bytes` 并 100% 写入 `forbidden_tainted_values`。
+  5. **前端偏左 `t0` 标签避让、Rich 模式多图顺序编号与奇数起槽单秒左边界防越界（问题 6）**（[`chart_spec.py`](../src/srs_agent/reporting/chart_spec.py)、[`chart_html.py`](../src/srs_agent/reporting/chart_html.py)、[`index.html`](../src/srs_agent/app/static/index.html)）：
+     - `chart_spec.py::build_scatter_chart_spec` 保持 `shared_frame_bounds = (aligned_min, aligned_max)`（严格维持 `% 20 == 0` 帧对齐契约）与 `time_anchor_slot = aligned_min`，在 `not has_frac and t0_f < earliest_wall_ms`（如奇数起槽单秒 `T3c`/`T4c`）时将 `t0_f` 钳位至 `earliest_wall_ms`，确保最左 X 轴刻度稳定对齐 `10:11:21.000`（永不倒退至 `10:11:20.996`）；
+     - `index.html` 新增 `extractRichChartBaseLabel` / `shortRichChartLabel` 用于非联合 Rich 模式与流式 Tab，严格按 `图1 · ...` 顺序编号并自动消歧同名图表（彻底消除硬编码 `图4 · L1 BF Gain` 重复标签），同时保留 `shortJointChartLabel` 专供联合模式；
+     - `index.html` 与 `chart_html.py` 同步对靠左 `25%` 区域内的 `t0` 变点竖线标签应用 `isNearLeft` 避让（`insideMiddleTop`/`insideStartTop`、`distance: [10, 12]`、`align: "left"`），消除与左上角 Y 轴标题重叠并保持原有中右区标签布局不变。
+- **全量离线门禁实测结果（100% PASS）**：
+  - 新增 [`tests/test_v71_v70_qa_fixes.py`](../tests/test_v71_v70_qa_fixes.py)（**6/6 PASS**，全量覆盖 QA 问题 1~6 + Investigator 静态提示词字节锁）；
+  - Gate 1：`srs-agent validate` **知识资产契约校验 100% 通过**；Gate 2：`src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；
+  - 全量离线 `pytest`：Gate 3A `tests/test_v7*.py` **250 passed** + Gate 3B 非 `v7*` 存量与 v6.2 **121 passed** = **371 passed, 0 failed, 0 skipped**；
+  - Gate 4：`python3 evals/run_eval.py`：**30/30**（`intent_accuracy=1.0`，`status_gate_accuracy=1.0`）；
+  - Gate 5：`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
+  - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。

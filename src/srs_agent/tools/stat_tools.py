@@ -1697,6 +1697,7 @@ def _exec_audit_confounders(
                 "n_total": len(pairs_a) + len(pairs_b),
             }
 
+        checked_strat_pairs: set[tuple[str, str, str]] = set()
         if real_target:
             target_is_dbm = _detect_is_dbm(rt, real_target, view, None)
             target_unit = _get_field_unit_safe(rt, real_target, view) or ("dBm" if target_is_dbm else "")
@@ -1718,6 +1719,7 @@ def _exec_audit_confounders(
             first_res: dict[str, Any] | None = None
             winning_res: dict[str, Any] | None = None
             for sc in strata_candidates:
+                checked_strat_pairs.add((view.lower(), sc.lower(), real_target.lower()))
                 res_sc = _run_stratified_check(view, col_types, where_a, where_b, real_target, sc)
                 if res_sc is None:
                     continue
@@ -1746,11 +1748,12 @@ def _exec_audit_confounders(
             elif eff_strata_col is None and strata_candidates:
                 eff_strata_col = strata_candidates[0]
 
-        # V-68 (W3-F1 T1): 当在 L2 视图 (v_l2_537_valid / v_l2_537_tti) 上审计且同库存在 L1 (v_l1_srs_valid) 时，
-        # 自动执行伴随 L1 preSinr -> postSinrPerUe[0]/postSinr 辛普森反转检查，防止纯 L2 审计漏报强弱场混杂！
-        if view in ("v_l2_537_valid", "v_l2_537_tti") and not simpson_reversal and _view_exists(con, "v_l1_srs_valid"):
+        # V-70 (Issue 5 / W3-F1 T1): 无论当前审计视图是 L2、v_l1_ue_sounding_round 还是 v_l1_srs_valid（如传入非反转目标
+        # srsUeNiDb/usrRsrp/instBfSinrGain[0]），只要尚未检出辛普森反转且同库存在 v_l1_srs_valid，
+        # 自动执行伴随 L1 preSinr -> postSinrPerUe[0]（回退 postSinr / instBfSinrGain[0]）辛普森反转检查（已精确检查过同组合则跳过）。
+        if not simpson_reversal and _view_exists(con, "v_l1_srs_valid"):
             l1_view = "v_l1_srs_valid"
-            l1_col_types = _describe_view_cols(con, l1_view)
+            l1_col_types = col_types if view == l1_view else _describe_view_cols(con, l1_view)
             l1_pre_col: str | None = None
             for _cand_pre in ("preSinr", "preSinr_round_p50", "spfPreSinr"):
                 _rc_pre = _resolve_col_name(_cand_pre, l1_col_types)
@@ -1764,56 +1767,64 @@ def _exec_audit_confounders(
                     l1_target_col = _rc_tgt
                     break
 
+            already_checked_exact = (
+                bool(l1_pre_col and l1_target_col)
+                and (l1_view.lower(), l1_pre_col.lower(), l1_target_col.lower()) in checked_strat_pairs
+            )
+
             l1_where_a: str | None = None
             l1_where_b: str | None = None
-            if group_a_raw and group_b_raw:
-                try:
-                    _wa = validate_where_fragment(str(group_a_raw), view=l1_view)
-                    _wb = validate_where_fragment(str(group_b_raw), view=l1_view)
-                    _ca = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wa})").fetchone()
-                    _cb = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wb})").fetchone()
-                    if _ca and _cb and int(_ca[0] or 0) > 0 and int(_cb[0] or 0) > 0:
-                        l1_where_a, l1_where_b = _wa, _wb
-                except Exception:
-                    l1_where_a, l1_where_b = None, None
-            if l1_where_a is None or l1_where_b is None:
-                l1_gcol: str | None = None
-                if "role_arm" in l1_col_types:
+            if not already_checked_exact and l1_pre_col and l1_target_col:
+                if view == l1_view:
+                    l1_where_a, l1_where_b = where_a, where_b
+                elif group_a_raw and group_b_raw:
                     try:
-                        _arms = [
-                            str(r[0])
-                            for r in con.execute(
-                                f"SELECT DISTINCT CAST(role_arm AS VARCHAR) FROM {l1_view} WHERE role_arm IS NOT NULL"
-                            ).fetchall()
-                        ]
-                        if "A" in _arms and "B" in _arms:
-                            l1_gcol = "role_arm"
-                    except Exception:
-                        pass
-                if l1_gcol is None and "dataset_id" in l1_col_types and len(dataset_ids) >= 2:
-                    l1_gcol = "dataset_id"
-                if l1_gcol:
-                    _gq = sql_ident(l1_gcol)
-                    try:
-                        _dvals = [
-                            str(r[0])
-                            for r in con.execute(
-                                f"SELECT DISTINCT CAST({_gq} AS VARCHAR) FROM {l1_view} WHERE {_gq} IS NOT NULL ORDER BY 1 LIMIT 8"
-                            ).fetchall()
-                        ]
-                        if "A" in _dvals and "B" in _dvals:
-                            _va, _vb = "A", "B"
-                        elif len(_dvals) >= 2:
-                            _va, _vb = _dvals[0], _dvals[1]
-                        else:
-                            _va, _vb = None, None
-                        if _va is not None and _vb is not None:
-                            l1_where_a = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_va.replace(chr(39), chr(39)*2)}'", view=l1_view)
-                            l1_where_b = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_vb.replace(chr(39), chr(39)*2)}'", view=l1_view)
+                        _wa = validate_where_fragment(str(group_a_raw), view=l1_view)
+                        _wb = validate_where_fragment(str(group_b_raw), view=l1_view)
+                        _ca = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wa})").fetchone()
+                        _cb = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wb})").fetchone()
+                        if _ca and _cb and int(_ca[0] or 0) > 0 and int(_cb[0] or 0) > 0:
+                            l1_where_a, l1_where_b = _wa, _wb
                     except Exception:
                         l1_where_a, l1_where_b = None, None
+                if l1_where_a is None or l1_where_b is None:
+                    l1_gcol: str | None = _resolve_col_name(str(group_col_raw), l1_col_types) if group_col_raw else None
+                    if l1_gcol is None and "role_arm" in l1_col_types:
+                        try:
+                            _arms = [
+                                str(r[0])
+                                for r in con.execute(
+                                    f"SELECT DISTINCT CAST(role_arm AS VARCHAR) FROM {l1_view} WHERE role_arm IS NOT NULL"
+                                ).fetchall()
+                            ]
+                            if "A" in _arms and "B" in _arms:
+                                l1_gcol = "role_arm"
+                        except Exception:
+                            pass
+                    if l1_gcol is None and "dataset_id" in l1_col_types and len(dataset_ids) >= 2:
+                        l1_gcol = "dataset_id"
+                    if l1_gcol:
+                        _gq = sql_ident(l1_gcol)
+                        try:
+                            _dvals = [
+                                str(r[0])
+                                for r in con.execute(
+                                    f"SELECT DISTINCT CAST({_gq} AS VARCHAR) FROM {l1_view} WHERE {_gq} IS NOT NULL ORDER BY 1 LIMIT 8"
+                                ).fetchall()
+                            ]
+                            if "A" in _dvals and "B" in _dvals:
+                                _va, _vb = "A", "B"
+                            elif len(_dvals) >= 2:
+                                _va, _vb = _dvals[0], _dvals[1]
+                            else:
+                                _va, _vb = None, None
+                            if _va is not None and _vb is not None:
+                                l1_where_a = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_va.replace(chr(39), chr(39)*2)}'", view=l1_view)
+                                l1_where_b = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_vb.replace(chr(39), chr(39)*2)}'", view=l1_view)
+                        except Exception:
+                            l1_where_a, l1_where_b = None, None
 
-            if l1_pre_col and l1_target_col and l1_where_a and l1_where_b:
+            if not already_checked_exact and l1_pre_col and l1_target_col and l1_where_a and l1_where_b:
                 l1_res = _run_stratified_check(l1_view, l1_col_types, l1_where_a, l1_where_b, l1_target_col, l1_pre_col)
                 if l1_res and l1_res["simpson_reversal"]:
                     l1_pre_detail = _audit_single_confounder(l1_view, l1_col_types, l1_where_a, l1_where_b, l1_pre_col)
@@ -1918,7 +1929,7 @@ def _exec_audit_confounders(
     )
     for item in confounder_details[:5]:
         cname = item["column"]
-        if len(claims) >= MAX_STAT_CLAIMS - 6:
+        if len(claims) >= MAX_STAT_CLAIMS - 8:
             break
         if item["smd"] is not None:
             claims[f"$.confounder.{cname}.smd"] = _make_claim(
@@ -1930,7 +1941,7 @@ def _exec_audit_confounders(
                 sample_size=item["n_a"] + item["n_b"],
                 coverage_status=cov_status,
             )
-        if item["tvd"] is not None and len(claims) < MAX_STAT_CLAIMS - 5:
+        if item["tvd"] is not None and len(claims) < MAX_STAT_CLAIMS - 7:
             claims[f"$.confounder.{cname}.tvd"] = _make_claim(
                 path=f"$.confounder.{cname}.tvd",
                 value=item["tvd"],
@@ -1958,7 +1969,7 @@ def _exec_audit_confounders(
                     sample_size=strat_sample_size,
                     coverage_status=cov_status,
                 )
-        for st_item in strata_summary[:3]:
+        for st_item in strata_summary[:4]:
             if len(claims) >= MAX_STAT_CLAIMS:
                 break
             sk = st_item["stratum"]

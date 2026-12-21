@@ -553,10 +553,7 @@ def _check_inv3_confounder_audit(
         if not require_l1_confounder_guard:
             return True
         op_s = str(ev_dict.get("op") or ev_dict.get("event_type") or ev_dict.get("kind") or "").strip().lower()
-        if (
-            op_s in ("joint_ambr_5step", "joint_l1_l2", "stratify_compare", "scan_t0_switches_and_comutations")
-            or "stratified" in op_s
-        ):
+        if op_s == "scan_t0_switches_and_comutations":
             return True
         checked_raw = ev_dict.get("confounders_checked") or []
         checked_low = {str(c).strip().lower() for c in checked_raw if str(c).strip()}
@@ -567,9 +564,16 @@ def _check_inv3_confounder_audit(
             or []
         )
         imbalanced_low = {str(c).strip().lower() for c in imbalanced_raw if str(c).strip()}
+        strata_col_low = str(ev_dict.get("strata_col") or "").strip().lower()
         strata = ev_dict.get("strata_summary")
         has_strata = isinstance(strata, list) and len(strata) > 0
-        checked_l1 = bool(checked_low & _L1_KEY_CONFOUNDERS_LOWER) or bool(imbalanced_low & _L1_KEY_CONFOUNDERS_LOWER)
+        checked_l1 = (
+            bool(checked_low & _L1_KEY_CONFOUNDERS_LOWER)
+            or bool(imbalanced_low & _L1_KEY_CONFOUNDERS_LOWER)
+            or strata_col_low in _L1_KEY_CONFOUNDERS_LOWER
+        )
+        if op_s == "stratify_compare" or "stratified" in op_s:
+            return checked_l1 or ("presinr" in str(ev_dict).lower())
         if not checked_l1:
             return False
         if has_strata:
@@ -610,8 +614,20 @@ def _check_inv3_confounder_audit(
         nested_ev = summary.get("audit_event") if isinstance(summary.get("audit_event"), dict) else {}
         nested_op = str(nested_ev.get("op") or "").strip().lower()
 
-        if tname == "joint_ambr_analysis" or etype in ("joint_l1_l2_analysis", "stratified_comparison"):
-            return None
+        if tname == "joint_ambr_analysis" or etype == "joint_l1_l2_analysis":
+            if not require_l1_confounder_guard:
+                return None
+            ev_payload = nested_ev if nested_ev else summary
+            if _satisfies_l1_confounder_audit(ev_payload):
+                return None
+            saw_unqualified_audit = True
+            continue
+        if etype == "stratified_comparison":
+            ev_payload = nested_ev if nested_ev else summary
+            if not require_l1_confounder_guard or _satisfies_l1_confounder_audit(ev_payload):
+                return None
+            saw_unqualified_audit = True
+            continue
         if etype in _CONFOUNDER_EVIDENCE_TYPES or op in _CONFOUNDER_OPS or nested_op in _CONFOUNDER_OPS:
             ev_payload = nested_ev if nested_ev else summary
             if _satisfies_l1_confounder_audit(ev_payload):
@@ -1440,19 +1456,28 @@ def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) ->
 # ---------------- Layer A Public Entrypoint ----------------
 
 
+_WEAK_FIELD_SUBSET_QUERY_RE = re.compile(
+    r"(?:preSinr\s*(?:[<>≤≥＜＞]=?|小于|低于|不超过)\s*-?\d"
+    r"|(?<!强)弱场(?:子集|用户|场景|下|样本|对比|看|呢|条件|区间)"
+    r"|(?:只看|仅看|限定|筛选|过滤)\s*(?<!强)弱场)",
+    re.IGNORECASE,
+)
+
+
 def _check_inv3_l1_subset_l2_mismatch(
     state: dict[str, Any],
     artifacts: list[dict[str, Any]],
     proposal: dict[str, Any],
 ) -> str | None:
     """Guard against W3-F1 T2 failure mode: user explicitly filters by an L1-only signal column
-    (e.g. `preSinr < 10 dB` weak-field subset), yet proposal omits L1 postSinr comparison and
-    presents unfiltered `v_l2_537_valid` metrics as the filtered subset verdict.
+    (e.g. `preSinr < 10 dB` / `preSinr 小于 10` / `弱场下对比` / `如果只看弱场呢` weak-field subset),
+    yet proposal omits L1 postSinr comparison and presents unfiltered `v_l2_537_valid` metrics as
+    the filtered subset verdict.
     """
     user_query = str(state.get("user_query") or state.get("question") or "").strip()
     if not user_query:
         return None
-    if not re.search(r"preSinr\s*[<>]=?\s*\d", user_query, re.IGNORECASE):
+    if not _WEAK_FIELD_SUBSET_QUERY_RE.search(user_query):
         return None
 
     has_l1_post_sinr_filtered = False
@@ -1467,8 +1492,8 @@ def _check_inv3_l1_subset_l2_mismatch(
             r"(?:postSinr|postSinrPerUe|instBfSinrGain)", probe, re.IGNORECASE
         ):
             has_l1_post_sinr_filtered = True
-        if re.search(r"v_l2_537", sql_txt, re.IGNORECASE) and not re.search(
-            r"(?:v_l1_srs|v_l1_ue_sounding_round|preSinr|JOIN\s+v_segment_window)", sql_txt, re.IGNORECASE
+        if re.search(r"v_l2_537", probe, re.IGNORECASE) and not re.search(
+            r"JOIN\s+v_segment_window", sql_txt, re.IGNORECASE
         ):
             has_unfiltered_l2_query = True
 

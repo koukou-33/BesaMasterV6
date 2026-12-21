@@ -274,11 +274,30 @@ function buildCausalCouplingOption(spec, containerEl) {{
         priority: vm.kind === "primary_jump" || (vm.metric && panels[gi] && vm.metric === panels[gi].metric)
       }}));
       const visibleIdx = selectVisibleMarkLineIndices(candItems, dataXMin, dataXMax, 3, 0.08);
+      const hasDataSpan = typeof dataXMin === "number" && typeof dataXMax === "number" && Number.isFinite(dataXMin) && Number.isFinite(dataXMax) && dataXMax > dataXMin;
       vMarkers.forEach((vm, mIdx) => {{
         const isPrimaryJump = vm.kind === "primary_jump";
         const matchPanel = vm.metric && panels[gi] && vm.metric === panels[gi].metric;
         const wantLbl = (gi === 0) || (!isPrimaryJump && matchPanel);
         const showLbl = wantLbl && visibleIdx.has(mIdx);
+        const xNum = (typeof vm.x_value === "number" && Number.isFinite(vm.x_value)) ? vm.x_value : null;
+        const isNearLeft = Boolean(hasDataSpan && xNum != null && xNum < dataXMin + 0.25 * (dataXMax - dataXMin));
+        const lblPos = isNearLeft
+          ? (mIdx % 2 === 0 ? "insideMiddleTop" : "insideStartTop")
+          : (mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom");
+        const mlLabel = {{
+          show: showLbl,
+          rotate: 0,
+          position: lblPos,
+          distance: isNearLeft ? [10, 12] : [6, 4],
+          formatter: vm.label,
+          fontSize: 10,
+          color: vm.color || (isPrimaryJump ? "#fda4af" : "#67e8f9"),
+          backgroundColor: "rgba(15,23,42,0.88)",
+          padding: [2, 5],
+          borderRadius: 3
+        }};
+        if (isNearLeft) mlLabel.align = "left";
         mlData.push({{
           xAxis: vm.x_value,
           name: vm.label,
@@ -287,16 +306,7 @@ function buildCausalCouplingOption(spec, containerEl) {{
             color: vm.color || (isPrimaryJump ? "#f43f5e" : "#22d3ee"),
             width: isPrimaryJump ? 1.6 : 1.4
           }},
-          label: {{
-            show: showLbl,
-            position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
-            formatter: vm.label,
-            fontSize: 10,
-            color: vm.color || (isPrimaryJump ? "#fda4af" : "#67e8f9"),
-            backgroundColor: "rgba(15,23,42,0.88)",
-            padding: [2, 5],
-            borderRadius: 3
-          }}
+          label: mlLabel
         }});
       }});
 
@@ -435,8 +445,162 @@ function buildCausalCouplingOption(spec, containerEl) {{
   }};
 }}
 
+function formatUtcMs(ms, withMs) {{
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return String(ms ?? "");
+  const d = new Date(Math.round(ms));
+  const hms = `${{pad2(d.getUTCHours())}}:${{pad2(d.getUTCMinutes())}}:${{pad2(d.getUTCSeconds())}}`;
+  return withMs ? `${{hms}}.${{pad3(d.getUTCMilliseconds())}}` : hms;
+}}
+
+function formatSfnSlotLabel(slotVal, spec, verbose) {{
+  if (typeof slotVal !== "number" || !Number.isFinite(slotVal)) return String(slotVal ?? "");
+  const sps = Math.max(1, Math.floor(((spec && spec.scs_khz) || 30) / 15));
+  const spf = 10 * sps;
+  const totalSlot = Math.floor(slotVal);
+  const rawSfn = Math.floor(totalSlot / spf);
+  const sfnMod = ((rawSfn % 1024) + 1024) % 1024;
+  const cycleNo = Math.floor(rawSfn / 1024);
+  const slotInFrame = ((totalSlot % spf) + spf) % spf;
+  const subFrm = Math.floor(slotInFrame / sps);
+  if (!verbose) {{
+    return slotInFrame === 0 ? `SFN ${{sfnMod}}` : `SFN ${{sfnMod}}·S${{slotInFrame}}`;
+  }}
+  return `SFN ${{sfnMod}}, Subframe ${{subFrm}} / Slot ${{slotInFrame}}${{cycleNo > 0 ? `, Cycle #${{cycleNo}}` : ""}}`;
+}}
+
+function buildCustomEChartsOption(rawOpt, spec) {{
+  const opt = JSON.parse(JSON.stringify(rawOpt));
+  opt.backgroundColor = opt.backgroundColor || "#0b1120";
+  const cbMeta = (spec.children_breakdown && spec.children_breakdown.meta) || spec.meta || {{}};
+  const xColLow = String(cbMeta.x_col || "").trim().toLowerCase();
+  const xAxes = Array.isArray(opt.xAxis) ? opt.xAxis : (opt.xAxis ? [opt.xAxis] : []);
+  const hasTimeX = xAxes.some(ax => ax && ax.type === "time") || spec.x_unit === "epoch_ms" || xColLow === "ts_epoch_ms";
+  const hasRadioSlotX = !hasTimeX && xColLow === "radio_slot" && xAxes.some(ax => ax && ax.type === "value");
+  const hasSlotDim = Boolean(cbMeta.has_slot_dim);
+  const hasSymDim = Boolean(cbMeta.has_sym_dim);
+
+  if (opt.legend && opt.legend.show !== false && opt.legend.itemGap == null) {{
+    opt.legend.itemGap = 16;
+  }}
+
+  const grids = Array.isArray(opt.grid) ? opt.grid : (opt.grid ? [opt.grid] : []);
+  const hasNumericX = hasTimeX || hasRadioSlotX || xAxes.some(ax => ax && ax.type === "value");
+  if (hasNumericX) {{
+    grids.forEach(g => {{
+      if (g && (g.right == null || (typeof g.right === "number" && g.right < 48))) {{
+        g.right = 48;
+      }}
+    }});
+  }}
+
+  if (hasTimeX) {{
+    opt.useUTC = true;
+    let xSpanMs = (typeof cbMeta.x_span_ms === "number" && Number.isFinite(cbMeta.x_span_ms)) ? cbMeta.x_span_ms : null;
+    if (xSpanMs == null) {{
+      let lo = null, hi = null;
+      (opt.series || []).forEach(s => {{
+        (s.data || []).forEach(pt => {{
+          const xv = Array.isArray(pt) ? pt[0] : (pt && Array.isArray(pt.value) ? pt.value[0] : null);
+          if (typeof xv === "number" && Number.isFinite(xv)) {{
+            lo = lo == null ? xv : Math.min(lo, xv);
+            hi = hi == null ? xv : Math.max(hi, xv);
+          }}
+        }});
+      }});
+      if (lo != null && hi != null) xSpanMs = Math.max(0, hi - lo);
+    }}
+    const shortWin = xSpanMs != null && xSpanMs < 5000;
+    xAxes.forEach(ax => {{
+      if (ax && ax.type === "time") {{
+        ax.axisLabel = ax.axisLabel || {{}};
+        ax.axisLabel.hideOverlap = true;
+        if (!ax.axisLabel.formatter) {{
+          ax.axisLabel.formatter = shortWin ? "{{HH}}:{{mm}}:{{ss}}.{{SSS}}" : "{{HH}}:{{mm}}:{{ss}}";
+        }}
+      }}
+    }});
+    if (Array.isArray(opt.dataZoom)) {{
+      opt.dataZoom.forEach(dz => {{
+        if (dz && dz.type === "slider") {{
+          dz.labelFormatter = (v) => formatUtcMs(v, shortWin);
+        }}
+      }});
+    }}
+    opt.tooltip = opt.tooltip || {{ trigger: "item", backgroundColor: "rgba(15,23,42,0.95)", borderColor: "#334155", textStyle: {{ color: "#e2e8f0", fontSize: 12 }} }};
+    opt.tooltip.formatter = (params) => {{
+      const list = Array.isArray(params) ? params : [params];
+      if (!list.length) return "";
+      const first = list[0] || {{}};
+      const fVal = Array.isArray(first.value) ? first.value : [first.axisValue ?? first.value];
+      const xNum = Number(fVal[0]);
+      const timeStr = Number.isFinite(xNum) ? formatUtcMs(xNum, true) : String(fVal[0] ?? "");
+      let sfnSuffix = "";
+      if (hasSlotDim && fVal.length >= 3 && typeof fVal[2] === "number" && Number.isFinite(fVal[2])) {{
+        sfnSuffix = ` (${{formatSfnSlotLabel(fVal[2], spec, true)}}`;
+        if (hasSymDim && fVal.length >= 4 && typeof fVal[3] === "number" && Number.isFinite(fVal[3])) {{
+          sfnSuffix += `, sym ${{Math.round(fVal[3])}}`;
+        }}
+        sfnSuffix += ")";
+      }}
+      const header = `<div style="font-weight:600;margin-bottom:4px;color:#7dd3fc;">时间: ${{timeStr}}${{sfnSuffix}}</div>`;
+      const lines = list.map(p => {{
+        const v = Array.isArray(p.value) ? p.value : [p.axisValue, p.value];
+        const yv = v.length >= 2 ? v[1] : p.value;
+        if (yv == null) return "";
+        let extra = "";
+        if (list.length > 1 && hasSlotDim && v.length >= 3 && typeof v[2] === "number" && Number.isFinite(v[2]) && v[2] !== fVal[2]) {{
+          extra = ` <span style="opacity:0.75">(${{formatSfnSlotLabel(v[2], spec, false)}})</span>`;
+        }}
+        return `${{p.marker || ""}}${{p.seriesName || ""}}: <b>${{yv}}</b>${{extra}}`;
+      }}).filter(Boolean);
+      return header + lines.join("<br/>");
+    }};
+  }} else if (hasRadioSlotX) {{
+    xAxes.forEach(ax => {{
+      if (ax && ax.type === "value") {{
+        ax.scale = true;
+        ax.axisLabel = ax.axisLabel || {{}};
+        ax.axisLabel.hideOverlap = true;
+        ax.axisLabel.formatter = (v) => formatSfnSlotLabel(v, spec, false);
+      }}
+    }});
+    if (Array.isArray(opt.dataZoom)) {{
+      opt.dataZoom.forEach(dz => {{
+        if (dz && dz.type === "slider") {{
+          dz.labelFormatter = (v) => formatSfnSlotLabel(v, spec, false);
+        }}
+      }});
+    }}
+    opt.tooltip = opt.tooltip || {{ trigger: "item", backgroundColor: "rgba(15,23,42,0.95)", borderColor: "#334155", textStyle: {{ color: "#e2e8f0", fontSize: 12 }} }};
+    opt.tooltip.formatter = (params) => {{
+      const list = Array.isArray(params) ? params : [params];
+      if (!list.length) return "";
+      const first = list[0] || {{}};
+      const fVal = Array.isArray(first.value) ? first.value : [first.axisValue ?? first.value];
+      const xNum = Number(fVal[0]);
+      const slotStr = Number.isFinite(xNum) ? `${{formatSfnSlotLabel(xNum, spec, true)}} (radio_slot ${{Math.floor(xNum)}})` : String(fVal[0] ?? "");
+      const header = `<div style="font-weight:600;margin-bottom:4px;color:#7dd3fc;">空口时刻: ${{slotStr}}</div>`;
+      const lines = list.map(p => {{
+        const v = Array.isArray(p.value) ? p.value : [p.axisValue, p.value];
+        const yv = v.length >= 2 ? v[1] : p.value;
+        if (yv == null) return "";
+        return `${{p.marker || ""}}${{p.seriesName || ""}}: <b>${{yv}}</b>`;
+      }}).filter(Boolean);
+      return header + lines.join("<br/>");
+    }};
+  }}
+  return opt;
+}}
+
 function buildEChartsOption(spec, containerEl) {{
-  if (spec.children_breakdown && spec.children_breakdown.mode === "causal_coupling") {{
+  const cbTop = spec.children_breakdown || {{}};
+  const customOption = (spec.echarts_option && typeof spec.echarts_option === "object")
+    ? spec.echarts_option
+    : ((cbTop.mode === "custom_echarts" && cbTop.echarts_option && typeof cbTop.echarts_option === "object") ? cbTop.echarts_option : null);
+  if (customOption) {{
+    return buildCustomEChartsOption(customOption, spec);
+  }}
+  if (cbTop.mode === "causal_coupling") {{
     return buildCausalCouplingOption(spec, containerEl);
   }}
   const cells = (spec.facet_cells && spec.facet_cells.length) ? spec.facet_cells : ["default_cell"];
@@ -451,7 +615,7 @@ function buildEChartsOption(spec, containerEl) {{
       subtextStyle: {{ fontSize: 11, color: "#94a3b8" }}
     }},
     tooltip: {{ trigger: "item" }},
-    legend: {{ top: 48, type: "scroll", textStyle: {{ fontSize: 11 }} }}
+    legend: {{ top: 48, type: "scroll", itemGap: 16, textStyle: {{ fontSize: 11 }} }}
   }};
 
   const topStartPct = 15, bottomReservePct = 11, gapPct = nCells > 1 ? 7 : 0;
@@ -491,7 +655,7 @@ function buildEChartsOption(spec, containerEl) {{
       }}
     }};
     option.grid = cells.map((_, i) => ({{
-      left: 78, right: hasFlagOverlay ? 58 : 28,
+      left: 78, right: hasFlagOverlay ? 64 : 48,
       top: `${{topStartPct + i * (eachH + gapPct)}}%`,
       height: `${{eachH}}%`
     }}));
@@ -504,7 +668,7 @@ function buildEChartsOption(spec, containerEl) {{
       name: i === nCells - 1 ? spec.x_axis_name : "",
       nameLocation: "middle",
       nameGap: 26,
-      axisLabel: {{ formatter: v => formatSlotTime(v, spec, false), fontSize: 10 }}
+      axisLabel: {{ formatter: v => formatSlotTime(v, spec, false), fontSize: 10, hideOverlap: true }}
     }}));
     const yAxesOpt = cells.map((ck, i) => {{
       const ys = (spec.y_axes && spec.y_axes[i]) || {{}};
@@ -624,6 +788,8 @@ function buildEChartsOption(spec, containerEl) {{
             gridMls.map(ml => ({{ x: ml.x_slot, priority: ml.kind === "changepoint" }})),
             scXMin, scXMax, 3, 0.08
           );
+          const hasXSpan = typeof scXMin === "number" && typeof scXMax === "number" && Number.isFinite(scXMin) && Number.isFinite(scXMax) && scXMax > scXMin;
+          const midX = hasXSpan ? (scXMin + scXMax) / 2 : null;
           sObj.markLine = {{
             symbol: "none",
             silent: false,
@@ -635,20 +801,35 @@ function buildEChartsOption(spec, containerEl) {{
                 return `<b>${{d.name || "参考线"}}</b><br/>时间: ${{formatSlotTime(d.xAxis, spec, true)}}`;
               }}
             }},
-            data: gridMls.map((ml, mIdx) => ({{
-              xAxis: ml.x_slot,
-              name: ml.label,
-              label: {{
+            data: gridMls.map((ml, mIdx) => {{
+              const isCp = ml.kind === "changepoint";
+              const xNum = (typeof ml.x_slot === "number" && Number.isFinite(ml.x_slot)) ? ml.x_slot : null;
+              const isNearLeft = Boolean(hasXSpan && xNum != null && xNum < scXMin + 0.25 * (scXMax - scXMin));
+              const isLeftHalf = (midX != null && xNum != null) ? (xNum < midX) : true;
+              const lblPos = isNearLeft
+                ? (mIdx % 2 === 0 ? "insideMiddleTop" : "insideStartTop")
+                : (mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom");
+              const cpLabel = {{
                 show: visibleIdx.has(mIdx),
-                position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
+                rotate: 0,
+                position: lblPos,
+                distance: isNearLeft ? [10, 12] : (isCp ? [8, 18] : [6, 4]),
                 formatter: String(ml.label || "").replace(/^突变\\s*/, ""),
                 fontSize: 9.5,
                 color: "#fbbf24",
                 backgroundColor: "rgba(15,23,42,0.88)",
                 padding: [2, 5],
                 borderRadius: 3
+              }};
+              if (isCp || isNearLeft) {{
+                cpLabel.align = isNearLeft ? "left" : (isLeftHalf ? "left" : "right");
               }}
-            }}))
+              return {{
+                xAxis: ml.x_slot,
+                name: ml.label,
+                label: cpLabel
+              }};
+            }})
           }};
         }}
       }}
@@ -1061,8 +1242,14 @@ function buildEChartsOption(spec, containerEl) {{
     }});
   }}
   renderHeatmapKtcBar();
+  const isCustomEcharts = Boolean(
+    (SPEC.echarts_option && typeof SPEC.echarts_option === "object") ||
+    (SPEC.children_breakdown && SPEC.children_breakdown.mode === "custom_echarts" && SPEC.children_breakdown.echarts_option)
+  );
   chart.setOption(buildEChartsOption(SPEC, el), true);
-  if (SPEC.chart_type === "scatter") {{
+  if (isCustomEcharts) {{
+    traceEl.textContent = "支持离线 ECharts 5 悬停查看精确时间 / SFN 坐标与滚轮缩放";
+  }} else if (SPEC.chart_type === "scatter") {{
     chart.dispatchAction({{ type: "takeGlobalCursor", key: "brush", brushOption: {{ brushType: "lineX", brushMode: "single" }} }});
     chart.on("brushEnd", (params) => {{
       const areas = params.areas || [];
@@ -1090,6 +1277,10 @@ def _compute_chart_container_css(spec: ChartSpec) -> tuple[str, str]:
     """为多子图 causal_coupling、slot_sym_ktc_heatmap 与 joint_group_compare 规约分配充足动态高度，
     同时保持现有单/双小区图表布局 100% 不变。"""
     cb = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
+    if cb.get("mode") == "custom_echarts":
+        meta = cb.get("meta") if isinstance(cb.get("meta"), dict) else {}
+        if meta.get("dual_panel"):
+            return "min-height:100vh;", "height:580px; min-height:580px;"
     if cb.get("mode") == "causal_coupling":
         panels = cb.get("panels")
         panel_count = max(1, len(panels) if isinstance(panels, list) and panels else len(spec.facet_cells or [1]))

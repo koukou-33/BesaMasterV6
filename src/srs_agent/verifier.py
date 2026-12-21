@@ -305,7 +305,7 @@ _Q_TIER_LITERAL_RE = re.compile(
     re.IGNORECASE,
 )
 _Q_FIELD_THRESH_RE = re.compile(
-    r"\b([A-Za-z][A-Za-z0-9_\[\]]{1,32})\s*(>=|<=|!=|≠|==|=|>|<|≥|≤|＞|＜)\s*([+\-]?\d+(?:\.\d+)?)(?:\s*(dBm|dB|%|pp|ms|s|Ts|Hz|kHz|MHz|GHz))?(?![A-Za-z0-9_])",
+    r"\b([A-Za-z][A-Za-z0-9_\[\]]{1,32})\s*(>=|<=|!=|≠|==|=|>|<|≥|≤|＞|＜|小于|低于|不超过|大于|高于|不低于)\s*([+\-]?\d+(?:\.\d+)?)(?:\s*(dBm|dB|%|pp|ms|s|Ts|Hz|kHz|MHz|GHz))?(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 _Q_WINDOW_OR_COUNT_PARAM_RE = re.compile(
@@ -346,22 +346,22 @@ def build_question_literal_exempt_patterns(question: str | None) -> list[re.Patt
             rf"(?<![A-Za-z0-9_.+\-]){re.escape(num_s)}\s*{re.escape(suffix)}(?![A-Za-z0-9_]){stat_guard_lookahead}",
         )
 
-    # 2. 问句中显式出现的字段筛选条件（如 preSinr > 20 dB / freqUserRbNum < 32 / rank >= 2）
+    # 2. 问句中显式出现的字段筛选条件（如 preSinr > 20 dB / preSinr 小于 10 dB / freqUserRbNum < 32 / rank >= 2）
     for m in _Q_FIELD_THRESH_RE.finditer(q):
         fld, op, num_s, unit_s = m.group(1), m.group(2), m.group(3), m.group(4) or ""
         op_alt = re.escape(op)
-        if op in (">=", "≥"):
-            op_alt = r"(?:>=|≥)"
-        elif op in ("<=", "≤"):
-            op_alt = r"(?:<=|≤)"
+        if op in (">=", "≥", "不低于"):
+            op_alt = r"(?:>=|≥|不低于)"
+        elif op in ("<=", "≤", "不超过"):
+            op_alt = r"(?:<=|≤|不超过)"
         elif op in ("!=", "≠"):
             op_alt = r"(?:!=|≠)"
         elif op in ("==", "="):
             op_alt = r"(?:==|=)"
-        elif op in (">", "＞"):
-            op_alt = r"(?:>|＞)"
-        elif op in ("<", "＜"):
-            op_alt = r"(?:<|＜)"
+        elif op in (">", "＞", "大于", "高于"):
+            op_alt = r"(?:>|＞|大于|高于)"
+        elif op in ("<", "＜", "小于", "低于"):
+            op_alt = r"(?:<|＜|小于|低于)"
         unit_pat = rf"(?:\s*{re.escape(unit_s)}(?![A-Za-z0-9_]))?" if unit_s else stat_guard_lookahead
         _add(
             f"thresh:{fld.lower()}:{op}:{num_s}:{unit_s.lower()}",
@@ -380,6 +380,13 @@ def build_question_literal_exempt_patterns(question: str | None) -> list[re.Patt
         _add(
             f"win:{pref_alt}:{num_s}:{unit_s.lower()}",
             rf"(?<![A-Za-z0-9_]){pref_alt}\s*{re.escape(num_s)}\s*{re.escape(unit_s)}(?![A-Za-z0-9_])",
+        )
+
+    # 3b. 问句显式指向单秒观测窗（如 "这一秒内有没有突变" / "1秒内" / "1s 内"）时，放行 "1 秒内 / 1s 内 / 1 秒观测窗"
+    if re.search(r"(?:这\s*(?:一|1)\s*秒|(?<![0-9.])1\s*(?:秒|s)(?![A-Za-z0-9_]))", q, re.IGNORECASE):
+        _add(
+            "win:1sec_scope",
+            r"(?<![A-Za-z0-9_.+\-])1\s*(?:秒|s)(?:\s*(?:内|观测窗|时间窗|窗口|区间|期间))?(?![A-Za-z0-9_])",
         )
 
     # 4. 问句中显式出现的 RB 起点/区间字面量（如 RB 0~48 / RB 起点 24）
@@ -1534,7 +1541,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cell_key",
         re.compile(
             r"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区)\s*[=:：#`]*\s*"
-            r"((?:\d+_)?\d{1,6}(?:\s*[、,，/和及与]\s*`?(?:\d+_)?\d{1,6}`?)*)",
+            r"((?:\d+_)?\d{1,6}(?:\s*(?:[、,，/和及与]|vs\.?|对比)\s*`?(?:\d+_)?\d{1,6}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1542,7 +1549,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "resourceId",
         re.compile(
             r"(?:resourceId|res_id|res|资源|端口)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
+            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1550,7 +1557,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "frmNum",
         re.compile(
             r"(?:SFN|frmNum|帧号|无线帧)\s*[=:：#`]*\s*"
-            r"(\d{1,5}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,5}`?)*)",
+            r"(\d{1,5}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,5}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1558,7 +1565,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "radio_slot",
         re.compile(
             r"(?:radio_slot|slot_in_frame|subFrmNum|Subframe|slotId|slotIdx|slot|时隙)\s*[=:：#`]*\s*"
-            r"(\d{1,8}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,8}`?)*)",
+            r"(\d{1,8}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,8}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1566,7 +1573,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "bwpId",
         re.compile(
             r"(?:bwpId|BWP)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
+            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1574,7 +1581,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "symIdx",
         re.compile(
             r"(?:ueSymPos|symIdx|sym|符号)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
+            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1582,7 +1589,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "ktcIdx",
         re.compile(
             r"(?:ktcIdx|ktcType|combIdx|ktc|梳齿)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*[、,，/~～\-和及与]\s*`?\d{1,3}`?)*)",
+            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1590,7 +1597,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "ambr",
         re.compile(
             r"(?:AMBR)\s*[=:：#`]*\s*"
-            r"(\d{1,6}(?:\.\d+)?\s*[KMG]?(?:\s*[、,，/~～\-和及与]\s*`?\d{1,6}(?:\.\d+)?\s*[KMG]?`?)*)",
+            r"(\d{1,6}(?:\.\d+)?\s*[KMG]?(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,6}(?:\.\d+)?\s*[KMG]?`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1649,6 +1656,7 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
         rf"(?<![A-Za-z0-9_.+\-])(?:第\s*|前\s*|后\s*)?[1-8](?:\s*[~～\-/、和与及]\s*[1-8])*\s*(?:流|层|端口)(?![A-Za-z0-9_])(?!\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_]))"
     ),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
+    re.compile(r"\bCycle\s*#\s*\d{1,4}\b", re.IGNORECASE),  # mod-1024 SFN 周期编号（如 Cycle #18）
     re.compile(r"(?<![A-Za-z0-9_])[nN]\s*(?:<|<=|>|>=|＜|≤|＞|≥)\s*(?:10|20|30)(?![A-Za-z0-9_.])"),
     re.compile(r"产出\s*\d+\s*张(?:专向对比|联合对比|拉齐对比|标准时序|对比|时序)?图"),
     re.compile(r"(?:art_|ds_|ana_)[A-Za-z0-9_\-]+", re.IGNORECASE),
@@ -1839,6 +1847,12 @@ def _unit_compatible_for_v3(token_unit: str, ledger_unit: str) -> bool:
     if {tu, lu} <= {"x", "倍"}:
         return True
     if {tu, lu} <= {"us", "μs"}:
+        return True
+    if {tu, lu} <= {"s", "sec", "秒"}:
+        return True
+    if {tu, lu} <= {"ms", "毫秒"}:
+        return True
+    if {tu, lu} <= {"byte", "bytes", "b", "字节"}:
         return True
     if {tu, lu} <= {"byte/rb", "b/rb", "bytes/rb"}:
         return True
@@ -2033,9 +2047,9 @@ def verify_natural_report_dual_ledger(
                 continue
             _mask_span(m.start(), m.end())
 
-    # 2b) 原生墙钟 HH:MM:SS 放行（要求在 queried_entities['wall_time_hms'] 或问句中，或无 wall_time_hms 桶时合法整秒墙钟）
+    # 2b) 原生墙钟 HH:MM:SS（含亚秒 HH:MM:SS.mmm）放行（要求整秒部分在 queried_entities['wall_time_hms'] 或问句中，或无 wall_time_hms 桶时合法整秒墙钟）
     hms_bucket = entity_buckets.get("wall_time_hms") or set()
-    for mh in re.finditer(r"\b(\d{1,2}:\d{2}:\d{2})\b", text):
+    for mh in re.finditer(r"\b(\d{1,2}:\d{2}:\d{2})(?:\.\d{1,3})?\b", text):
         hms_val = mh.group(1)
         if not hms_bucket or hms_val in hms_bucket or hms_val in question_hms:
             _mask_span(mh.start(), mh.end())
@@ -2153,6 +2167,18 @@ def verify_natural_report_dual_ledger(
                     or (not bset and bucket_name in ("bwpId", "symIdx", "ktcIdx", "ambr", "resourceId", "frmNum", "radio_slot"))
                 ):
                     _mask_span(d_s, d_e)
+
+    # 2f-ii) 结构化空口网格基数严格核对（如 "2 个 Slot" / "2 个时隙" / "2 个符号"）：
+    # 仅当 queried_entities 对应桶非空且去重基数与文本声明整数完全相等时放行（杜绝编造 "4 个符号" 冒充真实 2 个符号！）
+    for _grid_bucket, _grid_max, _grid_pat in (
+        ("radio_slot", 20, re.compile(r"(?<![A-Za-z0-9_.+\-])(\d{1,2})\s*(?:个)?\s*(?:Slot|时隙)(?![A-Za-z0-9_])", re.IGNORECASE)),
+        ("symIdx", 14, re.compile(r"(?<![A-Za-z0-9_.+\-])(\d{1,2})\s*(?:个)?\s*(?:符号|sym(?:bol)?s?)(?![A-Za-z0-9_])", re.IGNORECASE)),
+    ):
+        gbset = entity_buckets.get(_grid_bucket) or set()
+        if 1 <= len(gbset) <= _grid_max:
+            for mg in _grid_pat.finditer(text):
+                if int(mg.group(1)) == len(gbset):
+                    _mask_span(mg.start(1), mg.end(1))
 
     # 2g) Markdown 表格中非 CRNTI 实体坐标列（小区/resourceId/bwpId/symIdx/ktcIdx/AMBR/SFN/时隙）分桶放行
     for tb_bucket, tb_s, tb_e, tb_val in _collect_table_typed_entity_spans(text):
