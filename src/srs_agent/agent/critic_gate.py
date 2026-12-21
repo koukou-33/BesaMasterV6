@@ -643,6 +643,68 @@ def _check_inv3_confounder_audit(
             "'target_metric': 'postSinrPerUe[0]'}) 完成 L1 强弱场分层审计后再提交结论。"
         )
 
+    # V-72: 单数据集 CAUSAL_ATTRIBUTION（非 A/B 双臂且未宣称 A/B 版本对比）若已执行因果探针/窗口分解/分组拆解 SQL，
+    # 不再强行要求双臂专用的 audit_confounders（消除 J1 T2 / J3 / J6b 的假性 INV-3 回环与 BUDGET_FREEZE）
+    if kind == ConclusionKind.CAUSAL_ATTRIBUTION.value:
+        ab_map = state.get("ab_arm_dataset_ids")
+        has_ab = bool(state.get("has_ab_arms")) or (
+            isinstance(ab_map, dict) and len({str(v).strip() for v in ab_map.values() if str(v or "").strip()}) >= 2
+        )
+        prop_txt = " ".join(
+            [
+                str(state.get("question") or state.get("user_query") or ""),
+                *(str(sp or "") for sp in (proposal.get("summary_points") or [])),
+            ]
+        )
+        claims_ab_compare = bool(
+            re.search(
+                r"(?:版本\s*[AB]|Arm\s*[AB]|[AB]\s*组|对照组.{0,8}实验组|实验组.{0,8}对照组|旧版本.{0,8}新版本|A/B\s*对比)",
+                prop_txt,
+                re.IGNORECASE,
+            )
+        )
+        if not has_ab and not claims_ab_compare:
+            _single_ds_causal_ops = frozenset(
+                {
+                    "decompose_window_contrast",
+                    "anchor_anomaly_window",
+                    "co_moving_causal_scan",
+                    "decision_stump_scan",
+                    "scan_t0_switches_and_comutations",
+                    "domain_workflow",
+                    "compare_groups",
+                    "analyze_series",
+                    "joint_ambr_5step",
+                    "joint_l1_l2",
+                }
+            )
+            data_art_count = 0
+            has_single_ds_causal_evidence = False
+            for art in artifacts:
+                tname = str(art.get("tool_name") or "").strip().lower()
+                summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+                op = str(summary.get("op") or summary.get("workflow") or "").strip().lower()
+                if tname in _DATA_TOOL_NAMES:
+                    data_art_count += 1
+                if (
+                    op in _single_ds_causal_ops
+                    or tname in ("analyze_series", "joint_ambr_analysis")
+                    or bool(summary.get("workflow"))
+                ):
+                    has_single_ds_causal_evidence = True
+                    break
+                if tname in ("run_sql", "run_safe_sql"):
+                    sql_txt = str(summary.get("sql") or summary.get("executed_sql") or art.get("executed_sql") or "")
+                    rows_src = summary.get("rows") if isinstance(summary.get("rows"), list) else art.get("sample_rows")
+                    if (
+                        re.search(r"\b(?:GROUP\s+BY|CASE\s+WHEN|PARTITION\s+BY|HAVING|JOIN)\b", sql_txt, re.IGNORECASE)
+                        or (isinstance(rows_src, list) and len(rows_src) >= 2)
+                    ):
+                        has_single_ds_causal_evidence = True
+                        break
+            if has_single_ds_causal_evidence or data_art_count >= 2:
+                return None
+
     return (
         f"INV-3 混杂因子与辛普森悖论门禁（BIAS-03）：当前结论性质为 {kind}，"
         "但 audit_events 与已执行产物中缺少混杂因子审计记录。"

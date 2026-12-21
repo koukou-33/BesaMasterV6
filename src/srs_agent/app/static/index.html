@@ -183,6 +183,10 @@
           <div class="chart-subbar">
             <span class="hint-text" id="chartHint">在散点图上横向拖动可框选区间发起深挖；点击任意数据点可回查原始 CSV 行号。</span>
             <div class="chart-controls-row">
+              <div id="chartSourceSwitcher" class="seg-group chart-source-switcher" style="display:none;" role="tablist" aria-label="图表来源切换">
+                <button id="chartSrcJointBtn" class="active-btn" onclick="setChartSource('joint')">联合图 (AMBR)</button>
+                <button id="chartSrcCustomBtn" onclick="setChartSource('custom')">自定义分析图 (0)</button>
+              </div>
               <select id="jointAmbrSelect" style="display:none;height:30px;padding:2px 8px;" onchange="selectJointAmbr(this.value)" aria-label="切换拉齐 AMBR"></select>
               <div id="chartTabs" style="display:flex;gap:6px;flex-wrap:wrap;"></div>
             </div>
@@ -1066,6 +1070,9 @@ function setReportMode(mode) {
   document.getElementById("mdJointBtn").classList.toggle("active-btn", mode === "joint");
   document.getElementById("mdRichBtn").classList.toggle("active-btn", mode === "rich");
   document.getElementById("mdRawBtn").classList.toggle("active-btn", mode === "raw");
+  if (typeof updateChartSourceSwitcherUI === "function") {
+    updateChartSourceSwitcherUI();
+  }
 }
 
 function autoGrowInput(el) {
@@ -1308,16 +1315,24 @@ async function toggleMount(did, enabled, arm) {
   await refreshAll();
 }
 
-/* ---------------- V-29 / V-38 Integrated Joint Dashboard State & Renderers ---------------- */
+/* ---------------- V-29 / V-38 / V-72 Integrated Joint Dashboard State & Renderers ---------------- */
 let activeJointSummary = null;
 let activeJointAmbr = null;
 let activeJointTblFilter = "all";
 let activeJointChartArts = [];
+let activeJointCustomCharts = [];
+let activeChartSource = "joint";
+let activeCustomChartAid = null;
 let activeJointChartKind = null;
 let activeJointAmbrQuery = "";
 let jointAmbrExpanded = false;
 let jointOnDemandFetched = new Set();
 let chartLoadSeq = 0;
+
+function isPlaceholderChartArt(a) {
+  return (a && typeof a.row_count === "number" && a.row_count <= 0) ||
+    /无有效可绘制数据|诊断占位图/.test(String((a && a.brief_highlights) || ""));
+}
 
 const JOINT_CHART_SHORT = {
   l2_rank: "图1 · L2 Rank",
@@ -1383,11 +1398,20 @@ function extractRichChartBaseLabel(art) {
       cand = rawHl
         .replace(/^已生成(?:动态\s*[A-Z_]+\s*图)?\s*/i, "")
         .replace(/\s*\|.*$/, "")
-        .replace(/[（(](?:来源=|共\s*\d+|t0=|正常基线窗|短窗口).*$/i, "")
+        .replace(/[（(](?:来源=|共\s*\d+|t0=|正常基线窗|短窗口|\d+\s*类).*$/i, "")
+        .replace(/\s*(?:条形图|柱状图|环形图)\s*(?:\((?:BAR|PIE)\))?\s*$/i, "")
         .trim();
     }
   }
   if (cand) {
+    const knownKeyMap = {
+      spf_off_reasons: "SPF未生效原因",
+      codeusrspfflag: "SPF生效构成"
+    };
+    const keyNorm = cand.toLowerCase();
+    if (knownKeyMap[keyNorm]) {
+      cand = knownKeyMap[keyNorm];
+    }
     cand = cand
       .replace(/^图\s*\d+\s*[·:：\-\s]+/, "")
       .replace(/[（(]时间轴帧级对齐[)）]/g, "")
@@ -1448,6 +1472,87 @@ function extractAmbrFromHighlight(art) {
   return m ? m[1] : null;
 }
 
+function extractNonJointCustomCharts(allChartArts, jointSummary) {
+  if (!Array.isArray(allChartArts) || !allChartArts.length) return [];
+  const jointIds = new Set();
+  const byAmbr = jointSummary && jointSummary.chart_artifacts_by_ambr;
+  if (byAmbr && typeof byAmbr === "object") {
+    Object.values(byAmbr).forEach(arr => {
+      if (Array.isArray(arr)) {
+        arr.forEach(item => {
+          if (item && item.artifact_id) jointIds.add(String(item.artifact_id));
+        });
+      }
+    });
+  }
+  const rawCustom = allChartArts.filter(a => {
+    if (!a || !a.artifact_id) return false;
+    if (jointIds.has(String(a.artifact_id))) return false;
+    if (String(a.tool_name || "") === "run_joint_ambr_analysis") return false;
+    if (a.chart_tag && JOINT_CHART_SHORT[getJointChartKind(a)]) return false;
+    return true;
+  });
+  const nonEmpty = rawCustom.filter(a => !isPlaceholderChartArt(a));
+  return nonEmpty.length ? nonEmpty : rawCustom;
+}
+
+function updateChartSourceSwitcherUI() {
+  const sw = document.getElementById("chartSourceSwitcher");
+  const jBtn = document.getElementById("chartSrcJointBtn");
+  const cBtn = document.getElementById("chartSrcCustomBtn");
+  const ambrSel = document.getElementById("jointAmbrSelect");
+  const hasJoint = Boolean(activeJointSummary && activeJointSummary.available);
+  const customCnt = activeJointCustomCharts.length;
+  if (sw) {
+    sw.style.display = (hasJoint && customCnt > 0) ? "inline-flex" : "none";
+  }
+  if (cBtn) {
+    cBtn.textContent = `自定义分析图 (${customCnt})`;
+    cBtn.classList.toggle("active-btn", activeChartSource === "custom");
+  }
+  if (jBtn) {
+    jBtn.classList.toggle("active-btn", activeChartSource !== "custom");
+  }
+  if (ambrSel) {
+    const hasAmbrs = hasJoint && getAvailableJointAmbrs(activeJointSummary).length > 0;
+    ambrSel.style.display = (hasAmbrs && activeChartSource !== "custom") ? "inline-block" : "none";
+  }
+}
+
+async function renderCustomChartTabs(seq) {
+  const myChartSeq = ++chartLoadSeq;
+  const tabsEl = document.getElementById("chartTabs");
+  const list = activeJointCustomCharts || [];
+  updateChartSourceSwitcherUI();
+  if (seq !== turnLoadSeq || myChartSeq !== chartLoadSeq) return;
+  if (!list.length) {
+    resetChartPanel("本轮暂无自定义分析图表产物", { keepJointAmbrSelect: false });
+    return;
+  }
+  let targetIdx = 0;
+  if (activeCustomChartAid) {
+    const found = list.findIndex(a => a && a.artifact_id === activeCustomChartAid);
+    if (found >= 0) targetIdx = found;
+  }
+  activeCustomChartAid = list[targetIdx].artifact_id;
+  tabsEl.innerHTML = '<div class="seg-group">' + list.map((a, ci) =>
+    `<button class="${ci === targetIdx ? 'active-btn' : ''}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(shortRichChartLabel(a, ci, list))}</button>`
+  ).join("") + '</div>';
+  await renderChartArtifact(list[targetIdx].artifact_id, seq, myChartSeq);
+}
+
+async function setChartSource(source) {
+  const next = source === "custom" ? "custom" : "joint";
+  if (next === "custom" && !activeJointCustomCharts.length) return;
+  activeChartSource = next;
+  updateChartSourceSwitcherUI();
+  if (next === "custom") {
+    await renderCustomChartTabs(turnLoadSeq);
+  } else {
+    await renderJointChartTabs(turnLoadSeq);
+  }
+}
+
 function sortAmbrKeys(keys) {
   return [...keys].map(k => String(k).trim()).filter(Boolean).sort((a, b) => {
     const na = Number(a);
@@ -1469,12 +1574,17 @@ function resetJointPanel() {
   activeJointSummary = null;
   activeJointAmbr = null;
   activeJointChartArts = [];
+  activeJointCustomCharts = [];
+  activeChartSource = "joint";
+  activeCustomChartAid = null;
   activeJointChartKind = null;
   activeJointAmbrQuery = "";
   jointAmbrExpanded = false;
   jointOnDemandFetched = new Set();
   document.getElementById("mdJointBtn").style.display = "none";
   document.getElementById("jointAmbrSelect").style.display = "none";
+  const sw = document.getElementById("chartSourceSwitcher");
+  if (sw) sw.style.display = "none";
   document.getElementById("jointPanel").innerHTML = "";
   document.getElementById("reportBarTitle").textContent = "冻结核验报告";
   if (activeReportMode === "joint") setReportMode("rich");
@@ -1532,8 +1642,10 @@ async function selectJointAmbr(ambrKey) {
   const ak = String(ambrKey || "").trim();
   if (!ak) return;
   activeJointAmbr = ak;
+  activeChartSource = "joint";
   const sel = document.getElementById("jointAmbrSelect");
   if (sel && sel.value !== ak) sel.value = ak;
+  updateChartSourceSwitcherUI();
   renderJointDashboard();
   await renderJointChartTabs(turnLoadSeq);
 }
@@ -1597,6 +1709,7 @@ async function ensureJointChartsForAmbr(ambrKey, seq, myChartSeq) {
 async function renderJointChartTabs(seq) {
   const myChartSeq = ++chartLoadSeq;
   const tabsEl = document.getElementById("chartTabs");
+  updateChartSourceSwitcherUI();
   const ak = activeJointAmbr ? String(activeJointAmbr).trim() : null;
   let list = ak ? await ensureJointChartsForAmbr(ak, seq, myChartSeq) : activeJointChartArts;
   if (seq !== turnLoadSeq || myChartSeq !== chartLoadSeq) return;
@@ -2014,19 +2127,24 @@ async function displayTurn(turn, idx, seq) {
       if (resp && resp.summary && resp.summary.available) {
         activeJointSummary = resp.summary;
         activeJointChartArts = chartArts;
+        activeJointCustomCharts = extractNonJointCustomCharts(chartArts, activeJointSummary);
         const ambrs = getAvailableJointAmbrs(activeJointSummary);
         activeJointAmbr = ambrs[0] || null;
+        activeChartSource = (ambrs.length === 0 && activeJointCustomCharts.length > 0) ? "custom" : "joint";
+        activeCustomChartAid = null;
         document.getElementById("mdJointBtn").style.display = "inline-flex";
         document.getElementById("reportBarTitle").textContent = "5 步联合对照看板与核验报告";
         const ambrSel = document.getElementById("jointAmbrSelect");
         if (ambrs.length > 0) {
           ambrSel.innerHTML = ambrs.map((a, i) => `<option value="${escapeHtml(a)}">AMBR ${escapeHtml(a)} (${i + 1}/${ambrs.length})</option>`).join("");
           ambrSel.value = activeJointAmbr;
-          ambrSel.style.display = "inline-block";
         }
         renderJointDashboard();
         setReportMode("joint");
-        if (ambrs.length > 0 || chartArts.length) {
+        updateChartSourceSwitcherUI();
+        if (activeChartSource === "custom") {
+          await renderCustomChartTabs(seq);
+        } else if (ambrs.length > 0 || chartArts.length) {
           await renderJointChartTabs(seq);
         } else {
           resetChartPanel("本轮联合分析未产出可绘制时序图", { keepJointAmbrSelect: ambrs.length > 0 });
@@ -2042,9 +2160,7 @@ async function displayTurn(turn, idx, seq) {
     resetChartPanel("本轮分析未生成图表产物（如纯盘点、控制指令或边界拒答）");
     return;
   }
-  const isPlaceholderChart = (a) =>
-    (a && typeof a.row_count === "number" && a.row_count <= 0) ||
-    /无有效可绘制数据|诊断占位图/.test(String((a && a.brief_highlights) || ""));
+  const isPlaceholderChart = (a) => isPlaceholderChartArt(a);
   const nonEmptyCharts = chartArts.filter(a => !isPlaceholderChart(a));
   const displayCharts = nonEmptyCharts.length ? nonEmptyCharts : chartArts;
   if (displayCharts.length > 1) {
@@ -2064,6 +2180,9 @@ async function switchTurnChart(aid, btnEl) {
     btnEl.classList.add("active-btn");
     const kind = btnEl.getAttribute("data-chart-kind");
     if (kind) activeJointChartKind = kind;
+  }
+  if (activeChartSource === "custom") {
+    activeCustomChartAid = aid;
   }
   const myChartSeq = ++chartLoadSeq;
   await renderChartArtifact(aid, turnLoadSeq, myChartSeq);
@@ -4285,6 +4404,34 @@ function renderChartFromSpec(spec) {
         }).filter(Boolean);
         return header + lines.join("<br/>");
       };
+    } else if (
+      cbMeta.scale_protection_mode === "normalized_with_raw_labels" ||
+      (optClone.series || []).some(s => Array.isArray(s && s.data) && s.data.some(d => d && typeof d === "object" && (d.rawFormatted != null || d.rawValue != null)))
+    ) {
+      optClone.tooltip = optClone.tooltip || {
+        trigger: "axis",
+        axisPointer: { type: "shadow" },
+        backgroundColor: light ? "#ffffff" : "rgba(15,23,42,0.95)",
+        borderColor: light ? "#cbd5e1" : "#334155",
+        textStyle: { color: titleColor, fontSize: 12 }
+      };
+      optClone.tooltip.formatter = (params) => {
+        const list = Array.isArray(params) ? params : [params];
+        if (!list.length) return "";
+        const catName = String((list[0] && (list[0].axisValueLabel ?? list[0].name)) || "");
+        const hdrColor = light ? "#07759f" : "#7dd3fc";
+        const header = `<div style="font-weight:600;margin-bottom:4px;color:${hdrColor};">${escapeHtml(catName)}</div>`;
+        const lines = list.map(p => {
+          const d = p && p.data;
+          if (d && typeof d === "object" && (d.rawFormatted != null || d.rawValue != null)) {
+            const valStr = d.rawFormatted != null ? String(d.rawFormatted) : `${d.rawValue}${d.rawUnit ? " " + d.rawUnit : ""}`;
+            return `${p.marker || ""}${escapeHtml(p.seriesName || "")}: <b>${escapeHtml(valStr)}</b>`;
+          }
+          if (p.value == null) return "";
+          return `${p.marker || ""}${escapeHtml(p.seriesName || "")}: <b>${escapeHtml(String(p.value))}</b>`;
+        }).filter(Boolean);
+        return header + lines.join("<br/>");
+      };
     }
 
     chartCustom.setOption(optClone, true);
@@ -4837,7 +4984,10 @@ function renderChartFromSpec(spec) {
       const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
       const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
       const isSym = spec.drill_level === "sym_rb";
-      const xLabels = xs.map(x => isSym ? `sym ${x}` : formatSlotTime(x * 1000, spec, false));
+      const hmBucketSlots = (cbSpec && typeof cbSpec.bucket_slots === "number" && cbSpec.bucket_slots > 0)
+        ? cbSpec.bucket_slots
+        : (500 * Math.max(1, Math.floor((spec.scs_khz || 30) / 15)));
+      const xLabels = xs.map(x => isSym ? `sym ${x}` : formatSlotTime(x * hmBucketSlots, spec, false));
       const yLabels = ys.map(y => `RB ${y}`);
       opt.tooltip = {
         trigger: "item",

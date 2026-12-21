@@ -96,6 +96,34 @@ def _resolve_facet_dim(
     return ("COALESCE(cell_key, 'unknown_cell')" if has_cell else "'default_cell'"), False, "小区"
 
 
+def _resolve_duckdb_scs_khz(
+    con: duckdb.DuckDBPyConnection | None,
+    available_cols: set[str] | None,
+    scs_khz: int | None,
+    table_name: str = "v_l1_srs_raw",
+) -> int:
+    """解析有效子载波间隔 SCS (kHz)：显式参数优先，否则当视图含 scs_khz 列时自动从 DuckDB 读取，兜底 30。"""
+    if scs_khz is not None and not isinstance(scs_khz, bool):
+        try:
+            sv = float(scs_khz)
+            if math.isfinite(sv) and sv > 0:
+                return max(15, int(round(sv)))
+        except (TypeError, ValueError):
+            pass
+    if con is not None and (available_cols is None or "scs_khz" in available_cols):
+        cand_tables = (table_name, "v_l1_srs_valid") if table_name != "v_l1_srs_valid" else ("v_l1_srs_valid", "v_l1_srs_raw")
+        for tbl in cand_tables:
+            try:
+                row = con.execute(f"SELECT scs_khz FROM {tbl} WHERE scs_khz IS NOT NULL LIMIT 1").fetchone()
+                if row and row[0] is not None and not isinstance(row[0], bool):
+                    sv = float(row[0])
+                    if math.isfinite(sv) and sv > 0:
+                        return max(15, int(round(sv)))
+            except Exception:
+                continue
+    return 30
+
+
 def build_cdf_chart_spec(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -104,8 +132,10 @@ def build_cdf_chart_spec(
     dataset_labels: dict[str, str],
     available_cols: set[str] | None = None,
     drill_level: DrillLevel = DrillLevel.CELL,
+    scs_khz: int | None = None,
     facet_col: str | None = None,
 ) -> ChartSpec:
+    eff_scs = _resolve_duckdb_scs_khz(con, available_cols, scs_khz, "v_l1_srs_valid")
     mq = sql_ident(metric)
     cell_expr, is_ambr_facet, facet_lbl = _resolve_facet_dim(facet_col, available_cols)
     has_facet_filter = is_ambr_facet or available_cols is None or ("cell_key" in available_cols)
@@ -159,6 +189,7 @@ def build_cdf_chart_spec(
         chart_type=ChartType.CDF,
         title=f"{metric} 分 {facet_lbl} 累积分布对比 (CDF)" if len(cells_ordered) > 1 else f"{metric} 累积分布对比 (CDF)",
         drill_level=drill_level,
+        scs_khz=eff_scs,
         dataset_labels=dataset_labels,
         facet_cells=cells_ordered,
         x_axis_name=metric,
@@ -177,7 +208,7 @@ def build_scatter_chart_spec(
     sentinels: list[int | float] | None = None,
     extreme_bounds: tuple[float, float] | None = None,
     drill_level: DrillLevel = DrillLevel.RESOURCE,
-    scs_khz: int = 30,
+    scs_khz: int | None = None,
     max_points: int = 100_000,
     changepoint_markers: list[dict[str, Any]] | None = None,
     facet_col: str | None = None,
@@ -188,6 +219,7 @@ def build_scatter_chart_spec(
        同时附带墙钟时间锚点 (time_anchor_slot, time_anchor_epoch_ms)，前端横轴渲染为人类可读时间 (HH:MM:SS.mmm)；
     3. 每子图内拆分为 normal / extreme / sentinel_top 独立序列。
     """
+    eff_scs = _resolve_duckdb_scs_khz(con, available_cols, scs_khz, "v_l1_srs_raw")
     mq = sql_ident(metric)
     if "ueSymPos" in available_cols and "symIdx" in available_cols:
         sym_expr = "COALESCE(ueSymPos, symIdx, 0)"
@@ -308,8 +340,8 @@ def build_scatter_chart_spec(
             normal_buckets.setdefault(key, []).append([x_val, round(fv, 4)])
             normal_ptrs.setdefault(key, []).append(ptr)
 
-    # 计算帧级对齐的共享 X 轴边界 + 决策1方案A 全域整秒边界精确标定墙钟锚点（30 kHz 下 1 slot = 0.5 ms，每帧 20 slot = 10 ms）
-    slots_per_subframe = max(1, scs_khz // 15)
+    # 计算帧级对齐的共享 X 轴边界 + 决策1方案A 全域整秒边界精确标定墙钟锚点（30 kHz 下 1 slot = 0.5 ms，每帧 20 slot = 10 ms；15 kHz 下 1 slot = 1.0 ms，每帧 10 slot = 10 ms）
+    slots_per_subframe = max(1, eff_scs // 15)
     slots_per_frame = 10 * slots_per_subframe
     slot_ms = 1.0 / slots_per_subframe
     shared_frame_bounds: tuple[int, int] | None = None
@@ -368,13 +400,13 @@ def build_scatter_chart_spec(
             end_ms = int(round(time_anchor_epoch_ms + (eff_max_x - time_anchor_slot) * slot_ms))
             subtitle = (
                 f"{ref_date} {_format_utc_hms_ms(start_ms)} ~ {_format_utc_hms_ms(end_ms)}"
-                f" · {sfn_span_str} · {scs_khz}kHz"
+                f" · {sfn_span_str} · {eff_scs}kHz"
             )
         else:
             dur_s = (aligned_max - aligned_min) * slot_ms / 1000.0
             subtitle = (
                 f"相对时长 0.000s ~ +{dur_s:.3f}s"
-                f" · {sfn_span_str} · {scs_khz}kHz"
+                f" · {sfn_span_str} · {eff_scs}kHz"
             )
 
     series: list[ChartSeriesSpec] = []
@@ -450,7 +482,7 @@ def build_scatter_chart_spec(
         title=f"{metric} 分{facet_lbl}独立散点图（时间轴帧级对齐）",
         subtitle=subtitle,
         drill_level=drill_level,
-        scs_khz=scs_khz,
+        scs_khz=eff_scs,
         dataset_labels=dataset_labels,
         file_map={v: k for k, v in file_idx_map.items()},
         facet_cells=cells_ordered,
@@ -473,11 +505,12 @@ def build_heatmap_chart_spec(
     available_cols: set[str],
     drill_level: DrillLevel = DrillLevel.FREQ_RB,
     agg_func: str = "p50",
-    scs_khz: int = 30,
+    scs_khz: int | None = None,
     metric_unit: str = "",
     facet_col: str | None = None,
 ) -> ChartSpec:
     """构建 2D 时频热力图或 Slot×Sym×Ktc×RB 符号级指纹热力图（按小区或 AMBR 独立子图，不同时隙与梳齿绝不混叠，无数据严格留空不补 0）。"""
+    eff_scs = _resolve_duckdb_scs_khz(con, available_cols, scs_khz, "v_l1_srs_valid")
     mq = sql_ident(metric)
     mqd = f"CAST({mq} AS DOUBLE)"
     lin_valid = f"isfinite({mqd}) AND {mqd} BETWEEN -200.0 AND 100.0"
@@ -494,7 +527,7 @@ def build_heatmap_chart_spec(
         "count": f"COUNT({mq})",
     }.get(agg_func.lower(), f"QUANTILE_CONT({mq}, 0.50)")
 
-    slots_per_subframe = max(1, scs_khz // 15)
+    slots_per_subframe = max(1, eff_scs // 15)
     slots_per_frame = 10 * slots_per_subframe
     if "subFrmNum" in available_cols and "slotId" in available_cols:
         slot_expr = (
@@ -617,7 +650,7 @@ def build_heatmap_chart_spec(
             chart_type=ChartType.HEATMAP,
             title=f"{metric}{unit_suffix} 分{facet_lbl} 2D 热力图 ({dim_label} · {agg_func})",
             drill_level=drill_level,
-            scs_khz=scs_khz,
+            scs_khz=eff_scs,
             dataset_labels=dataset_labels,
             facet_cells=cells_ordered,
             x_axis_name="帧内 Slot · symIdx" if has_sym else "帧内 Slot",
@@ -642,8 +675,9 @@ def build_heatmap_chart_spec(
             },
         )
 
-    # 非 SYM_RB（FREQ_RB）：时间窗 × RB 热力图
-    x_col = "CAST(FLOOR(radio_slot / 1000) AS BIGINT)"
+    # 非 SYM_RB（FREQ_RB）：时间窗 × RB 热力图（0.5s 桶 = 500 * slots_per_subframe，15kHz=500 slots，30kHz=1000 slots）
+    bucket_slots = 500 * slots_per_subframe
+    x_col = f"CAST(FLOOR(radio_slot / {bucket_slots}) AS BIGINT)"
     rows = con.execute(
         f"""
         SELECT {cell_expr} AS ck, {x_col} AS xb, {y_col} AS yb, {agg_sql} AS z_val, COUNT({mq}) AS cnt
@@ -705,7 +739,7 @@ def build_heatmap_chart_spec(
         chart_type=ChartType.HEATMAP,
         title=f"{metric}{unit_suffix} 分{facet_lbl} 2D 热力图 (时间窗 × RB · {agg_func})",
         drill_level=drill_level,
-        scs_khz=scs_khz,
+        scs_khz=eff_scs,
         dataset_labels=dataset_labels,
         facet_cells=cells_ordered,
         time_anchor_slot=time_anchor_slot,
@@ -719,6 +753,7 @@ def build_heatmap_chart_spec(
             "metric": metric,
             "metric_unit": clean_unit,
             "agg_func": agg_func,
+            "bucket_slots": bucket_slots,
         },
     )
 
@@ -733,6 +768,7 @@ def build_pie_or_bar_chart_spec(
     mutually_exclusive: bool = True,
     force_bar: bool = False,
     coverage_status: str = "complete",
+    scs_khz: int = 30,
     children_breakdown: dict[str, Any] | None = None,
 ) -> ChartSpec:
     """互斥守恒构成渲染 PIE_CHART；若非互斥（Σ>100%）或批量横向对比（>=3 数据集）自动降级为 BAR_CHART。"""
@@ -744,6 +780,7 @@ def build_pie_or_bar_chart_spec(
         title=title,
         drill_level=drill_level,
         coverage_status=coverage_status,  # type: ignore[arg-type]
+        scs_khz=max(15, int(scs_khz or 30)),
         dataset_labels=dataset_labels,
         children_breakdown=children_breakdown,
         guardrail_downgraded_from="pie" if downgraded and not force_bar else None,
@@ -770,6 +807,7 @@ def build_joint_timeseries_chart_spec(
     dataset_labels: dict[str, str],
     drill_level: DrillLevel = DrillLevel.SEGMENT,
     coverage_status: str = "complete",
+    scs_khz: int = 30,
 ) -> ChartSpec:
     """构建 L2 537 / L1 SRS 联合分析多面板纯散点时序图（横轴 HH:MM:SS epoch_ms，默认纯散点杜绝跨断块/跨小区飞线，
     支持特性标志位右轴阶梯叠加、bwpId 切换 / bwpReConfigFlag=1 竖虚线，以及分小区与 A/B 两组并列子图拉齐对比）。
@@ -896,6 +934,7 @@ def build_joint_timeseries_chart_spec(
         subtitle=subtitle,
         drill_level=drill_level,
         coverage_status=coverage_status,  # type: ignore[arg-type]
+        scs_khz=max(15, int(scs_khz or 30)),
         x_unit="epoch_ms",
         dataset_labels=dataset_labels,
         x_axis_name=x_axis_name,
@@ -920,34 +959,47 @@ def build_joint_group_metric_compare_chart_spec(
     dataset_labels: dict[str, str] | None = None,
     drill_level: DrillLevel = DrillLevel.SEGMENT,
     coverage_status: str = "complete",
+    scs_khz: int = 30,
 ) -> ChartSpec:
     """V-41：构建“相同指标在不同组（Arm A vs Arm B）的变化对比图”（3 面板同量纲布局）：
-    - 顶栏：全量核心 L1+L2 指标跨组变化全景（相对变化 % 或 dB 差值，附精确 A→B 标签）；
+    - 顶栏：全量核心 L1+L2 指标跨组变化全景（相对变化 % 或 dB 差值，附精确 A→B 标签；RSRP/NI 优先线性功率域均值）；
     - 左下：比例类指标（0~100% 统一纵轴）A/B 并列分组柱图；
     - 右下：调度性能与增益指标 A/B 并列分组柱图。
     """
     delta_items: list[dict[str, Any]] = []
     overview_specs = (
-        ("l1", "mean_usrRsrp", "L1 RSRP", "dBm", True),
-        ("l1", "mean_preSinr", "L1 SINR", "dB", True),
-        ("l1", "feature_activation_ratio_pct", "特性生效%", "%", False),
-        ("l1", "mean_cheReliaRho_0_norm", "ρ[0]/32767", "", False),
-        ("l1", "mean_instBfSinrGain_0", "BF增益[0]", "dB", True),
-        ("l2", "srs_weight_ratio_pct", "SRS权%", "%", False),
-        ("l2", "su_ratio_pct", "SU占比%", "%", False),
-        ("l2", "mean_schRank", "均值schRank", "", False),
-        ("l2", "mean_tb0SchMcs", "均值tb0MCS", "", False),
-        ("l2", "spectral_efficiency", "L2 谱效", "Byte/RB", False),
+        ("l1", ("linear_mean_usrRsrp", "mean_usrRsrp"), "L1 RSRP", "dBm", True),
+        ("l1", ("linear_mean_srsUeNiDb", "mean_srsUeNiDb"), "L1 NI底噪", "dBm", True),
+        ("l1", ("mean_preSinr",), "L1 SINR", "dB", True),
+        ("l1", ("feature_activation_ratio_pct",), "特性生效%", "%", False),
+        ("l1", ("mean_cheReliaRho_0_norm",), "ρ[0]/32767", "", False),
+        ("l1", ("mean_instBfSinrGain_0",), "BF增益[0]", "dB", True),
+        ("l2", ("srs_weight_ratio_pct",), "SRS权%", "%", False),
+        ("l2", ("su_ratio_pct",), "SU占比%", "%", False),
+        ("l2", ("mean_schRank",), "均值schRank", "", False),
+        ("l2", ("mean_tb0SchMcs",), "均值tb0MCS", "", False),
+        ("l2", ("spectral_efficiency",), "L2 谱效", "Byte/RB", False),
     )
-    for layer, key, short_lbl, unit, prefer_db_delta in overview_specs:
+    for layer, candidate_keys, short_lbl, unit, prefer_db_delta in overview_specs:
         src = l1_diffs if layer == "l1" else l2_diffs
-        item = src.get(key) or {}
-        va = _to_finite_float(item.get("a"))
-        vb = _to_finite_float(item.get("b"))
-        delta = _to_finite_float(item.get("delta"))
-        rel_pct = _to_finite_float(item.get("rel_pct"))
+        key = ""
+        item: dict[str, Any] = {}
+        va: float | None = None
+        vb: float | None = None
+        for cand_k in candidate_keys:
+            cand_item = src.get(cand_k) or {}
+            cand_va = _to_finite_float(cand_item.get("a"))
+            cand_vb = _to_finite_float(cand_item.get("b"))
+            if cand_va is not None and cand_vb is not None:
+                key = cand_k
+                item = cand_item
+                va = cand_va
+                vb = cand_vb
+                break
         if va is None or vb is None:
             continue
+        delta = _to_finite_float(item.get("delta"))
+        rel_pct = _to_finite_float(item.get("rel_pct"))
         if delta is None:
             delta = round(vb - va, 4)
         # 对占比类(%)展示百分点差(pp)，对 dB/dBm 展示绝对 dB 差，对其他正数指标展示相对变化 %
@@ -1042,6 +1094,7 @@ def build_joint_group_metric_compare_chart_spec(
         subtitle=subtitle,
         drill_level=drill_level,
         coverage_status=coverage_status,  # type: ignore[arg-type]
+        scs_khz=max(15, int(scs_khz or 30)),
         dataset_labels=dataset_labels or {"arm_a": label_a, "arm_b": label_b},
         x_axis_name="核心指标",
         y_axes=[
@@ -1096,6 +1149,7 @@ def build_joint_ambr_activation_chart_spec(
     dataset_labels: dict[str, str] | None = None,
     drill_level: DrillLevel = DrillLevel.SEGMENT,
     coverage_status: str = "complete",
+    scs_khz: int = 30,
 ) -> ChartSpec:
     """V-42：构建全量 AMBR 特性生效比例专向对比图（主口径=非空有效样本生效比例，显式标出 NULL 占比与无 SRS 匹配 AMBR）。"""
     first_arm_data = []
@@ -1118,6 +1172,7 @@ def build_joint_ambr_activation_chart_spec(
         subtitle=subtitle,
         drill_level=drill_level,
         coverage_status=coverage_status,  # type: ignore[arg-type]
+        scs_khz=max(15, int(scs_khz or 30)),
         dataset_labels=dataset_labels or {},
         x_axis_name="AMBR 用户",
         y_axes=[
@@ -2008,13 +2063,24 @@ def expand_vector_y_cols(
 def _normalize_dual_panel_metrics(
     dual_panel_metrics: Any | None,
     default_facet_col: str | None = None,
+    primary_y_cols: list[str] | None = None,
 ) -> list[dict[str, Any]] | None:
-    """将可选 `dual_panel_metrics` 规范化为 2 个面板配置 `[{"y_cols": [...], "label": str, "facet_col": str|None}, ...]`。"""
+    """将可选 `dual_panel_metrics` 规范化为 2 个面板配置 `[{"y_cols": [...], "label": str, "facet_col": str|None}, ...]`。
+
+    兼容两种调用口径：
+    1) 完整双面板配置：2 个 dict / 2 个 list / `{"top": ..., "bottom": ...}` / 与 y_cols 重叠的 2 元素列表；
+    2) 副面板口径（investigator 工具 schema）：`y_cols=[主指标...]` + `dual_panel_metrics=["副指标"]`（或仅含副指标的字符串列表），
+       自动合并为 `[Panel 1: primary_y_cols, Panel 2: secondary_cols]`，绝不因仅有 1 项而静默退化为单面板！
+    """
     if not dual_panel_metrics:
         return None
 
+    clean_primary = [str(c).strip() for c in (primary_y_cols or []) if str(c or "").strip()]
     raw_panels: list[Any] = []
-    if isinstance(dual_panel_metrics, dict):
+    if isinstance(dual_panel_metrics, str) and dual_panel_metrics.strip():
+        if clean_primary:
+            raw_panels = [clean_primary, [dual_panel_metrics.strip()]]
+    elif isinstance(dual_panel_metrics, dict):
         for pair in (("top", "bottom"), ("upper", "lower"), ("panel_1", "panel_2"), ("panel1", "panel2"), ("p1", "p2")):
             if pair[0] in dual_panel_metrics and pair[1] in dual_panel_metrics:
                 raw_panels = [dual_panel_metrics[pair[0]], dual_panel_metrics[pair[1]]]
@@ -2023,8 +2089,21 @@ def _normalize_dual_panel_metrics(
             vals = list(dual_panel_metrics.values())
             if len(vals) >= 2:
                 raw_panels = vals[:2]
-    elif isinstance(dual_panel_metrics, (list, tuple)) and len(dual_panel_metrics) >= 2:
-        raw_panels = list(dual_panel_metrics[:2])
+            elif len(vals) == 1 and clean_primary:
+                raw_panels = [clean_primary, vals[0]]
+    elif isinstance(dual_panel_metrics, (list, tuple)):
+        items = [x for x in dual_panel_metrics if x is not None and (not isinstance(x, str) or x.strip())]
+        if len(items) == 1 and clean_primary:
+            raw_panels = [clean_primary, items[0]]
+        elif len(items) >= 2:
+            if (
+                clean_primary
+                and all(isinstance(x, str) for x in items)
+                and not ({c.lower() for c in clean_primary} & {str(x).strip().lower() for x in items})
+            ):
+                raw_panels = [clean_primary, [str(x).strip() for x in items]]
+            else:
+                raw_panels = list(items[:2])
 
     if len(raw_panels) < 2:
         return None
@@ -2363,6 +2442,147 @@ def _format_physical_axis_name(col_name: str, *, short_ms: bool = False) -> str:
     return _PHYSICAL_AXIS_LABELS.get(low, clean)
 
 
+_PRECOMPUTED_CDF_COL_RE = re.compile(
+    r"^(?:e?cdf|cum_?prob|cume_?dist|cum_?pct|cum_?ratio|percentile|pct_?rank|cdf_?pct|cdf_?val|cumulative_?prob(?:ability)?)$",
+    re.IGNORECASE,
+)
+
+_MELTED_KPI_XCOL_RE = re.compile(
+    r"(?:kpi|metric|indicator|param|field|item|name|指标|参数|维度|名称)",
+    re.IGNORECASE,
+)
+_MELTED_KPI_CAT_TOKEN_RE = re.compile(
+    r"(?:bytes?|tb_?total|tb0|rb|mcs|rank|bler|sinr|rsrp|ni|gain|rho|pct|ratio|se|throughput|"
+    r"谱效|吞吐|字节|流数|误块|增益|功率|底噪|效率|占比|%|dBm?)",
+    re.IGNORECASE,
+)
+_MELTED_GENERIC_YCOL_RE = re.compile(
+    r"^(?:val(?:ue)?|avg_?val|mean_?val|metric_?val|score|num|v|arm_?[ab]|before|after|baseline|feature|数值|均值|实测值)$",
+    re.IGNORECASE,
+)
+_HOMOGENEOUS_ENTITY_XCOL_RE = re.compile(
+    r"^(?:symidx|uesympos|resourceid|cell_?key|logiccellid|crnti|ambr|bwpid|ktcidx|frmnum|slot_?in_?frame|radio_?slot|reason|spf_?off_?reasons)$",
+    re.IGNORECASE,
+)
+
+
+def _compute_category_x_axis_layout(categories: list[str]) -> tuple[int, int | None, bool, int, int]:
+    """计算分类 X 轴防遮挡/防隐藏布局，返回 `(rotate_x, interval, hide_overlap, name_gap, grid_bottom)`。
+
+    规则：
+    - 当分类数 > 5 或最长标签 >= 10 字符或总字符宽 > 48 时启用 30° 旋转；
+    - 当分类数 <= 12 时强制 `interval = 0` 且 `hideOverlap = False`，确保 6 类等全部标签 100% 可见不被跳藏。
+    """
+    n = len(categories)
+    max_len = max((len(str(c)) for c in categories), default=0)
+    total_len = sum(len(str(c)) for c in categories)
+    should_rotate = (n > 5) or (max_len >= 10) or (total_len > 48)
+    rotate_x = 30 if should_rotate else 0
+    interval: int | None = 0 if n <= 12 else None
+    hide_overlap = False if n <= 12 else True
+    if rotate_x:
+        grid_bottom = 86 if max_len >= 14 else 74
+        name_gap = 58 if max_len >= 14 else 48
+    else:
+        grid_bottom = 48
+        name_gap = 28
+    return rotate_x, interval, hide_overlap, name_gap, grid_bottom
+
+
+def _cluster_by_scale(named_mags: list[tuple[str, float]], disparity_ratio: float = 20.0) -> list[list[str]]:
+    """按数量级对 `(name, positive_max_abs)` 聚类：当同簇内 `max / min >= disparity_ratio` 时切分为新簇。"""
+    valid = [(name, float(mag)) for name, mag in named_mags if mag > 0 and math.isfinite(mag)]
+    if not valid:
+        return []
+    valid.sort(key=lambda t: t[1])
+    clusters: list[list[str]] = [[valid[0][0]]]
+    cluster_min = valid[0][1]
+    for name, mag in valid[1:]:
+        if mag / cluster_min >= disparity_ratio:
+            clusters.append([name])
+            cluster_min = mag
+        else:
+            clusters[-1].append(name)
+    # 按原始输入顺序重排各簇及其成员，保持用户习惯的展示次序
+    order_idx = {name: idx for idx, (name, _) in enumerate(named_mags)}
+    for cl in clusters:
+        cl.sort(key=lambda n: order_idx.get(n, 0))
+    clusters.sort(key=lambda cl: min(order_idx.get(n, 0) for n in cl))
+    return clusters
+
+
+def _extract_category_units(
+    rows: list[dict[str, Any]],
+    x_col: str,
+    x_categories: list[str],
+) -> dict[str, str]:
+    """若表中含 unit/units/单位 列，为每个 x_category 提取对应物理单位。"""
+    unit_col: str | None = None
+    for r in rows[:20]:
+        for k in r.keys():
+            if str(k).strip().lower() in ("unit", "units", "metric_unit", "单位"):
+                unit_col = str(k)
+                break
+        if unit_col:
+            break
+    if not unit_col:
+        return {}
+    cat_set = set(x_categories)
+    out: dict[str, str] = {}
+    for r in rows:
+        xc, _ = _clean_category_value(_resolve_row_col(r, x_col))
+        if xc is None or xc not in cat_set or xc in out:
+            continue
+        raw_u = _resolve_row_col(r, unit_col)
+        if raw_u is not None:
+            u_s = str(raw_u).strip()
+            if u_s and u_s.lower() not in ("none", "null", "-", "—"):
+                out[xc] = u_s
+    return out
+
+
+def _is_melted_multi_kpi_bar(
+    x_col: str,
+    y_col: str,
+    x_categories: list[str],
+    rows: list[dict[str, Any]],
+    cat_units: dict[str, str],
+) -> bool:
+    """判断单 Y 列条形图是否为异量纲长表（melted multi-KPI，如 tb_total_bytes vs su_rank/bler）。"""
+    if len(x_categories) < 2:
+        return False
+    distinct_units = {u.lower() for u in cat_units.values() if u}
+    if len(distinct_units) >= 2:
+        return True
+    if _HOMOGENEOUS_ENTITY_XCOL_RE.match(x_col.strip()):
+        return False
+    kpi_cat_hits = sum(1 for c in x_categories if _MELTED_KPI_CAT_TOKEN_RE.search(str(c)))
+    if kpi_cat_hits >= 2:
+        return True
+    if _MELTED_KPI_XCOL_RE.search(x_col.strip()) and (
+        kpi_cat_hits >= 1 or _MELTED_GENERIC_YCOL_RE.match(y_col.strip())
+    ):
+        return True
+    return False
+
+
+def _fmt_compact_bar_val(val: float, unit: str = "") -> str:
+    """格式化条形图数据标签：保留清晰有效数字并附带可选单位。"""
+    av = abs(val)
+    if av >= 1000.0:
+        s = f"{val:.1f}".rstrip("0").rstrip(".")
+    elif av >= 10.0:
+        s = f"{val:.2f}".rstrip("0").rstrip(".")
+    elif av >= 1.0:
+        s = f"{val:.2f}".rstrip("0").rstrip(".")
+    else:
+        s = f"{val:.3f}".rstrip("0").rstrip(".")
+    u = str(unit or "").strip()
+    if not u:
+        return s
+    return f"{s}{u}" if u in ("%", "pp") else f"{s} {u}"
+
+
 def _base_custom_option(
     *,
     title: str,
@@ -2371,12 +2591,16 @@ def _base_custom_option(
     legend_names: list[str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """构建 BesaMaster 编辑级暗色海洋墨水主题 ECharts 5 基础配置，并返回防重叠的 grid_top。"""
-    has_sub = bool(str(subtitle or "").strip())
-    legend_top = 56 if has_sub else 40
+    sub_clean = str(subtitle or "").strip()
+    has_sub = bool(sub_clean)
+    # 估算长副标题换行行数，避免 show_legend=False 时 Y 轴 name 与副标题碰撞
+    sub_lines = max(1, (len(sub_clean) + 71) // 72) if has_sub else 0
+    extra_sub_px = max(0, sub_lines - 1) * 16
+    legend_top = (58 + extra_sub_px) if has_sub else 40
     if show_legend:
-        grid_top = 114 if has_sub else 96
+        grid_top = (122 + extra_sub_px) if has_sub else 98
     else:
-        grid_top = 74 if has_sub else 60
+        grid_top = (94 + extra_sub_px) if has_sub else 66
 
     option: dict[str, Any] = {
         "backgroundColor": "#0b1120",
@@ -2384,7 +2608,7 @@ def _base_custom_option(
         "color": list(_CUSTOM_EDITORIAL_PALETTE),
         "title": {
             "text": str(title or ""),
-            "subtext": str(subtitle or ""),
+            "subtext": sub_clean,
             "left": 16,
             "top": 10,
             "itemGap": 6,
@@ -2477,7 +2701,11 @@ def build_custom_chart_spec(
     title_str = str(title or f"{ct_norm.upper()} Chart").strip()
     subtitle_str = str(subtitle or "").strip()
 
-    dual_panels = _normalize_dual_panel_metrics(dual_panel_metrics, default_facet_col=facet_clean)
+    dual_panels = _normalize_dual_panel_metrics(
+        dual_panel_metrics,
+        default_facet_col=facet_clean,
+        primary_y_cols=y_cols_clean,
+    )
     if dual_panels:
         for p_cfg in dual_panels:
             p_cfg["y_cols"] = expand_vector_y_cols(
@@ -2504,6 +2732,23 @@ def build_custom_chart_spec(
     spec_y_axes: list[dict[str, Any]] = []
     spec_facet_cells: list[str] = []
     series_point_counts: dict[str, dict[str, int]] = {}
+    requested_y_cols: list[str] = []
+    if dual_panels:
+        seen_req_y: set[str] = set()
+        for p_cfg in dual_panels:
+            for yc in p_cfg["y_cols"]:
+                if yc.lower() not in seen_req_y:
+                    seen_req_y.add(yc.lower())
+                    requested_y_cols.append(yc)
+    else:
+        requested_y_cols = list(y_cols_clean)
+    rendered_y_cols: list[str] = []
+    empty_panels: list[int] = []
+    spec_warnings: list[str] = []
+    scale_protection_mode: str | None = None
+    scale_disparity_ratio: float | None = None
+    precomputed_cdf = False
+    panel_count_eff = 1
     x_axis_name = _format_physical_axis_name(x_col_clean)
     is_dual_panel = False
     deduped_identical_facets: list[dict[str, Any]] = []
@@ -2740,32 +2985,50 @@ def build_custom_chart_spec(
                 if not x_is_epoch_ms and _is_integer_axis_metric(x_col_clean):
                     ax["minInterval"] = 1
                 return ax
+            cat_rot, cat_intv, cat_hide, cat_gap, _cat_bot = _compute_category_x_axis_layout(x_categories)
+            cat_lbl: dict[str, Any] = {
+                "color": "#94a3b8",
+                "fontSize": 10.5,
+                "rotate": cat_rot,
+                "hideOverlap": cat_hide,
+            }
+            if cat_intv is not None:
+                cat_lbl["interval"] = cat_intv
             return {
                 "type": "category",
                 "gridIndex": grid_idx,
                 "data": x_categories,
                 "name": (x_axis_name if show_name else ""),
                 "nameLocation": "middle",
-                "nameGap": 34 if len(x_categories) > 8 else 26,
+                "nameGap": cat_gap,
                 "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
                 "axisLine": {"lineStyle": {"color": "#334155"}},
                 "splitLine": {"show": False},
-                "axisLabel": {
-                    "color": "#94a3b8",
-                    "fontSize": 10.5,
-                    "rotate": 25 if len(x_categories) > 8 else 0,
-                    "hideOverlap": True,
-                },
+                "axisLabel": cat_lbl,
             }
 
         if dual_panels:
             is_dual_panel = True
+            panel_count_eff = 2
             raw_series_all: list[tuple[int, str, str, list[list[Any]], list[list[Any]]]] = []
             for p_idx, p_cfg in enumerate(dual_panels):
                 p_col, p_fv = _collect_panel_series(p_cfg["y_cols"], p_cfg["facet_col"], p_idx)
                 raw_series_all.extend(p_col)
+                if not p_col:
+                    empty_panels.append(p_idx)
                 if p_idx == 0 and p_fv:
                     facet_values = p_fv
+
+            seen_ren_s: set[str] = set()
+            for _gi, yc, _sn, _pts, _spts in raw_series_all:
+                if yc.lower() not in seen_ren_s:
+                    seen_ren_s.add(yc.lower())
+                    rendered_y_cols.append(yc)
+            miss_sc = [c for c in requested_y_cols if c.lower() not in seen_ren_s]
+            if miss_sc and clean_rows:
+                w_msg = f"缺失或全空未绘制列: {', '.join(miss_sc)}"
+                spec_warnings.append(w_msg)
+                subtitle_str = f"{subtitle_str} · ⚠️ {w_msg}" if subtitle_str else f"⚠️ {w_msg}"
 
             if deduped_identical_facets:
                 dedup_note = "；".join(
@@ -2840,9 +3103,13 @@ def build_custom_chart_spec(
                 "textStyle": {"color": "#e2e8f0", "fontSize": 12},
             }
             option["axisPointer"] = {"link": [{"xAxisIndex": "all"}]}
+            dp_bottom = 82
+            if not x_is_numeric:
+                _, _, _, _, cat_bot_dp = _compute_category_x_axis_layout(x_categories)
+                dp_bottom = max(82, cat_bot_dp + 24)
             option["grid"] = [
                 {"left": 74, "right": 48, "top": grid_top, "height": "28%"},
-                {"left": 74, "right": 48, "top": "57%", "bottom": 82},
+                {"left": 74, "right": 48, "top": "57%", "bottom": dp_bottom},
             ]
 
             x_axes_dp = [
@@ -2901,6 +3168,17 @@ def build_custom_chart_spec(
         else:
             eff_y_cols = list(y_cols_clean)
             raw_series_all, facet_values = _collect_panel_series(eff_y_cols, facet_clean, 0)
+            seen_ren_s2: set[str] = set()
+            for _gi, yc, _sn, _pts, _spts in raw_series_all:
+                if yc.lower() not in seen_ren_s2:
+                    seen_ren_s2.add(yc.lower())
+                    rendered_y_cols.append(yc)
+            miss_sc2 = [c for c in requested_y_cols if c.lower() not in seen_ren_s2]
+            if miss_sc2 and clean_rows:
+                w_msg = f"缺失或全空未绘制列: {', '.join(miss_sc2)}"
+                spec_warnings.append(w_msg)
+                subtitle_str = f"{subtitle_str} · ⚠️ {w_msg}" if subtitle_str else f"⚠️ {w_msg}"
+
             if deduped_identical_facets:
                 dedup_note = "；".join(
                     f"已自动去重恒等 {d['facet_col']} 分面({d['collapsed_facet_count']}→1)，保留 {d['retained_series_count']} 条独立流曲线"
@@ -2955,7 +3233,13 @@ def build_custom_chart_spec(
             )
             y_name = eff_y_cols[0] if len(eff_y_cols) == 1 else "数值"
             use_zoom = bool(x_is_numeric and points_after > 200)
-            grid_bottom = 84 if use_zoom else 52
+            if use_zoom:
+                grid_bottom = 84
+            elif not x_is_numeric:
+                _, _, _, _, cat_bot_sc = _compute_category_x_axis_layout(x_categories)
+                grid_bottom = max(52, cat_bot_sc)
+            else:
+                grid_bottom = 52
             option["grid"] = {"left": 74, "right": 48, "top": grid_top, "bottom": grid_bottom}
 
             x_axis_opt = _make_scatter_x_axis(0, show_name=True)
@@ -2995,7 +3279,7 @@ def build_custom_chart_spec(
             spec_facet_cells = [y_name]
 
     # ------------------------------------------------------------------
-    # 2. BAR
+    # 2. BAR (Decision 4 Option A: Cross-Scale Flattening Protection)
     # ------------------------------------------------------------------
     elif ct_norm == "bar":
         eff_y_cols = list(y_cols_clean)
@@ -3052,7 +3336,8 @@ def build_custom_chart_spec(
         else:
             group_order_b = ["__all__"]
 
-        series_specs_raw: list[tuple[str, list[float | None]]] = []
+        series_specs_raw: list[tuple[str, str, list[float | None]]] = []
+        seen_ren_b: set[str] = set()
         for g_key in group_order_b:
             for yc in eff_y_cols:
                 vals_row: list[float | None] = []
@@ -3067,11 +3352,20 @@ def build_custom_chart_spec(
                         vals_row.append(None)
                 if not has_any_val:
                     continue
+                if yc.lower() not in seen_ren_b:
+                    seen_ren_b.add(yc.lower())
+                    rendered_y_cols.append(yc)
                 if use_facet:
                     s_name = f"{g_key} · {yc}" if len(eff_y_cols) > 1 else f"{facet_clean}={g_key}"
                 else:
                     s_name = yc
-                series_specs_raw.append((s_name, vals_row))
+                series_specs_raw.append((yc, s_name, vals_row))
+
+        miss_bar = [c for c in requested_y_cols if c.lower() not in seen_ren_b]
+        if miss_bar and clean_rows:
+            w_msg = f"缺失或全空未绘制列: {', '.join(miss_bar)}"
+            spec_warnings.append(w_msg)
+            subtitle_str = f"{subtitle_str} · ⚠️ {w_msg}" if subtitle_str else f"⚠️ {w_msg}"
 
         n_cats_raw = len(x_categories)
         if series_specs_raw:
@@ -3079,17 +3373,123 @@ def build_custom_chart_spec(
             keep_idxs, did_ds = _downsample_category_indices(
                 n_cats_raw,
                 cap,
-                [vals for _, vals in series_specs_raw],
+                [vals for _, _, vals in series_specs_raw],
             )
             if did_ds:
                 any_downsampled = True
                 x_categories = [x_categories[i] for i in keep_idxs]
                 series_specs_raw = [
-                    (sname, [vals[i] for i in keep_idxs]) for sname, vals in series_specs_raw
+                    (yc, sname, [vals[i] for i in keep_idxs]) for yc, sname, vals in series_specs_raw
                 ]
             points_after = len(x_categories) * len(series_specs_raw)
 
-        legend_names = [s[0] for s in series_specs_raw]
+        # 检测跨量纲压扁风险 (>= 20x)
+        multi_y_clusters: list[list[str]] = []
+        melted_cat_clusters: list[list[str]] = []
+        cat_units: dict[str, str] = {}
+
+        if len(rendered_y_cols) >= 2:
+            yc_mags: list[tuple[str, float]] = []
+            for yc in rendered_y_cols:
+                m_val = 0.0
+                for s_yc, _sn, vals_row in series_specs_raw:
+                    if s_yc != yc:
+                        continue
+                    for v in vals_row:
+                        if v is not None and math.isfinite(v):
+                            av = abs(float(v))
+                            if av > m_val:
+                                m_val = av
+                yc_mags.append((yc, m_val))
+            nz_mags = [(yc, m) for yc, m in yc_mags if m > 0]
+            if len(nz_mags) >= 2:
+                ratio = max(m for _, m in nz_mags) / min(m for _, m in nz_mags)
+                if ratio >= 20.0:
+                    scale_disparity_ratio = round(ratio, 2)
+                    multi_y_clusters = _cluster_by_scale(nz_mags, disparity_ratio=20.0)
+                    # 把全零列并入第一个簇
+                    in_cl = {c for cl in multi_y_clusters for c in cl}
+                    for yc, _ in yc_mags:
+                        if yc not in in_cl and multi_y_clusters:
+                            multi_y_clusters[0].append(yc)
+                    if len(multi_y_clusters) == 2:
+                        scale_protection_mode = "dual_y_axis"
+                        subtitle_str = (
+                            f"{subtitle_str} · 自动双 Y 轴防压扁（跨度 {scale_disparity_ratio:g}x）"
+                            if subtitle_str
+                            else f"自动双 Y 轴防压扁（跨度 {scale_disparity_ratio:g}x）"
+                        )
+                    elif len(multi_y_clusters) >= 3:
+                        scale_protection_mode = "small_multiples"
+                        subtitle_str = (
+                            f"{subtitle_str} · 自动按 {len(multi_y_clusters)} 个量纲分面板防压扁（跨度 {scale_disparity_ratio:g}x）"
+                            if subtitle_str
+                            else f"自动按 {len(multi_y_clusters)} 个量纲分面板防压扁（跨度 {scale_disparity_ratio:g}x）"
+                        )
+        elif len(rendered_y_cols) == 1 and len(x_categories) >= 2:
+            cat_units = _extract_category_units(clean_rows, x_col_clean, x_categories)
+            cat_mags: list[tuple[str, float]] = []
+            for ci, cat in enumerate(x_categories):
+                m_val = 0.0
+                for _yc, _sn, vals_row in series_specs_raw:
+                    v = vals_row[ci] if ci < len(vals_row) else None
+                    if v is not None and math.isfinite(v):
+                        av = abs(float(v))
+                        if av > m_val:
+                            m_val = av
+                cat_mags.append((cat, m_val))
+            nz_cat_mags = [(c, m) for c, m in cat_mags if m > 0]
+            if len(nz_cat_mags) >= 2:
+                ratio = max(m for _, m in nz_cat_mags) / min(m for _, m in nz_cat_mags)
+                if ratio >= 20.0 and _is_melted_multi_kpi_bar(
+                    x_col_clean, rendered_y_cols[0], x_categories, clean_rows, cat_units
+                ):
+                    scale_disparity_ratio = round(ratio, 2)
+                    melted_cat_clusters = _cluster_by_scale(nz_cat_mags, disparity_ratio=20.0)
+                    in_cl_c = {c for cl in melted_cat_clusters for c in cl}
+                    for c, _ in cat_mags:
+                        if c not in in_cl_c and melted_cat_clusters:
+                            melted_cat_clusters[0].append(c)
+                    if 2 <= len(melted_cat_clusters) <= 3:
+                        scale_protection_mode = "small_multiples"
+                        subtitle_str = (
+                            f"{subtitle_str} · 自动按 {len(melted_cat_clusters)} 个量纲分面板防压扁（跨度 {scale_disparity_ratio:g}x）"
+                            if subtitle_str
+                            else f"自动按 {len(melted_cat_clusters)} 个量纲分面板防压扁（跨度 {scale_disparity_ratio:g}x）"
+                        )
+                    elif len(melted_cat_clusters) >= 4:
+                        scale_protection_mode = "normalized_with_raw_labels"
+                        subtitle_str = (
+                            f"{subtitle_str} · 归一化柱高(0~100%)+原始值标注防压扁（跨度 {scale_disparity_ratio:g}x）"
+                            if subtitle_str
+                            else f"归一化柱高(0~100%)+原始值标注防压扁（跨度 {scale_disparity_ratio:g}x）"
+                        )
+
+        def _make_bar_x_axis(cats: list[str], *, grid_idx: int | None = None, show_name: bool = True) -> tuple[dict[str, Any], int]:
+            rot, intv, hide_ov, n_gap, g_bot = _compute_category_x_axis_layout(cats)
+            ax_lbl: dict[str, Any] = {
+                "color": "#94a3b8",
+                "fontSize": 10.5,
+                "rotate": rot,
+                "hideOverlap": hide_ov,
+            }
+            if intv is not None:
+                ax_lbl["interval"] = intv
+            ax_opt: dict[str, Any] = {
+                "type": "category",
+                "data": cats,
+                "name": x_axis_name if show_name else "",
+                "nameLocation": "middle",
+                "nameGap": n_gap,
+                "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
+                "axisLine": {"lineStyle": {"color": "#334155"}},
+                "axisLabel": ax_lbl,
+            }
+            if grid_idx is not None:
+                ax_opt["gridIndex"] = grid_idx
+            return ax_opt, g_bot
+
+        legend_names = [s[1] for s in series_specs_raw]
         show_legend = len(legend_names) > 1
         option, grid_top = _base_custom_option(
             title=title_str,
@@ -3104,97 +3504,442 @@ def build_custom_chart_spec(
             "borderColor": "#334155",
             "textStyle": {"color": "#e2e8f0", "fontSize": 12},
         }
-        rotate_x = 28 if len(x_categories) > 8 else 0
-        option["grid"] = {
-            "left": 68,
-            "right": 26,
-            "top": grid_top,
-            "bottom": 64 if rotate_x else 46,
-        }
-        option["xAxis"] = {
-            "type": "category",
-            "data": x_categories,
-            "name": x_axis_name,
-            "nameLocation": "middle",
-            "nameGap": 42 if rotate_x else 28,
-            "nameTextStyle": {"fontSize": 11.5, "color": "#94a3b8"},
-            "axisLine": {"lineStyle": {"color": "#334155"}},
-            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5, "rotate": rotate_x, "hideOverlap": True},
-        }
-        y_name = eff_y_cols[0] if len(eff_y_cols) == 1 else "数值"
-        y_axis_opt = {
-            "type": "value",
-            "name": y_name,
-            "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
-            "axisLine": {"lineStyle": {"color": "#334155"}},
-            "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
-            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5},
-        }
-        if _is_integer_axis_metric(y_name):
-            y_axis_opt["minInterval"] = 1
-        option["yAxis"] = y_axis_opt
 
-        ec_series = []
-        for idx_s, (s_name, vals_row) in enumerate(series_specs_raw):
-            ec_series.append(
-                {
-                    "name": s_name,
-                    "type": "bar",
-                    "barMaxWidth": 28 if len(series_specs_raw) <= 2 else 20,
-                    "itemStyle": {"borderRadius": [3, 3, 0, 0]},
-                    "emphasis": {"focus": "series"},
-                    "data": vals_row,
-                }
-            )
-            if idx_s == 0:
-                spec_series.append(
-                    ChartSeriesSpec(
-                        series_id="custom_bar_primary",
-                        name=s_name,
-                        grid_index=0,
-                        channel_role="bar_rank",
-                        symbol="none",
-                        large=False,
-                        data=[
-                            {"name": cat, "value": v}
-                            for cat, v in zip(x_categories, vals_row)
-                            if v is not None
-                        ],
-                    ).model_dump()
+        if scale_protection_mode == "dual_y_axis" and len(multi_y_clusters) == 2:
+            # 2 个显著量纲簇 -> 双 Y 轴 (左 yAxisIndex=0, 右 yAxisIndex=1)
+            c0_set = set(multi_y_clusters[0])
+            left_name = ", ".join(multi_y_clusters[0][:3]) + ("..." if len(multi_y_clusters[0]) > 3 else "")
+            right_name = ", ".join(multi_y_clusters[1][:3]) + ("..." if len(multi_y_clusters[1]) > 3 else "")
+            x_axis_bar, grid_bottom = _make_bar_x_axis(x_categories, grid_idx=None, show_name=True)
+            option["grid"] = {
+                "left": 74,
+                "right": 78,
+                "top": grid_top,
+                "bottom": grid_bottom,
+            }
+            option["xAxis"] = x_axis_bar
+            ya_left: dict[str, Any] = {
+                "type": "value",
+                "position": "left",
+                "name": left_name,
+                "nameGap": 14,
+                "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
+                "axisLine": {"show": True, "lineStyle": {"color": "#38bdf8"}},
+                "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+                "axisLabel": {"color": "#94a3b8", "fontSize": 10.5},
+            }
+            if len(multi_y_clusters[0]) == 1 and _is_integer_axis_metric(multi_y_clusters[0][0]):
+                ya_left["minInterval"] = 1
+            ya_right: dict[str, Any] = {
+                "type": "value",
+                "position": "right",
+                "name": right_name,
+                "nameGap": 14,
+                "nameTextStyle": {"fontSize": 11.5, "color": "#f59e0b"},
+                "axisLine": {"show": True, "lineStyle": {"color": "#f59e0b"}},
+                "splitLine": {"show": False},
+                "axisLabel": {"color": "#cbd5e1", "fontSize": 10.5},
+            }
+            if len(multi_y_clusters[1]) == 1 and _is_integer_axis_metric(multi_y_clusters[1][0]):
+                ya_right["minInterval"] = 1
+            option["yAxis"] = [ya_left, ya_right]
+
+            ec_series = []
+            for idx_s, (yc, s_name, vals_row) in enumerate(series_specs_raw):
+                y_idx = 0 if yc in c0_set else 1
+                ec_series.append(
+                    {
+                        "name": s_name,
+                        "type": "bar",
+                        "yAxisIndex": y_idx,
+                        "barMaxWidth": 28 if len(series_specs_raw) <= 2 else 20,
+                        "itemStyle": {"borderRadius": [3, 3, 0, 0]},
+                        "emphasis": {"focus": "series"},
+                        "label": {"show": len(x_categories) <= 10, "position": "top", "color": "#cbd5e1", "fontSize": 10},
+                        "data": vals_row,
+                    }
                 )
-        option["series"] = ec_series
-        spec_y_axes = [{"name": y_name, "metric": y_name, "grid_index": 0}]
-        spec_facet_cells = [y_name]
+                if idx_s == 0:
+                    spec_series.append(
+                        ChartSeriesSpec(
+                            series_id="custom_bar_primary",
+                            name=s_name,
+                            grid_index=0,
+                            channel_role="bar_rank",
+                            symbol="none",
+                            large=False,
+                            data=[
+                                {"name": cat, "value": v}
+                                for cat, v in zip(x_categories, vals_row)
+                                if v is not None
+                            ],
+                        ).model_dump()
+                    )
+            option["series"] = ec_series
+            spec_y_axes = [
+                {"name": left_name, "metric": multi_y_clusters[0][0], "grid_index": 0, "y_axis_index": 0},
+                {"name": right_name, "metric": multi_y_clusters[1][0], "grid_index": 0, "y_axis_index": 1},
+            ]
+            spec_facet_cells = [f"{left_name} | {right_name}"]
+
+        elif scale_protection_mode == "small_multiples" and (len(multi_y_clusters) >= 3 or len(melted_cat_clusters) >= 2):
+            # 多量纲簇 (>=3 multi-y_cols 或 2~3 melted multi-KPI 簇) -> 多网格小多图 (multi-grid)
+            is_melted_sm = len(melted_cat_clusters) >= 2 and not multi_y_clusters
+            clusters_use = melted_cat_clusters if is_melted_sm else multi_y_clusters
+            n_grids = len(clusters_use)
+            panel_count_eff = n_grids
+
+            grids_sm: list[dict[str, Any]] = []
+            x_axes_sm: list[dict[str, Any]] = []
+            y_axes_sm: list[dict[str, Any]] = []
+            ec_series = []
+
+            if n_grids == 2:
+                _, last_bot = _make_bar_x_axis(clusters_use[1] if is_melted_sm else x_categories, grid_idx=1, show_name=True)
+                grids_sm = [
+                    {"left": 74, "right": 32, "top": grid_top, "height": "28%"},
+                    {"left": 74, "right": 32, "top": "57%", "bottom": max(54, last_bot)},
+                ]
+            else:
+                each_h = 115
+                gap_h = 62
+                for gi in range(n_grids):
+                    grids_sm.append(
+                        {
+                            "left": 74,
+                            "right": 32,
+                            "top": grid_top + gi * (each_h + gap_h),
+                            "height": each_h,
+                        }
+                    )
+
+            cat_to_idx = {cat: ci for ci, cat in enumerate(x_categories)}
+            for gi, cl_items in enumerate(clusters_use):
+                if is_melted_sm:
+                    g_cats = list(cl_items)
+                    g_xax, _ = _make_bar_x_axis(g_cats, grid_idx=gi, show_name=(gi == n_grids - 1))
+                    x_axes_sm.append(g_xax)
+                    units_in_cl = sorted({cat_units[c] for c in g_cats if c in cat_units})
+                    unit_tag = f" ({'/'.join(units_in_cl[:2])})" if units_in_cl else ""
+                    g_yname = f"{rendered_y_cols[0]}{unit_tag} · 面板 {gi + 1}"
+                    y_axes_sm.append(
+                        {
+                            "type": "value",
+                            "gridIndex": gi,
+                            "name": g_yname,
+                            "nameGap": 12,
+                            "nameTextStyle": {"fontSize": 11, "color": "#38bdf8"},
+                            "axisLine": {"lineStyle": {"color": "#334155"}},
+                            "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+                            "axisLabel": {"color": "#94a3b8", "fontSize": 10.5},
+                        }
+                    )
+                    spec_y_axes.append({"name": g_yname, "metric": rendered_y_cols[0], "grid_index": gi})
+                    spec_facet_cells.append(g_yname)
+                    for idx_s, (_yc, s_name, vals_row) in enumerate(series_specs_raw):
+                        sub_data: list[Any] = []
+                        for cat in g_cats:
+                            ci = cat_to_idx[cat]
+                            rv = vals_row[ci]
+                            if rv is None:
+                                sub_data.append(None)
+                            else:
+                                u_s = cat_units.get(cat, "")
+                                sub_data.append(
+                                    {
+                                        "value": rv,
+                                        "rawValue": rv,
+                                        "rawUnit": u_s,
+                                        "rawFormatted": _fmt_compact_bar_val(rv, u_s),
+                                        "label": {
+                                            "show": True,
+                                            "position": "top",
+                                            "color": "#e2e8f0",
+                                            "fontSize": 10,
+                                            "formatter": _fmt_compact_bar_val(rv, u_s),
+                                        },
+                                    }
+                                )
+                        ec_series.append(
+                            {
+                                "name": s_name,
+                                "type": "bar",
+                                "xAxisIndex": gi,
+                                "yAxisIndex": gi,
+                                "barMaxWidth": 32 if len(series_specs_raw) <= 2 else 22,
+                                "itemStyle": {"borderRadius": [3, 3, 0, 0]},
+                                "emphasis": {"focus": "series"},
+                                "data": sub_data,
+                            }
+                        )
+                        if idx_s == 0:
+                            spec_series.append(
+                                ChartSeriesSpec(
+                                    series_id=f"custom_bar_sm_{gi}",
+                                    name=f"{s_name} ({g_yname})",
+                                    grid_index=gi,
+                                    channel_role="bar_rank",
+                                    symbol="none",
+                                    large=False,
+                                    data=[
+                                        {"name": cat, "value": vals_row[cat_to_idx[cat]]}
+                                        for cat in g_cats
+                                        if vals_row[cat_to_idx[cat]] is not None
+                                    ],
+                                ).model_dump()
+                            )
+                else:
+                    cl_set = set(cl_items)
+                    g_xax, _ = _make_bar_x_axis(x_categories, grid_idx=gi, show_name=(gi == n_grids - 1))
+                    x_axes_sm.append(g_xax)
+                    g_yname = ", ".join(cl_items[:3]) + ("..." if len(cl_items) > 3 else "")
+                    ya_sm: dict[str, Any] = {
+                        "type": "value",
+                        "gridIndex": gi,
+                        "name": g_yname,
+                        "nameGap": 12,
+                        "nameTextStyle": {"fontSize": 11, "color": "#38bdf8"},
+                        "axisLine": {"lineStyle": {"color": "#334155"}},
+                        "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+                        "axisLabel": {"color": "#94a3b8", "fontSize": 10.5},
+                    }
+                    if len(cl_items) == 1 and _is_integer_axis_metric(cl_items[0]):
+                        ya_sm["minInterval"] = 1
+                    y_axes_sm.append(ya_sm)
+                    spec_y_axes.append({"name": g_yname, "metric": cl_items[0], "grid_index": gi})
+                    spec_facet_cells.append(g_yname)
+                    first_in_g = True
+                    for yc, s_name, vals_row in series_specs_raw:
+                        if yc not in cl_set:
+                            continue
+                        ec_series.append(
+                            {
+                                "name": s_name,
+                                "type": "bar",
+                                "xAxisIndex": gi,
+                                "yAxisIndex": gi,
+                                "barMaxWidth": 28,
+                                "itemStyle": {"borderRadius": [3, 3, 0, 0]},
+                                "emphasis": {"focus": "series"},
+                                "label": {"show": len(x_categories) <= 10, "position": "top", "color": "#e2e8f0", "fontSize": 10},
+                                "data": vals_row,
+                            }
+                        )
+                        if first_in_g:
+                            first_in_g = False
+                            spec_series.append(
+                                ChartSeriesSpec(
+                                    series_id=f"custom_bar_sm_{gi}",
+                                    name=s_name,
+                                    grid_index=gi,
+                                    channel_role="bar_rank",
+                                    symbol="none",
+                                    large=False,
+                                    data=[
+                                        {"name": cat, "value": v}
+                                        for cat, v in zip(x_categories, vals_row)
+                                        if v is not None
+                                    ],
+                                ).model_dump()
+                            )
+
+            option["grid"] = grids_sm
+            option["xAxis"] = x_axes_sm
+            option["yAxis"] = y_axes_sm
+            option["series"] = ec_series
+
+        elif scale_protection_mode == "normalized_with_raw_labels":
+            # >=4 量纲簇的长表多 KPI：归一化柱高 (0~100%) + 原始精确值+单位标注，小指标绝不压扁至 0px
+            x_axis_bar, grid_bottom = _make_bar_x_axis(x_categories, grid_idx=None, show_name=True)
+            option["grid"] = {
+                "left": 74,
+                "right": 28,
+                "top": grid_top,
+                "bottom": grid_bottom,
+            }
+            option["xAxis"] = x_axis_bar
+            option["yAxis"] = {
+                "type": "value",
+                "min": 0,
+                "max": 112,
+                "name": "归一化柱高 (% · 柱顶为精确原始值)",
+                "nameGap": 14,
+                "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
+                "axisLine": {"lineStyle": {"color": "#334155"}},
+                "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+                "axisLabel": {"color": "#94a3b8", "fontSize": 10.5, "formatter": "{value}%"},
+            }
+            # 单序列用对数压缩映射至 [18%, 100%]；多序列按每类最大值做 0~100% 组内归一化
+            all_pos_logs = [
+                math.log10(abs(v))
+                for _yc, _sn, vals_row in series_specs_raw
+                for v in vals_row
+                if v is not None and abs(v) > 0
+            ]
+            log_lo = min(all_pos_logs) if all_pos_logs else 0.0
+            log_hi = max(all_pos_logs) if all_pos_logs else 1.0
+            log_span = max(log_hi - log_lo, 1e-6)
+
+            ec_series = []
+            for idx_s, (_yc, s_name, vals_row) in enumerate(series_specs_raw):
+                norm_items: list[Any] = []
+                for ci, (cat, rv) in enumerate(zip(x_categories, vals_row)):
+                    if rv is None:
+                        norm_items.append(None)
+                        continue
+                    u_s = cat_units.get(cat, "")
+                    raw_lbl = _fmt_compact_bar_val(rv, u_s)
+                    if len(series_specs_raw) > 1:
+                        c_scale = max(
+                            (abs(vr[ci]) for _, _, vr in series_specs_raw if ci < len(vr) and vr[ci] is not None),
+                            default=0.0,
+                        )
+                        norm_h = round(max(12.0, (abs(rv) / c_scale) * 100.0), 2) if (c_scale > 0 and abs(rv) > 0) else 0.0
+                    else:
+                        norm_h = (
+                            round(18.0 + ((math.log10(abs(rv)) - log_lo) / log_span) * 82.0, 2)
+                            if abs(rv) > 0
+                            else 0.0
+                        )
+                    norm_items.append(
+                        {
+                            "value": norm_h,
+                            "rawValue": rv,
+                            "rawUnit": u_s,
+                            "rawFormatted": raw_lbl,
+                            "label": {
+                                "show": True,
+                                "position": "top",
+                                "color": "#e2e8f0",
+                                "fontSize": 10.5,
+                                "formatter": raw_lbl,
+                            },
+                        }
+                    )
+                ec_series.append(
+                    {
+                        "name": s_name,
+                        "type": "bar",
+                        "barMaxWidth": 28 if len(series_specs_raw) <= 2 else 20,
+                        "itemStyle": {"borderRadius": [3, 3, 0, 0]},
+                        "emphasis": {"focus": "series"},
+                        "data": norm_items,
+                    }
+                )
+                if idx_s == 0:
+                    spec_series.append(
+                        ChartSeriesSpec(
+                            series_id="custom_bar_primary",
+                            name=s_name,
+                            grid_index=0,
+                            channel_role="bar_rank",
+                            symbol="none",
+                            large=False,
+                            data=[
+                                {"name": cat, "value": v, "unit": cat_units.get(cat, "")}
+                                for cat, v in zip(x_categories, vals_row)
+                                if v is not None
+                            ],
+                        ).model_dump()
+                    )
+            option["series"] = ec_series
+            y_name = rendered_y_cols[0] if rendered_y_cols else "数值"
+            spec_y_axes = [{"name": "归一化柱高 (%)", "metric": y_name, "grid_index": 0}]
+            spec_facet_cells = [y_name]
+
+        else:
+            x_axis_bar, grid_bottom = _make_bar_x_axis(x_categories, grid_idx=None, show_name=True)
+            option["grid"] = {
+                "left": 68,
+                "right": 26,
+                "top": grid_top,
+                "bottom": grid_bottom,
+            }
+            option["xAxis"] = x_axis_bar
+            y_name = eff_y_cols[0] if len(eff_y_cols) == 1 else "数值"
+            y_axis_opt = {
+                "type": "value",
+                "name": y_name,
+                "nameTextStyle": {"fontSize": 11.5, "color": "#38bdf8"},
+                "axisLine": {"lineStyle": {"color": "#334155"}},
+                "splitLine": {"lineStyle": {"color": "rgba(148,163,184,0.12)"}},
+                "axisLabel": {"color": "#94a3b8", "fontSize": 10.5},
+            }
+            if _is_integer_axis_metric(y_name):
+                y_axis_opt["minInterval"] = 1
+            option["yAxis"] = y_axis_opt
+
+            ec_series = []
+            for idx_s, (_yc, s_name, vals_row) in enumerate(series_specs_raw):
+                ec_series.append(
+                    {
+                        "name": s_name,
+                        "type": "bar",
+                        "barMaxWidth": 28 if len(series_specs_raw) <= 2 else 20,
+                        "itemStyle": {"borderRadius": [3, 3, 0, 0]},
+                        "emphasis": {"focus": "series"},
+                        "data": vals_row,
+                    }
+                )
+                if idx_s == 0:
+                    spec_series.append(
+                        ChartSeriesSpec(
+                            series_id="custom_bar_primary",
+                            name=s_name,
+                            grid_index=0,
+                            channel_role="bar_rank",
+                            symbol="none",
+                            large=False,
+                            data=[
+                                {"name": cat, "value": v}
+                                for cat, v in zip(x_categories, vals_row)
+                                if v is not None
+                            ],
+                        ).model_dump()
+                    )
+            option["series"] = ec_series
+            spec_y_axes = [{"name": y_name, "metric": y_name, "grid_index": 0}]
+            spec_facet_cells = [y_name]
 
     # ------------------------------------------------------------------
-    # 3. CDF (Empirical Cumulative Distribution, y-axis 0~100%)
+    # 3. CDF (Pre-computed CDF pass-through OR Deduplicated Raw ECDF, y-axis 0~100%)
     # ------------------------------------------------------------------
     elif ct_norm == "cdf":
-        # 解析 CDF 度量列与分组列：兼容 x_col 为度量列、y_cols 为度量列、或 x_col 为分类分组列
+        # 解析 CDF 度量列与分组列：
+        # 1) 若 x_col 为数值指标且 y_cols 为预计算 CDF 列 (cdf/ecdf/cum_prob 在 [0,1] 或 [0,100])，直接绘制，绝不做二次 CDF！
+        # 2) 否则对原始采样值计算 ECDF，并对相同 X 值去重（取最大累计概率），杜绝悬停 500 行重复 tooltip。
         numeric_y_cols = [c for c in y_cols_clean if _column_has_any_value(clean_rows, c) and _detect_col_is_numeric(clean_rows, c)]
         x_has_val = _column_has_any_value(clean_rows, x_col_clean)
         x_is_num = _detect_col_is_numeric(clean_rows, x_col_clean) if x_has_val else False
 
         eff_facet = facet_clean if (facet_clean and _column_has_any_value(clean_rows, facet_clean)) else None
-        if numeric_y_cols:
-            metric_cols = list(numeric_y_cols)
-            if x_has_val and not x_is_num and eff_facet is None:
-                eff_facet = x_col_clean
-        elif x_has_val and x_is_num:
-            metric_cols = [x_col_clean]
-        else:
-            metric_cols = list(y_cols_clean) or ([x_col_clean] if x_col_clean else [])
 
-        # 去重保持顺序
-        dedup_metrics: list[str] = []
-        seen_m: set[str] = set()
-        for mc in metric_cols:
-            if mc.lower() not in seen_m:
-                seen_m.add(mc.lower())
-                dedup_metrics.append(mc)
-        metric_cols = dedup_metrics
+        precomp_y_cols: list[str] = []
+        precomp_scale = 100.0
+        if x_has_val and x_is_num and numeric_y_cols:
+            cand_pre = [c for c in numeric_y_cols if _PRECOMPUTED_CDF_COL_RE.match(c.strip())]
+            if cand_pre and len(cand_pre) == len(numeric_y_cols):
+                all_in_range = True
+                max_y_seen = 0.0
+                for pc in cand_pre:
+                    for r in clean_rows:
+                        yv, _ = _parse_finite_number(_resolve_row_col(r, pc))
+                        if yv is not None:
+                            if yv < -1e-6 or yv > 100.0001:
+                                all_in_range = False
+                                break
+                            if yv > max_y_seen:
+                                max_y_seen = yv
+                    if not all_in_range:
+                        break
+                if all_in_range:
+                    precomp_y_cols = cand_pre
+                    precomp_scale = 100.0 if max_y_seen <= 1.0001 else 1.0
 
         groups_c: dict[str, list[dict[str, Any]]] = {}
+        if not precomp_y_cols and numeric_y_cols and x_has_val and not x_is_num and eff_facet is None:
+            eff_facet = x_col_clean
+
         if eff_facet:
             raw_fkeys_c: list[str] = []
             seen_fc: set[str] = set()
@@ -3219,54 +3964,153 @@ def build_custom_chart_spec(
 
         ec_series = []
         legend_names = []
-        for g_key in group_order_c:
-            g_rows = groups_c.get(g_key, [])
-            for mc in metric_cols:
-                vals_sorted: list[float] = []
-                for r in g_rows:
-                    fv, bad_v = _parse_finite_number(_resolve_row_col(r, mc))
-                    if bad_v:
-                        non_finite_cnt += 1
-                    if fv is not None:
-                        vals_sorted.append(fv)
-                if not vals_sorted:
-                    continue
-                vals_sorted.sort()
-                n_v = len(vals_sorted)
-                raw_pts = [[round(v, 4), round(((i + 1) / n_v) * 100.0, 2)] for i, v in enumerate(vals_sorted)]
-                points_before += len(raw_pts)
-                ds_pts, did_ds = _downsample_cdf_points(raw_pts, cap)
-                if did_ds:
-                    any_downsampled = True
-                points_after += len(ds_pts)
+        seen_ren_c: set[str] = set()
 
-                if eff_facet:
-                    s_name = f"{g_key} · {mc}" if len(metric_cols) > 1 else str(g_key)
-                else:
-                    s_name = mc
-                legend_names.append(s_name)
-                ec_series.append(
-                    {
-                        "name": s_name,
-                        "type": "line",
-                        "showSymbol": False,
-                        "smooth": False,
-                        "lineStyle": {"width": 2},
-                        "data": ds_pts,
-                    }
-                )
-                # 兼容 chart_html.py 的 [0, 1] CDF 纵轴规约
-                spec_series.append(
-                    ChartSeriesSpec(
-                        series_id=f"custom_cdf_{len(spec_series)}_{mc}",
-                        name=s_name,
-                        grid_index=0,
-                        channel_role="cdf_curve",
-                        symbol="none",
-                        large=False,
-                        data=[[p[0], round(p[1] / 100.0, 4)] for p in ds_pts],
-                    ).model_dump()
-                )
+        if precomp_y_cols:
+            precomputed_cdf = True
+            for g_key in group_order_c:
+                g_rows = groups_c.get(g_key, [])
+                for pc in precomp_y_cols:
+                    xy_pairs: list[tuple[float, float]] = []
+                    for r in g_rows:
+                        xv, bad_x = _parse_finite_number(_resolve_row_col(r, x_col_clean))
+                        yv, bad_y = _parse_finite_number(_resolve_row_col(r, pc))
+                        if bad_x:
+                            non_finite_cnt += 1
+                        if bad_y:
+                            non_finite_cnt += 1
+                        if xv is not None and yv is not None:
+                            xy_pairs.append((xv, max(0.0, min(100.0, yv * precomp_scale))))
+                    if not xy_pairs:
+                        continue
+                    if pc.lower() not in seen_ren_c:
+                        seen_ren_c.add(pc.lower())
+                        rendered_y_cols.append(pc)
+                    xy_pairs.sort(key=lambda t: (t[0], t[1]))
+                    dedup_pts: list[list[float]] = []
+                    for xv, y_pct in xy_pairs:
+                        rx = round(xv, 4)
+                        ry = round(y_pct, 2)
+                        if dedup_pts and dedup_pts[-1][0] == rx:
+                            if ry > dedup_pts[-1][1]:
+                                dedup_pts[-1][1] = ry
+                        else:
+                            dedup_pts.append([rx, ry])
+                    points_before += len(xy_pairs)
+                    ds_pts, did_ds = _downsample_cdf_points(dedup_pts, cap)
+                    if did_ds or len(xy_pairs) > cap:
+                        any_downsampled = True
+                    points_after += len(ds_pts)
+
+                    if eff_facet:
+                        s_name = f"{g_key} · {pc}" if len(precomp_y_cols) > 1 else str(g_key)
+                    else:
+                        s_name = x_col_clean if len(precomp_y_cols) == 1 else pc
+                    legend_names.append(s_name)
+                    ec_series.append(
+                        {
+                            "name": s_name,
+                            "type": "line",
+                            "showSymbol": False,
+                            "smooth": False,
+                            "lineStyle": {"width": 2},
+                            "data": ds_pts,
+                        }
+                    )
+                    spec_series.append(
+                        ChartSeriesSpec(
+                            series_id=f"custom_cdf_{len(spec_series)}_{pc}",
+                            name=s_name,
+                            grid_index=0,
+                            channel_role="cdf_curve",
+                            symbol="none",
+                            large=False,
+                            data=[[p[0], round(p[1] / 100.0, 4)] for p in ds_pts],
+                        ).model_dump()
+                    )
+            x_axis_name = x_col_clean or "Metric Value"
+        else:
+            if numeric_y_cols:
+                metric_cols = list(numeric_y_cols)
+            elif x_has_val and x_is_num:
+                metric_cols = [x_col_clean]
+            else:
+                metric_cols = list(y_cols_clean) or ([x_col_clean] if x_col_clean else [])
+
+            dedup_metrics: list[str] = []
+            seen_m: set[str] = set()
+            for mc in metric_cols:
+                if mc.lower() not in seen_m:
+                    seen_m.add(mc.lower())
+                    dedup_metrics.append(mc)
+            metric_cols = dedup_metrics
+
+            for g_key in group_order_c:
+                g_rows = groups_c.get(g_key, [])
+                for mc in metric_cols:
+                    vals_sorted: list[float] = []
+                    for r in g_rows:
+                        fv, bad_v = _parse_finite_number(_resolve_row_col(r, mc))
+                        if bad_v:
+                            non_finite_cnt += 1
+                        if fv is not None:
+                            vals_sorted.append(fv)
+                    if not vals_sorted:
+                        continue
+                    if mc.lower() not in seen_ren_c:
+                        seen_ren_c.add(mc.lower())
+                        rendered_y_cols.append(mc)
+                    vals_sorted.sort()
+                    n_v = len(vals_sorted)
+                    # 对相同 X 值去重，取每个唯一 X 的最大累计概率 F(x)=P(X<=x)，杜绝悬停 500 行重复 tooltip
+                    dedup_pts = []
+                    for i, v in enumerate(vals_sorted):
+                        rx = round(v, 4)
+                        pct = round(((i + 1) / n_v) * 100.0, 2)
+                        if dedup_pts and dedup_pts[-1][0] == rx:
+                            dedup_pts[-1][1] = pct
+                        else:
+                            dedup_pts.append([rx, pct])
+                    points_before += n_v
+                    ds_pts, did_ds = _downsample_cdf_points(dedup_pts, cap)
+                    if did_ds or n_v > cap:
+                        any_downsampled = True
+                    points_after += len(ds_pts)
+
+                    if eff_facet:
+                        s_name = f"{g_key} · {mc}" if len(metric_cols) > 1 else str(g_key)
+                    else:
+                        s_name = mc
+                    legend_names.append(s_name)
+                    ec_series.append(
+                        {
+                            "name": s_name,
+                            "type": "line",
+                            "showSymbol": False,
+                            "smooth": False,
+                            "lineStyle": {"width": 2},
+                            "data": ds_pts,
+                        }
+                    )
+                    # 兼容 chart_html.py 的 [0, 1] CDF 纵轴规约
+                    spec_series.append(
+                        ChartSeriesSpec(
+                            series_id=f"custom_cdf_{len(spec_series)}_{mc}",
+                            name=s_name,
+                            grid_index=0,
+                            channel_role="cdf_curve",
+                            symbol="none",
+                            large=False,
+                            data=[[p[0], round(p[1] / 100.0, 4)] for p in ds_pts],
+                        ).model_dump()
+                    )
+            x_axis_name = metric_cols[0] if len(metric_cols) == 1 else (x_col_clean or "Metric Value")
+
+        miss_cdf = [c for c in requested_y_cols if c.lower() not in seen_ren_c]
+        if miss_cdf and clean_rows:
+            w_msg = f"缺失或全空未绘制列: {', '.join(miss_cdf)}"
+            spec_warnings.append(w_msg)
+            subtitle_str = f"{subtitle_str} · ⚠️ {w_msg}" if subtitle_str else f"⚠️ {w_msg}"
 
         show_legend = len(legend_names) > 1
         option, grid_top = _base_custom_option(
@@ -3277,11 +4121,11 @@ def build_custom_chart_spec(
         )
         option["tooltip"] = {
             "trigger": "axis",
+            "axisPointer": {"type": "line"},
             "backgroundColor": "rgba(15,23,42,0.95)",
             "borderColor": "#334155",
             "textStyle": {"color": "#e2e8f0", "fontSize": 12},
         }
-        x_axis_name = metric_cols[0] if len(metric_cols) == 1 else (x_col_clean or "Metric Value")
         option["grid"] = {"left": 68, "right": 28, "top": grid_top, "bottom": 48}
         option["xAxis"] = {
             "type": "value",
@@ -3643,10 +4487,25 @@ def build_custom_chart_spec(
             }
         ]
 
+    rendered_y_lower = {c.lower() for c in rendered_y_cols}
+    missing_y_cols = (
+        [c for c in requested_y_cols if c.lower() not in rendered_y_lower]
+        if ct_norm in ("scatter", "bar", "cdf") and clean_rows
+        else []
+    )
+
     meta: dict[str, Any] = {
         "x_col": x_col_clean,
         "y_cols": y_cols_clean,
         "expanded_y_cols": y_cols_clean,
+        "requested_y_cols": requested_y_cols,
+        "rendered_y_cols": rendered_y_cols,
+        "missing_y_cols": missing_y_cols,
+        "empty_panels": empty_panels,
+        "warnings": spec_warnings,
+        "scale_protection_mode": scale_protection_mode,
+        "scale_disparity_ratio": scale_disparity_ratio,
+        "precomputed_cdf": precomputed_cdf,
         "facet_col": facet_clean,
         "facet_values": facet_values,
         "row_count": len(clean_rows),
@@ -3654,7 +4513,7 @@ def build_custom_chart_spec(
         "max_points_per_series": cap,
         "global_max_points": global_cap,
         "dual_panel": is_dual_panel,
-        "panel_count": 2 if is_dual_panel else 1,
+        "panel_count": panel_count_eff,
         "deduped_identical_facets": deduped_identical_facets,
         "series_point_counts": series_point_counts,
         "downsampled": any_downsampled,

@@ -94,6 +94,68 @@ def _open_session_duckdb_compat(
     return open_session_duckdb(rt.db, **kwargs)
 
 
+def _resolve_scs_khz(
+    rt: Any,
+    dataset_ids: list[str] | None,
+    *,
+    con: Any | None = None,
+    available_cols: set[str] | None = None,
+    rows: list[dict[str, Any]] | None = None,
+    explicit_scs: int | None = None,
+) -> int:
+    """统一解析子载波间隔 SCS (kHz)：显式参数 -> rows -> DuckDB 视图 -> rt.db.get_dataset -> 兜底 30。"""
+    if explicit_scs is not None and not isinstance(explicit_scs, bool):
+        try:
+            sv = float(explicit_scs)
+            if math.isfinite(sv) and sv > 0:
+                return max(15, int(round(sv)))
+        except (TypeError, ValueError):
+            pass
+
+    if rows:
+        for r in rows[:20]:
+            if not isinstance(r, dict):
+                continue
+            raw_scs = r.get("scs_khz")
+            if raw_scs is None:
+                for rk, rv in r.items():
+                    if str(rk).lower() == "scs_khz":
+                        raw_scs = rv
+                        break
+            if raw_scs is not None and not isinstance(raw_scs, bool):
+                try:
+                    sv = float(raw_scs)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(sv) and sv > 0:
+                    return max(15, int(round(sv)))
+
+    if con is not None and (available_cols is None or "scs_khz" in available_cols):
+        for tbl in ("v_l1_srs_raw", "v_l1_srs_valid"):
+            try:
+                row = con.execute(f"SELECT scs_khz FROM {tbl} WHERE scs_khz IS NOT NULL LIMIT 1").fetchone()
+                if row and row[0] is not None and not isinstance(row[0], bool):
+                    sv = float(row[0])
+                    if math.isfinite(sv) and sv > 0:
+                        return max(15, int(round(sv)))
+            except Exception:
+                continue
+
+    if dataset_ids and getattr(rt, "db", None) is not None and hasattr(rt.db, "get_dataset"):
+        for did in dataset_ids:
+            try:
+                ds_obj = rt.db.get_dataset(did)
+                ds_scs = getattr(ds_obj, "scs_khz", None) if ds_obj is not None else None
+                if ds_scs is not None and not isinstance(ds_scs, bool):
+                    sv = float(ds_scs)
+                    if math.isfinite(sv) and sv > 0:
+                        return max(15, int(round(sv)))
+            except Exception:
+                continue
+
+    return 30
+
+
 def render_causal_coupling_chart(
     rt: ToolRuntime,
     *,
@@ -118,6 +180,11 @@ def render_causal_coupling_chart(
         for item in (bundle.get("coupled_series") or [])[:3]
         if isinstance(item, dict)
     ]
+    eff_scs = _resolve_scs_khz(
+        rt,
+        dataset_ids,
+        explicit_scs=scs_khz if scs_khz is not None else bundle.get("scs_khz"),
+    )
 
     qfp = compute_query_fingerprint(
         {
@@ -134,6 +201,7 @@ def render_causal_coupling_chart(
             "title": title,
             "subtitle": subtitle,
             "grain": drill_level.value,
+            "scs_khz": eff_scs,
             "scope": scope.model_dump() if scope else {},
         }
     )
@@ -148,7 +216,7 @@ def render_causal_coupling_chart(
         artifact_id="pending",
         dataset_labels=labels,
         drill_level=drill_level,
-        scs_khz=scs_khz,
+        scs_khz=eff_scs,
     )
     cb = spec.children_breakdown if isinstance(spec.children_breakdown, dict) else {}
     panels = cb.get("panels") if isinstance(cb.get("panels"), list) else []
@@ -163,7 +231,7 @@ def render_causal_coupling_chart(
         f"{len(v_markers)} 条事件竖虚线，{th_count} 条阈值 T* 水平线，共 {pts_cnt} 点）"
     )
     final_ev = CHART_TYPE_TO_EVIDENCE[spec.chart_type]
-    return rt.register_artifact(
+    art = rt.register_artifact(
         tool_name="render_chart",
         op="causal_coupling",
         evidence_type=final_ev,
@@ -194,11 +262,17 @@ def render_causal_coupling_chart(
             "mark_lines_count": len(spec.mark_lines),
             "vertical_marker_count": len(v_markers),
             "threshold_count": th_count,
+            "scs_khz": eff_scs,
             "title": spec.title,
         },
         chart_spec=spec,
         latency_ms=(time.perf_counter() - t0) * 1000.0,
     )
+    if "title" in getattr(type(art), "model_fields", {}) and not getattr(art, "title", ""):
+        setattr(art, "title", spec.title)
+        if art.summary_json_path:
+            Path(art.summary_json_path).write_text(art.model_dump_json(indent=2), encoding="utf-8")
+    return art
 
 
 def run_render_chart(
@@ -218,10 +292,16 @@ def run_render_chart(
     title: str | None = None,
     subtitle: str | None = None,
     facet_col: str | None = None,
+    scs_khz: int | None = None,
 ) -> ToolArtifact:
     if isinstance(chart_type, str) and chart_type.strip().lower() == "causal_coupling":
         if not isinstance(series_bundle, dict):
             raise ValueError("chart_type='causal_coupling' requires a series_bundle dict")
+        cc_scs = _resolve_scs_khz(
+            rt,
+            dataset_ids,
+            explicit_scs=scs_khz if scs_khz is not None else series_bundle.get("scs_khz"),
+        )
         return render_causal_coupling_chart(
             rt,
             series_bundle=series_bundle,
@@ -231,10 +311,12 @@ def run_render_chart(
             drill_level=drill_level,
             mounts=mounts,
             scope=scope,
+            scs_khz=cc_scs,
         )
 
     t0 = time.perf_counter()
     req_ct = ChartType(chart_type)
+    pre_scs = _resolve_scs_khz(rt, dataset_ids, explicit_scs=scs_khz)
     qfp = compute_query_fingerprint(
         {
             "tool": "render_chart",
@@ -247,6 +329,7 @@ def run_render_chart(
             "excl": mutually_exclusive,
             "cp_cnt": len(changepoint_markers or []),
             "facet_col": facet_col,
+            "scs_khz": pre_scs,
             "scope": scope.model_dump() if scope else {},
         }
     )
@@ -268,6 +351,13 @@ def run_render_chart(
     ) as (con, meta):
         has_l1 = bool(meta.get("has_l1"))
         active_src, avail = bind_primary_metric_view(con, meta, [metric] if metric else [])
+        eff_scs = _resolve_scs_khz(
+            rt,
+            dataset_ids,
+            con=con,
+            available_cols=avail,
+            explicit_scs=scs_khz,
+        )
         default_order = (
             ("schRank", "schedRank", "bler", "tb0SchMcs", "dlMcs", "allocRbNum", "rbNum")
             if active_src == "l2_537"
@@ -289,6 +379,7 @@ def run_render_chart(
                 drill_level=drill_level,
                 mutually_exclusive=mutually_exclusive,
                 coverage_status="partial",
+                scs_khz=eff_scs,
             )
             pts_cnt = 0
             hl = "缺少可读 L1 SRS 或 L2 537 数据视图，无法绘图"
@@ -305,6 +396,7 @@ def run_render_chart(
                 subtitle=lim_msg,
                 drill_level=drill_level,
                 coverage_status="partial",
+                scs_khz=eff_scs,
                 dataset_labels=labels,
                 series=[],
             )
@@ -319,6 +411,7 @@ def run_render_chart(
                 dataset_labels=labels,
                 available_cols=avail,
                 drill_level=drill_level,
+                scs_khz=eff_scs,
                 facet_col=eff_facet_col,
             )
             pts_cnt = sum(len(s.data) for s in spec.series)
@@ -334,6 +427,7 @@ def run_render_chart(
                 sentinels=sentinels_map.get(eff_metric),
                 extreme_bounds=ext_bounds,
                 drill_level=drill_level,
+                scs_khz=eff_scs,
                 changepoint_markers=changepoint_markers,
                 facet_col=eff_facet_col,
             )
@@ -354,6 +448,7 @@ def run_render_chart(
                 available_cols=avail,
                 drill_level=drill_level,
                 agg_func=agg_func,
+                scs_khz=eff_scs,
                 metric_unit=metric_unit,
                 facet_col=eff_facet_col,
             )
@@ -489,12 +584,13 @@ def run_render_chart(
                 mutually_exclusive=mutually_exclusive,
                 force_bar=(req_ct == ChartType.BAR or cat_col == "spf_off_reasons"),
                 coverage_status=pie_cov,
+                scs_khz=eff_scs,
             )
             pts_cnt = tot_v
-            hl = f"已生成 {cat_col} {'条形图(BAR)' if spec.chart_type == ChartType.BAR else '环形图(PIE)'}（{len(categories)} 类，总样本 {pts_cnt}）"
+            hl = f"已生成 `{chart_title}` {'条形图(BAR)' if spec.chart_type == ChartType.BAR else '环形图(PIE)'}（{len(categories)} 类，总样本 {pts_cnt}）"
 
     final_ev = CHART_TYPE_TO_EVIDENCE[spec.chart_type]
-    return rt.register_artifact(
+    art = rt.register_artifact(
         tool_name="render_chart",
         op=spec.chart_type.value,
         evidence_type=final_ev,
@@ -514,7 +610,9 @@ def run_render_chart(
         brief_highlights=hl,
         summary_dict={
             "chart_type": spec.chart_type.value,
+            "title": spec.title,
             "metric": eff_metric,
+            "scs_khz": spec.scs_khz,
             "series_count": len(spec.series),
             "mark_lines_count": len(spec.mark_lines),
             "guardrail_downgraded_from": spec.guardrail_downgraded_from,
@@ -523,6 +621,11 @@ def run_render_chart(
         limitations=limitations,
         latency_ms=(time.perf_counter() - t0) * 1000.0,
     )
+    if "title" in getattr(type(art), "model_fields", {}) and not getattr(art, "title", ""):
+        setattr(art, "title", spec.title)
+        if art.summary_json_path:
+            Path(art.summary_json_path).write_text(art.model_dump_json(indent=2), encoding="utf-8")
+    return art
 
 
 # ============================================================================
@@ -1199,7 +1302,11 @@ def _build_regime_digest(
         return {"series_count": 0, "series": [], "summary_line": ""}
 
     target_y_cols: list[str] = list(y_cols)
-    dp_norm = _normalize_dual_panel_metrics(dual_panel_metrics, default_facet_col=facet_col)
+    dp_norm = _normalize_dual_panel_metrics(
+        dual_panel_metrics,
+        default_facet_col=facet_col,
+        primary_y_cols=y_cols,
+    )
     if dp_norm:
         seen_yc: set[str] = {c.lower() for c in target_y_cols}
         for pc in dp_norm:
@@ -1238,16 +1345,19 @@ def _build_regime_digest(
         group_keys = ["__all__"]
 
     est_series = len(group_keys) * len(target_y_cols)
-    eff_max_regimes = max_regimes if est_series <= 2 else (2 if est_series <= 8 else 1)
+    # W3-C2: 多分面多流图 (如 4 resource × 4 stream = 16 序列) 绝不把 eff_max_regimes 压成 1，
+    # 必须保持 >= 2 才能做阶跃检测，并扫描全部序列的 step_alerts 后再截断 series_digests 至 max_series。
+    eff_max_regimes = max(2, max_regimes if est_series <= 2 else 2)
+    scan_series_cap = max(max_series, 64)
 
-    series_digests: list[dict[str, Any]] = []
-    compact_parts: list[str] = []
-    step_alerts: list[str] = []
+    all_scanned: list[tuple[bool, float, dict[str, Any], str]] = []
+    step_alert_items: list[tuple[float, str]] = []
+    scanned_cnt = 0
 
     for gk in group_keys:
         g_rows = grouped[gk]
         for yc in target_y_cols:
-            if len(series_digests) >= max_series:
+            if scanned_cnt >= scan_series_cap:
                 break
             vals: list[float] = []
             times: list[str] = []
@@ -1268,6 +1378,7 @@ def _build_regime_digest(
                 sfns.append(sfn_s)
             if not vals:
                 continue
+            scanned_cnt += 1
 
             is_dbm = is_linear_power_field(yc)
             if not is_dbm and catalog is not None and hasattr(catalog, "get_field_unit"):
@@ -1294,6 +1405,8 @@ def _build_regime_digest(
             s_label = (f"{gk}·{yc}" if len(target_y_cols) > 1 else gk) if use_facet else yc
 
             step_note = ""
+            has_alert = False
+            alert_mag = 0.0
             if len(regimes) >= 2:
                 r0_p50 = float(regimes[0].get("p50", p50_v))
                 r1_p50 = float(regimes[-1].get("p50", p50_v))
@@ -1301,10 +1414,14 @@ def _build_regime_digest(
                 if abs(step_delta) >= 3.0 or (abs(step_delta) >= 1.5 and abs(step_delta) >= 0.25 * max(abs(r0_p50), 1.0)):
                     t_turn = str(regimes[-1].get("start") or "").strip() or "?"
                     step_note = f", 阶跃@{t_turn}: {round(r0_p50, 2)}->{round(r1_p50, 2)}({step_delta:+g})"
-                    if len(step_alerts) < 4:
-                        step_alerts.append(
-                            f"{s_label}@{t_turn}({round(r0_p50, 2)}->{round(r1_p50, 2)}, delta={step_delta:+g})"
+                    has_alert = True
+                    alert_mag = abs(step_delta)
+                    step_alert_items.append(
+                        (
+                            alert_mag,
+                            f"{s_label}@{t_turn}({round(r0_p50, 2)}->{round(r1_p50, 2)}, delta={step_delta:+g})",
                         )
+                    )
 
             series_entry: dict[str, Any] = {
                 "series": s_label,
@@ -1319,13 +1436,24 @@ def _build_regime_digest(
             }
             if is_dbm:
                 series_entry["mean_kind"] = "linear_dbm"
-            series_digests.append(series_entry)
 
-            if len(compact_parts) < 4:
-                span_txt = f"[{times[0]}~{times[-1]}]" if (times[0] and times[-1]) else ""
-                compact_parts.append(
-                    f"{s_label}(N={len(vals)}{span_txt}, P50={p50_v}, min={round(vals[min_i], 2)}, max={round(vals[max_i], 2)}, {len(regimes)}段{step_note})"
-                )
+            span_txt = f"[{times[0]}~{times[-1]}]" if (times[0] and times[-1]) else ""
+            compact_str = (
+                f"{s_label}(N={len(vals)}{span_txt}, P50={p50_v}, min={round(vals[min_i], 2)}, max={round(vals[max_i], 2)}, {len(regimes)}段{step_note})"
+            )
+            all_scanned.append((has_alert, alert_mag, series_entry, compact_str))
+        if scanned_cnt >= scan_series_cap:
+            break
+
+    # 优先保留触发阶跃警示的序列，随后保留常规序，最后截断至 max_series（同时确保 step_alerts 覆盖全部序列扫描结果）
+    alerting_rows = [item for item in all_scanned if item[0]]
+    normal_rows = [item for item in all_scanned if not item[0]]
+    ordered_kept = (alerting_rows + normal_rows)[:max_series]
+
+    series_digests = [item[2] for item in ordered_kept]
+    compact_parts = [item[3] for item in ordered_kept[:4]]
+    step_alert_items.sort(key=lambda t: -t[0])
+    step_alerts = [msg for _, msg in step_alert_items[:6]]
 
     summary_line = "; ".join(compact_parts)
     if step_alerts:
@@ -1337,6 +1465,7 @@ def _build_regime_digest(
     return sanitize_json_value(
         {
             "series_count": len(series_digests),
+            "scanned_series_count": len(all_scanned),
             "series": series_digests,
             "step_alerts": step_alerts,
             "summary_line": summary_line,
@@ -1707,16 +1836,34 @@ def run_emit_chart(
     pts_after = int(meta_info.get("points_after") or 0)
     series_cnt = int(meta_info.get("series_count") or 0)
     downsampled = bool(meta_info.get("downsampled"))
+    missing_y_cols = list(meta_info.get("missing_y_cols") or [])
+    rendered_y_cols = list(meta_info.get("rendered_y_cols") or [])
+    empty_panels = list(meta_info.get("empty_panels") or [])
+    spec_warnings = list(meta_info.get("warnings") or [])
+    scale_protection_mode = meta_info.get("scale_protection_mode")
+
+    if missing_y_cols:
+        miss_lim = (
+            f"请求的列 {missing_y_cols} 在查询结果中缺失或全为空，未能绘制"
+            f"（已绘制列: {rendered_y_cols or []}）"
+        )
+        if miss_lim not in limitations:
+            limitations.append(miss_lim)
+    if empty_panels:
+        ep_lim = f"双面板图存在空面板索引 {empty_panels}（对应指标列在数据中无有效值）"
+        if ep_lim not in limitations:
+            limitations.append(ep_lim)
 
     if not rows or meta_info.get("empty"):
         hl = f"动态图表 `{title}` ({req_ct.value}) 无有效可绘制数据（已生成诊断占位图）"
     else:
         ds_note = "，已触发四元组保极值降采样" if downsampled else ""
         dp_note = "，双面板联动" if meta_info.get("dual_panel") else ""
+        miss_note = f"，⚠️ 缺失未绘制列: {', '.join(missing_y_cols)}" if missing_y_cols else ""
         digest_tail = f" | 体制摘要: {regime_digest['summary_line']}" if regime_digest.get("summary_line") else ""
         hl = (
             f"已生成动态 {req_ct.value.upper()} 图 `{title}`"
-            f"（来源={source_mode}，{len(rows)} 行输入，{series_cnt} 条序列，共 {pts_after} 绘制点{dp_note}{ds_note}）"
+            f"（来源={source_mode}，{len(rows)} 行输入，{series_cnt} 条序列，共 {pts_after} 绘制点{dp_note}{ds_note}{miss_note}）"
             f"{digest_tail}"
         )
 
@@ -1755,9 +1902,15 @@ def run_emit_chart(
         "chart_mode": "custom_echarts",
         "chart_type": req_ct.value,
         "title": title,
-        "subtitle": eff_subtitle,
+        "subtitle": custom_spec.get("subtitle") or eff_subtitle,
         "x_col": x_col,
         "y_cols": y_cols_list,
+        "rendered_y_cols": rendered_y_cols,
+        "missing_y_cols": missing_y_cols,
+        "empty_panels": empty_panels,
+        "warnings": spec_warnings,
+        "scale_protection_mode": scale_protection_mode,
+        "scs_khz": eff_scs,
         "facet_col": eff_facet_col,
         "dual_panel": bool(meta_info.get("dual_panel")),
         "source_mode": source_mode,
@@ -1802,6 +1955,8 @@ def run_emit_chart(
         art.summary_dict["chart_spec"] = synced_custom
         art.summary_dict["chart_path"] = art.chart_html_path
         art.summary_dict["chart_spec_path"] = art.chart_spec_path
+        if "title" in getattr(type(art), "model_fields", {}) and not getattr(art, "title", ""):
+            setattr(art, "title", title)
 
         if art.chart_spec_path:
             synced_model = chart_spec_model.model_copy(update={"artifact_id": art.artifact_id})
@@ -1861,6 +2016,8 @@ def run_emit_chart(
         sample_rows=rows[:20],
         units={},
     )
+    if "title" in getattr(type(art), "model_fields", {}) and not getattr(art, "title", ""):
+        setattr(art, "title", title)
     if summary_path_str:
         Path(summary_path_str).write_text(art.model_dump_json(indent=2), encoding="utf-8")
     return art

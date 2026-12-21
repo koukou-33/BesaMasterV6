@@ -263,30 +263,75 @@ def ingest_l2_537_file(
         _check_cancel()
 
         col_ci = {c.lower(): c for c in norm_headers}
-        slots_per_subframe = max(1, scs_khz // 15)
+        eff_scs_khz = int(scs_khz) if scs_khz and int(scs_khz) >= 15 else 30
+        slots_per_subframe = max(1, eff_scs_khz // 15)
         slots_per_frame = 10 * slots_per_subframe
+        cycle_slots = 1024 * slots_per_frame
+        half_cycle_slots = cycle_slots // 2
+        slot_sec = 1.0 / (1000.0 * slots_per_subframe)
+        cycle_sec = float(cycle_slots) * slot_sec
 
-        frm_c = col_ci.get("frmnum")
+        frm_c = col_ci.get("frmnum") or col_ci.get("frm")
         slot_no_c = col_ci.get("slotno")
-        subfrm_c = col_ci.get("subfrmnum")
-        slot_id_c = col_ci.get("slotid")
+        subfrm_c = col_ci.get("subfrmnum") or col_ci.get("subfrm")
+        slot_id_c = col_ci.get("slotid") or col_ci.get("slot")
         tti_c = col_ci.get("tti") or col_ci.get("uwtticnt1")
+        date_c = col_ci.get("uwdate") or col_ci.get("date")
+        time_c = col_ci.get("uwtime") or col_ci.get("time") or col_ci.get("timestamp")
         inst_c = col_ci.get("l2phycellinst")
         cell_c = col_ci.get("logiccellid")
         crnti_c = col_ci.get("crnti")
 
         if frm_c and slot_no_c:
-            slot_calc = f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} + TRY_CAST({sql_ident(slot_no_c)} AS BIGINT)"
+            raw_slot_calc = (
+                f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} "
+                f"+ TRY_CAST({sql_ident(slot_no_c)} AS BIGINT)"
+            )
+            unwrap_cond = "TRUE"
         elif frm_c and subfrm_c and slot_id_c:
-            slot_calc = (
+            raw_slot_calc = (
                 f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame} "
                 f"+ TRY_CAST({sql_ident(subfrm_c)} AS BIGINT) * {slots_per_subframe} "
                 f"+ TRY_CAST({sql_ident(slot_id_c)} AS BIGINT)"
             )
+            unwrap_cond = "TRUE"
+        elif frm_c and not tti_c:
+            raw_slot_calc = f"TRY_CAST({sql_ident(frm_c)} AS BIGINT) * {slots_per_frame}"
+            unwrap_cond = "TRUE"
         elif tti_c:
-            slot_calc = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)"
+            raw_slot_calc = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)"
+            unwrap_cond = f"(__max_raw_slot IS NOT NULL AND __max_raw_slot < {cycle_slots} AND __raw_slot >= 0)"
         else:
-            slot_calc = "_rid"
+            raw_slot_calc = "_rid"
+            unwrap_cond = "FALSE"
+
+        if time_c:
+            tq_raw = f"TRIM(CAST({sql_ident(time_c)} AS VARCHAR))"
+            t_part = f"(CASE WHEN CONTAINS({tq_raw}, ' ') THEN SPLIT_PART({tq_raw}, ' ', 2) ELSE {tq_raw} END)"
+            t_hms = f"SPLIT_PART({t_part}, '.', 1)"
+            tod_sec_expr = (
+                f"CASE WHEN NULLIF({t_part}, '') IS NOT NULL "
+                f"AND TRY_CAST(SPLIT_PART({t_hms}, ':', 1) AS DOUBLE) IS NOT NULL "
+                f"THEN TRY_CAST(SPLIT_PART({t_hms}, ':', 1) AS DOUBLE) * 3600.0 "
+                f"+ COALESCE(TRY_CAST(SPLIT_PART({t_hms}, ':', 2) AS DOUBLE), 0.0) * 60.0 "
+                f"+ COALESCE(TRY_CAST(SPLIT_PART({t_hms}, ':', 3) AS DOUBLE), 0.0) "
+                f"+ CASE WHEN CONTAINS({t_part}, '.') AND LENGTH(SPLIT_PART({t_part}, '.', 2)) > 0 "
+                f"THEN COALESCE(TRY_CAST('0.' || SPLIT_PART({t_part}, '.', 2) AS DOUBLE), 0.0) ELSE 0.0 END "
+                f"ELSE NULL END"
+            )
+            if date_c:
+                dq_raw = f"REPLACE(TRIM(CAST({sql_ident(date_c)} AS VARCHAR)), '/', '-')"
+                date_sec_expr = (
+                    f"COALESCE("
+                    f"CAST(EPOCH(TRY_CAST({dq_raw} AS DATE)) AS DOUBLE), "
+                    f"CAST(EPOCH(TRY_STRPTIME({dq_raw}, '%Y-%m-%d')) AS DOUBLE), "
+                    f"0.0)"
+                )
+                wall_sec_expr = f"CASE WHEN ({tod_sec_expr}) IS NOT NULL THEN ({date_sec_expr}) + ({tod_sec_expr}) ELSE NULL END"
+            else:
+                wall_sec_expr = tod_sec_expr
+        else:
+            wall_sec_expr = "CAST(NULL AS DOUBLE)"
 
         inst_expr = f"COALESCE(TRIM(CAST({sql_ident(inst_c)} AS VARCHAR)), '0')" if inst_c else "'0'"
         cell_key_expr = f"COALESCE(TRIM(CAST({sql_ident(cell_c)} AS VARCHAR)), '0') || '_' || {inst_expr}" if cell_c else "'0_0'"
@@ -329,7 +374,7 @@ def ingest_l2_537_file(
         _emit(
             "L2_537_STREAM_ETL",
             0.40,
-            f"[L2 537] 单趟流式解析入库（{total_cols} 列 -> 保留 {kept_cols} 列，零窗口物化）：{orig_name}",
+            f"[L2 537] 单趟解析入库（{total_cols} 列 -> 保留 {kept_cols} 列，SFN-1024 连续展开）：{orig_name}",
         )
 
         def _execute_stream_copy(q_char: str) -> int:
@@ -342,7 +387,8 @@ def ingest_l2_537_file(
                 try:
                     con.execute(f"SET threads={max(1, int(duckdb_threads))};")
                     con.execute(f"SET memory_limit='{duckdb_memory_limit}';")
-                    con.execute("SET preserve_insertion_order=false;")
+                    # V-72: 保留 CSV 文件行序以支持跨 SFN-1024 周期的连续 radio_slot 解绕
+                    con.execute("SET preserve_insertion_order=true;")
                     con.execute(f"SET temp_directory='{short_tmp}';")
                     con.execute("CREATE TEMP SEQUENCE __l2_rid START 1;")
                     con.execute(
@@ -363,18 +409,71 @@ def ingest_l2_537_file(
                                     ignore_errors=true,
                                     parallel=true
                                 )
+                            ),
+                            prep AS (
+                                SELECT
+                                    *,
+                                    ({cell_key_expr}) AS __cell_key,
+                                    ({raw_slot_calc}) AS __raw_slot,
+                                    ({wall_sec_expr}) AS __wall_sec
+                                FROM base
+                            ),
+                            lagged AS (
+                                SELECT
+                                    *,
+                                    LAG(__raw_slot IGNORE NULLS) OVER (PARTITION BY __cell_key ORDER BY _rid) AS __prev_raw_slot,
+                                    LAG(__wall_sec IGNORE NULLS) OVER (PARTITION BY __cell_key ORDER BY _rid) AS __prev_wall_sec,
+                                    MAX(__raw_slot) OVER (PARTITION BY __cell_key) AS __max_raw_slot
+                                FROM prep
+                            ),
+                            cycled AS (
+                                SELECT
+                                    *,
+                                    CASE
+                                        WHEN __raw_slot IS NULL OR __prev_raw_slot IS NULL THEN 0
+                                        WHEN {unwrap_cond} THEN
+                                            CASE
+                                                WHEN __wall_sec IS NOT NULL AND __prev_wall_sec IS NOT NULL
+                                                     AND (CASE WHEN (__wall_sec - __prev_wall_sec) < -43200.0 THEN (__wall_sec - __prev_wall_sec) + 86400.0 ELSE (__wall_sec - __prev_wall_sec) END) >= 5.0
+                                                     AND (CASE WHEN (__wall_sec - __prev_wall_sec) < -43200.0 THEN (__wall_sec - __prev_wall_sec) + 86400.0 ELSE (__wall_sec - __prev_wall_sec) END) <= 3600.0
+                                                     AND ABS(
+                                                         (((CASE WHEN (__wall_sec - __prev_wall_sec) < -43200.0 THEN (__wall_sec - __prev_wall_sec) + 86400.0 ELSE (__wall_sec - __prev_wall_sec) END) - (__raw_slot - __prev_raw_slot) * {slot_sec}) / {cycle_sec})
+                                                         - ROUND(((CASE WHEN (__wall_sec - __prev_wall_sec) < -43200.0 THEN (__wall_sec - __prev_wall_sec) + 86400.0 ELSE (__wall_sec - __prev_wall_sec) END) - (__raw_slot - __prev_raw_slot) * {slot_sec}) / {cycle_sec})
+                                                     ) <= 0.25
+                                                     AND ROUND(((CASE WHEN (__wall_sec - __prev_wall_sec) < -43200.0 THEN (__wall_sec - __prev_wall_sec) + 86400.0 ELSE (__wall_sec - __prev_wall_sec) END) - (__raw_slot - __prev_raw_slot) * {slot_sec}) / {cycle_sec}) >= 0
+                                                THEN CAST(ROUND(((CASE WHEN (__wall_sec - __prev_wall_sec) < -43200.0 THEN (__wall_sec - __prev_wall_sec) + 86400.0 ELSE (__wall_sec - __prev_wall_sec) END) - (__raw_slot - __prev_raw_slot) * {slot_sec}) / {cycle_sec}) AS BIGINT)
+                                                WHEN (__raw_slot - __prev_raw_slot) < -{half_cycle_slots} THEN 1
+                                                WHEN (__raw_slot - __prev_raw_slot) >= ({cycle_slots} - 500) THEN -1
+                                                ELSE 0
+                                            END
+                                        ELSE 0
+                                    END AS __cyc_step
+                                FROM lagged
+                            ),
+                            unwrapped AS (
+                                SELECT
+                                    *,
+                                    CAST(
+                                        GREATEST(
+                                            0,
+                                            SUM(__cyc_step) OVER (
+                                                PARTITION BY __cell_key ORDER BY _rid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                                            )
+                                        ) AS BIGINT
+                                    ) AS __cyc_id
+                                FROM cycled
                             )
                             SELECT
                                 (CAST({int(file_seq)} AS BIGINT) * 100000000 + _rid) AS record_id,
                                 '{ds_lit}' AS dataset_id,
                                 '{fid_lit}' AS file_id,
                                 _rid AS file_row_id,
-                                '{fid_lit}_' || ({cell_key_expr}) || '_d0' AS domain_id,
-                                {slot_calc} AS radio_slot,
-                                {cell_key_expr} AS cell_key,
-                                '{ds_lit}_' || ({cell_key_expr}) || '_u' || {crnti_expr} || '_s1' AS segment_id,
-                                {int(scs_khz)} AS scs_khz{proj_sql}
-                            FROM base
+                                '{fid_lit}_' || __cell_key || '_d0' AS domain_id,
+                                CASE WHEN __raw_slot IS NULL THEN NULL ELSE CAST(__cyc_id * {cycle_slots} + __raw_slot AS BIGINT) END AS radio_slot,
+                                __cell_key AS cell_key,
+                                '{ds_lit}_' || __cell_key || '_u' || {crnti_expr} || '_s1' AS segment_id,
+                                {int(eff_scs_khz)} AS scs_khz{proj_sql}
+                            FROM unwrapped
                         ) TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);
                         """
                     )
@@ -460,7 +559,7 @@ def attach_l2_537_to_dataset(
     settings: AppSettings,
     db: MetadataDB,
     dataset_id: str,
-    scs_khz: int = 30,
+    scs_khz: int | None = None,
     workers: int | None = None,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
     cancel_token: CancellationToken | None = None,
@@ -490,12 +589,13 @@ def attach_l2_537_to_dataset(
 
     created_new_ds = False
     ds = db.get_dataset(dataset_id)
+    eff_scs_khz = int(scs_khz) if scs_khz is not None else (int(getattr(ds, "scs_khz", 30) or 30) if ds is not None else 30)
     if ds is None:
         ds = DatasetAsset(
             dataset_id=dataset_id,
             display_name=dataset_id,
             source_types=["l2_537"],
-            scs_khz=scs_khz,  # type: ignore[arg-type]
+            scs_khz=eff_scs_khz,  # type: ignore[arg-type]
         )
         db.upsert_dataset(ds)
         created_new_ds = True
@@ -587,7 +687,7 @@ def attach_l2_537_to_dataset(
                 out_dir,
                 dataset_id=dataset_id,
                 file_seq=1000 + idx,
-                scs_khz=scs_khz,
+                scs_khz=eff_scs_khz,
                 temp_dir=t_dir,
                 duckdb_threads=per_worker_threads,
                 duckdb_memory_limit=settings.duckdb_memory_limit,

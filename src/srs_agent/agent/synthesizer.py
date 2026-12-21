@@ -1621,10 +1621,34 @@ def _prioritize_claims_for_display(claims: Sequence[VerifiedClaim]) -> list[Veri
         idx, c = item
         is_meta = 1 if _is_workspace_metadata_claim(c) else 0
         aid = str(getattr(c, "artifact_id", "") or "")
-        sig = f"{aid} {c.metric_path or ''} {c.sql_or_op_digest or ''}"
+        mp_low = str(c.metric_path or "").lower()
+        dig_low = str(c.sql_or_op_digest or "").lower()
+        sig = f"{aid} {mp_low} {dig_low}"
         is_bulk_joint = (
             c.provenance_kind != "sandbox_sql"
             and (bool(_BULK_JOINT_CLAIM_RE.search(sig)) or art_counts.get(aid, 0) > 48)
+        )
+        # V-72: 降权退化变点窗对比（delta==0.0 的 decompose_window_contrast / l1.stream.*.delta / comut.*.delta），
+        # 避免其在账本上限截断前挤占实质性 SQL / 周期探针断言
+        is_degen_zero_contrast = (
+            c.provenance_kind != "sandbox_sql"
+            and isinstance(c.value, (int, float))
+            and not isinstance(c.value, bool)
+            and abs(float(c.value)) <= 1e-9
+            and (
+                "decompose_window_contrast" in dig_low
+                or "window_contrast" in sig
+                or (
+                    (".delta" in mp_low or mp_low.endswith("_delta") or "delta" in mp_low)
+                    and (
+                        "l1.stream." in mp_low
+                        or "l1.res." in mp_low
+                        or "comut." in mp_low
+                        or "window" in mp_low
+                        or "contrast" in mp_low
+                    )
+                )
+            )
         )
         ss = getattr(c, "sample_size", None)
         is_n1_sql = (
@@ -1634,7 +1658,9 @@ def _prioritize_claims_for_display(claims: Sequence[VerifiedClaim]) -> list[Veri
             and ss == 1
         )
         is_agg_sql = c.provenance_kind == "sandbox_sql" and not is_n1_sql
-        if (c.provenance_kind == "stat_tool" and not is_bulk_joint) or is_agg_sql:
+        if is_degen_zero_contrast:
+            prov_rank = 3
+        elif (c.provenance_kind == "stat_tool" and not is_bulk_joint) or is_agg_sql:
             prov_rank = 0
         elif is_bulk_joint and pos_by_idx[idx] < 48:
             prov_rank = 1
@@ -1907,19 +1933,26 @@ def _inspect_chart_ref_meta(
         isinstance(ml, dict) and str(ml.get("kind") or "").lower() == "changepoint"
         for ml in mark_lines
     )
+    rd = sd.get("regime_digest") if isinstance(sd.get("regime_digest"), dict) else {}
+    has_step_alert = (
+        bool(rd.get("step_alerts"))
+        or "时序阶跃警示" in comb
+        or "时序阶跃警示" in str(rd.get("summary_line") or "")
+    )
 
     is_no_sig_mut = (
         regime == "NO_SIGNIFICANT_MUTATION"
         or "NO_SIGNIFICANT_MUTATION" in comb
         or "全窗平稳，无显著突变" in comb
         or "全窗平稳无显著突变" in comb
-        or ("NEGLIGIBLE_DRIFT" in comb and not has_cp_mark)
+        or ("NEGLIGIBLE_DRIFT" in comb and not has_cp_mark and not has_step_alert)
     )
     is_genuine_mut = (not is_no_sig_mut) and (
         regime in ("SINGLE_CHANGEPOINT", "PERIODIC_INTRA_FRAME_MUTATION")
         or "SINGLE_CHANGEPOINT" in comb
         or "PERIODIC_INTRA_FRAME_MUTATION" in comb
         or has_cp_mark
+        or has_step_alert
         or ("周期性" in comb and "突变" in comb)
         or ("变点定锚" in comb and "无显著突变" not in comb and "无突变" not in comb)
     )
@@ -1945,7 +1978,7 @@ def _filter_empty_placeholder_charts(
 ) -> list[_TArtRef]:
     """当本轮已产出至少 1 张非空有效图时：
     1. 自动剔除同轮重试留下的 0 行空白占位图；
-    2. 当本轮同时存在真实 SINGLE_CHANGEPOINT / PERIODIC_INTRA_FRAME_MUTATION 图表与无关平稳探针的
+    2. 当本轮同时存在真实 SINGLE_CHANGEPOINT / PERIODIC_INTRA_FRAME_MUTATION / emit_chart step_alerts 图表与无关平稳探针的
        NO_SIGNIFICANT_MUTATION 图表时，抑制平稳探针图避免抢占默认 Tab 1；
     3. 按 (op, title_norm) 与 chart_spec (title_norm, series_count) 去重同轮重复图表（支持剥离尾部 t0=... 后缀，
        并按 HH:MM:SS > 无后缀 > t0=t0 的质量序原地替换，确保跨工具去重与顺序无关）。
@@ -2040,7 +2073,7 @@ def _extract_mutation_regime_signals(
     artifacts: Sequence[ToolArtifact | ArtifactRef] | None,
     claims: Sequence[VerifiedClaim] | None = None,
 ) -> dict[str, Any]:
-    """从 anchor_anomaly_window 产物与周期性断言提取 NO_SIGNIFICANT_MUTATION 与 PERIODIC_INTRA_FRAME_MUTATION 定性信号与主维度事实。"""
+    """从 anchor_anomaly_window 产物、emit_chart 时序阶跃警示与周期性断言提取定性信号与主维度事实。"""
     saw_no_sig = False
     saw_genuine = False
     priority_facts: list[str] = []
@@ -2054,17 +2087,24 @@ def _extract_mutation_regime_signals(
 
     for art in artifacts or []:
         sd: dict[str, Any] = {}
-        if isinstance(art, ToolArtifact) and isinstance(art.summary_dict, dict):
-            sd = art.summary_dict
-        elif getattr(art, "summary_json_path", None):
-            loaded = _load_json_dict_safe(getattr(art, "summary_json_path", None))
+        raw_sd = _art_field(art, "summary_dict", None)
+        if isinstance(raw_sd, dict) and raw_sd:
+            sd = raw_sd
+        elif _art_field(art, "summary_json_path", None):
+            loaded = _load_json_dict_safe(_art_field(art, "summary_json_path", None))
             if isinstance(loaded.get("summary_dict"), dict):
                 sd = loaded["summary_dict"]
             elif loaded:
                 sd = loaded
-        hl = str(getattr(art, "brief_highlights", "") or "")
+        hl = str(_art_field(art, "brief_highlights", "") or "")
         regime = str(sd.get("mutation_regime") or "").strip().upper()
         pm = sd.get("periodic_mutation") if isinstance(sd.get("periodic_mutation"), dict) else None
+        rd = sd.get("regime_digest") if isinstance(sd.get("regime_digest"), dict) else {}
+        has_step_alert = (
+            bool(rd.get("step_alerts"))
+            or "时序阶跃警示" in hl
+            or "时序阶跃警示" in str(rd.get("summary_line") or "")
+        )
 
         if regime == "PERIODIC_INTRA_FRAME_MUTATION" or pm is not None or "PERIODIC_INTRA_FRAME_MUTATION" in hl:
             saw_genuine = True
@@ -2074,17 +2114,27 @@ def _extract_mutation_regime_signals(
                 co_dims = [str(x).strip() for x in (pm.get("co_splitting_dims") or []) if str(x).strip()]
                 pairing = str(pm.get("pairing_level") or "").strip()
                 pairing_zh = "时隙内" if pairing == "intra_slot" else ("帧内" if pairing == "intra_frame" else "周期性")
-                g_keys = sorted(str(k) for k in (pm.get("group_stats") or {}).keys())
+                g_keys = sorted(
+                    (str(k) for k in (pm.get("group_stats") or {}).keys()),
+                    key=lambda s: (0, int(s)) if s.isdigit() else (1, s),
+                )
                 if dom_dim:
                     dim_desc = f"{dom_dim}" + (f"（{dom_lbl}）" if dom_lbl and dom_lbl != dom_dim else "")
-                    vals_desc = f"，分组取值={', '.join(g_keys)}" if g_keys else ""
+                    if len(g_keys) == 2:
+                        vals_expr = f"{dom_dim}={g_keys[0]} vs {g_keys[1]}"
+                    elif g_keys:
+                        vals_expr = f"{dom_dim}=" + "、".join(g_keys)
+                    else:
+                        vals_expr = ""
+                    vals_desc = f"（{vals_expr}）" if vals_expr else ""
                     co_desc = f"；伴随共分裂维度 co_splitting_dims={', '.join(co_dims)}" if co_dims else ""
                     _push_fact(
                         f"【周期性突变核心维度必报】检测到周期性{pairing_zh}结构性突变（PERIODIC_INTRA_FRAME_MUTATION）："
                         f"主分裂维度 dominant_dim={dim_desc}{vals_desc}{co_desc}。"
-                        f"报告正文与摘要必须显式写出主维度名称 `{dom_dim}` 及其取值对比，严禁仅提 resourceId 而遗漏符号/时隙维度！"
+                        f"报告正文与摘要必须显式写出主维度名称 `{dom_dim}` 及其取值对比"
+                        f"（例如 `{vals_expr or dom_dim}`），严禁仅提 resourceId 而遗漏符号/时隙维度！"
                     )
-        elif regime == "SINGLE_CHANGEPOINT" or "SINGLE_CHANGEPOINT" in hl:
+        elif regime == "SINGLE_CHANGEPOINT" or "SINGLE_CHANGEPOINT" in hl or has_step_alert:
             saw_genuine = True
         elif (
             regime == "NO_SIGNIFICANT_MUTATION"
@@ -2093,6 +2143,21 @@ def _extract_mutation_regime_signals(
             or "全窗平稳无显著突变" in hl
         ):
             saw_no_sig = True
+
+    # V-72: 若存在非退化的显著 comut.*/l1.stream.*/l1.res.* 变点差值断言，也视为真实突变（抑制矛盾的 NO_SIGNIFICANT_MUTATION 结论）
+    for c in claims or []:
+        mp = str(getattr(c, "metric_path", "") or "")
+        mp_low = mp.lower()
+        if "periodic." in mp_low:
+            saw_genuine = True
+        elif (
+            ("comut." in mp_low or "l1.stream." in mp_low or "l1.res." in mp_low)
+            and (".delta" in mp_low or mp_low.endswith("_delta"))
+            and isinstance(c.value, (int, float))
+            and not isinstance(c.value, bool)
+            and abs(float(c.value)) >= 1.5
+        ):
+            saw_genuine = True
 
     # Fallback: if periodic.* claims exist without full ToolArtifact.summary_dict, infer dominant_dim from metric_path/label
     if not any("周期性突变核心维度必报" in f for f in priority_facts):
@@ -2933,6 +2998,120 @@ def _filter_unrequested_bimodal_power_median(
     return filtered, suppressed
 
 
+_BT10_FORBIDDEN_INDEX_COORDS_LOWER: frozenset[str] = frozenset(
+    {
+        "radio_slot",
+        "record_id",
+        "file_row_id",
+        "row_id",
+        "uwtticnt1",
+        "frmnum",
+        "subfrmnum",
+        "ts_epoch_ms",
+        "ts_rel_sec",
+        "uwtime",
+        "uwdate",
+    }
+)
+_LLM_HIDDEN_ENTITY_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "record_id",
+        "file_row_id",
+        "row_id",
+        "tti",
+        "uwtticnt1",
+        "ts_epoch_ms",
+        "ts_rel_sec",
+    }
+)
+
+
+def _extract_bt10_forbidden_coord_cols(
+    artifacts: Sequence[ToolArtifact | dict[str, Any]] | None,
+    question: str = "",
+) -> list[str]:
+    """从 co_moving_causal_scan 产物中提取被排除的纯索引/单调坐标列（排除用户原问句显式提及项）。"""
+    q_low = str(question or "").lower()
+    found: list[str] = []
+    seen_low: set[str] = set()
+    for art in artifacts or []:
+        sd = _art_field(art, "summary_dict", None)
+        if not isinstance(sd, dict):
+            continue
+        raw_excl = sd.get("excluded_coordinate_cols")
+        op_s = str(sd.get("op") or _art_field(art, "op", "") or "").strip().lower()
+        if not isinstance(raw_excl, list) and op_s != "co_moving_causal_scan":
+            continue
+        for col in raw_excl or []:
+            cs = str(col or "").strip()
+            clow = cs.lower()
+            if cs and clow in _BT10_FORBIDDEN_INDEX_COORDS_LOWER and clow not in q_low and clow not in seen_low:
+                seen_low.add(clow)
+                found.append(cs)
+    return found
+
+
+def _filter_queried_entities_for_llm(
+    queried_entities: dict[str, list[Any]] | None,
+    *,
+    max_per_bucket: int = 24,
+    forbidden_coord_cols: Sequence[str] | None = None,
+) -> dict[str, list[Any]]:
+    """过滤掉不应暴露给合成 LLM 的内部索引坐标列键名（如 radio_slot / record_id / file_row_id）。"""
+    if not isinstance(queried_entities, dict):
+        return {}
+    forbid_low = {str(c).strip().lower() for c in (forbidden_coord_cols or []) if str(c).strip()}
+    has_slot_in_frame = bool(queried_entities.get("slot_in_frame"))
+    out: dict[str, list[Any]] = {}
+    for k, v in queried_entities.items():
+        if not isinstance(v, list) or not v:
+            continue
+        k_str = str(k).strip()
+        k_low = k_str.lower()
+        if k_low in _LLM_HIDDEN_ENTITY_KEYS_LOWER or k_low in forbid_low:
+            continue
+        if k_low == "radio_slot":
+            if has_slot_in_frame:
+                continue
+            # 仅当 radio_slot 实际存放帧内小整数时隙（<=20 个且均 <20）时改名为 slot_in_frame 暴露；
+            # 否则（如跨帧连续 radio_slot）直接隐藏，彻底避免 BT-10 坐标列名泄露
+            int_vals: list[int] = []
+            all_small_slot = True
+            for item in v:
+                try:
+                    iv = int(item)
+                except (TypeError, ValueError):
+                    all_small_slot = False
+                    break
+                if not (0 <= iv < 20):
+                    all_small_slot = False
+                    break
+                int_vals.append(iv)
+            if all_small_slot and 1 <= len(int_vals) <= 20:
+                out["slot_in_frame"] = list(v)[:max_per_bucket]
+            continue
+        out[k_str] = list(v)[:max_per_bucket]
+    return out
+
+
+def _sanitize_forbidden_coord_cols_text(
+    text: str,
+    forbidden_coord_cols: Sequence[str] | None,
+) -> str:
+    """后置兜底清洗：将文本中残留的被排除纯坐标列名（如 `radio_slot`/`record_id`）替换为中性中文泛称。"""
+    s = str(text or "")
+    if not s or not forbidden_coord_cols:
+        return s
+    cols = [str(c).strip() for c in forbidden_coord_cols if str(c).strip()]
+    if not cols:
+        return s
+    pat = re.compile(
+        r"`?\b(?:" + "|".join(re.escape(c) for c in cols) + r")\b`?",
+        re.IGNORECASE,
+    )
+    return pat.sub("纯坐标索引列", s)
+
+
 def _build_v70_synth_prompts(
     *,
     question: str,
@@ -2948,6 +3127,7 @@ def _build_v70_synth_prompts(
     boundary_mode: str = "STRICT_OBSERVABLE_ONLY",
     max_ledger_claims: int = 72,
     priority_facts: Sequence[str] | None = None,
+    forbidden_coord_cols: Sequence[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     from ..verifier import is_explicit_raw_vs_clean_comparison_question
 
@@ -2993,7 +3173,7 @@ def _build_v70_synth_prompts(
         '请严格基于 claim_table 与 queried_entities 直接输出流畅自然的中文 JSON: {"report_markdown": "...", "chat_summary": "..."}。\n'
         "铁律（Verifier 3.0 后台双账本静默核验，自然中文直写一次通过）：\n"
         "1) **直接参照 claim_table 中 renders_as 写出真实中文数值与单位**（若 has_unit=true 则 renders_as 已含单位，切勿重复叠加单位，严禁输出 `raw` 等伪单位；严禁手写 `{{claim:cX}}` 内部标签！），所有统计数值、差值、比率、样本量、计数必须 100% 源自 claim_table 或 derived_deltas，严禁编造或虚构任何未查出的数字或虚假 CRNTI！\n"
-        "2) 真实查出的实体标识（crnti、小区号、resourceId、SFN、原生墙钟 HH:MM:SS）可在对应实体语境或表格中自然直写；严禁借帧号/行号伪造“翻转 3 次 / 影响 3 个小区 / 15 个用户”等未实测计数；若问句要求 Top-N（带最低样本门槛），仅列达标 Top-N 实体，**切勿在正文点名列举被阈值排除的具体 CRNTI 编号**；共变扫描报告中勿拼写被排除的纯坐标列名（如 `radio_slot`/`record_id`）。\n"
+        "2) 真实查出的实体标识（crnti、小区号、resourceId、SFN、原生墙钟 HH:MM:SS）可在对应实体语境或表格中自然直写；严禁借帧号/行号伪造“翻转 3 次 / 影响 3 个小区 / 15 个用户”等未实测计数；若问句要求 Top-N（带最低样本门槛），仅列达标 Top-N 实体，**切勿在正文点名列举被阈值排除的具体 CRNTI 编号**；共变扫描报告中勿拼写被排除的纯时间/行号索引坐标列名。\n"
         "3) report_markdown 内部严禁使用 `# ` 或 `## ` 标题，仅允许使用 `### ` 三级标题或加粗小节与 `- ` 无序列表；严禁泄露本地文件路径与英文 SQL purpose。\n"
         "4) chat_summary 面向左侧对话栏（3~5 行精炼中文无序列表，<= 400 字，禁破折号 —— / —，纯中文表述）。\n"
         "5) 若 boundaries 中存在流控 partial、小样本 N<10 或门禁提示，必须在报告末尾诚实披露。\n"
@@ -3046,9 +3226,11 @@ def _build_v70_synth_prompts(
             for f in list(domain_facts)[:12]
         ],
         "next_mining_leads": list(next_mining_leads),
-        "queried_entities": {
-            k: list(v)[:24] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
-        },
+        "queried_entities": _filter_queried_entities_for_llm(
+            queried_entities,
+            max_per_bucket=24,
+            forbidden_coord_cols=forbidden_coord_cols,
+        ),
         "derived_deltas": _sanitize_derived_deltas(auto_derived_deltas)[:20],
         "claim_table": ledger_rows,
     }
@@ -3070,6 +3252,8 @@ def _build_v70_repair_prompts(
     repair_chat: bool,
     queried_entities: dict[str, list[Any]] | None = None,
     auto_derived_deltas: Sequence[dict[str, Any]] | None = None,
+    priority_facts: Sequence[str] | None = None,
+    forbidden_coord_cols: Sequence[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     fields_needed = (
         '{"report_markdown": "...", "chat_summary": "..."}'
@@ -3079,8 +3263,8 @@ def _build_v70_repair_prompts(
     sys_prompt = (
         "你是 5G NR SRS 诊断报告 Verifier 3.0 单句最小化微修器。请基于 previous_draft 仅针对 verifier_diagnostics 指出的违规单句做最小定点修正，"
         f"输出严格 JSON: {fields_needed}。\n"
-        "规则：保持自然中文直写（无需手写 {{claim:cX}}）；将违规数字替换为 claim_table 或 derived_deltas 中的真实值或删除未核验数字；"
-        "严禁保留已作废污染值、虚假 CRNTI、方向反转或越界猜测；严禁 `# ` / `## ` 标题；chat_summary <= 400 字且禁破折号 —— / —。"
+        "规则：保持自然中文直写（无需手写 {{claim:cX}}）；将违规数字替换为 claim_table 或 derived_deltas 中的真实值，若为实体维度编号请补齐实体前缀（如 ueSymPos=12 / slot_in_frame=7）勿误删；"
+        "严禁保留已作废污染值、虚假 CRNTI、被排除纯坐标列名、方向反转或越界猜测；严禁 `# ` / `## ` 标题；chat_summary <= 400 字且禁破折号 —— / —。"
     )
     prev_draft: dict[str, Any] = {}
     if repair_report:
@@ -3096,9 +3280,11 @@ def _build_v70_repair_prompts(
         + (["chat_summary"] if repair_chat else []),
         "previous_draft": prev_draft,
         "verifier_diagnostics": list(diagnostics)[:10],
-        "queried_entities": {
-            k: list(v)[:20] for k, v in (queried_entities or {}).items() if isinstance(v, list) and v
-        },
+        "queried_entities": _filter_queried_entities_for_llm(
+            queried_entities,
+            max_per_bucket=20,
+            forbidden_coord_cols=forbidden_coord_cols,
+        ),
         "derived_deltas": _sanitize_derived_deltas(auto_derived_deltas)[:20],
         "claim_table": [
             {
@@ -3108,6 +3294,9 @@ def _build_v70_repair_prompts(
             for c in active_claims[:140]
         ],
     }
+    clean_pfs = [str(pf or "").strip() for pf in (priority_facts or []) if str(pf or "").strip()][:6]
+    if clean_pfs:
+        payload["priority_facts"] = clean_pfs
     return sys_prompt, payload
 
 
@@ -3123,7 +3312,7 @@ def _extract_v3_dual_ledger_context(
     Literal["STRICT_OBSERVABLE_ONLY", "USER_TRIGGERED_HYPOTHESIS_AUDIT"],
     list[str],
 ]:
-    """从 state['assembled_context'] 与 artifacts 聚合 Verifier 3.0 所需的双账本上下文。"""
+    """从 state['assembled_context'] 与 artifacts 聚合 Verifier 3.0 所需的双账本上下文，并将回退派生结果回写至 assembled_context 防下游 split-brain。"""
     from ..tools.drilldown_and_sql import build_small_group_auto_deltas, extract_queried_entity_whitelist
 
     ctx = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
@@ -3188,6 +3377,21 @@ def _extract_v3_dual_ledger_context(
             st = str(getattr(raw_cm, "status", "ACTIVE") or "ACTIVE").upper()
             if st == "SUPERSEDED_TAINTED" and isinstance(raw_cm.value, (int, float)) and not isinstance(raw_cm.value, bool):
                 forbidden_vals.append({"value": float(raw_cm.value), "reason": "SUPERSEDED_TAINTED 已作废脏统计"})
+
+    # V-72 (OM-04): 将回退派生的 auto_derived_deltas 与 queried_entity_whitelist 回写至 assembled_context，
+    # 确保 graph.py 导出与 Verifier 3.0 核验完全同源，彻底消除 split-brain！
+    if isinstance(state, dict):
+        assembled_target = state.get("assembled_context")
+        if isinstance(assembled_target, dict):
+            if deltas:
+                assembled_target["auto_derived_deltas"] = list(deltas)
+            if merged_ent:
+                assembled_target["queried_entity_whitelist"] = {k: list(v) for k, v in merged_ent.items()}
+        elif deltas or merged_ent:
+            state["assembled_context"] = {
+                "auto_derived_deltas": list(deltas),
+                "queried_entity_whitelist": {k: list(v) for k, v in merged_ent.items()},
+            }
 
     raw_bm = str(ctx.get("boundary_mode") or state.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
     boundary_mode: Literal["STRICT_OBSERVABLE_ONLY", "USER_TRIGGERED_HYPOTHESIS_AUDIT"] = (
@@ -3621,6 +3825,26 @@ def synthesize_v70_report(
                 sp for sp in summary_points if not re.search(rf"(?<![0-9.]){re.escape(sv_tok)}(?![0-9.])", str(sp or ""))
             ]
 
+    # V-72 (BT-10): 提取 co_moving_causal_scan 被排除纯坐标列名，全链路净化 summary_points/boundaries/leads 并接入 Verifier 3.0
+    forbidden_coord_cols = _extract_bt10_forbidden_coord_cols(artifacts, question)
+    if forbidden_coord_cols:
+        summary_points = [_sanitize_forbidden_coord_cols_text(sp, forbidden_coord_cols) for sp in summary_points]
+        boundaries = [_sanitize_forbidden_coord_cols_text(b, forbidden_coord_cols) for b in boundaries]
+        leads = [
+            {
+                **ld,
+                "label": _sanitize_forbidden_coord_cols_text(str(ld.get("label") or ""), forbidden_coord_cols),
+                "question": _sanitize_forbidden_coord_cols_text(str(ld.get("question") or ""), forbidden_coord_cols),
+            }
+            if isinstance(ld, dict)
+            else ld
+            for ld in leads
+        ]
+
+    # V-72 (OM-04): 同步清洗/补充后的 auto_derived_deltas 回 state['assembled_context']，确保导出账本 100% 同源
+    if isinstance(state, dict) and isinstance(state.get("assembled_context"), dict) and auto_derived_deltas:
+        state["assembled_context"]["auto_derived_deltas"] = list(auto_derived_deltas)
+
     validated_verdicts: list[PremiseVerdict] = []
     has_defect_premise = bool(_PV_DEFECT_WORST_PREMISE_RE.search(question))
     has_simpson_rev = _has_simpson_reversal_in_context(state, artifacts)
@@ -3659,7 +3883,7 @@ def synthesize_v70_report(
                 else "CONCLUSIVE"
             )
         )
-        return build_universal_deterministic_fallback_report(
+        fb_rep = build_universal_deterministic_fallback_report(
             analysis_id=analysis_id,
             question=question,
             claims=claims,
@@ -3674,6 +3898,11 @@ def synthesize_v70_report(
             summary_points=summary_points,
             is_no_significant_mutation=bool(mut_signals.get("has_no_significant_mutation")),
         )
+        if forbidden_coord_cols:
+            fb_rep.direct_answer = _sanitize_forbidden_coord_cols_text(fb_rep.direct_answer, forbidden_coord_cols)
+            fb_rep.chat_summary = _sanitize_forbidden_coord_cols_text(fb_rep.chat_summary, forbidden_coord_cols)
+            fb_rep.rendered_markdown = _sanitize_forbidden_coord_cols_text(fb_rep.rendered_markdown, forbidden_coord_cols)
+        return fb_rep
 
     # 在线 Verifier 3.0 合成-微修环：首轮自然中文直写（attempt=0）+ 仅违规单句定点微修
     best_report_tpl: str | None = None
@@ -3715,6 +3944,7 @@ def synthesize_v70_report(
                 boundary_mode=boundary_mode,
                 max_ledger_claims=140 if attempt == 0 else 80,
                 priority_facts=mut_signals.get("priority_facts") or None,
+                forbidden_coord_cols=forbidden_coord_cols,
             )
         else:
             sys_prompt, payload = _build_v70_repair_prompts(
@@ -3729,6 +3959,8 @@ def synthesize_v70_report(
                 repair_chat=repair_chat,
                 queried_entities=queried_entities,
                 auto_derived_deltas=auto_derived_deltas,
+                priority_facts=mut_signals.get("priority_facts") or None,
+                forbidden_coord_cols=forbidden_coord_cols,
             )
 
         llm_res, err_reason = _invoke_v70_synth_llm(
@@ -3785,6 +4017,7 @@ def synthesize_v70_report(
             domain_fact_texts=active_facts,
             question=question,
             target_field="report_markdown",
+            forbidden_coordinate_cols=forbidden_coord_cols,
         )
         rep_ok = bool(rep_diag["is_valid"])
         all_diags: list[dict[str, Any]] = []
@@ -3808,6 +4041,7 @@ def synthesize_v70_report(
                 domain_fact_texts=active_facts,
                 question=question,
                 target_field="chat_summary",
+                forbidden_coordinate_cols=forbidden_coord_cols,
             )
             cs_rendered_len = len(str(cs_diag.get("rendered_text") or ""))
             # 若 chat_summary 真值核验已 100% 通过、仅字数超出 450，则本地按行/句边界无损精简至 <= 420，零额外 LLM 修复轮！
@@ -3825,6 +4059,7 @@ def synthesize_v70_report(
                         domain_fact_texts=active_facts,
                         question=question,
                         target_field="chat_summary",
+                        forbidden_coordinate_cols=forbidden_coord_cols,
                     )
                     if bool(trim_diag["is_valid"]) and len(str(trim_diag.get("rendered_text") or "")) <= 450:
                         cleaned_cs = trimmed_cs
@@ -3853,6 +4088,31 @@ def synthesize_v70_report(
             best_chat_tpl = cleaned_cs
             best_chat_rendered = _strip_raw_pseudo_unit(str(cs_diag.get("rendered_text") or cleaned_cs))
 
+        # V-72: 当主报告已 100% 通过 Verifier 3.0（rep_ok=True）而仅 chat_summary 未通过时，
+        # 立即调用 0-LLM 本地提炼 `_derive_natural_chat_summary_from_report` 并复核，避免白烧一整轮 LLM 修复！
+        if rep_ok and cs_provided and not cs_ok and best_report_rendered:
+            local_derived_cs = _derive_natural_chat_summary_from_report(best_report_rendered, max_chars=410)
+            if local_derived_cs and len(local_derived_cs.strip()) >= 8:
+                local_cs_clean = _strip_raw_pseudo_unit(sanitize_chat_summary_text(local_derived_cs))
+                local_cs_diag = verify_natural_report_dual_ledger(
+                    local_cs_clean,
+                    claims,
+                    queried_entities=queried_entities,
+                    auto_derived_deltas=auto_derived_deltas,
+                    forbidden_tainted_values=forbidden_tainted_values,
+                    boundary_mode=boundary_mode,
+                    mounted_sources=mounted_sources,
+                    domain_fact_texts=active_facts,
+                    question=question,
+                    target_field="chat_summary",
+                    forbidden_coordinate_cols=forbidden_coord_cols,
+                )
+                local_cs_rendered = _strip_raw_pseudo_unit(str(local_cs_diag.get("rendered_text") or local_cs_clean))
+                if bool(local_cs_diag["is_valid"]) and len(local_cs_rendered) <= 450:
+                    best_chat_tpl = local_cs_clean
+                    best_chat_rendered = local_cs_rendered
+                    cs_ok = True
+
         if rep_ok and (not cs_provided or cs_ok):
             fallback_reason = None
             break
@@ -3867,7 +4127,7 @@ def synthesize_v70_report(
         fb_output_mode: Literal["CONCLUSIVE", "FACT_ONLY_NEED_EXPERT", "PARTIAL_BUDGET"] = (
             "PARTIAL_BUDGET" if is_frozen else "FACT_ONLY_NEED_EXPERT"
         )
-        return build_universal_deterministic_fallback_report(
+        fb_rep = build_universal_deterministic_fallback_report(
             analysis_id=analysis_id,
             question=question,
             claims=claims,
@@ -3884,15 +4144,24 @@ def synthesize_v70_report(
             summary_points=summary_points,
             is_no_significant_mutation=bool(mut_signals.get("has_no_significant_mutation")),
         )
+        if forbidden_coord_cols:
+            fb_rep.direct_answer = _sanitize_forbidden_coord_cols_text(fb_rep.direct_answer, forbidden_coord_cols)
+            fb_rep.chat_summary = _sanitize_forbidden_coord_cols_text(fb_rep.chat_summary, forbidden_coord_cols)
+            fb_rep.rendered_markdown = _sanitize_forbidden_coord_cols_text(fb_rep.rendered_markdown, forbidden_coord_cols)
+        return fb_rep
 
     rendered_ans = _strip_raw_pseudo_unit(
         _normalize_direct_answer_headings(_redact_local_paths(best_report_rendered or best_report_tpl))
     )
+    if forbidden_coord_cols:
+        rendered_ans = _sanitize_forbidden_coord_cols_text(rendered_ans, forbidden_coord_cols)
     if report_banner:
         rendered_ans = _prepend_anti_sycophancy_banner(rendered_ans, report_banner, is_chat=False)
 
     if best_chat_rendered and best_chat_rendered.strip():
         rendered_chat = _strip_raw_pseudo_unit(sanitize_chat_summary_text(_redact_local_paths(best_chat_rendered)))
+        if forbidden_coord_cols:
+            rendered_chat = _sanitize_forbidden_coord_cols_text(rendered_chat, forbidden_coord_cols)
         if chat_banner:
             rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
     else:
@@ -3911,10 +4180,13 @@ def synthesize_v70_report(
                 domain_fact_texts=active_facts,
                 question=question,
                 target_field="chat_summary",
+                forbidden_coordinate_cols=forbidden_coord_cols,
             )
             derived_ok = bool(d_diag["is_valid"])
         if derived_ok and derived_chat:
             rendered_chat = _strip_raw_pseudo_unit(sanitize_chat_summary_text(_redact_local_paths(derived_chat)))
+            if forbidden_coord_cols:
+                rendered_chat = _sanitize_forbidden_coord_cols_text(rendered_chat, forbidden_coord_cols)
             if chat_banner:
                 rendered_chat = _prepend_anti_sycophancy_banner(rendered_chat, chat_banner, is_chat=True)
         else:
@@ -3925,6 +4197,8 @@ def synthesize_v70_report(
                     chat_banner=chat_banner,
                 )
             )
+            if forbidden_coord_cols:
+                rendered_chat = _sanitize_forbidden_coord_cols_text(rendered_chat, forbidden_coord_cols)
 
     output_mode: Literal["CONCLUSIVE", "FACT_ONLY_NEED_EXPERT", "PARTIAL_BUDGET"] = (
         "PARTIAL_BUDGET"
@@ -3953,8 +4227,9 @@ def synthesize_v70_report(
         next_mining_leads=leads,
         premise_verdicts=validated_verdicts,
     )
-    report.rendered_markdown = _strip_raw_pseudo_unit(
-        _redact_local_paths(render_final_report_markdown(report, art_refs))
-    )
+    rendered_md = _strip_raw_pseudo_unit(_redact_local_paths(render_final_report_markdown(report, art_refs)))
+    if forbidden_coord_cols:
+        rendered_md = _sanitize_forbidden_coord_cols_text(rendered_md, forbidden_coord_cols)
+    report.rendered_markdown = rendered_md
     return report
 

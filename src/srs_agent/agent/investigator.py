@@ -244,8 +244,10 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Optional secondary-panel Y-axis metric columns for a linked 2-panel stacked "
-                            "ECharts chart sharing the time X-axis and dataZoom."
+                            "Optional Y-axis metric columns for a linked 2-panel stacked ECharts chart sharing "
+                            "the time X-axis and dataZoom. Supports either a single secondary metric "
+                            "(e.g. ['srsUeNiDb'], automatically paired with y_cols[0] as top panel) or a list "
+                            "of 2+ metrics (e.g. ['usrRsrp', 'srsUeNiDb'] for top and bottom panels)."
                         ),
                     },
                     "subtitle": {
@@ -889,14 +891,24 @@ def _format_memory_and_plan(state: dict[str, Any]) -> str:
             # Wave 3: FocusState 2.5 强类型跨轮寄存器注入（ContrastAnchor / Sub-Entities / Locked Arms / Stage Ledger）
             anc = ap.get("active_contrast_anchor")
             if isinstance(anc, dict) and anc.get("ref_ts_ms") and anc.get("anom_ts_ms"):
+                is_real_cp = (
+                    anc.get("changepoint_ts_ms") is not None
+                    or anc.get("ref_ts_ms") != anc.get("anom_ts_ms")
+                )
+                anc_hint = (
+                    "(PREFERRED for follow-up breakdown around t0: call `run_stat_tool(op='decompose_window_contrast')` "
+                    "or `scan_t0_switches_and_comutations` to auto-inherit W_ref/W_anom, preserve before->after direction, "
+                    "and emit native comparison charts instead of hand-writing ungraphed SQL)"
+                    if is_real_cp
+                    else "(calling decompose_window_contrast / scan_t0_switches_and_comutations inherits this anchor automatically)"
+                )
                 plan_lines.append(
                     "FocusState 2.5 Active ContrastAnchor: "
                     f"id={anc.get('anchor_id')}, t0={anc.get('changepoint_wall_hms') or 'N/A'} "
                     f"({anc.get('changepoint_sfn_slot') or 'N/A'}), "
                     f"W_ref={anc.get('ref_wall_range') or anc.get('ref_ts_ms')}, "
                     f"W_anom={anc.get('anom_wall_range') or anc.get('anom_ts_ms')}, "
-                    f"trigger={anc.get('trigger_metric') or 'N/A'} "
-                    "(calling decompose_window_contrast / scan_t0_switches_and_comutations inherits this anchor automatically)"
+                    f"trigger={anc.get('trigger_metric') or 'N/A'} {anc_hint}"
                 )
             sub_ent = ap.get("active_sub_entities")
             if isinstance(sub_ent, dict) and any(sub_ent.values()):
@@ -950,6 +962,21 @@ def _format_memory_and_plan(state: dict[str, Any]) -> str:
         ]
         if lp_lines:
             sections.append("Linked Archived Plans:\n" + "\n".join(lp_lines))
+
+    # V-72 (BT-08): 告知调查器本挂载组合的 INV-3 混杂因子审计已在前轮通过并跨轮继承，避免 T2/T3 切片追问重复跑 audit_confounders
+    carried_audits = [
+        ev for ev in (state.get("audit_events") or [])
+        if isinstance(ev, dict) and bool(ev.get("carried_from_prior_turn"))
+    ]
+    if carried_audits:
+        carried_ops = sorted({str(ev.get("op") or "audit_confounders") for ev in carried_audits})
+        sections.append(
+            "Prior-Turn Confounder Audit Satisfied (INV-3 carried forward for current mount): "
+            f"ops={', '.join(carried_ops)}. "
+            "Do NOT re-run `audit_confounders` redundantly on the same mounted datasets unless the user explicitly "
+            "requests a new confounder/stratification audit; for follow-up slice/cell/metric questions, run 1 crisp "
+            "grouped `run_sql` or `compare_groups` and immediately call `propose_conclusion`."
+        )
 
     if not sections:
         return ""
@@ -1136,8 +1163,9 @@ def _resolve_budgets(
     else:
         max_steps = int(getattr(settings, "v70_max_steps_standard", 8) or 8)
         max_llm_calls = int(getattr(settings, "v70_max_llm_calls_standard", 12) or 12)
-    # P0-4: 门禁触发有效回环时，预留 +1 轮修复额度避免 39ms 弹回
-    loopback_bonus = min(max(0, int(critic_loopbacks or 0)), 2 if is_deep else 1)
+    # V-72: 门禁触发有效回环至少需要 2 步（1 步补齐工具 + 1 步 propose_conclusion），每轮回环预留 +2 额度防假性 BUDGET_FREEZE
+    capped_lb = min(max(0, int(critic_loopbacks or 0)), 2 if is_deep else 1)
+    loopback_bonus = 2 * capped_lb
     return max(1, max_steps + loopback_bonus), max(1, max_llm_calls + loopback_bonus)
 
 

@@ -2504,7 +2504,13 @@ def record_causal_probe_into_focus_state_25(
     raw_anc = summary_dict.get("anchor")
     if isinstance(raw_anc, dict) and raw_anc.get("ref_ts_ms") and raw_anc.get("anom_ts_ms"):
         try:
-            plan.active_contrast_anchor = ContrastAnchor.model_validate(raw_anc)
+            cand_anc = ContrastAnchor.model_validate(raw_anc)
+            is_degenerate = (
+                cand_anc.changepoint_ts_ms is None
+                or tuple(cand_anc.ref_ts_ms) == tuple(cand_anc.anom_ts_ms)
+            )
+            if not is_degenerate:
+                plan.active_contrast_anchor = cand_anc
         except Exception:
             pass
     sub_ent = summary_dict.get("active_sub_entities")

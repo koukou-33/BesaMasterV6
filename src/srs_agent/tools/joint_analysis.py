@@ -6,9 +6,10 @@ import re
 import time
 from typing import Any
 
-from ..data.duckdb_session import open_session_duckdb
+from ..data.duckdb_session import open_session_duckdb, resolve_session_scs_khz
 from ..data.joint_l1_l2 import (
     compare_joint_ambr_ab,
+    compute_l1_l2_overlap_window,
     compute_l1_srs_user_summary_and_series,
     compute_l2_537_user_kpis,
     extract_ambr_crnti_mapping,
@@ -67,6 +68,11 @@ def _extract_joint_entity_whitelist(
     for obj in (per_ds_results or {}).values():
         if not isinstance(obj, dict):
             continue
+        for rng_key in ("overlap_window", "l1_full_range", "l2_full_range"):
+            rng_obj = obj.get(rng_key) or {}
+            if isinstance(rng_obj, dict):
+                _add("wall_time_hms", rng_obj.get("start_hms"))
+                _add("wall_time_hms", rng_obj.get("end_hms"))
         mapping = obj.get("ambr_mapping") or {}
         ambrs_map = mapping.get("ambrs") or {}
         for ak, ainfo in ambrs_map.items():
@@ -204,10 +210,51 @@ def run_joint_ambr_analysis(
         if not has_l1:
             limitations.append("当前数据集未挂载 L1 SRS 跟踪数据，将仅输出 L2 537 步骤 1~3 指标与图表，跳过步骤 4 L1 SRS 统计。")
 
+        session_scs_khz = resolve_session_scs_khz(rt.db, con, dataset_ids, meta)
+        dual_caliber_notes: list[str] = []
+        multi_ue_conflation_warnings: list[dict[str, Any]] = []
+        env_confounder_warnings: list[str] = []
+
         # 针对每份数据集执行步骤 1 ~ 4
         for did in dataset_ids:
-            mapping = extract_ambr_crnti_mapping(con, did, l2_cols)
-            kpis = compute_l2_537_user_kpis(con, did, l2_cols)
+            ds_scs_khz = resolve_session_scs_khz(rt.db, con, [did], meta)
+            ov_info = compute_l1_l2_overlap_window(
+                con,
+                did,
+                l1_cols,
+                l2_cols,
+                has_l1=has_l1,
+                has_l2=has_l2,
+                scs_khz=ds_scs_khz,
+            )
+            overlap_win = ov_info["overlap_window"]
+            l1_full_rng = ov_info["l1_full_range"]
+            l2_full_rng = ov_info["l2_full_range"]
+            overlap_bounds: tuple[int, int, str] | None = None
+            if (
+                has_l1
+                and has_l2
+                and overlap_win.get("has_overlap")
+                and overlap_win.get("applied")
+                and overlap_win.get("start_epoch_ms") is not None
+                and overlap_win.get("end_epoch_ms") is not None
+            ):
+                overlap_bounds = (
+                    int(overlap_win["start_epoch_ms"]),
+                    int(overlap_win["end_epoch_ms"]),
+                    str(overlap_win.get("time_scale") or "wall"),
+                )
+
+            # 步骤 1 保留全量 L2 扫描，确保不丢弃无 L1 匹配的 AMBR（如 only_in_a / coverage_audit）
+            mapping = extract_ambr_crnti_mapping(con, did, l2_cols, scs_khz=ds_scs_khz)
+            # 步骤 2 对重叠 L1∩L2 执行严格交集窗裁剪（若仅单层或无墙钟则全量）
+            kpis = compute_l2_537_user_kpis(
+                con,
+                did,
+                l2_cols,
+                overlap_bounds_ms=overlap_bounds,
+                scs_khz=ds_scs_khz,
+            )
             ambrs_dict = mapping.get("ambrs") or {}
             shared_set = set(mapping.get("shared_crntis_across_ambrs") or [])
 
@@ -223,10 +270,9 @@ def run_joint_ambr_analysis(
             l1_no_srs_match: list[str] = []
             unmatched_reasons: dict[str, str] = {}
 
+            l2_only_outside_ambrs: list[str] = []
             for ak in sel_ambrs:
-                if eff_focus != "feature_activation":
-                    l2_series_per_ambr[ak] = extract_l2_537_user_series(con, did, ak, l2_cols)
-                    row_count += int(l2_series_per_ambr[ak].get("sample_count") or 0)
+                matched_l1_cnt = 0
                 if has_l1:
                     l1_per_ambr[ak] = compute_l1_srs_user_summary_and_series(
                         con,
@@ -235,9 +281,13 @@ def run_joint_ambr_analysis(
                         l1_cols,
                         feature_flag_field=feature_flag_field,
                         shared_crntis=shared_set,
+                        time_window_tol_ms=0,
+                        overlap_bounds_ms=overlap_bounds,
+                        scs_khz=ds_scs_khz,
                     )
                     sa_cur = l1_per_ambr[ak].get("summary") or {}
-                    row_count += int(sa_cur.get("matched_srs_rows") or 0)
+                    matched_l1_cnt = int(sa_cur.get("matched_srs_rows") or 0)
+                    row_count += matched_l1_cnt
                     st = str(sa_cur.get("l1_match_status") or "no_srs_match")
                     if st == "matched_with_flag":
                         l1_matched_with_flag.append(ak)
@@ -253,6 +303,34 @@ def run_joint_ambr_analysis(
                     l1_no_srs_match.append(ak)
                     unmatched_reasons[ak] = "当前数据集未挂载 L1 SRS 跟踪数据"
 
+                # Decision 2: 具备 L1∩L2 跨层匹配的 AMBR 严格按交集窗裁切；无 L1 匹配的纯 L2 AMBR 保留单层全量 L2 序列与指标
+                ak_l2_ov = overlap_bounds if (has_l1 and matched_l1_cnt > 0) else None
+                if matched_l1_cnt == 0 and overlap_bounds is not None and ak not in (kpis.get("per_ambr") or {}):
+                    l2_only_outside_ambrs.append(ak)
+                if eff_focus != "feature_activation":
+                    l2_series_per_ambr[ak] = extract_l2_537_user_series(
+                        con,
+                        did,
+                        ak,
+                        l2_cols,
+                        scs_khz=ds_scs_khz,
+                        overlap_bounds_ms=ak_l2_ov,
+                    )
+                    row_count += int(l2_series_per_ambr[ak].get("sample_count") or 0)
+
+            if l2_only_outside_ambrs:
+                full_kpis = compute_l2_537_user_kpis(
+                    con,
+                    did,
+                    l2_cols,
+                    overlap_bounds_ms=None,
+                    scs_khz=ds_scs_khz,
+                )
+                for ak_out in l2_only_outside_ambrs:
+                    fk = (full_kpis.get("per_ambr") or {}).get(ak_out)
+                    if fk:
+                        kpis.setdefault("per_ambr", {})[ak_out] = {**fk, "outside_l1_overlap": True}
+
             l1_cov_audit = {
                 "total_ambr_count": len(sel_ambrs),
                 "matched_with_flag_count": len(l1_matched_with_flag),
@@ -265,6 +343,22 @@ def run_joint_ambr_analysis(
             }
 
             d_lbl = labels.get(did, did)
+            if has_l1 and overlap_win.get("available"):
+                if not overlap_win.get("has_overlap"):
+                    limitations.append(
+                        f"[OVERLAP_DISJOINT] 数据集「{d_lbl}」L1({l1_full_rng.get('start_hms')}~{l1_full_rng.get('end_hms')}) "
+                        f"与 L2({l2_full_rng.get('start_hms')}~{l2_full_rng.get('end_hms')}) 墙钟时间无交集（重叠 0s），"
+                        "无法执行跨层同步拉齐。"
+                    )
+                elif overlap_win.get("is_partial_overlap"):
+                    ov_pct = round(float(overlap_win.get("overlap_ratio") or 0.0) * 100.0, 2)
+                    limitations.append(
+                        f"[OVERLAP_WINDOW] 数据集「{d_lbl}」L1 全量窗 {l1_full_rng.get('start_hms')}~{l1_full_rng.get('end_hms')} "
+                        f"与 L2 全量窗 {l2_full_rng.get('start_hms')}~{l2_full_rng.get('end_hms')} 仅部分重叠，"
+                        f"跨层联合指标与序列已严格裁切至交集窗 {overlap_win.get('start_hms')}~{overlap_win.get('end_hms')}"
+                        f"（时长 {overlap_win.get('duration_s')}s，重叠率 {ov_pct}%）；单层视图保留各自 100% 全量数据。"
+                    )
+
             if has_l1 and l1_no_srs_match:
                 limitations.append(
                     f"数据集「{d_lbl}」共有 {len(l1_no_srs_match)} 个 AMBR（{', '.join(l1_no_srs_match)}）"
@@ -279,12 +373,49 @@ def run_joint_ambr_analysis(
             per_ds_results[did] = {
                 "dataset_id": did,
                 "label": d_lbl,
+                "scs_khz": ds_scs_khz,
+                "overlap_window": overlap_win,
+                "l1_full_range": l1_full_rng,
+                "l2_full_range": l2_full_rng,
                 "ambr_mapping": mapping,
                 "l2_kpis": kpis,
                 "l2_series_per_ambr": l2_series_per_ambr,
                 "l1_per_ambr": l1_per_ambr,
                 "l1_coverage_audit": l1_cov_audit,
             }
+
+            # 注册交集时间窗与单层全量时间窗可核验断言
+            if overlap_win.get("available"):
+                claims[f"$.datasets.{did}.overlap_window.duration_s"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.overlap_window.duration_s",
+                    value=float(overlap_win.get("duration_s") or 0.0),
+                    unit="s",
+                    label=f"{d_lbl} L1∩L2 严格交集窗时长",
+                    is_exact_ratio=False,
+                )
+                claims[f"$.datasets.{did}.overlap_window.overlap_ratio"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.overlap_window.overlap_ratio",
+                    value=float(overlap_win.get("overlap_ratio") or 0.0),
+                    unit="",
+                    label=f"{d_lbl} L1∩L2 时间窗重叠率",
+                    is_exact_ratio=False,
+                )
+            if l1_full_rng.get("available") and l1_full_rng.get("duration_s") is not None:
+                claims[f"$.datasets.{did}.l1_full_range.duration_s"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.l1_full_range.duration_s",
+                    value=float(l1_full_rng["duration_s"]),
+                    unit="s",
+                    label=f"{d_lbl} L1 全量观测时长",
+                    is_exact_ratio=False,
+                )
+            if l2_full_rng.get("available") and l2_full_rng.get("duration_s") is not None:
+                claims[f"$.datasets.{did}.l2_full_range.duration_s"] = ClaimableMetric(
+                    metric_path=f"$.datasets.{did}.l2_full_range.duration_s",
+                    value=float(l2_full_rng["duration_s"]),
+                    unit="s",
+                    label=f"{d_lbl} L2 全量观测时长",
+                    is_exact_ratio=False,
+                )
 
             # 注册数据集级 L1 覆盖审计计数断言与 AMBR 总数
             if mapping.get("ambr_count") is not None:
@@ -309,12 +440,20 @@ def run_joint_ambr_analysis(
                     is_exact_ratio=False,
                 )
 
-            # 注册单数据集内每个 AMBR 的核心 L2 + L1 可核验断言
+            total_crntis_in_ds = sum(len((ambrs_dict.get(a) or {}).get("crnti_list") or []) for a in sel_ambrs)
+
+            # 注册单数据集内每个 AMBR 的核心 L2 (双口径) + L1 + per_crnti 可核验断言
             for ak in sel_ambrs:
                 ka = (kpis.get("per_ambr") or {}).get(ak) or {}
                 for mk, unit, mlbl in (
-                    ("spectral_efficiency", "Byte/RB", "谱效"),
+                    ("spectral_efficiency", "Byte/RB", "谱效 (valid DRB)"),
+                    ("all_drb_spectral_efficiency", "Byte/RB", "全量 DRB 谱效"),
                     ("valid_drb_rows", "条", "有效 DRB 调度行数"),
+                    ("all_drb_rows", "条", "全量 DRB 调度行数"),
+                    ("sch_err_rows", "条", "非零 schErrCode 调度行数"),
+                    ("sch_err_ratio_pct", "%", "非零 schErrCode 占比"),
+                    ("bler_pct", "%", "全量 DRB BLER"),
+                    ("harq_nack_ratio_pct", "%", "HARQ NACK 占比"),
                     ("total_tb_bytes", "Byte", "累计 TB 字节数"),
                     ("total_alloc_rb", "RB", "累计分配 RB 数"),
                     ("srs_weight_ratio_pct", "%", "SRS权占比"),
@@ -324,8 +463,11 @@ def run_joint_ambr_analysis(
                     ("mu_ratio_pct", "%", "MU占比"),
                     ("mean_suRank", "", "均值 suRank"),
                     ("mean_schRank", "", "均值 schRank"),
+                    ("mean_rank_gap", "", "均值 Rank 剪刀差 (suRank-schRank)"),
+                    ("all_drb_mean_schRank", "", "全量 DRB 均值 schRank"),
                     ("mean_cw0SuMcs", "", "均值 cw0SuMcs"),
                     ("mean_tb0SchMcs", "", "均值 tb0SchMcs"),
+                    ("all_drb_mean_tb0SchMcs", "", "全量 DRB 均值 tb0SchMcs"),
                 ):
                     if ka.get(mk) is not None:
                         claims[f"$.datasets.{did}.l2_kpis.{ak}.{mk}"] = ClaimableMetric(
@@ -335,8 +477,34 @@ def run_joint_ambr_analysis(
                             label=f"{d_lbl} AMBR={ak} {mlbl}",
                             is_exact_ratio=False,
                         )
+
+                # Decision 1 (Option A): 存在非零 schErrCode 或 BLER/HARQ NACK 时显式披露双口径差异
+                err_r = ka.get("sch_err_ratio_pct")
+                bler_r = ka.get("bler_pct")
+                nack_r = ka.get("harq_nack_ratio_pct")
+                if (
+                    (err_r is not None and float(err_r) > 0.0)
+                    or (bler_r is not None and float(bler_r) > 0.0)
+                    or (nack_r is not None and float(nack_r) > 0.0)
+                ):
+                    dc_parts = [f"all_drb={ka.get('all_drb_rows')} / valid_drb={ka.get('valid_drb_rows')}"]
+                    if err_r is not None and float(err_r) > 0.0:
+                        dc_parts.append(f"schErr!=0x0占比={err_r}%")
+                    if bler_r is not None and float(bler_r) > 0.0:
+                        dc_parts.append(f"BLER={bler_r}%")
+                    if nack_r is not None and float(nack_r) > 0.0 and nack_r != bler_r:
+                        dc_parts.append(f"HARQ_NACK={nack_r}%")
+                    if ka.get("all_drb_spectral_efficiency") is not None and ka.get("spectral_efficiency") is not None:
+                        dc_parts.append(
+                            f"全量DRB谱效={ka['all_drb_spectral_efficiency']} vs 有效DRB谱效={ka['spectral_efficiency']} Byte/RB"
+                        )
+                    note_dc = f"[DUAL_CALIBER] {d_lbl} AMBR={ak}: " + "，".join(dc_parts)
+                    dual_caliber_notes.append(note_dc)
+                    limitations.append(note_dc)
+
                 ambr_meta = ambrs_dict.get(ak) or {}
-                crnti_cnt_val = len(ambr_meta.get("crnti_list") or [])
+                crnti_list_ak = list(ambr_meta.get("crnti_list") or [])
+                crnti_cnt_val = len(crnti_list_ak)
                 ambr_meta["crnti_count"] = crnti_cnt_val
                 claims[f"$.datasets.{did}.ambr_mapping.ambrs.{ak}.crnti_count"] = ClaimableMetric(
                     metric_path=f"$.datasets.{did}.ambr_mapping.ambrs.{ak}.crnti_count",
@@ -401,6 +569,99 @@ def run_joint_ambr_analysis(
                             coverage_status=str(sa.get("coverage_status") or "complete"),
                         )
 
+                # V-72: 同 AMBR 多 CRNTI 混叠预警 + per_crnti 细粒度 L1/L2 断言注册
+                l2_per_c = ka.get("per_crnti") or {}
+                l1_per_c = sa.get("per_crnti") or {}
+                if crnti_cnt_val > 1 or (total_crntis_in_ds <= 16 and (l2_per_c or l1_per_c)):
+                    for ck_id in crnti_list_ak[:16]:
+                        lc2 = l2_per_c.get(ck_id) or {}
+                        for mk, unit, mlbl in (
+                            ("mean_suRank", "", "均值 suRank"),
+                            ("mean_schRank", "", "均值 schRank"),
+                            ("mean_rank_gap", "", "Rank 剪刀差 (suRank-schRank)"),
+                            ("all_drb_mean_schRank", "", "全量 DRB 均值 schRank"),
+                            ("bler_pct", "%", "BLER"),
+                            ("all_drb_rows", "条", "全量 DRB 行数"),
+                            ("valid_drb_rows", "条", "有效 DRB 行数"),
+                            ("spectral_efficiency", "Byte/RB", "有效 DRB 谱效"),
+                            ("all_drb_spectral_efficiency", "Byte/RB", "全量 DRB 谱效"),
+                        ):
+                            if lc2.get(mk) is not None:
+                                claims[f"$.datasets.{did}.l2_kpis.{ak}.per_crnti.{ck_id}.{mk}"] = ClaimableMetric(
+                                    metric_path=f"$.datasets.{did}.l2_kpis.{ak}.per_crnti.{ck_id}.{mk}",
+                                    value=lc2[mk],
+                                    unit=unit,
+                                    label=f"{d_lbl} AMBR={ak} CRNTI={ck_id} {mlbl}",
+                                    is_exact_ratio=False,
+                                )
+                        lc1 = l1_per_c.get(ck_id) or {}
+                        for mk, unit, mlbl in (
+                            ("linear_mean_srsUeNiDb", "dBm", "线性功率均值 srsUeNiDb"),
+                            ("mean_preSinr", "dB", "均值 preSinr"),
+                            ("linear_mean_usrRsrp", "dBm", "线性功率均值 usrRsrp"),
+                            ("matched_srs_rows", "条", "匹配 L1 SRS 行数"),
+                        ):
+                            if lc1.get(mk) is not None:
+                                claims[f"$.datasets.{did}.l1_summary.{ak}.per_crnti.{ck_id}.{mk}"] = ClaimableMetric(
+                                    metric_path=f"$.datasets.{did}.l1_summary.{ak}.per_crnti.{ck_id}.{mk}",
+                                    value=lc1[mk],
+                                    unit=unit,
+                                    label=f"{d_lbl} AMBR={ak} CRNTI={ck_id} {mlbl}",
+                                    is_exact_ratio=False,
+                                    coverage_status=str(sa.get("coverage_status") or "complete"),
+                                )
+
+                if crnti_cnt_val > 1:
+                    c_entries = ambr_meta.get("crntis") or []
+                    has_concurrent = False
+                    for i_c in range(len(c_entries)):
+                        s1 = int(c_entries[i_c].get("start_epoch_ms") or 0)
+                        e1 = int(c_entries[i_c].get("end_epoch_ms") or 0)
+                        for j_c in range(i_c + 1, len(c_entries)):
+                            s2 = int(c_entries[j_c].get("start_epoch_ms") or 0)
+                            e2 = int(c_entries[j_c].get("end_epoch_ms") or 0)
+                            if max(s1, s2) <= min(e1, e2):
+                                has_concurrent = True
+                                break
+                        if has_concurrent:
+                            break
+                    ue_bits: list[str] = []
+                    scissors_crntis: list[str] = []
+                    for ck_id in crnti_list_ak[:8]:
+                        lc2 = l2_per_c.get(ck_id) or {}
+                        lc1 = l1_per_c.get(ck_id) or {}
+                        if lc2.get("rank_scissors_flag"):
+                            scissors_crntis.append(ck_id)
+                        seg_parts = []
+                        if lc2.get("mean_suRank") is not None and lc2.get("mean_schRank") is not None:
+                            seg_parts.append(
+                                f"suRank={lc2['mean_suRank']}/schRank={lc2['mean_schRank']}(gap={lc2.get('mean_rank_gap')})"
+                            )
+                        if lc2.get("bler_pct") is not None:
+                            seg_parts.append(f"BLER={lc2['bler_pct']}%")
+                        if lc1.get("linear_mean_srsUeNiDb") is not None:
+                            seg_parts.append(f"NI={lc1['linear_mean_srsUeNiDb']}dBm")
+                        if lc1.get("mean_preSinr") is not None:
+                            seg_parts.append(f"preSinr={lc1['mean_preSinr']}dB")
+                        ue_bits.append(f"CRNTI={ck_id}({', '.join(seg_parts) or 'L2/L1见明细'})")
+                    conc_tag = "同时并发在线（多 UE 共享同 AMBR 档位）" if has_concurrent else "含多个 CRNTI"
+                    warn_msg = (
+                        f"[MULTI_UE_CONFLATION] {d_lbl} AMBR={ak} 下检测到 {crnti_cnt_val} 个 CRNTI ({', '.join(crnti_list_ak[:8])}) "
+                        f"{conc_tag}，请结合 per_crnti 分用户指标诊断避免 AMBR 汇总混叠：" + "；".join(ue_bits)
+                    )
+                    limitations.append(warn_msg)
+                    multi_ue_conflation_warnings.append(
+                        {
+                            "dataset_id": did,
+                            "label": d_lbl,
+                            "ambr": ak,
+                            "crntis": crnti_list_ak,
+                            "concurrent_overlap": has_concurrent,
+                            "scissors_crntis": scissors_crntis,
+                            "message": warn_msg,
+                        }
+                    )
+
         # 步骤 5：双数据集时按相同 AMBR 拉齐 A/B 两组细化对比
         ab_comparison: dict[str, Any] | None = None
         is_ab_mode = len(dataset_ids) >= 2
@@ -422,11 +683,15 @@ def run_joint_ambr_analysis(
             ab_act_claims: dict[str, ClaimableMetric] = {}
             for ak in ab_comparison["common_ambrs"]:
                 cmp_item = ab_comparison["per_ambr"][ak]
+                for ew in cmp_item.get("env_warnings") or []:
+                    ew_msg = f"[ENV_CONFOUNDER] {ew}"
+                    env_confounder_warnings.append(ew_msg)
+                    limitations.append(ew_msg)
                 for group_k, src_map in (("l2_diffs", cmp_item["l2_diffs"]), ("l1_diffs", cmp_item["l1_diffs"])):
                     for mk, dv in src_map.items():
                         for sub_k in ("a", "b", "delta", "rel_pct"):
                             if dv.get(sub_k) is not None:
-                                unit = "%" if sub_k == "rel_pct" else ("pp" if (mk == "feature_activation_ratio_pct" and sub_k == "delta") else "")
+                                unit = "%" if sub_k == "rel_pct" else ("pp" if (mk in ("feature_activation_ratio_pct", "bler_pct", "harq_nack_ratio_pct", "sch_err_ratio_pct") and sub_k == "delta") else "")
                                 cm_obj = ClaimableMetric(
                                     metric_path=f"$.ab_comparison.per_ambr.{ak}.{group_k}.{mk}.{sub_k}",
                                     value=dv[sub_k],
@@ -478,6 +743,7 @@ def run_joint_ambr_analysis(
             drill_level=DrillLevel.SEGMENT,
             coverage_status=coverage_status,
         )
+        spec.scs_khz = session_scs_khz
         pts_cnt = sum(len(s.data) for s in spec.series)
         c_qfp = compute_query_fingerprint(
             {"tool": "joint_analysis_chart", "tag": chart_tag, "ambr": ambr_key, "ds": list(dataset_ids), "flag": feature_flag_field}
@@ -738,6 +1004,7 @@ def run_joint_ambr_analysis(
                 drill_level=DrillLevel.SEGMENT,
                 coverage_status="complete",
             )
+            g_spec.scs_khz = session_scs_khz
             delta_cnt = len((g_spec.children_breakdown or {}).get("delta_items") or [])
             if delta_cnt > 0:
                 g_tag = "ab_metric_change"
@@ -868,6 +1135,7 @@ def run_joint_ambr_analysis(
                 drill_level=DrillLevel.SEGMENT,
                 coverage_status="complete",
             )
+            a_spec.scs_khz = session_scs_khz
             a_tag = "ambr_feature_activation"
             a_qfp = compute_query_fingerprint(
                 {"tool": "joint_analysis_chart", "tag": a_tag, "ds": list(active_dids), "flag": feature_flag_field}
@@ -934,12 +1202,22 @@ def run_joint_ambr_analysis(
         compact_datasets[did] = {
             "dataset_id": did,
             "label": obj["label"],
+            "scs_khz": obj.get("scs_khz", session_scs_khz),
+            "overlap_window": obj.get("overlap_window") or {},
+            "l1_full_range": obj.get("l1_full_range") or {},
+            "l2_full_range": obj.get("l2_full_range") or {},
             "ambr_mapping": obj["ambr_mapping"],
             "l2_kpis": (obj.get("l2_kpis") or {}).get("per_ambr") or {},
+            "l2_per_crnti": (obj.get("l2_kpis") or {}).get("per_crnti") or {},
             "l1_summary": {ak: (v.get("summary") or {}) for ak, v in (obj.get("l1_per_ambr") or {}).items()},
             "l1_coverage_audit": obj.get("l1_coverage_audit") or {},
             "bwp_mark_counts": {ak: len(v.get("bwp_mark_lines") or []) for ak, v in (obj.get("l1_per_ambr") or {}).items()},
         }
+
+    primary_did = dataset_ids[0]
+    primary_ov = (per_ds_results.get(primary_did) or {}).get("overlap_window") or {}
+    primary_l1_rng = (per_ds_results.get(primary_did) or {}).get("l1_full_range") or {}
+    primary_l2_rng = (per_ds_results.get(primary_did) or {}).get("l2_full_range") or {}
 
     if eff_focus == "feature_activation":
         cov_bits: list[str] = []
@@ -963,6 +1241,20 @@ def run_joint_ambr_analysis(
             f"已完成单数据集 L2 537 + L1 SRS 联合分析（步骤 1~4）："
             f"识别 {n_ambr} 个 AMBR 用户，产出 {len(chart_artifacts)} 张标准时序图（含 BWP 切换/重配竖虚线）"
         )
+
+    hl_extra_notes: list[str] = []
+    if primary_ov.get("available") and primary_ov.get("is_partial_overlap"):
+        hl_extra_notes.append(
+            f"交集窗={primary_ov.get('start_hms')}~{primary_ov.get('end_hms')}({primary_ov.get('duration_s')}s)"
+        )
+    if dual_caliber_notes:
+        hl_extra_notes.append(f"双口径BLER/错码提示({len(dual_caliber_notes)}项)")
+    if multi_ue_conflation_warnings:
+        hl_extra_notes.append(f"同AMBR多CRNTI拆分提醒({len(multi_ue_conflation_warnings)}组)")
+    if env_confounder_warnings:
+        hl_extra_notes.append("环境混杂预警: " + "；".join(w.replace("[ENV_CONFOUNDER] ", "") for w in env_confounder_warnings[:2]))
+    if hl_extra_notes:
+        hl += " ｜ " + "；".join(hl_extra_notes)
 
     queried_entity_whitelist = _extract_joint_entity_whitelist(per_ds_results)
 
@@ -988,8 +1280,17 @@ def run_joint_ambr_analysis(
             "available": True,
             "focus_mode": eff_focus,
             "mode": "ab_aligned" if is_ab_mode else "single_dataset",
+            "scs_khz": session_scs_khz,
             "premise": "对比测试中用户 AMBR 保持不变；单次测试内一个 AMBR 可能对应多个 CRNTI",
             "l2_filter": "schErrCode==0x0 AND schType==DRB",
+            "l2_dual_caliber": True,
+            "overlap_window": primary_ov,
+            "l1_full_range": primary_l1_rng,
+            "l2_full_range": primary_l2_rng,
+            "overlap_windows": {did: (obj.get("overlap_window") or {}) for did, obj in per_ds_results.items()},
+            "dual_caliber_notes": dual_caliber_notes,
+            "multi_ue_conflation_warnings": multi_ue_conflation_warnings,
+            "env_confounder_warnings": env_confounder_warnings,
             "feature_flag_field": feature_flag_field,
             "dataset_labels": labels,
             "datasets": compact_datasets,

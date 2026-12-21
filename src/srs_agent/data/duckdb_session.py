@@ -897,6 +897,13 @@ def _build_l1_sounding_round_sql(
         ("frmNum", "CAST(NULL AS BIGINT)"),
         ("slotId", "CAST(NULL AS BIGINT)"),
     ]
+    cols_ci = {c.lower(): c for c in cols}
+    uwtime_src_c = cols_ci.get("uwtime") or cols_ci.get("time") or cols_ci.get("timestamp")
+    uwtime_src_expr = (
+        f"CAST(src.{sql_ident(uwtime_src_c)} AS VARCHAR) AS {sql_ident('uwTime')}"
+        if uwtime_src_c
+        else f"CAST(NULL AS VARCHAR) AS {sql_ident('uwTime')}"
+    )
     optional_state_specs: list[tuple[str, str]] = [
         ("codeUsrSpfFlag", "CAST(NULL AS BIGINT)"),
         ("srsSpfSwitch", "CAST(NULL AS BIGINT)"),
@@ -937,6 +944,7 @@ def _build_l1_sounding_round_sql(
         "__sr_tq.ts_rel_sec",
         "__sr_tq.wall_time_hms",
         "__sr_tq.radio_time_label",
+        uwtime_src_expr,
     ]
     for col_n, default_t in always_time_state_specs:
         base_selects.append(f"{_clean(col_n, default_t)} AS {sql_ident(col_n)}")
@@ -945,7 +953,7 @@ def _build_l1_sounding_round_sql(
     for col_e in optional_env_p50_cols:
         base_selects.append(f"TRY_CAST({_clean(col_e, 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS {sql_ident(col_e)}")
 
-    first_time_cols = ("domain_id", "radio_slot", "frmNum", "slotId", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label")
+    first_time_cols = ("domain_id", "radio_slot", "frmNum", "slotId", "uwTime", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label")
     state_nonnull_cols = ["role_arm", "alias_label", *present_optional_state_names, "ambr"]
 
     agg_state_selects: list[str] = []
@@ -993,6 +1001,7 @@ def _build_l1_sounding_round_sql(
             "a.radio_slot",
             "a.frmNum",
             "a.slotId",
+            "a.uwTime",
             "a.ts_epoch_ms",
             "a.ts_rel_sec",
             "a.wall_time_hms",
@@ -1079,6 +1088,7 @@ def _build_l1_sounding_round_sql(
         "radio_slot",
         "frmNum",
         "slotId",
+        "uwTime",
         "ts_epoch_ms",
         "ts_rel_sec",
         "wall_time_hms",
@@ -1097,6 +1107,13 @@ def _build_l1_timefreq_ni_sql(
 ) -> tuple[str, list[str]]:
     """构造 v_l1_timefreq_ni（时频干扰粒度，窄列零 4000 列扫描）。"""
     cols_set = set(cols)
+    cols_ci = {c.lower(): c for c in cols}
+    uwtime_src_c = cols_ci.get("uwtime") or cols_ci.get("time") or cols_ci.get("timestamp")
+    uwtime_expr = (
+        f"CAST(src.{sql_ident(uwtime_src_c)} AS VARCHAR) AS {sql_ident('uwTime')}"
+        if uwtime_src_c
+        else f"CAST(NULL AS VARCHAR) AS {sql_ident('uwTime')}"
+    )
     tq_cte, tq_keys = build_time_quadruple_cte_sql(
         read_src_sql, cols_set, where_sql=where_sql, is_l2=False, cte_name="__tf_tq"
     )
@@ -1135,6 +1152,7 @@ def _build_l1_timefreq_ni_sql(
         m.role_arm,
         {"src.cell_key" if "cell_key" in cols_set else "'0_0' AS cell_key"},
         {"src.crnti" if "crnti" in cols_set else "CAST(NULL AS BIGINT) AS crnti"},
+        {uwtime_expr},
         __tf_tq.ts_epoch_ms,
         __tf_tq.ts_rel_sec,
         __tf_tq.wall_time_hms,
@@ -1157,6 +1175,7 @@ def _build_l1_timefreq_ni_sql(
         "role_arm",
         "cell_key",
         "crnti",
+        "uwTime",
         "ts_epoch_ms",
         "ts_rel_sec",
         "wall_time_hms",
@@ -1180,6 +1199,7 @@ def _build_l2_derived_exprs(l2_cols: list[str]) -> dict[str, str]:
     rb_c = ci.get("allocrbnum") or ci.get("rbnum")
     bler_c = ci.get("bler") or ci.get("dlbler") or ci.get("tb0bler") or ci.get("ulbler") or ci.get("ibler")
     harq_c = ci.get("harqnackflag")
+    ack_c = ci.get("tb0acknack") or ci.get("acknack") or ci.get("harqacknack")
 
     if tb0_c and tb1_c:
         tb_total_expr = (
@@ -1208,6 +1228,13 @@ def _build_l2_derived_exprs(l2_cols: list[str]) -> dict[str, str]:
     elif harq_c:
         hq = f"TRY_CAST(src.{sql_ident(harq_c)} AS DOUBLE)"
         bler_pct_expr = f"CASE WHEN {hq} IS NULL THEN NULL ELSE ({hq} * 100.0) END"
+    elif ack_c:
+        aq = f"UPPER(TRIM(CAST(src.{sql_ident(ack_c)} AS VARCHAR)))"
+        bler_pct_expr = (
+            f"CASE WHEN {aq} IN ('1', '1.0', 'NACK', 'TRUE') THEN 100.0 "
+            f"WHEN {aq} IN ('0', '0.0', 'ACK', 'FALSE') THEN 0.0 "
+            f"ELSE NULL END"
+        )
     else:
         bler_pct_expr = "CAST(NULL AS DOUBLE)"
 
@@ -1830,32 +1857,218 @@ def open_session_duckdb(
         if l1_main_paths and l2_main_paths:
             meta["available_views"].append("v_segment_window")
 
+        # V-72: 解析并记录当前会话 SCS (15/30 kHz)，供下游统计/时序/绘图工具统一消费
+        session_scs = 30
+        if not defer_views:
+            for _scs_view in ("v_l1_srs_valid", "v_l2_537_valid"):
+                if _scs_view in meta["available_views"]:
+                    try:
+                        _scs_row = con.execute(
+                            f"SELECT TRY_CAST(scs_khz AS INTEGER) FROM {_scs_view} WHERE scs_khz IS NOT NULL LIMIT 1"
+                        ).fetchone()
+                        if _scs_row and _scs_row[0] is not None and int(_scs_row[0]) >= 15:
+                            session_scs = int(_scs_row[0])
+                            break
+                    except Exception:
+                        pass
+        if session_scs == 30:
+            for _did in dataset_ids:
+                _ds_obj = db.get_dataset(_did)
+                if _ds_obj is not None and getattr(_ds_obj, "scs_khz", None):
+                    _cand_scs = int(_ds_obj.scs_khz)
+                    if _cand_scs >= 15:
+                        session_scs = _cand_scs
+                        break
+        meta["scs_khz"] = session_scs
+
         if not defer_views and l1_main_paths and l2_main_paths:
-            # 跨源 ASOF JOIN：将每次 L2 537 调度关联至同 (dataset_id, cell_key, crnti) 前序最近一次有效 L1 SRS 测量
-            l1_pref = ", ".join(
-                f"l1.{sql_ident(c)} AS {sql_ident('l1_srs__' + c)}"
-                for c in ("radio_slot", "usrRsrp", "srsUeNiDb", "preSinr", "taValue", "ueLayerNum", "freqUserRbNum")
-                if c in set(meta["l1_columns"])
+            # V-72: 跨源 ASOF LEFT JOIN 升级 — 当 L1 与 L2 均具备墙钟时间列时按 ts_epoch_ms 严格拉齐
+            # （免受 SFN-1024 周期翻转及起始周期偏置如 FD_J4 影响，并在 5000ms 容差与 L1 观测时间窗内防陈旧误配）；
+            # 当任一层缺失墙钟列时回退至 radio_slot ASOF JOIN 以保持向后兼容。
+            l1_cols_set_sw = set(meta["l1_columns"])
+            l2_cols_set_sw = set(meta["l2_columns"])
+            l1_ci_sw = {c.lower(): c for c in l1_cols_set_sw}
+            l2_ci_sw = {c.lower(): c for c in l2_cols_set_sw}
+
+            l1_has_wall = any(k in l1_ci_sw for k in ("uwtime", "time", "timestamp"))
+            l2_has_wall = any(k in l2_ci_sw for k in ("uwtime", "time", "timestamp"))
+            l1_has_date = any(k in l1_ci_sw for k in ("uwdate", "date"))
+            l2_has_date = any(k in l2_ci_sw for k in ("uwdate", "date"))
+            use_ts_asof = bool(
+                l1_has_wall
+                and l2_has_wall
+                and "ts_epoch_ms" in l1_cols_set_sw
+                and "ts_epoch_ms" in l2_cols_set_sw
             )
-            l2_pref = ", ".join(
-                f"l2.{sql_ident(c)} AS {sql_ident('l2_537__' + c)}"
-                for c in ("radio_slot", "schedRank", "ulMcs", "dlMcs", "rbNum", "harqNackFlag", "taCmd")
-                if c in set(meta["l2_columns"])
+
+            if use_ts_asof:
+                if l1_has_date == l2_has_date:
+                    l1_jts_expr = "TRY_CAST(ts_epoch_ms AS DOUBLE)"
+                    l2_jts_expr = "TRY_CAST(ts_epoch_ms AS DOUBLE)"
+                else:
+                    l1_jts_expr = "(TRY_CAST(ts_epoch_ms AS DOUBLE) % 86400000.0)"
+                    l2_jts_expr = "(TRY_CAST(ts_epoch_ms AS DOUBLE) % 86400000.0)"
+                l1_valid_cond = (
+                    "(l1.__join_ts IS NOT NULL "
+                    "AND b.l1_min_ts IS NOT NULL AND b.l1_max_ts IS NOT NULL "
+                    "AND l2.__join_ts >= b.l1_min_ts AND l2.__join_ts <= b.l1_max_ts "
+                    "AND (l2.__join_ts - l1.__join_ts) >= 0.0 "
+                    "AND (l2.__join_ts - l1.__join_ts) <= 5000.0)"
+                )
+                overlap_expr = (
+                    "(b.l1_min_ts IS NOT NULL AND b.l1_max_ts IS NOT NULL "
+                    "AND l2.__join_ts IS NOT NULL "
+                    "AND l2.__join_ts >= b.l1_min_ts AND l2.__join_ts <= b.l1_max_ts)"
+                )
+                gap_expr = f"CASE WHEN {l1_valid_cond} THEN (l2.__join_ts - l1.__join_ts) ELSE NULL END"
+            else:
+                l1_jts_expr = "TRY_CAST(radio_slot AS DOUBLE)"
+                l2_jts_expr = "TRY_CAST(radio_slot AS DOUBLE)"
+                l1_valid_cond = "(l1.__join_ts IS NOT NULL)"
+                overlap_expr = "(l1.__join_ts IS NOT NULL)"
+                gap_expr = "CAST(NULL AS DOUBLE)"
+
+            l1_core_cols = (
+                "radio_slot",
+                "usrRsrp",
+                "srsUeNiDb",
+                "preSinr",
+                "postSinrPerUe[0]",
+                "instBfSinrGain[0]",
+                "codeUsrSpfFlag",
+                "taValue",
+                "ueLayerNum",
+                "freqUserRbNum",
+                "bwpId",
             )
+            l2_core_cols = (
+                "radio_slot",
+                "suRank",
+                "schRank",
+                "schedRank",
+                "cw0SuMcs",
+                "tb0SchMcs",
+                "ulMcs",
+                "dlMcs",
+                "tb0TbByteLength",
+                "tb1TbByteLength",
+                "tb_total_bytes",
+                "allocRbNum",
+                "rbNum",
+                "se_byte_per_rb",
+                "bler",
+                "bler_pct",
+                "schErrCode",
+                "schType",
+                "weightTypeDlsch",
+                "suOrMuFlag",
+                "harqNackFlag",
+                "tb0AckNack",
+                "taCmd",
+            )
+
+            l2_ambr_c = l2_ci_sw.get("ambr") or l2_ci_sw.get("ueambr") or l2_ci_sw.get("dlambr")
+            if l2_ambr_c:
+                ambr_proj_expr = f"CAST(l2.{sql_ident(l2_ambr_c)} AS VARCHAR) AS ambr"
+            elif "ambr" in l1_cols_set_sw:
+                ambr_proj_expr = f"CASE WHEN {l1_valid_cond} THEN CAST(l1.ambr AS VARCHAR) ELSE NULL END AS ambr"
+            else:
+                ambr_proj_expr = "CAST(NULL AS VARCHAR) AS ambr"
+
+            sw_selects: list[str] = [
+                "l2.dataset_id",
+                "l2.role_arm",
+                "l2.alias_label",
+                "l2.cell_key",
+                "l2.crnti",
+                ambr_proj_expr,
+                "l2.ts_epoch_ms" if "ts_epoch_ms" in l2_cols_set_sw else "CAST(NULL AS DOUBLE) AS ts_epoch_ms",
+                "l2.wall_time_hms" if "wall_time_hms" in l2_cols_set_sw else "CAST(NULL AS VARCHAR) AS wall_time_hms",
+                f"CASE WHEN {l1_valid_cond} THEN l1.ts_epoch_ms ELSE NULL END AS l1_ts_epoch_ms"
+                if "ts_epoch_ms" in l1_cols_set_sw
+                else "CAST(NULL AS DOUBLE) AS l1_ts_epoch_ms",
+                f"CASE WHEN {l1_valid_cond} THEN l1.wall_time_hms ELSE NULL END AS l1_wall_time_hms"
+                if "wall_time_hms" in l1_cols_set_sw
+                else "CAST(NULL AS VARCHAR) AS l1_wall_time_hms",
+                f"{gap_expr} AS l2_l1_gap_ms",
+                f"{overlap_expr} AS in_l1_l2_overlap",
+            ]
+            emitted_names: set[str] = {
+                "dataset_id",
+                "role_arm",
+                "alias_label",
+                "cell_key",
+                "crnti",
+                "ambr",
+                "ts_epoch_ms",
+                "wall_time_hms",
+                "l1_ts_epoch_ms",
+                "l1_wall_time_hms",
+                "l2_l1_gap_ms",
+                "in_l1_l2_overlap",
+            }
+
+            for c in l2_core_cols:
+                real_c = c if c in l2_cols_set_sw else l2_ci_sw.get(c.lower())
+                if not real_c:
+                    continue
+                pref_name = f"l2_537__{c}"
+                if pref_name.lower() not in emitted_names:
+                    sw_selects.append(f"l2.{sql_ident(real_c)} AS {sql_ident(pref_name)}")
+                    emitted_names.add(pref_name.lower())
+                if c != "radio_slot" and c.lower() not in emitted_names:
+                    sw_selects.append(f"l2.{sql_ident(real_c)} AS {sql_ident(c)}")
+                    emitted_names.add(c.lower())
+
+            for c in l1_core_cols:
+                real_c = c if c in l1_cols_set_sw else l1_ci_sw.get(c.lower())
+                if not real_c:
+                    continue
+                pref_name = f"l1_srs__{c}"
+                l1_val_expr = f"CASE WHEN {l1_valid_cond} THEN l1.{sql_ident(real_c)} ELSE NULL END"
+                if pref_name.lower() not in emitted_names:
+                    sw_selects.append(f"{l1_val_expr} AS {sql_ident(pref_name)}")
+                    emitted_names.add(pref_name.lower())
+                if c != "radio_slot" and c.lower() not in emitted_names:
+                    sw_selects.append(f"{l1_val_expr} AS {sql_ident(c)}")
+                    emitted_names.add(c.lower())
+
             con.execute(
                 f"""
                 CREATE TEMP VIEW v_segment_window AS
+                WITH __sw_l2 AS (
+                    SELECT
+                        *,
+                        TRIM(CAST(crnti AS VARCHAR)) AS __crnti_key,
+                        {l2_jts_expr} AS __join_ts
+                    FROM v_l2_537_valid
+                ),
+                __sw_l1 AS (
+                    SELECT
+                        *,
+                        TRIM(CAST(crnti AS VARCHAR)) AS __crnti_key,
+                        {l1_jts_expr} AS __join_ts
+                    FROM v_l1_srs_valid
+                    WHERE ({l1_jts_expr}) IS NOT NULL
+                ),
+                __sw_l1_bounds AS (
+                    SELECT
+                        dataset_id,
+                        MIN(__join_ts) AS l1_min_ts,
+                        MAX(__join_ts) AS l1_max_ts
+                    FROM __sw_l1
+                    GROUP BY dataset_id
+                )
                 SELECT
-                    l2.dataset_id,
-                    l2.cell_key,
-                    l2.crnti,
-                    {l2_pref}{(', ' + l1_pref) if l1_pref else ''}
-                FROM v_l2_537_valid l2
-                ASOF LEFT JOIN v_l1_srs_valid l1
+                    {", ".join(sw_selects)}
+                FROM __sw_l2 l2
+                LEFT JOIN __sw_l1_bounds b
+                  ON l2.dataset_id = b.dataset_id
+                ASOF LEFT JOIN __sw_l1 l1
                   ON l2.dataset_id = l1.dataset_id
                  AND l2.cell_key = l1.cell_key
-                 AND l2.crnti = l1.crnti
-                 AND l2.radio_slot >= l1.radio_slot;
+                 AND l2.__crnti_key = l1.__crnti_key
+                 AND l2.__join_ts >= l1.__join_ts;
                 """
             )
 
@@ -1872,6 +2085,43 @@ def open_session_duckdb(
         if bind_cm is not None:
             bind_cm.__exit__(None, None, None)
         con.close()
+
+
+def resolve_session_scs_khz(
+    db: MetadataDB | None,
+    con: duckdb.DuckDBPyConnection | None,
+    dataset_ids: list[str] | tuple[str, ...] | None = None,
+    meta: dict[str, Any] | None = None,
+) -> int:
+    """统一解析当前会话/数据集的子载波间隔 SCS (kHz)：优先读 DuckDB 视图 scs_khz，其次读 meta/MetadataDB，缺省 30。"""
+    if meta and meta.get("scs_khz"):
+        try:
+            v = int(meta["scs_khz"])
+            if v >= 15:
+                return v
+        except (TypeError, ValueError):
+            pass
+    if con is not None:
+        for view_name in ("v_l1_srs_valid", "v_l1_srs_raw", "v_l2_537_valid"):
+            try:
+                row = con.execute(
+                    f"SELECT TRY_CAST(scs_khz AS INTEGER) FROM {view_name} WHERE scs_khz IS NOT NULL LIMIT 1"
+                ).fetchone()
+                if row and row[0] is not None and int(row[0]) >= 15:
+                    return int(row[0])
+            except Exception:
+                continue
+    if db is not None and dataset_ids:
+        for did in dataset_ids:
+            try:
+                ds_obj = db.get_dataset(str(did))
+                if ds_obj is not None and getattr(ds_obj, "scs_khz", None):
+                    v = int(ds_obj.scs_khz)
+                    if v >= 15:
+                        return v
+            except Exception:
+                continue
+    return 30
 
 
 def bind_primary_metric_view(

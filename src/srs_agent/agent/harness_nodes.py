@@ -81,6 +81,8 @@ from ..tools.drilldown_and_sql import (
     _UWTIME_GUARD_GUIDANCE,
     SqlColumnNotFoundError,
     _open_session_duckdb_compat,
+    build_small_group_auto_deltas,
+    extract_queried_entity_whitelist,
     is_uwtime_guard_error,
     run_explain_result,
     run_safe_sql_tool,
@@ -4603,7 +4605,7 @@ def v70_tool_executor_node(
                     stat_params = {
                         k: v for k, v in args.items() if k not in ("op", "params", "dataset_ids")
                     }
-                # Wave 3: FocusState 2.5 自动继承 active_contrast_anchor（CE-01 T2/T3 & CE-08 T4）
+                # Wave 3: FocusState 2.5 自动继承 active_contrast_anchor（CE-01 T2/T3 & CE-08 T4），严禁继承退化锚点
                 if (
                     stat_op in ("decompose_window_contrast", "scan_t0_switches_and_comutations")
                     and not stat_params.get("anchor")
@@ -4611,7 +4613,9 @@ def v70_tool_executor_node(
                     and memory.active_plan is not None
                     and memory.active_plan.active_contrast_anchor is not None
                 ):
-                    stat_params["anchor"] = memory.active_plan.active_contrast_anchor.model_dump(mode="json")
+                    _anc_cur = memory.active_plan.active_contrast_anchor
+                    if _anc_cur.changepoint_ts_ms is not None and tuple(_anc_cur.ref_ts_ms) != tuple(_anc_cur.anom_ts_ms):
+                        stat_params["anchor"] = _anc_cur.model_dump(mode="json")
 
                 art = run_stat_tool(
                     rt,
@@ -4631,8 +4635,18 @@ def v70_tool_executor_node(
                         brief_highlights=art.brief_highlights,
                         turn_id=str(state.get("analysis_id") or ""),
                     )
-                    if isinstance(sd.get("anchor"), dict):
-                        assembled_ctx["active_contrast_anchor"] = sanitize_json_value(sd["anchor"])
+                    _raw_anc = sd.get("anchor")
+                    if isinstance(_raw_anc, dict) and _raw_anc.get("changepoint_ts_ms") is not None:
+                        _r_ts = _raw_anc.get("ref_ts_ms")
+                        _a_ts = _raw_anc.get("anom_ts_ms")
+                        if (
+                            isinstance(_r_ts, (list, tuple))
+                            and isinstance(_a_ts, (list, tuple))
+                            and len(_r_ts) == 2
+                            and len(_a_ts) == 2
+                            and tuple(_r_ts) != tuple(_a_ts)
+                        ):
+                            assembled_ctx["active_contrast_anchor"] = sanitize_json_value(_raw_anc)
                 if stat_op == "audit_confounders" and isinstance(sd.get("audit_event"), dict):
                     audit_events.append(sanitize_json_value(sd["audit_event"]))
                 where_texts = [
@@ -5039,10 +5053,20 @@ def v70_tool_executor_node(
     accum_deltas: list[dict[str, Any]] = list(assembled_ctx.get("auto_derived_deltas") or [])
     for loaded_a in prior_loaded_arts:
         a_sd = loaded_a.summary_dict if isinstance(loaded_a.summary_dict, dict) else {}
+        rows_src = a_sd.get("sql_rows") if isinstance(a_sd.get("sql_rows"), list) else None
+        if not rows_src and isinstance(getattr(loaded_a, "sample_rows", None), list):
+            rows_src = loaded_a.sample_rows
         if isinstance(a_sd.get("queried_entity_whitelist"), dict):
             merged_entities = merge_queried_entity_whitelists(merged_entities, a_sd["queried_entity_whitelist"])
-        if isinstance(a_sd.get("auto_derived_deltas"), list):
-            for d_item in a_sd["auto_derived_deltas"]:
+        elif rows_src:
+            merged_entities = merge_queried_entity_whitelists(
+                merged_entities, extract_queried_entity_whitelist(rows_src)
+            )
+        raw_deltas = a_sd.get("auto_derived_deltas")
+        if not isinstance(raw_deltas, list) and rows_src:
+            raw_deltas = build_small_group_auto_deltas(rows_src, catalog=getattr(rt, "catalog", None))
+        if isinstance(raw_deltas, list):
+            for d_item in raw_deltas:
                 if isinstance(d_item, dict) and d_item not in accum_deltas and len(accum_deltas) < 256:
                     accum_deltas.append(d_item)
     if memory.active_plan is not None and memory.active_plan.active_contrast_anchor is not None:

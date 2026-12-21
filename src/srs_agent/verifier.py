@@ -49,7 +49,7 @@ _RF_BAND_AND_PREFIX_ENTITY_PATTERNS: list[re.Pattern[str]] = [
 ]
 
 # 严禁通过用户 domain_facts 豁免的实测统计量纲黑名单（凡紧随以下统计单位的数字必须 100% 源自 {{claim:id}}）
-_STAT_UNIT_BODY = r"(?:%|pp|pct|dBm|dBi|dBc|dB|Ts|μs|us|ns|ms|s|Bytes?/RB|B/RB|bps/Hz|bit/s/Hz|[GMk]?bps|σ|sigma|倍|x)"
+_STAT_UNIT_BODY = r"(?:%|pp|个?百分点|pct|dBm|dBi|dBc|dB|Ts|μs|us|ns|ms|s|Bytes?/RB|B/RB|Bytes?|字节|bps/Hz|bit/s/Hz|[GMk]?bps|σ|sigma|倍|x)"
 _STAT_METRIC_UNIT_GUARD_RE = re.compile(rf"^\s*{_STAT_UNIT_BODY}(?![A-Za-z0-9_])", re.IGNORECASE)
 _STATISTICAL_CLAIM_UNITS_RE = _STAT_METRIC_UNIT_GUARD_RE
 _CONTAINS_STAT_METRIC_RE = re.compile(
@@ -1535,69 +1535,79 @@ _V3_CELL_PREFIX_ENTITY_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 后置实体标识语境（带明确词法锚点，按桶严格校对）
+# 后置实体标识语境（带明确词法锚点，按桶严格校对；支持括号与中文系词/取值写法如 ueSymPos（12 vs 13）、ueSymPos 为 12 与 13、slot_in_frame 取值 7、17）
+_V3_ENTITY_CONN = (
+    r"`?\s*"
+    r"(?:[（(][^0-9（）()\n]{1,16}[）)]\s*)?"
+    r"(?:[（(]\s*(?:(?:分组)?取值|编号|ID|位置|索引)?\s*)?"
+    r"(?:(?:分别|主要)?(?:分组)?取值\s*)?"
+    r"(?:(?:分别)?(?:为|是)|[=:：#`]+)?\s*"
+    r"`?"
+)
+_V3_ENTITY_SEP = r"(?:[、,，/~～\-和及与或]|以及|vs\.?|对比)"
+
 _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "cell_key",
         re.compile(
-            r"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区)\s*[=:：#`]*\s*"
-            r"((?:\d+_)?\d{1,6}(?:\s*(?:[、,，/和及与]|vs\.?|对比)\s*`?(?:\d+_)?\d{1,6}`?)*)",
+            rf"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区){_V3_ENTITY_CONN}"
+            rf"((?:\d+_)?\d{{1,6}}`?(?:\s*(?:[、,，/和及与或]|以及|vs\.?|对比)\s*`?(?:\d+_)?\d{{1,6}}`?)*)",
             re.IGNORECASE,
         ),
     ),
     (
         "resourceId",
         re.compile(
-            r"(?:resourceId|res_id|res|资源|端口)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
+            rf"(?:resourceId|res_id|res|资源|端口){_V3_ENTITY_CONN}"
+            rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
     ),
     (
         "frmNum",
         re.compile(
-            r"(?:SFN|frmNum|帧号|无线帧)\s*[=:：#`]*\s*"
-            r"(\d{1,5}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,5}`?)*)",
+            rf"(?:SFN|frmNum|帧号|无线帧){_V3_ENTITY_CONN}"
+            rf"(\d{{1,5}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,5}}`?)*)",
             re.IGNORECASE,
         ),
     ),
     (
         "radio_slot",
         re.compile(
-            r"(?:radio_slot|slot_in_frame|subFrmNum|Subframe|slotId|slotIdx|slot|时隙)\s*[=:：#`]*\s*"
-            r"(\d{1,8}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,8}`?)*)",
+            rf"(?:radio_slot|slot_in_frame|slot_coord|subFrmNum|Subframe|slotId|slotIdx|slot|时隙){_V3_ENTITY_CONN}"
+            rf"(\d{{1,8}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,8}}`?)*)",
             re.IGNORECASE,
         ),
     ),
     (
         "bwpId",
         re.compile(
-            r"(?:bwpId|BWP)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
+            rf"(?:bwpId|BWP){_V3_ENTITY_CONN}"
+            rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
     ),
     (
         "symIdx",
         re.compile(
-            r"(?:ueSymPos|symIdx|sym|符号)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
+            rf"(?:ueSymPos|symIdx|sym|符号){_V3_ENTITY_CONN}"
+            rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
     ),
     (
         "ktcIdx",
         re.compile(
-            r"(?:ktcIdx|ktcType|combIdx|ktc|梳齿)\s*[=:：#`]*\s*"
-            r"(\d{1,3}(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,3}`?)*)",
+            rf"(?:ktcIdx|ktcType|combIdx|ktc|梳齿){_V3_ENTITY_CONN}"
+            rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
     ),
     (
         "ambr",
         re.compile(
-            r"(?:AMBR)\s*[=:：#`]*\s*"
-            r"(\d{1,6}(?:\.\d+)?\s*[KMG]?(?:\s*(?:[、,，/~～\-和及与]|vs\.?|对比)\s*`?\d{1,6}(?:\.\d+)?\s*[KMG]?`?)*)",
+            rf"(?:AMBR){_V3_ENTITY_CONN}"
+            rf"(\d{{1,6}}(?:\.\d+)?\s*[KMG]?`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,6}}(?:\.\d+)?\s*[KMG]?`?)*)",
             re.IGNORECASE,
         ),
     ),
@@ -1615,6 +1625,45 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+)
+
+# 前置序数型实体编号（如 "第 12 符号" / "第 7 时隙" / "第 0 资源" / "第 12、13 符号"），严格按对应实体桶校对
+_V3_PREFIX_ORDINAL_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "symIdx",
+        re.compile(
+            rf"第\s*(\d{{1,3}}(?:\s*{_V3_ENTITY_SEP}\s*\d{{1,3}})*)\s*(?:号)?\s*(?:OFDM\s*)?(?:符号|symIdx|ueSymPos)(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "radio_slot",
+        re.compile(
+            rf"第\s*(\d{{1,8}}(?:\s*{_V3_ENTITY_SEP}\s*\d{{1,8}})*)\s*(?:号)?\s*(?:时隙|slot_in_frame|Slot)(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "resourceId",
+        re.compile(
+            rf"第\s*(\d{{1,3}}(?:\s*{_V3_ENTITY_SEP}\s*\d{{1,3}})*)\s*(?:号)?\s*(?:资源|resourceId)(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "frmNum",
+        re.compile(
+            rf"第\s*(\d{{1,5}}(?:\s*{_V3_ENTITY_SEP}\s*\d{{1,5}})*)\s*(?:号)?\s*(?:无线帧|帧|SFN)(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+# 维度无关的 "分组取值=12, 13" / "分组取值为 7 与 17" 表达式，仅放行命中实体白名单并集的数字
+_V3_GROUP_VALUE_ENTITY_RE = re.compile(
+    rf"(?:分组取值|维度取值)\s*(?:为|是|[=:：#`])*\s*`?"
+    rf"(\d{{1,8}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,8}}`?)*)",
+    re.IGNORECASE,
 )
 
 # Verifier 3.0 专用无害静态常量/协议标签掩码（严禁盲目放行未核验 crnti / 小区 / SFN 或统计计数）
@@ -1657,6 +1706,29 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
     ),
     re.compile(r"(?:Panel|面板)\s*\d{1,2}(?:\s*[~～\-]\s*\d{1,2})?", re.IGNORECASE),
     re.compile(r"\bCycle\s*#\s*\d{1,4}\b", re.IGNORECASE),  # mod-1024 SFN 周期编号（如 Cycle #18）
+    # V-72: 工具标准输出统计置信度/显著性门限与 3GPP NR 物理帧/时隙协议常量（严格语境绑定，杜绝无故触发 attempt=0 修复）
+    re.compile(
+        r"(?<![A-Za-z0-9_.+\-])(?:90|95|99)%\s*(?:Bootstrap\s*)?(?:CI|置信区间|置信度)(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_])(?:(?:MW|Mann-Whitney|Welch|t-?test)\s+)?[pP]\s*(?:[<>≤≥＜＞=]|小于|低于|大于|高于)\s*(?:0\.05|0\.01|0\.001|0\.0001|1e-?[345])(?![0-9.])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_])(?:α|alpha)\s*=\s*(?:0\.05|0\.01|0\.001|0\.1)(?![0-9.])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_.+\-])10\s*ms\s*(?:无线帧|帧周期|帧长|系统帧|NR\s*帧)"
+        r"|(?:无线帧|帧长|帧周期|系统帧)\s*(?:为|长|=|：|:)?\s*10\s*ms(?![A-Za-z0-9_])"
+        r"|(?<![A-Za-z0-9_.+\-])0\.5\s*ms\s*(?:时隙|Slot)"
+        r"|(?:时隙|Slot)\s*(?:为|长|=|：|:)?\s*0\.5\s*ms(?![A-Za-z0-9_])"
+        r"|(?:mod[\-\s]?1024|模\s*1024|1024\s*(?:帧|无线帧|SFN)\s*(?:回绕|循环|周期|取模))(?![A-Za-z0-9_])"
+        r"|(?:每(?:个)?(?:无线)?帧\s*(?:10|20)\s*(?:个)?(?:时隙|Slot)|(?:10|20)\s*(?:个)?(?:时隙|Slot)\s*/\s*(?:无线)?帧)"
+        r"|(?:每(?:个)?时隙\s*14\s*(?:个)?(?:OFDM\s*)?符号|14\s*(?:个)?(?:OFDM\s*)?符号\s*/\s*时隙)",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?<![A-Za-z0-9_])[nN]\s*(?:<|<=|>|>=|＜|≤|＞|≥)\s*(?:10|20|30)(?![A-Za-z0-9_.])"),
     re.compile(r"产出\s*\d+\s*张(?:专向对比|联合对比|拉齐对比|标准时序|对比|时序)?图"),
     re.compile(r"(?:art_|ds_|ana_)[A-Za-z0-9_\-]+", re.IGNORECASE),
@@ -1842,7 +1914,7 @@ def _unit_compatible_for_v3(token_unit: str, ledger_unit: str) -> bool:
     if tu == lu:
         return True
     # 常见无线等价单位
-    if {tu, lu} <= {"%", "pp", "ratio"}:
+    if {tu, lu} <= {"%", "pp", "百分点", "个百分点", "ratio"}:
         return True
     if {tu, lu} <= {"x", "倍"}:
         return True
@@ -1860,6 +1932,36 @@ def _unit_compatible_for_v3(token_unit: str, ledger_unit: str) -> bool:
     if {tu, lu} == {"db", "dbm"}:
         return False
     return False
+
+
+def _get_entity_bucket_values(entity_buckets: dict[str, set[str]], bucket_name: str) -> set[str]:
+    """按实体类型取并集桶，兼容 slot_in_frame/slot_coord/radio_slot 与 ueSymPos/symIdx 别名。"""
+    if bucket_name == "symIdx":
+        return (
+            (entity_buckets.get("symIdx") or set())
+            | (entity_buckets.get("ueSymPos") or set())
+            | (entity_buckets.get("uesympos") or set())
+        )
+    if bucket_name == "radio_slot":
+        return (
+            (entity_buckets.get("radio_slot") or set())
+            | (entity_buckets.get("slot_in_frame") or set())
+            | (entity_buckets.get("slot_coord") or set())
+        )
+    return set(entity_buckets.get(bucket_name) or set())
+
+
+def _is_subsecond_or_1sec_hms_bucket(hms_vals: set[str]) -> bool:
+    """判断 queried_entities['wall_time_hms'] 跨度是否 <= 1 秒（单秒/亚秒观测窗）。"""
+    secs: list[int] = []
+    for hms in hms_vals:
+        m = re.match(r"^(\d{1,2}):(\d{2}):(\d{2})", str(hms).strip())
+        if m:
+            secs.append(int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)))
+    if not secs:
+        return False
+    span = max(secs) - min(secs)
+    return 0 <= span <= 1
 
 
 _EXPLICIT_RAW_VS_CLEAN_RAW_RE = re.compile(
@@ -1894,6 +1996,7 @@ def verify_natural_report_dual_ledger(
     domain_fact_texts: Sequence[str | dict[str, Any] | Any] | None = None,
     question: str | None = None,
     target_field: str = "report_markdown",
+    forbidden_coordinate_cols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Verifier 3.0 四道 `<5ms` 静默双账本真值核验器（兼容自然中文直写与传统 `{{claim:id}}` 模板）：
 
@@ -2063,6 +2166,16 @@ def verify_natural_report_dual_ledger(
         hm = mhm.group(1)
         if hm in q_str or any(h.startswith(hm) for h in hms_bucket) or not hms_bucket:
             _mask_span(mhm.start(), mhm.end())
+    # V-72: 当锚点/账本 wall_time_hms 跨度 <= 1 秒或存在 periodic.* 帧内周期断言时，
+    # 即使当前追问句未字面重复 "1s/1秒"（如 S1-Q2/S2A-Q2/S2B-Q2），仍放行 "1 秒内 / 1s 内 / 1 秒观测窗"
+    _has_periodic_claim = any("periodic." in str(c.metric_path or "").lower() for c in active_claims)
+    if _is_subsecond_or_1sec_hms_bucket(hms_bucket) or _has_periodic_claim:
+        for m1s in re.finditer(
+            r"(?<![A-Za-z0-9_.+\-])1\s*(?:秒|s)(?:\s*(?:内|观测窗|时间窗|窗口|区间|期间|短窗|级))?(?![A-Za-z0-9_])",
+            text,
+            re.IGNORECASE,
+        ):
+            _mask_span(m1s.start(), m1s.end())
 
     # 2c) CRNTI / 用户编号严格校验（支持正文语境 + Markdown 表格列）：
     #     在 queried_entities['crnti'] 中 -> 放行；未在桶中且未在问句中 -> 100% 拦截 FABRICATED_ENTITY_ID！
@@ -2144,12 +2257,12 @@ def verify_natural_report_dual_ledger(
         if not cell_bucket or ck_val in cell_bucket or ck_val in q_str:
             _mask_span(mck.start(), mck.end())
 
-    # 2f) 其他分桶后置实体标识（resourceId / SFN / radio_slot / bwpId / symIdx / ktcIdx / AMBR / TTI / file_row_id）
+    # 2f) 其他分桶后置实体标识（resourceId / SFN / radio_slot / slot_in_frame / bwpId / symIdx / ktcIdx / AMBR / TTI / file_row_id）
     # 所有 _V3_TYPED_ENTITY_PATTERNS 均为“实体键在前、标识在后”的后置显式标识（如 "涉及 AMBR=1000、2000、4000" /
-    # "出现 resourceId=2/3 掉底" / "发生 SFN 151 突变" / "命中 symIdx=10/13" / "存在 bwpId=3"），
+    # "出现 resourceId=2/3 掉底" / "发生 SFN 151 突变" / "命中 symIdx=10/13" / "ueSymPos（12 vs 13）" / "存在 bwpId=3"），
     # 严禁因前文动词（涉及/出现/发生/命中/存在）误杀；仅对数字后紧跟统计单位或统计计数词执行逐 token 拦截。
     for bucket_name, pat in _V3_TYPED_ENTITY_PATTERNS:
-        bset = entity_buckets.get(bucket_name) or set()
+        bset = _get_entity_bucket_values(entity_buckets, bucket_name)
         for me in pat.finditer(text):
             val_group = me.group(1)
             g_start = me.start(1)
@@ -2168,13 +2281,72 @@ def verify_natural_report_dual_ledger(
                 ):
                     _mask_span(d_s, d_e)
 
-    # 2f-ii) 结构化空口网格基数严格核对（如 "2 个 Slot" / "2 个时隙" / "2 个符号"）：
+    # 2f-i) 前置序数型实体编号（第 12 符号 / 第 7 时隙 / 第 0 资源 / 第 151 帧）与 "分组取值=12, 13"：
+    # 严格按对应实体桶（或问句字面量）核对，绝不盲目放行未查出的编造编号！
+    for bucket_name, pat in _V3_PREFIX_ORDINAL_ENTITY_PATTERNS:
+        bset = _get_entity_bucket_values(entity_buckets, bucket_name)
+        if not bset and not question_nums:
+            continue
+        for me in pat.finditer(text):
+            val_group = me.group(1)
+            g_start = me.start(1)
+            for dm in re.finditer(r"\d+", val_group):
+                d_s = g_start + dm.start()
+                d_e = g_start + dm.end()
+                tok_val = dm.group(0)
+                if tok_val in bset or tok_val in question_nums:
+                    _mask_span(d_s, d_e)
+
+    _periodic_entity_union: set[str] = set()
+    for _p_bk in ("symIdx", "ueSymPos", "uesympos", "slot_in_frame", "radio_slot", "slot_coord", "resourceId", "bwpId", "ktcIdx", "frmNum"):
+        _periodic_entity_union |= entity_buckets.get(_p_bk) or set()
+    if _periodic_entity_union:
+        for mgv in _V3_GROUP_VALUE_ENTITY_RE.finditer(text):
+            val_group = mgv.group(1)
+            g_start = mgv.start(1)
+            for dm in re.finditer(r"\d+", val_group):
+                d_s = g_start + dm.start()
+                d_e = g_start + dm.end()
+                tok_val = dm.group(0)
+                tail_ctx = text[d_e : min(len(text), d_e + 10)]
+                if _STAT_METRIC_UNIT_GUARD_RE.match(tail_ctx) or _V3_STAT_COUNT_SUFFIX_RE.match(tail_ctx):
+                    continue
+                if tok_val in _periodic_entity_union:
+                    _mask_span(d_s, d_e)
+
+    # 2f-ii) 结构化空口网格基数严格核对（如 "2 个 Slot" / "2 个时隙" / "2 个符号" / "2 个资源"）：
     # 仅当 queried_entities 对应桶非空且去重基数与文本声明整数完全相等时放行（杜绝编造 "4 个符号" 冒充真实 2 个符号！）
+    # V-72: 优先使用 slot_in_frame 桶，并在仅查出未折叠跨帧 radio_slot（>20 个值）时按稀疏帧内余数回退计算时隙基数。
+    _allowed_slot_counts: set[int] = set()
+    _sif_set = entity_buckets.get("slot_in_frame") or set()
+    _sc_set = entity_buckets.get("slot_coord") or set()
+    _rs_set = entity_buckets.get("radio_slot") or set()
+    if 1 <= len(_sif_set) <= 20:
+        _allowed_slot_counts.add(len(_sif_set))
+    elif 1 <= len(_sc_set) <= 20:
+        _allowed_slot_counts.add(len(_sc_set))
+    if 1 <= len(_rs_set) <= 20:
+        _allowed_slot_counts.add(len(_rs_set))
+    elif len(_rs_set) > 20:
+        _rs_ints = [int(v) for v in _rs_set if v.isdigit()]
+        if _rs_ints:
+            _mod20 = {v % 20 for v in _rs_ints}
+            if 1 <= len(_mod20) <= 10:
+                _allowed_slot_counts.add(len(_mod20))
+            _mod10 = {v % 10 for v in _rs_ints}
+            if 1 <= len(_mod10) <= 5 and len(_mod20) == 2 * len(_mod10):
+                _allowed_slot_counts.add(len(_mod10))
+    if _allowed_slot_counts:
+        _slot_grid_pat = re.compile(r"(?<![A-Za-z0-9_.+\-])(\d{1,2})\s*(?:个)?\s*(?:Slot|时隙)(?![A-Za-z0-9_])", re.IGNORECASE)
+        for mg in _slot_grid_pat.finditer(text):
+            if int(mg.group(1)) in _allowed_slot_counts:
+                _mask_span(mg.start(1), mg.end(1))
+
     for _grid_bucket, _grid_max, _grid_pat in (
-        ("radio_slot", 20, re.compile(r"(?<![A-Za-z0-9_.+\-])(\d{1,2})\s*(?:个)?\s*(?:Slot|时隙)(?![A-Za-z0-9_])", re.IGNORECASE)),
         ("symIdx", 14, re.compile(r"(?<![A-Za-z0-9_.+\-])(\d{1,2})\s*(?:个)?\s*(?:符号|sym(?:bol)?s?)(?![A-Za-z0-9_])", re.IGNORECASE)),
+        ("resourceId", 16, re.compile(r"(?<![A-Za-z0-9_.+\-])(\d{1,2})\s*(?:个)?\s*(?:资源|resource(?:Id)?s?)(?![A-Za-z0-9_])", re.IGNORECASE)),
     ):
-        gbset = entity_buckets.get(_grid_bucket) or set()
+        gbset = _get_entity_bucket_values(entity_buckets, _grid_bucket)
         if 1 <= len(gbset) <= _grid_max:
             for mg in _grid_pat.finditer(text):
                 if int(mg.group(1)) == len(gbset):
@@ -2184,7 +2356,7 @@ def verify_natural_report_dual_ledger(
     for tb_bucket, tb_s, tb_e, tb_val in _collect_table_typed_entity_spans(text):
         if not "".join(masked_chars[tb_s:tb_e]).strip():
             continue
-        bset = entity_buckets.get(tb_bucket) or set()
+        bset = _get_entity_bucket_values(entity_buckets, tb_bucket)
         if (
             tb_val in bset
             or tb_val in question_nums
@@ -2357,6 +2529,26 @@ def verify_natural_report_dual_ledger(
     residual = "".join(masked_chars)
     exempt_set = set(_KNOWN_SENTINEL_CONSTANTS)
     unit_after_re = re.compile(rf"^\s*({_STAT_UNIT_BODY})(?![A-Za-z0-9_])", re.IGNORECASE)
+    _neg_mag_prev_re = re.compile(
+        r"(?:下降|降低|跌落|衰减|下滑|减少|回落|骤降|暴跌|降幅|跌幅|劣化|退化|掉底|掉了|落差|缩减|低|少|"
+        r"差值|极差|波动|幅度|损失|代价|牺牲|缩水|净降|净变|净减|减少量|变化量|差额|绝对值|绝对|折损|下降幅度|下滑幅度)",
+    )
+    _neg_mag_tail_re = re.compile(r"^\s*(?:的)?(?:损失|代价|降幅|跌幅|差值|净降|缩水|折损)")
+    _pos_verb_guard_re = re.compile(r"(?:上升|提升|增加|增长|提高|抬升|升高|上涨)\s*(?:了|达|约|至)?\s*$")
+    _entity_hint_bucket_order: tuple[tuple[str, str], ...] = (
+        ("symIdx", "ueSymPos"),
+        ("ueSymPos", "ueSymPos"),
+        ("slot_in_frame", "slot_in_frame"),
+        ("resourceId", "resourceId"),
+        ("bwpId", "bwpId"),
+        ("ktcIdx", "ktcIdx"),
+        ("frmNum", "SFN"),
+        ("cell_key", "cell_key"),
+        ("crnti", "crnti"),
+        ("radio_slot", "slot_in_frame"),
+    )
+
+    _table_pct_unit_re = re.compile(r"[（(]\s*(?:%|pp|个?百分点)\s*[）)]", re.IGNORECASE)
 
     for m in _NUMBER_TOKEN_RE.finditer(residual):
         raw_tok = m.group(0)
@@ -2365,6 +2557,14 @@ def verify_natural_report_dual_ledger(
         tail_s = text[m.end() : min(len(text), m.end() + 14)]
         mu = unit_after_re.match(tail_s)
         tok_unit = "%" if is_pct else (mu.group(1) if mu else "")
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line_prefix = text[line_start : m.start()]
+        is_table_row = line_prefix.lstrip().startswith("|")
+        is_pct_or_pp = (
+            is_pct
+            or tok_unit.lower() in ("pp", "百分点", "个百分点")
+            or (is_table_row and not tok_unit and bool(_table_pct_unit_re.search(line_prefix)))
+        )
 
         if num_val in exempt_set and not _V3_STAT_COUNT_SUFFIX_RE.match(tail_s):
             continue
@@ -2373,18 +2573,23 @@ def verify_natural_report_dual_ledger(
         for lv, lu, _ in stat_ledger:
             if not _unit_compatible_for_v3(tok_unit, lu):
                 continue
-            if _numbers_match(num_val, lv, is_pct_token=is_pct, actual_unit=lu):
+            if _numbers_match(num_val, lv, is_pct_token=is_pct_or_pp, actual_unit=lu):
                 matched = True
                 break
-            # 支持绝对值差值在带"下降/跌落/骤降/暴跌/降幅/跌幅/劣化/退化"等减量动词后的自然正数书写（如 "下降了 7.21 dB" 匹配 signed_delta=-7.21 dB）
-            if num_val > 0 and lv < 0 and _numbers_match(-num_val, lv, is_pct_token=is_pct, actual_unit=lu):
-                prev_ctx = text[max(0, m.start() - 14) : m.start()]
-                if re.search(
-                    r"(?:下降|降低|跌落|衰减|下滑|减少|回落|骤降|暴跌|降幅|跌幅|劣化|退化|掉底|掉了|落差|缩减|低|少|差值|极差|波动|幅度)",
-                    prev_ctx,
-                ):
-                    matched = True
-                    break
+            # 支持绝对值差值在带"下降/跌落/损失/代价/缩水"等减量词或表格行首后的自然正数书写（如 "下降了 7.21 dB" / "| 吞吐损失 | 3640.02 |" 匹配 signed_delta<0）
+            if num_val > 0 and lv < 0 and _numbers_match(-num_val, lv, is_pct_token=is_pct_or_pp, actual_unit=lu):
+                immediate_prev = text[max(line_start, m.start() - 10) : m.start()]
+                if not _pos_verb_guard_re.search(immediate_prev):
+                    prev_ctx = text[max(line_start, m.start() - 28) : m.start()]
+                    after_unit_pos = m.end() + (mu.end() if mu else 0)
+                    after_unit_ctx = text[after_unit_pos : min(len(text), after_unit_pos + 12)]
+                    if (
+                        _neg_mag_prev_re.search(prev_ctx)
+                        or (is_table_row and _neg_mag_prev_re.search(line_prefix))
+                        or _neg_mag_tail_re.match(after_unit_ctx)
+                    ):
+                        matched = True
+                        break
         if matched:
             continue
 
@@ -2397,13 +2602,40 @@ def verify_natural_report_dual_ledger(
             ),
         )[:6]
         cand_preview = [f"{lbl}={lv:g}{lu}" for lv, lu, lbl in nearest_cands]
+
+        # V-72: 若未核验整数存在于 queried_entities 实体白名单桶中，给出格式纠偏提示（避免误导模型删除真实维度取值）
+        matched_entity_hints: list[str] = []
+        if not is_pct_or_pp and not tok_unit and num_val >= 0 and float(num_val).is_integer():
+            int_s = str(int(num_val))
+            seen_canons: set[str] = set()
+            for bk_nm, canon_nm in _entity_hint_bucket_order:
+                if canon_nm in seen_canons:
+                    continue
+                bvals = entity_buckets.get(bk_nm) or set()
+                if int_s in bvals:
+                    seen_canons.add(canon_nm)
+                    matched_entity_hints.append(f"{canon_nm}={int_s}")
+                    if len(matched_entity_hints) >= 2:
+                        break
+        if matched_entity_hints:
+            fix_instruction = (
+                f"数值 {raw_tok!r} 存在于实体白名单中但缺少实体前缀，"
+                f"若为实体编号请写为 {' / '.join(matched_entity_hints)}（请保留维度取值勿误删）；"
+                f"若为统计值请替换为引擎实测值（候选：{', '.join(cand_preview[:4])}）。"
+            )
+        else:
+            fix_instruction = (
+                f"数值 {raw_tok!r} 未在活跃真值账本中存在，请删除该无据数值或替换为引擎实测值"
+                f"（候选：{', '.join(cand_preview[:4])}）。"
+            )
+
         _add_diag(
             "UNVERIFIED_STAT_NUMBER",
             raw_tok,
             m.start(),
             m.end(),
             f"夹带未经 ActiveStatLedger 核验的统计数值: {raw_tok!r}",
-            f"数值 {raw_tok!r} 未在活跃真值账本中存在，请删除该无据数值或替换为引擎实测值（候选：{', '.join(cand_preview[:4])}）。",
+            fix_instruction,
             cand_preview,
         )
 
@@ -2502,6 +2734,30 @@ def verify_natural_report_dual_ledger(
             f"请将内部时间坐标 {mts.group(0)!r} 替换为原生整秒墙钟（HH:MM:SS）或无线帧/时隙（SFN/Slot）表述。",
         )
         break
+
+    # Pass 4e) BT-10: 禁止共变扫描报告拼写被排除的纯索引/单调坐标列名（除非用户原问句显式提及）
+    if forbidden_coordinate_cols:
+        q_low = q_str.lower()
+        clean_fcols = [
+            str(col).strip()
+            for col in forbidden_coordinate_cols
+            if str(col).strip() and str(col).strip().lower() not in q_low
+        ]
+        if clean_fcols:
+            _fcoord_re = re.compile(
+                r"\b(?:" + "|".join(re.escape(c) for c in clean_fcols) + r")\b",
+                re.IGNORECASE,
+            )
+            for mfc in _fcoord_re.finditer(text):
+                _add_diag(
+                    "FORBIDDEN_COORDINATE_COL",
+                    mfc.group(0),
+                    mfc.start(),
+                    mfc.end(),
+                    f"共变扫描报告严禁拼写被排除的纯索引/时间坐标列名 {mfc.group(0)!r}",
+                    f"请删除被排除坐标列名 {mfc.group(0)!r}，改为泛称“纯时间/行号索引坐标列”或仅陈述真实物理指标。",
+                )
+                break
 
     rendered = _render_claim_placeholders(text, claim_map) if _CLAIM_TAG_RE.search(text) else text
     is_valid = len(errors) == 0

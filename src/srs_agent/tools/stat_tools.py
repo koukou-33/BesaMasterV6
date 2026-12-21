@@ -28,7 +28,7 @@ from typing import Any, Literal, Sequence
 
 import duckdb
 
-from ..data.duckdb_session import open_session_duckdb
+from ..data.duckdb_session import open_session_duckdb, resolve_session_scs_khz
 from ..data.header_norm import ARRAY_COL_RE, sql_ident
 from ..data.metrics import (
     LINEAR_POWER_MAX_DBM,
@@ -1288,7 +1288,7 @@ def _exec_audit_confounders(
     group_a_raw = params.get("group_a_where")
     group_b_raw = params.get("group_b_where")
     group_col_raw = params.get("group_col")
-    target_metric_raw = params.get("target_metric") or params.get("metric_col")
+    target_metric_raw = params.get("target_metric") or params.get("metric_col") or params.get("target_col")
     cand_raw = params.get("candidate_confounders") or params.get("check_cols")
     strata_raw = params.get("strata_col")
     smd_threshold = float(params.get("smd_threshold", 0.25))
@@ -1506,6 +1506,86 @@ def _exec_audit_confounders(
             confounders_checked.append(col)
             confounder_details.append(detail)
 
+        def _resolve_aux_group_wheres(
+            aux_view: str,
+            aux_col_types: dict[str, str],
+        ) -> tuple[str | None, str | None]:
+            if view == aux_view:
+                return where_a, where_b
+            aux_wa: str | None = None
+            aux_wb: str | None = None
+            if group_a_raw and group_b_raw:
+                try:
+                    _wa = validate_where_fragment(str(group_a_raw), view=aux_view)
+                    _wb = validate_where_fragment(str(group_b_raw), view=aux_view)
+                    _ca = con.execute(f"SELECT COUNT(*) FROM {aux_view} WHERE ({_wa})").fetchone()
+                    _cb = con.execute(f"SELECT COUNT(*) FROM {aux_view} WHERE ({_wb})").fetchone()
+                    if _ca and _cb and int(_ca[0] or 0) > 0 and int(_cb[0] or 0) > 0:
+                        aux_wa, aux_wb = _wa, _wb
+                except Exception:
+                    aux_wa, aux_wb = None, None
+            if aux_wa is None or aux_wb is None:
+                aux_gcol: str | None = _resolve_col_name(str(group_col_raw), aux_col_types) if group_col_raw else None
+                if aux_gcol is None and "role_arm" in aux_col_types:
+                    try:
+                        _arms = [
+                            str(r[0])
+                            for r in con.execute(
+                                f"SELECT DISTINCT CAST(role_arm AS VARCHAR) FROM {aux_view} WHERE role_arm IS NOT NULL"
+                            ).fetchall()
+                        ]
+                        if "A" in _arms and "B" in _arms:
+                            aux_gcol = "role_arm"
+                    except Exception:
+                        pass
+                if aux_gcol is None and "dataset_id" in aux_col_types and len(dataset_ids) >= 2:
+                    aux_gcol = "dataset_id"
+                if aux_gcol:
+                    _gq = sql_ident(aux_gcol)
+                    try:
+                        _dvals = [
+                            str(r[0])
+                            for r in con.execute(
+                                f"SELECT DISTINCT CAST({_gq} AS VARCHAR) FROM {aux_view} WHERE {_gq} IS NOT NULL ORDER BY 1 LIMIT 8"
+                            ).fetchall()
+                        ]
+                        if "A" in _dvals and "B" in _dvals:
+                            _va, _vb = "A", "B"
+                        elif len(_dvals) >= 2:
+                            _va, _vb = _dvals[0], _dvals[1]
+                        else:
+                            _va, _vb = None, None
+                        if _va is not None and _vb is not None:
+                            aux_wa = validate_where_fragment(
+                                f"CAST({_gq} AS VARCHAR) = '{_va.replace(chr(39), chr(39) * 2)}'", view=aux_view
+                            )
+                            aux_wb = validate_where_fragment(
+                                f"CAST({_gq} AS VARCHAR) = '{_vb.replace(chr(39), chr(39) * 2)}'", view=aux_view
+                            )
+                    except Exception:
+                        aux_wa, aux_wb = None, None
+            return aux_wa, aux_wb
+
+        # V-72: 当在 L2 视图 (v_l2_537_valid / v_l2_537_tti) 上执行混杂审计且同库挂载 L1 时，
+        # 通过升级后的 v_segment_window (时间对齐 ASOF JOIN) 提前核查核心 L1 无线环境混杂因子 (preSinr/usrRsrp/srsUeNiDb)。
+        is_l2_view = view in ("v_l2_537_valid", "v_l2_537_tti")
+        seg_view = "v_segment_window"
+        seg_col_types: dict[str, str] = {}
+        seg_where_a: str | None = None
+        seg_where_b: str | None = None
+        if is_l2_view and _view_exists(con, "v_l1_srs_valid") and _view_exists(con, seg_view):
+            seg_col_types = _describe_view_cols(con, seg_view)
+            seg_where_a, seg_where_b = _resolve_aux_group_wheres(seg_view, seg_col_types)
+            if seg_where_a and seg_where_b:
+                for l1_cf in ("preSinr", "usrRsrp", "srsUeNiDb"):
+                    rc_seg = _resolve_col_name(l1_cf, seg_col_types)
+                    if rc_seg and not any(c.lower() == rc_seg.lower() for c in confounders_checked):
+                        det_seg = _audit_single_confounder(seg_view, seg_col_types, seg_where_a, seg_where_b, rc_seg)
+                        if det_seg is not None:
+                            det_seg["source_view"] = seg_view
+                            confounders_checked.append(rc_seg)
+                            confounder_details.append(det_seg)
+
         # 按失衡严重度降序排列（Python Timsort 稳定：精确并列时保留原序，确保 freqUserRbNum 精确并列时胜出）
         confounder_details.sort(key=lambda d: (1 if d["imbalanced"] else 0, round(float(d["_score"]), 4)), reverse=True)
         imbalanced_confounders = [d["column"] for d in confounder_details if d["imbalanced"]]
@@ -1523,6 +1603,8 @@ def _exec_audit_confounders(
         target_unit = ""
         strat_sample_size = n_total
         companion_l1_simpson: dict[str, Any] | None = None
+        l2_cross_strat_succeeded = False
+        strat_source_view = view
 
         # V-68 (W3-F1 T1): 无论是否传入了不可解析的跨层 target_metric（如在 L1 视图传 L2 指标），
         # 只要 real_target 为空且检出强弱场混杂因子失衡，即自动回退主 KPI 完成辛普森反转审计
@@ -1702,55 +1784,115 @@ def _exec_audit_confounders(
             target_is_dbm = _detect_is_dbm(rt, real_target, view, None)
             target_unit = _get_field_unit_safe(rt, real_target, view) or ("dBm" if target_is_dbm else "")
 
-            # V-68 (W3-F1 T1): 按 [请求 strata_col, *按失衡严重度排序的 imbalanced_confounders] 依次分层扫描；
-            # 任一候选触发辛普森反转即锁定该胜出分层列，杜绝单列盲区
-            strata_candidates: list[str] = []
-            seen_st: set[str] = set()
-            for sc in ([real_strata_req] if real_strata_req else []) + list(imbalanced_confounders):
-                if sc and sc in col_types and sc.lower() != real_target.lower() and sc.lower() not in seen_st:
-                    seen_st.add(sc.lower())
-                    strata_candidates.append(sc)
-            if not strata_candidates and confounders_checked:
-                for sc in confounders_checked:
-                    if sc in col_types and sc.lower() != real_target.lower():
+            # V-72: 当审计 L2 视图上的 L2 目标列且 L1 已挂载时，优先通过 v_segment_window
+            # 按时间对齐的 L1 preSinr（及用户指定的 L1 分层列）直接对请求的 L2 目标列执行分层对比，
+            # 保留 L2 目标列作为主 target_metric / strata_summary / stratified_diff_*！
+            if is_l2_view and seg_col_types and seg_where_a and seg_where_b:
+                seg_target = _resolve_col_name(real_target, seg_col_types)
+                if seg_target and _is_numeric_duckdb_type(seg_col_types[seg_target]):
+                    seg_strata_cands: list[str] = []
+                    seen_seg_s: set[str] = set()
+                    seg_req_s = _resolve_col_name(str(strata_raw), seg_col_types) if strata_raw else None
+                    for cand_s in (
+                        ([seg_req_s] if seg_req_s else [])
+                        + [_resolve_col_name(c, seg_col_types) for c in ("preSinr", "usrRsrp", "srsUeNiDb")]
+                        + [_resolve_col_name(c, seg_col_types) for c in imbalanced_confounders]
+                    ):
+                        if (
+                            cand_s
+                            and cand_s in seg_col_types
+                            and cand_s.lower() != seg_target.lower()
+                            and cand_s.lower() not in seen_seg_s
+                        ):
+                            seen_seg_s.add(cand_s.lower())
+                            seg_strata_cands.append(cand_s)
+
+                    seg_first: dict[str, Any] | None = None
+                    seg_win: dict[str, Any] | None = None
+                    for sc in seg_strata_cands:
+                        checked_strat_pairs.add((seg_view.lower(), sc.lower(), seg_target.lower()))
+                        res_seg = _run_stratified_check(seg_view, seg_col_types, seg_where_a, seg_where_b, seg_target, sc)
+                        if res_seg is None or not res_seg.get("strata_summary"):
+                            continue
+                        if seg_first is None:
+                            seg_first = res_seg
+                        if res_seg["simpson_reversal"]:
+                            seg_win = res_seg
+                            break
+                    chosen_seg = seg_win or seg_first
+                    if chosen_seg is not None:
+                        l2_cross_strat_succeeded = True
+                        strat_source_view = seg_view
+                        eff_strata_col = chosen_seg["strata_col"]
+                        target_unit = chosen_seg["target_unit"] or target_unit
+                        overall_diff_p50 = chosen_seg["overall_diff_p50"]
+                        overall_diff_mean = chosen_seg["overall_diff_mean"]
+                        stratified_diff_p50 = chosen_seg["stratified_diff_p50"]
+                        stratified_diff_mean = chosen_seg["stratified_diff_mean"]
+                        strata_summary = chosen_seg["strata_summary"]
+                        strat_sample_size = chosen_seg["n_total"]
+                        simpson_reversal = bool(chosen_seg["simpson_reversal"])
+                        if simpson_reversal:
+                            limitations.append(
+                                f"[SIMPSON_PARADOX] 跨层时间对齐({seg_view})检出 L2 目标指标 {real_target} "
+                                f"总体差值(P50={overall_diff_p50}, Mean={overall_diff_mean}) "
+                                f"与按 L1 {eff_strata_col} 分层加权差值(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) "
+                                "发生方向反转！严禁直接依据未分层总体均值下达优劣定论。"
+                            )
+
+            # 单视图分层扫描（非跨层 L2 或 v_segment_window 无有效匹配行时）
+            if not l2_cross_strat_succeeded:
+                # V-68 (W3-F1 T1): 按 [请求 strata_col, *按失衡严重度排序的 imbalanced_confounders] 依次分层扫描；
+                # 任一候选触发辛普森反转即锁定该胜出分层列，杜绝单列盲区
+                strata_candidates: list[str] = []
+                seen_st: set[str] = set()
+                for sc in ([real_strata_req] if real_strata_req else []) + list(imbalanced_confounders):
+                    if sc and sc in col_types and sc.lower() != real_target.lower() and sc.lower() not in seen_st:
+                        seen_st.add(sc.lower())
                         strata_candidates.append(sc)
+                if not strata_candidates and confounders_checked:
+                    for sc in confounders_checked:
+                        if sc in col_types and sc.lower() != real_target.lower():
+                            strata_candidates.append(sc)
+                            break
+
+                first_res: dict[str, Any] | None = None
+                winning_res: dict[str, Any] | None = None
+                for sc in strata_candidates:
+                    checked_strat_pairs.add((view.lower(), sc.lower(), real_target.lower()))
+                    res_sc = _run_stratified_check(view, col_types, where_a, where_b, real_target, sc)
+                    if res_sc is None:
+                        continue
+                    if first_res is None:
+                        first_res = res_sc
+                    if res_sc["simpson_reversal"]:
+                        winning_res = res_sc
                         break
 
-            first_res: dict[str, Any] | None = None
-            winning_res: dict[str, Any] | None = None
-            for sc in strata_candidates:
-                checked_strat_pairs.add((view.lower(), sc.lower(), real_target.lower()))
-                res_sc = _run_stratified_check(view, col_types, where_a, where_b, real_target, sc)
-                if res_sc is None:
-                    continue
-                if first_res is None:
-                    first_res = res_sc
-                if res_sc["simpson_reversal"]:
-                    winning_res = res_sc
-                    break
+                chosen_res = winning_res or first_res
+                if chosen_res is not None:
+                    eff_strata_col = chosen_res["strata_col"]
+                    target_unit = chosen_res["target_unit"] or target_unit
+                    overall_diff_p50 = chosen_res["overall_diff_p50"]
+                    overall_diff_mean = chosen_res["overall_diff_mean"]
+                    stratified_diff_p50 = chosen_res["stratified_diff_p50"]
+                    stratified_diff_mean = chosen_res["stratified_diff_mean"]
+                    strata_summary = chosen_res["strata_summary"]
+                    simpson_reversal = bool(chosen_res["simpson_reversal"])
+                    if simpson_reversal:
+                        limitations.append(
+                            f"[SIMPSON_PARADOX] 目标指标 {real_target} 总体差值(P50={overall_diff_p50}, Mean={overall_diff_mean}) "
+                            f"与按 {eff_strata_col} 分层加权差值(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) "
+                            "发生方向反转！严禁直接依据未分层总体均值下达优劣定论。"
+                        )
+                elif eff_strata_col is None and strata_candidates:
+                    eff_strata_col = strata_candidates[0]
 
-            chosen_res = winning_res or first_res
-            if chosen_res is not None:
-                eff_strata_col = chosen_res["strata_col"]
-                target_unit = chosen_res["target_unit"] or target_unit
-                overall_diff_p50 = chosen_res["overall_diff_p50"]
-                overall_diff_mean = chosen_res["overall_diff_mean"]
-                stratified_diff_p50 = chosen_res["stratified_diff_p50"]
-                stratified_diff_mean = chosen_res["stratified_diff_mean"]
-                strata_summary = chosen_res["strata_summary"]
-                simpson_reversal = bool(chosen_res["simpson_reversal"])
-                if simpson_reversal:
-                    limitations.append(
-                        f"[SIMPSON_PARADOX] 目标指标 {real_target} 总体差值(P50={overall_diff_p50}, Mean={overall_diff_mean}) "
-                        f"与按 {eff_strata_col} 分层加权差值(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) "
-                        "发生方向反转！严禁直接依据未分层总体均值下达优劣定论。"
-                    )
-            elif eff_strata_col is None and strata_candidates:
-                eff_strata_col = strata_candidates[0]
-
-        # V-70 (Issue 5 / W3-F1 T1): 无论当前审计视图是 L2、v_l1_ue_sounding_round 还是 v_l1_srs_valid（如传入非反转目标
-        # srsUeNiDb/usrRsrp/instBfSinrGain[0]），只要尚未检出辛普森反转且同库存在 v_l1_srs_valid，
-        # 自动执行伴随 L1 preSinr -> postSinrPerUe[0]（回退 postSinr / instBfSinrGain[0]）辛普森反转检查（已精确检查过同组合则跳过）。
+        # V-70 / V-72: 无论当前审计视图是 L2、v_l1_ue_sounding_round 还是 v_l1_srs_valid（如传入非反转目标
+        # srsUeNiDb/usrRsrp/instBfSinrGain[0] 或未反转的 L2 目标），只要尚未检出辛普森反转且同库存在 v_l1_srs_valid，
+        # 自动执行伴随 L1 preSinr -> postSinrPerUe[0]（回退 postSinr / instBfSinrGain[0]）辛普森反转检查；
+        # 当 L2 目标已完成跨层 L1 分层 (l2_cross_strat_succeeded=True) 时，严格仅写入 companion_l1_simpson，
+        # 绝不覆写主 target_metric / strata_summary / stratified_diff_*！
         if not simpson_reversal and _view_exists(con, "v_l1_srs_valid"):
             l1_view = "v_l1_srs_valid"
             l1_col_types = col_types if view == l1_view else _describe_view_cols(con, l1_view)
@@ -1775,54 +1917,7 @@ def _exec_audit_confounders(
             l1_where_a: str | None = None
             l1_where_b: str | None = None
             if not already_checked_exact and l1_pre_col and l1_target_col:
-                if view == l1_view:
-                    l1_where_a, l1_where_b = where_a, where_b
-                elif group_a_raw and group_b_raw:
-                    try:
-                        _wa = validate_where_fragment(str(group_a_raw), view=l1_view)
-                        _wb = validate_where_fragment(str(group_b_raw), view=l1_view)
-                        _ca = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wa})").fetchone()
-                        _cb = con.execute(f"SELECT COUNT(*) FROM {l1_view} WHERE ({_wb})").fetchone()
-                        if _ca and _cb and int(_ca[0] or 0) > 0 and int(_cb[0] or 0) > 0:
-                            l1_where_a, l1_where_b = _wa, _wb
-                    except Exception:
-                        l1_where_a, l1_where_b = None, None
-                if l1_where_a is None or l1_where_b is None:
-                    l1_gcol: str | None = _resolve_col_name(str(group_col_raw), l1_col_types) if group_col_raw else None
-                    if l1_gcol is None and "role_arm" in l1_col_types:
-                        try:
-                            _arms = [
-                                str(r[0])
-                                for r in con.execute(
-                                    f"SELECT DISTINCT CAST(role_arm AS VARCHAR) FROM {l1_view} WHERE role_arm IS NOT NULL"
-                                ).fetchall()
-                            ]
-                            if "A" in _arms and "B" in _arms:
-                                l1_gcol = "role_arm"
-                        except Exception:
-                            pass
-                    if l1_gcol is None and "dataset_id" in l1_col_types and len(dataset_ids) >= 2:
-                        l1_gcol = "dataset_id"
-                    if l1_gcol:
-                        _gq = sql_ident(l1_gcol)
-                        try:
-                            _dvals = [
-                                str(r[0])
-                                for r in con.execute(
-                                    f"SELECT DISTINCT CAST({_gq} AS VARCHAR) FROM {l1_view} WHERE {_gq} IS NOT NULL ORDER BY 1 LIMIT 8"
-                                ).fetchall()
-                            ]
-                            if "A" in _dvals and "B" in _dvals:
-                                _va, _vb = "A", "B"
-                            elif len(_dvals) >= 2:
-                                _va, _vb = _dvals[0], _dvals[1]
-                            else:
-                                _va, _vb = None, None
-                            if _va is not None and _vb is not None:
-                                l1_where_a = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_va.replace(chr(39), chr(39)*2)}'", view=l1_view)
-                                l1_where_b = validate_where_fragment(f"CAST({_gq} AS VARCHAR) = '{_vb.replace(chr(39), chr(39)*2)}'", view=l1_view)
-                        except Exception:
-                            l1_where_a, l1_where_b = None, None
+                l1_where_a, l1_where_b = _resolve_aux_group_wheres(l1_view, l1_col_types)
 
             if not already_checked_exact and l1_pre_col and l1_target_col and l1_where_a and l1_where_b:
                 l1_res = _run_stratified_check(l1_view, l1_col_types, l1_where_a, l1_where_b, l1_target_col, l1_pre_col)
@@ -1840,29 +1935,32 @@ def _exec_audit_confounders(
                         imbalanced_confounders.insert(0, l1_pre_col)
 
                     simpson_reversal = True
-                    eff_strata_col = l1_pre_col
-                    real_target = l1_target_col
-                    target_unit = l1_res["target_unit"]
-                    overall_diff_p50 = l1_res["overall_diff_p50"]
-                    overall_diff_mean = l1_res["overall_diff_mean"]
-                    stratified_diff_p50 = l1_res["stratified_diff_p50"]
-                    stratified_diff_mean = l1_res["stratified_diff_mean"]
-                    strata_summary = l1_res["strata_summary"]
-                    strat_sample_size = l1_res["n_total"]
                     companion_l1_simpson = {
                         "view": l1_view,
                         "target_metric": l1_target_col,
                         "strata_col": l1_pre_col,
-                        "overall_diff_p50": overall_diff_p50,
-                        "overall_diff_mean": overall_diff_mean,
-                        "stratified_diff_p50": stratified_diff_p50,
-                        "stratified_diff_mean": stratified_diff_mean,
+                        "overall_diff_p50": l1_res["overall_diff_p50"],
+                        "overall_diff_mean": l1_res["overall_diff_mean"],
+                        "stratified_diff_p50": l1_res["stratified_diff_p50"],
+                        "stratified_diff_mean": l1_res["stratified_diff_mean"],
+                        "strata_summary": l1_res["strata_summary"],
                         "n_total": l1_res["n_total"],
                     }
+                    if not l2_cross_strat_succeeded:
+                        eff_strata_col = l1_pre_col
+                        real_target = l1_target_col
+                        target_unit = l1_res["target_unit"]
+                        overall_diff_p50 = l1_res["overall_diff_p50"]
+                        overall_diff_mean = l1_res["overall_diff_mean"]
+                        stratified_diff_p50 = l1_res["stratified_diff_p50"]
+                        stratified_diff_mean = l1_res["stratified_diff_mean"]
+                        strata_summary = l1_res["strata_summary"]
+                        strat_sample_size = l1_res["n_total"]
+                        strat_source_view = l1_view
                     limitations.append(
                         f"[SIMPSON_PARADOX] 伴随 L1 ({l1_view}) 审计检出目标指标 {l1_target_col} 总体差值"
-                        f"(P50={overall_diff_p50}, Mean={overall_diff_mean}) 与按 {l1_pre_col} 分层加权差值"
-                        f"(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) 发生方向反转！"
+                        f"(P50={l1_res['overall_diff_p50']}, Mean={l1_res['overall_diff_mean']}) 与按 {l1_pre_col} 分层加权差值"
+                        f"(P50={l1_res['stratified_diff_p50']}, Mean={l1_res['stratified_diff_mean']}) 发生方向反转！"
                         "严禁直接依据未分层总体均值下达优劣定论。"
                     )
 
@@ -1874,6 +1972,7 @@ def _exec_audit_confounders(
     audit_event = {
         "op": "audit_confounders",
         "view": view,
+        "strat_source_view": strat_source_view,
         "confounders_checked": confounders_checked,
         "imbalanced_confounders": imbalanced_confounders,
         "simpson_reversal": simpson_reversal,
@@ -1889,6 +1988,8 @@ def _exec_audit_confounders(
     summary_dict: dict[str, Any] = {
         "op": "audit_confounders",
         "view": view,
+        "strat_source_view": strat_source_view,
+        "cross_layer_l2_stratified": l2_cross_strat_succeeded,
         "n_a": n_a_total,
         "n_b": n_b_total,
         "target_metric": real_target,
@@ -4174,11 +4275,13 @@ def _exec_domain_workflow(
                 )
             avail = set(_describe_view_cols(con, "v_l1_srs_valid").keys())
             m0 = next((x for x in metrics_list if x in avail), metrics_list[0])
+            session_scs = resolve_session_scs_khz(rt.db, con, dataset_ids, meta)
             cp = scan_changepoints(
                 con,
                 m0,
                 dataset_id=dataset_ids[0] if dataset_ids else None,
                 available_cols=avail,
+                scs_khz=session_scs,
                 actual_time_range=meta.get("actual_time_range"),
             )
             if m0 in avail and "radio_slot" in avail:
@@ -4191,6 +4294,7 @@ def _exec_domain_workflow(
                         available_cols=avail,
                         sentinels=sentinels_map.get(m0),
                         drill_level=DrillLevel.RESOURCE,
+                        scs_khz=session_scs,
                         changepoint_markers=cp.get("clustered_events") or cp.get("changepoints") or None,
                     )
                     cp_where_charts.append(
@@ -4500,6 +4604,7 @@ def _exec_domain_workflow(
                 """
             ).fetchall()
             labels_cli = rt.get_dataset_labels(dataset_ids, mounts)
+            session_scs = resolve_session_scs_khz(rt.db, con, dataset_ids, meta)
             if rm in avail and "radio_slot" in avail:
                 try:
                     sc_spec = build_scatter_chart_spec(
@@ -4510,6 +4615,7 @@ def _exec_domain_workflow(
                         available_cols=avail,
                         sentinels=sentinels_map.get(rm),
                         drill_level=DrillLevel.RESOURCE,
+                        scs_khz=session_scs,
                     )
                     cli_where_charts.append(
                         _register_workflow_chart_spec(
@@ -4536,6 +4642,7 @@ def _exec_domain_workflow(
                         dataset_labels=labels_cli,
                         available_cols=avail,
                         drill_level=DrillLevel.SYM_RB,
+                        scs_khz=session_scs,
                         agg_func="p50",
                         metric_unit=m_unit,
                     )

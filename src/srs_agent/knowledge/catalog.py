@@ -568,7 +568,12 @@ class KnowledgeCatalog:
         if cfg is None:
             # 常见命名兜底（如自定义长尾指标或未入字典列）
             low = base_no_dup.lower()
-            if any(tok in low for tok in ("ni", "noise", "interf", "bler", "nack", "delay")):
+            if (
+                "spread" in low
+                or "_diff" in low
+                or low.endswith("diff")
+                or any(tok in low for tok in ("ni", "noise", "interf", "bler", "nack", "delay"))
+            ):
                 cfg = {
                     "better_direction": "LOWER_IS_BETTER",
                     "ab_deadband": 1.0,

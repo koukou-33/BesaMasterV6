@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from ..data.duckdb_session import bind_primary_metric_view, open_session_duckdb
+from ..data.duckdb_session import bind_primary_metric_view, open_session_duckdb, resolve_session_scs_khz
 from ..data.waveform import (
     analyze_metric_coupling,
     extract_6d_waveform_profile,
@@ -93,6 +93,8 @@ def run_analyze_series(
         if meta.get("actual_time_range"):
             summary_dict["actual_time_range"] = meta["actual_time_range"]
         ds_target = dataset_ids[0] if dataset_ids else None
+        session_scs = resolve_session_scs_khz(rt.db, con, [ds_target] if ds_target else dataset_ids, meta)
+        summary_dict["scs_khz"] = session_scs
 
         if active_src == "none":
             limitations.append("当前会话未挂载可读 L1 SRS 或 L2 537 数据，无法执行时序分析")
@@ -139,6 +141,7 @@ def run_analyze_series(
                     m,
                     dataset_id=ds_target,
                     available_cols=avail,
+                    scs_khz=session_scs,
                     actual_time_range=meta.get("actual_time_range"),
                 )
                 summary_dict["changepoint_scan"] = cp
@@ -334,6 +337,7 @@ def run_analyze_series(
                     available_cols=avail,
                     dataset_id=ds_target,
                     event_anchor=event_anchor,
+                    scs_khz=session_scs,
                     peer_cell=peer_cell,
                     focus_metrics=focus_metrics,
                     focus_arrays=focus_arrays,
@@ -453,9 +457,7 @@ def run_analyze_series(
                     highlights = f"以 {anchor} 为锚点全表扫描 {coup['scanned_metric_count']} 个数值指标，事件窗内未发现显著跟随跳变指标（平稳对照：{st_names}）{extra_txt}"
             elif len(valid) >= 2:
                 mx, my = valid[0], valid[1]
-                ds_obj = rt.db.get_dataset(ds_target) if ds_target else None
-                scs_khz = int(getattr(ds_obj, "scs_khz", 30) or 30)
-                coup = analyze_metric_coupling(con, mx, my, dataset_id=ds_target, scs_khz=scs_khz)
+                coup = analyze_metric_coupling(con, mx, my, dataset_id=ds_target, scs_khz=session_scs)
                 summary_dict["coupling"] = coup
                 row_count = int(coup["paired_samples"])
                 ux = _sanitize_display_unit(rt.catalog.get_field_unit(mx, active_src))

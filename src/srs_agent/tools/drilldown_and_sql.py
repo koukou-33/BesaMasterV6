@@ -208,11 +208,12 @@ _ENTITY_BUCKET_COL_MAP: dict[str, tuple[str, ...]] = {
     "ambr": ("ambr",),
     "resourceId": ("resourceid", "res_id"),
     "bwpId": ("bwpid", "bwp_id", "bwp"),
-    "symIdx": ("symidx", "sym_idx"),
+    "symIdx": ("symidx", "sym_idx", "uesympos"),
     "ktcIdx": ("ktcidx", "ktc_idx", "ktctype", "combidx"),
     "wall_time_hms": ("wall_time_hms", "uwtime", "wall_time", "start_time", "end_time", "switch_time", "jump_time"),
     "frmNum": ("frmnum", "sfn", "frame_num"),
-    "radio_slot": ("radio_slot", "slotid", "slotidx", "slot"),
+    "slot_in_frame": ("slot_in_frame",),
+    "radio_slot": ("radio_slot", "slotid", "slotidx", "slot", "subfrmnum"),
     "tti": ("tti", "uwtticnt1"),
     "file_row_id": ("file_row_id", "record_id", "row_id"),
 }
@@ -388,9 +389,37 @@ def _infer_sql_column_unit(col_k: str, val: Any, *, catalog: Any | None = None) 
     return ""
 
 
+_TIME_WINDOW_COL_NAMES: tuple[str, ...] = (
+    "period",
+    "window",
+    "time_window",
+    "phase",
+    "stage",
+    "segment",
+    "time_seg",
+    "half",
+    "win",
+)
+
+
+def _extract_time_window_val(row: dict[str, Any]) -> str | None:
+    """提取行内显式时间窗/阶段列名对应的标签（如 period='after' / window='正常窗'）。"""
+    for tw_k in _TIME_WINDOW_COL_NAMES:
+        for rk, rv in row.items():
+            if str(rk).lower() == tw_k and rv is not None and str(rv).strip():
+                return str(rv).strip()
+    return None
+
+
 def _extract_chinese_group_tag(row: dict[str, Any]) -> str:
-    """从 SQL 分组行中提取规范中文分组前缀（如 [101_1小区] / [AMBR=1000] / [资源2]）。"""
+    """从 SQL 分组行中提取规范中文分组前缀（如 [101_1小区] / [AMBR=1000] / [after · 资源2]）。"""
     parts: list[str] = []
+    tw_val = _extract_time_window_val(row)
+    has_tw = bool(tw_val)
+    if tw_val:
+        parts.append(tw_val)
+    max_parts = 3 if has_tw else 2
+    row_ci = {str(rk).lower(): rv for rk, rv in row.items()}
     for gk, prefix in (
         ("role_arm", ""),
         ("cell_key", "小区"),
@@ -405,15 +434,16 @@ def _extract_chinese_group_tag(row: dict[str, Any]) -> str:
         ("grp", ""),
         ("regime", ""),
     ):
-        if gk in row and row[gk] is not None and str(row[gk]).strip():
-            v = str(row[gk]).strip()
+        rv = row.get(gk) if gk in row else row_ci.get(gk.lower())
+        if rv is not None and str(rv).strip():
+            v = str(rv).strip()
             if gk in ("cell_key", "logicCellId"):
                 parts.append(f"{v}小区")
             elif prefix:
                 parts.append(f"{prefix}{v}")
             else:
                 parts.append(v)
-            if len(parts) >= 2:
+            if len(parts) >= max_parts:
                 break
     return f"[{' · '.join(parts)}] " if parts else ""
 
@@ -493,7 +523,7 @@ def extract_queried_entity_whitelist(
                 continue
             bname = col_to_bucket.get(str(ck).lower())
             if not bname:
-                # 兼容别名列如 start_wall_time / jump_sfn / top_crnti
+                # 兼容别名列如 start_wall_time / jump_sfn / top_crnti / uesympos / slot_in_frame
                 ck_low = str(ck).lower()
                 if "crnti" in ck_low:
                     bname = "crnti"
@@ -505,6 +535,10 @@ def extract_queried_entity_whitelist(
                     bname = "resourceId"
                 elif "cell_key" in ck_low or "logiccellid" in ck_low:
                     bname = "cell_key"
+                elif "uesympos" in ck_low or "symidx" in ck_low:
+                    bname = "symIdx"
+                elif "slot_in_frame" in ck_low:
+                    bname = "slot_in_frame"
                 else:
                     continue
 
@@ -528,6 +562,13 @@ def extract_queried_entity_whitelist(
             if sv not in b_seen:
                 b_seen.add(sv)
                 cur.append(val_norm)
+            # slot_in_frame 保持独立低基数桶（供 Pass 2f-ii 统计 "2 个时隙"），同时镜像写入 radio_slot 供 Pass 2f 放行
+            if bname == "slot_in_frame":
+                rs_cur = buckets.setdefault("radio_slot", [])
+                rs_seen = seen.setdefault("radio_slot", set())
+                if sv not in rs_seen and len(rs_cur) < max_per_bucket:
+                    rs_seen.add(sv)
+                    rs_cur.append(val_norm)
             # cell_key 形如 "1_101" / "101_1" 时同时登记底层小区编号，便于放行前置实体名 "101小区"
             if bname == "cell_key" and "_" in sv:
                 for part in sv.split("_"):
@@ -538,11 +579,19 @@ def extract_queried_entity_whitelist(
 
 
 _BEFORE_LABEL_RE = re.compile(
-    r"(?:^|[\s_\-\[（(])(?:before|pre|w_ref|ref|baseline|arm\s*a|a组|a臂|正常|基线|突变前|变点前|跳变前|前段|前半|前窗|之前|阶段1|第1段)(?:$|[\s_\-\]）)])",
+    r"(?:^|[\s_\-\[（(·])"
+    r"(?:before|pre|w_ref|ref|baseline|arm\s*a|a组|a臂|"
+    r"正常窗|正常基线窗|基线窗|正常|基线|"
+    r"劣化前|异常前|突变前|变点前|跳变前|t0\s*前|t0\s*之前|前段|前半|前窗|之前|阶段1|第1段)"
+    r"(?:$|[\s_\-\]）)·])",
     re.IGNORECASE,
 )
 _AFTER_LABEL_RE = re.compile(
-    r"(?:^|[\s_\-\[（(])(?:after|post|w_anom|anom|anomaly|arm\s*b|b组|b臂|异常|劣化|突变后|变点后|跳变后|后段|后半|后窗|之后|阶段2|第2段)(?:$|[\s_\-\]）)])",
+    r"(?:^|[\s_\-\[（(·])"
+    r"(?:after|post|w_anom|anom|anomaly|arm\s*b|b组|b臂|"
+    r"异常窗|异常劣化窗|劣化窗|异常|劣化|"
+    r"劣化后|异常后|突变后|变点后|跳变后|t0\s*后|t0\s*之后|后段|后半|后窗|之后|阶段2|第2段)"
+    r"(?:$|[\s_\-\]）)·])",
     re.IGNORECASE,
 )
 _ORDER_TIME_COL_HINTS: tuple[str, ...] = (
@@ -550,15 +599,37 @@ _ORDER_TIME_COL_HINTS: tuple[str, ...] = (
     "first_time", "wall_time_hms", "min_wall_time", "min_sfn", "frmnum", "sfn",
 )
 
+_DELTA_PAIR_ENTITY_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("resourceId", ("resourceid", "res_id")),
+    ("cell_key", ("cell_key", "logiccellid", "cellid", "cell_id")),
+    ("crnti", ("crnti", "ue_crnti", "user_crnti")),
+)
+
+
+def _extract_row_entity_signature(row: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    """提取行内关键实体键签名 (resourceId / cell_key / crnti)，用于时间窗对比时严格限定同实体配对。"""
+    sig: list[tuple[str, str]] = []
+    row_ci = {str(rk).lower(): rv for rk, rv in row.items()}
+    for canon, aliases in _DELTA_PAIR_ENTITY_KEYS:
+        for al in aliases:
+            if al in row_ci and row_ci[al] is not None and str(row_ci[al]).strip():
+                v = row_ci[al]
+                sv = str(int(v)) if (isinstance(v, float) and v.is_integer()) else str(v).strip()
+                sig.append((canon, sv))
+                break
+    return tuple(sig)
+
 
 def _extract_row_order_label(row: dict[str, Any], idx: int) -> str:
+    tw = _extract_time_window_val(row)
+    if tw:
+        return tw
     tag = _extract_chinese_group_tag(row).strip("[] ")
     if tag:
         return tag
-    for k in ("period", "window", "time_window", "phase", "stage", "segment", "time_seg", "half", "win", "label"):
-        for rk, rv in row.items():
-            if str(rk).lower() == k and rv is not None and str(rv).strip():
-                return str(rv).strip()
+    for rk, rv in row.items():
+        if str(rk).lower() == "label" and rv is not None and str(rv).strip():
+            return str(rv).strip()
     return f"组{idx + 1}"
 
 
@@ -614,7 +685,8 @@ def build_small_group_auto_deltas(
     """小分组（2..12 行）同列成对差值自动预注册（Verifier 3.0 Pass 3）：
     严格在同一数值指标列的不同分组行间计算 `b - a` 与 `|b - a|`（严禁跨列相减），
     原列量纲为 `dBm` 时差值量纲自动转为 `dB`，`%` 转为 `pp`；
-    自动按 `before->after` / `Arm A->Arm B` / 行内时间戳正向定向，避免 SQL 字典序 `'after' < 'before'` 颠倒极性。
+    自动按 `before->after` / `Arm A->Arm B` / 行内时间戳正向定向，避免 SQL 字典序 `'after' < 'before'` 颠倒极性；
+    当结果同时包含实体键（resourceId/cell_key/crnti）与多时间窗标签时，严格仅在同实体行间计算有序差值。
     """
     if not isinstance(rows, list) or not (2 <= len(rows) <= max_group_rows):
         return []
@@ -626,6 +698,14 @@ def build_small_group_auto_deltas(
     skip_lower = _AUTO_CLAIM_SKIP_COLS_LOWER | entity_cols_lower | _SAMPLE_SIZE_COL_NAMES
 
     row_labels = [_extract_row_order_label(r, idx) for idx, r in enumerate(clean_rows)]
+    row_display_labels = [
+        _extract_chinese_group_tag(r).strip("[] ") or row_labels[idx]
+        for idx, r in enumerate(clean_rows)
+    ]
+    row_tw_vals = [_extract_time_window_val(r) for r in clean_rows]
+    distinct_tw_vals = {tw.lower() for tw in row_tw_vals if tw}
+    row_entity_sigs = [_extract_row_entity_signature(r) for r in clean_rows]
+    enforce_same_entity = len(distinct_tw_vals) >= 2 and any(bool(es) for es in row_entity_sigs)
 
     all_cols: list[str] = []
     seen_c: set[str] = set()
@@ -666,6 +746,15 @@ def build_small_group_auto_deltas(
             idx_a, va = col_vals[pos_a]
             for pos_b in range(pos_a + 1, len(col_vals)):
                 idx_b, vb = col_vals[pos_b]
+                if enforce_same_entity:
+                    if row_entity_sigs[idx_a] != row_entity_sigs[idx_b]:
+                        continue
+                    if (
+                        row_tw_vals[idx_a] is not None
+                        and row_tw_vals[idx_b] is not None
+                        and row_tw_vals[idx_a].lower() == row_tw_vals[idx_b].lower()
+                    ):
+                        continue
                 is_ordered, should_swap = _resolve_ordered_pair(
                     clean_rows[idx_a], row_labels[idx_a], clean_rows[idx_b], row_labels[idx_b]
                 )
@@ -678,8 +767,8 @@ def build_small_group_auto_deltas(
                 deltas.append(
                     {
                         "column": col_k,
-                        "group_a": row_labels[idx_a_eff],
-                        "group_b": row_labels[idx_b_eff],
+                        "group_a": row_display_labels[idx_a_eff],
+                        "group_b": row_display_labels[idx_b_eff],
                         "val_a": round(va_eff, 4),
                         "val_b": round(vb_eff, 4),
                         "signed_delta": signed,
@@ -1533,6 +1622,30 @@ def run_safe_sql_tool(
 
     queried_entity_whitelist = extract_queried_entity_whitelist(rows)
     auto_derived_deltas = build_small_group_auto_deltas(sql_rows_for_summary, catalog=rt.catalog)
+    if len(sql_rows_for_summary) == 1 and isinstance(sql_rows_for_summary[0], dict):
+        row0 = sql_rows_for_summary[0]
+        for col_k, val in row0.items():
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                continue
+            col_low = str(col_k).lower()
+            if (
+                any(tok in col_low for tok in ("_delta", "delta_", "_diff", "diff_"))
+                and col_low not in _AUTO_CLAIM_SKIP_COLS_LOWER
+                and not is_internal_time_align_col(col_k, val)
+            ):
+                fv = float(val)
+                if fv == fv and abs(fv) < 1e15:
+                    u_s = _infer_sql_column_unit(col_k, val, catalog=rt.catalog)
+                    auto_derived_deltas.append(
+                        {
+                            "column": str(col_k),
+                            "signed_delta": round(fv, 4),
+                            "abs_delta": round(abs(fv), 4),
+                            "unit": u_s,
+                            "source_unit": u_s,
+                            "is_ordered_transition": False,
+                        }
+                    )
 
     for i, row in enumerate(sql_rows_for_summary):
         if not isinstance(row, dict):
