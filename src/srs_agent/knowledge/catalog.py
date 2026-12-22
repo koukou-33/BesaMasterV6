@@ -8,6 +8,42 @@ from typing import Any
 
 import yaml
 
+_PLACEHOLDER_ZH_NAMES: frozenset[str] = frozenset(
+    {"tbd", "todo", "unknown", "none", "null", "n/a", "-"}
+)
+_SIMPLE_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _clean_zh_name(zh_name: str | None) -> str:
+    """清洗字段中文名，剥离空白与占位符（TBD/TODO/unknown/none/null/n/a/-）。"""
+    s = str(zh_name or "").strip()
+    if not s or s.lower() in _PLACEHOLDER_ZH_NAMES:
+        return ""
+    return s
+
+
+def sql_col_ref(col: str) -> str:
+    """安全格式化 SQL 列引用：含 `[`、`]`、空格、连字符或非 `[A-Za-z0-9_]` 字符时自动双引号包裹（防重复加引号）。"""
+    s = str(col or "").strip()
+    if not s:
+        return s
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s
+    if _SIMPLE_SQL_IDENT_RE.match(s):
+        return s
+    return '"' + s.replace('"', '""') + '"'
+
+
+def fmt_col_zh(col: str, zh_name: str | None = None, *, is_unmapped: bool = False) -> str:
+    """格式化列名+中文名展示文本：未入典列渲染 `col（未入典列）`，有效中文名且与列名不同时渲染 `col（zh）`，否则仅返回 `col`。"""
+    c = str(col or "").strip()
+    if is_unmapped:
+        return f"{c}（未入典列）" if c else ""
+    zh = _clean_zh_name(zh_name)
+    if zh and zh.lower() != c.lower():
+        return f"{c}（{zh}）"
+    return c
+
 
 class KnowledgeCatalog:
     """加载并缓存 knowledge_assets/ 下的本体、分源字段字典与特性文档。"""
@@ -288,7 +324,7 @@ class KnowledgeCatalog:
         return {
             "field": field_name,
             "status": str(meta.get("status") or "UNMAPPED_FIELD"),
-            "zh_name": str(meta.get("zh_name") or ""),
+            "zh_name": _clean_zh_name(meta.get("zh_name")),
             "physical_role": str(meta.get("physical_role") or ""),
             "data_level": str(meta.get("data_level") or ""),
             "unit": str(meta.get("unit") or ""),
@@ -368,8 +404,8 @@ class KnowledgeCatalog:
                 al_s = str(al).strip()
                 if al_s:
                     candidates.append((al_s, fname, 1))
-            zh = str(meta.get("zh_name") or "").strip()
-            if zh and zh.upper() != "TBD":
+            zh = _clean_zh_name(meta.get("zh_name"))
+            if zh:
                 zh_core = re.split(r"[（(]", zh)[0].strip()
                 if len(zh_core) >= 2:
                     candidates.append((zh_core, fname, 2))
@@ -746,9 +782,7 @@ class KnowledgeCatalog:
         if meta is None and source_type != "l2_537":
             meta = self.get_field_meta(field_name, "l2_537")
         meta = meta or {}
-        zh = str(meta.get("zh_name") or "").strip()
-        if zh.lower() in {"tbd", "todo", "unknown", "none", "null", "n/a"}:
-            zh = ""
+        zh = _clean_zh_name(meta.get("zh_name"))
         return {
             "field": field_name,
             "zh_name": zh or field_name,

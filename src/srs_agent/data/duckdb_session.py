@@ -1553,8 +1553,9 @@ def _mount_focus_cohort_views(
                 narrow_sql = build_narrow_recipe_select_sql(base_rec, needed)
                 cnt_row = con.execute(f"SELECT COUNT(*) FROM ({narrow_sql}) AS __fc WHERE {eff_where}").fetchone()
                 row_cnt = int(cnt_row[0] or 0) if cnt_row else 0
-            except Exception:
-                row_cnt = None
+            except Exception as exc:
+                meta["focus_cohort_warning"] = str(exc)
+                return
         if "v_focus_cohort" not in avail_views:
             avail_views.append("v_focus_cohort")
         if has_l1 and has_l2 and "v_focus_segment_window" not in avail_views:
@@ -1571,71 +1572,74 @@ def _mount_focus_cohort_views(
             meta["focus_cohort_columns"] = list(base_cols)
         return
 
-    # 完整视图模式：挂载零拷贝 TEMP VIEW `v_focus_cohort` 与（双层挂载时）`v_focus_segment_window`
-    con.execute(f"CREATE OR REPLACE TEMP VIEW v_focus_cohort AS SELECT * FROM {base_view} WHERE {eff_where};")
-    fc_cnt_row = con.execute("SELECT COUNT(*) FROM v_focus_cohort").fetchone()
-    fc_rows = int(fc_cnt_row[0] or 0) if fc_cnt_row else 0
-    fc_cols = [str(r[0]) for r in con.execute("DESCRIBE v_focus_cohort").fetchall()]
-    fc_cols_low = {c.lower() for c in fc_cols}
+    # 完整视图模式：挂载零拷贝 TEMP VIEW `v_focus_cohort` 与（双层挂载时）`v_focus_segment_window`（fail-soft）
+    try:
+        con.execute(f"CREATE OR REPLACE TEMP VIEW v_focus_cohort AS SELECT * FROM {base_view} WHERE {eff_where};")
+        fc_cnt_row = con.execute("SELECT COUNT(*) FROM v_focus_cohort").fetchone()
+        fc_rows = int(fc_cnt_row[0] or 0) if fc_cnt_row else 0
+        fc_cols = [str(r[0]) for r in con.execute("DESCRIBE v_focus_cohort").fetchall()]
+        fc_cols_low = {c.lower() for c in fc_cols}
 
-    if "v_focus_cohort" not in avail_views:
-        avail_views.append("v_focus_cohort")
-    meta["focus_cohort_rows"] = fc_rows
-    meta["focus_cohort_columns"] = fc_cols
-    meta["focus_cohort_recipe"] = {
-        **recipe_dict,
-        "base_view": base_view,
-        "where_sql": clean_where,
-        "row_count": fc_rows,
-    }
+        if "v_focus_cohort" not in avail_views:
+            avail_views.append("v_focus_cohort")
+        meta["focus_cohort_rows"] = fc_rows
+        meta["focus_cohort_columns"] = fc_cols
+        meta["focus_cohort_recipe"] = {
+            **recipe_dict,
+            "base_view": base_view,
+            "where_sql": clean_where,
+            "row_count": fc_rows,
+        }
 
-    if has_l1 and has_l2 and "v_segment_window" in avail_views:
-        sw_cols = [str(r[0]) for r in con.execute("DESCRIBE v_segment_window").fetchall()]
-        sw_cols_low = {c.lower() for c in sw_cols}
-        direct_sw = base_view == "v_segment_window"
-        if not direct_sw:
-            try:
-                ref_plan = analyze_and_validate_readonly_sql(
-                    f"SELECT 1 FROM {base_view} WHERE {eff_where}",
-                    enforce_dbm_guard=False,
+        if has_l1 and has_l2 and "v_segment_window" in avail_views:
+            sw_cols = [str(r[0]) for r in con.execute("DESCRIBE v_segment_window").fetchall()]
+            sw_cols_low = {c.lower() for c in sw_cols}
+            direct_sw = base_view == "v_segment_window"
+            if not direct_sw:
+                try:
+                    ref_plan = analyze_and_validate_readonly_sql(
+                        f"SELECT 1 FROM {base_view} WHERE {eff_where}",
+                        enforce_dbm_guard=False,
+                    )
+                    ref_cols = set(ref_plan.referenced_columns)
+                    direct_sw = bool(ref_cols) and all(c.lower() in sw_cols_low for c in ref_cols)
+                except Exception:
+                    direct_sw = False
+
+            if direct_sw:
+                con.execute(
+                    f"CREATE OR REPLACE TEMP VIEW v_focus_segment_window AS "
+                    f"SELECT * FROM v_segment_window WHERE {eff_where};"
                 )
-                ref_cols = set(ref_plan.referenced_columns)
-                direct_sw = bool(ref_cols) and all(c.lower() in sw_cols_low for c in ref_cols)
-            except Exception:
-                direct_sw = False
+            else:
+                join_preds: list[str] = []
+                if "dataset_id" in fc_cols_low and "dataset_id" in sw_cols_low:
+                    join_preds.append("sw.dataset_id = fc.dataset_id")
+                if "cell_key" in fc_cols_low and "cell_key" in sw_cols_low:
+                    join_preds.append("sw.cell_key = fc.cell_key")
+                if "crnti" in fc_cols_low and "crnti" in sw_cols_low:
+                    join_preds.append("TRIM(CAST(sw.crnti AS VARCHAR)) = TRIM(CAST(fc.crnti AS VARCHAR))")
+                if key_grain not in ("ue", "crnti"):
+                    if base_view.startswith("v_l1") and "ts_epoch_ms" in fc_cols_low and "l1_ts_epoch_ms" in sw_cols_low:
+                        join_preds.append("(sw.l1_ts_epoch_ms IS NOT NULL AND sw.l1_ts_epoch_ms = fc.ts_epoch_ms)")
+                    elif base_view.startswith("v_l2") and "ts_epoch_ms" in fc_cols_low and "ts_epoch_ms" in sw_cols_low:
+                        join_preds.append("(sw.ts_epoch_ms IS NOT NULL AND sw.ts_epoch_ms = fc.ts_epoch_ms)")
+                where_join = " AND ".join(join_preds) if join_preds else "TRUE"
+                con.execute(
+                    f"CREATE OR REPLACE TEMP VIEW v_focus_segment_window AS "
+                    f"SELECT sw.* FROM v_segment_window sw "
+                    f"WHERE EXISTS (SELECT 1 FROM v_focus_cohort fc WHERE {where_join});"
+                )
 
-        if direct_sw:
-            con.execute(
-                f"CREATE OR REPLACE TEMP VIEW v_focus_segment_window AS "
-                f"SELECT * FROM v_segment_window WHERE {eff_where};"
-            )
-        else:
-            join_preds: list[str] = []
-            if "dataset_id" in fc_cols_low and "dataset_id" in sw_cols_low:
-                join_preds.append("sw.dataset_id = fc.dataset_id")
-            if "cell_key" in fc_cols_low and "cell_key" in sw_cols_low:
-                join_preds.append("sw.cell_key = fc.cell_key")
-            if "crnti" in fc_cols_low and "crnti" in sw_cols_low:
-                join_preds.append("TRIM(CAST(sw.crnti AS VARCHAR)) = TRIM(CAST(fc.crnti AS VARCHAR))")
-            if key_grain not in ("ue", "crnti"):
-                if base_view.startswith("v_l1") and "ts_epoch_ms" in fc_cols_low and "l1_ts_epoch_ms" in sw_cols_low:
-                    join_preds.append("(sw.l1_ts_epoch_ms IS NOT NULL AND sw.l1_ts_epoch_ms = fc.ts_epoch_ms)")
-                elif base_view.startswith("v_l2") and "ts_epoch_ms" in fc_cols_low and "ts_epoch_ms" in sw_cols_low:
-                    join_preds.append("(sw.ts_epoch_ms IS NOT NULL AND sw.ts_epoch_ms = fc.ts_epoch_ms)")
-            where_join = " AND ".join(join_preds) if join_preds else "TRUE"
-            con.execute(
-                f"CREATE OR REPLACE TEMP VIEW v_focus_segment_window AS "
-                f"SELECT sw.* FROM v_segment_window sw "
-                f"WHERE EXISTS (SELECT 1 FROM v_focus_cohort fc WHERE {where_join});"
-            )
+            sw_cnt_row = con.execute("SELECT COUNT(*) FROM v_focus_segment_window").fetchone()
+            meta["focus_segment_window_rows"] = int(sw_cnt_row[0] or 0) if sw_cnt_row else 0
+            meta["focus_segment_window_columns"] = sw_cols
+            if "v_focus_segment_window" not in avail_views:
+                avail_views.append("v_focus_segment_window")
 
-        sw_cnt_row = con.execute("SELECT COUNT(*) FROM v_focus_segment_window").fetchone()
-        meta["focus_segment_window_rows"] = int(sw_cnt_row[0] or 0) if sw_cnt_row else 0
-        meta["focus_segment_window_columns"] = sw_cols
-        if "v_focus_segment_window" not in avail_views:
-            avail_views.append("v_focus_segment_window")
-
-    meta["available_views"] = avail_views
+        meta["available_views"] = avail_views
+    except Exception as exc:
+        meta["focus_cohort_warning"] = str(exc)
 
 
 @contextmanager
@@ -1657,6 +1661,8 @@ def open_session_duckdb(
     l1_main_paths: list[str] = []
     l1_arr_paths: list[str] = []
     l2_main_paths: list[str] = []
+    l1_ds_ids: set[str] = set()
+    l2_ds_ids: set[str] = set()
     file_map: dict[str, str] = {}
 
     for did in dataset_ids:
@@ -1669,9 +1675,11 @@ def open_session_duckdb(
             if sf["source_type"] == "l2_537":
                 if mp and Path(mp).exists():
                     l2_main_paths.append(mp)
+                    l2_ds_ids.add(did)
             else:
                 if mp and Path(mp).exists():
                     l1_main_paths.append(mp)
+                    l1_ds_ids.add(did)
                 if ap and Path(ap).exists():
                     l1_arr_paths.append(ap)
 
@@ -1997,6 +2005,18 @@ def open_session_duckdb(
             l2_read_src_sql = (
                 f"read_parquet({l2_plist})" if len(l2_main_paths) == 1 else f"read_parquet({l2_plist}, union_by_name=true)"
             )
+            if l1_main_paths:
+                from .etl_l2_537 import build_l2_cycle_offset_sql, detect_l2_cycle_offsets_duckdb
+
+                _l2_off, _l2_cslots = detect_l2_cycle_offsets_duckdb(
+                    con, l1_read_src_sql=read_src_sql, l1_cols=cols,
+                    l2_read_src_sql=l2_read_src_sql, l2_cols=l2_cols,
+                    scs_khz=sr_default_scs, l1_paths=l1_main_paths, l2_paths=l2_main_paths,
+                )
+                _l2_off_expr = build_l2_cycle_offset_sql(_l2_off, cycle_slots=_l2_cslots, src_alias="__l2_src")
+                if _l2_off_expr:
+                    l2_read_src_sql = f"(SELECT __l2_src.* REPLACE ({_l2_off_expr} AS radio_slot) FROM {l2_read_src_sql} AS __l2_src)"
+                    meta["l2_cycle_offsets"] = {str(k): int(v) for k, v in _l2_off.items()}
             l2_scope_where = _build_scope_where(scope, l2_cols_set)
 
             l2_sentinels, l2_scales, _ = _resolve_sentinels_and_scales(
@@ -2237,6 +2257,7 @@ def open_session_duckdb(
                     sw_selects.append(f"{l1_val_expr} AS {sql_ident(c)}")
                     emitted_names.add(c.lower())
 
+            _sw_ds_key = "dataset_id" if (l1_ds_ids & l2_ds_ids) else "role_arm"
             con.execute(
                 f"""
                 CREATE TEMP VIEW v_segment_window AS
@@ -2257,19 +2278,19 @@ def open_session_duckdb(
                 ),
                 __sw_l1_bounds AS (
                     SELECT
-                        dataset_id,
+                        {_sw_ds_key} AS __ds_key,
                         MIN(__join_ts) AS l1_min_ts,
                         MAX(__join_ts) AS l1_max_ts
                     FROM __sw_l1
-                    GROUP BY dataset_id
+                    GROUP BY 1
                 )
                 SELECT
                     {", ".join(sw_selects)}
                 FROM __sw_l2 l2
                 LEFT JOIN __sw_l1_bounds b
-                  ON l2.dataset_id = b.dataset_id
+                  ON l2.{_sw_ds_key} = b.__ds_key
                 ASOF LEFT JOIN __sw_l1 l1
-                  ON l2.dataset_id = l1.dataset_id
+                  ON l2.{_sw_ds_key} = l1.{_sw_ds_key}
                  AND l2.cell_key = l1.cell_key
                  AND l2.__crnti_key = l1.__crnti_key
                  AND l2.__join_ts >= l1.__join_ts;
@@ -2277,14 +2298,19 @@ def open_session_duckdb(
             )
 
         if active_cohort_recipe is not None:
-            _mount_focus_cohort_views(
-                con,
-                meta,
-                active_cohort_recipe=active_cohort_recipe,
-                has_l1=bool(l1_main_paths),
-                has_l2=bool(l2_main_paths),
-                defer_views=defer_views,
-            )
+            try:
+                _mount_focus_cohort_views(
+                    con,
+                    meta,
+                    active_cohort_recipe=active_cohort_recipe,
+                    has_l1=bool(l1_main_paths),
+                    has_l2=bool(l2_main_paths),
+                    defer_views=defer_views,
+                )
+            except Exception as exc:
+                if cancel_token is not None and cancel_token.is_interrupt_exception(exc):
+                    raise
+                meta["focus_cohort_warning"] = str(exc)
 
         if cancel_token is not None:
             cancel_token.check()

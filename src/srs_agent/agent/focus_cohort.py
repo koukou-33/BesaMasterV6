@@ -18,7 +18,13 @@ from pathlib import Path
 import re
 from typing import Any, Iterable
 
-from ..safe_sql import ALLOWED_VIEWS, UnsafeSqlError, _lex_strip_sql, validate_readonly_sql
+from ..safe_sql import (
+    ALLOWED_VIEWS,
+    UnsafeSqlError,
+    _lex_strip_sql,
+    validate_readonly_sql,
+    validate_where_ast_columns,
+)
 from ..schemas import (
     ArtifactIndexEntry,
     ArtifactRef,
@@ -60,6 +66,90 @@ _TRIVIAL_WHERE_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_BASELINE_WHERE_ATOM_RE = re.compile(
+    r"^\s*(?:TRUE|1\s*=\s*1|flow_status\s*=\s*'VALID_FLOW'|"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)?\"?(?:dataset_id|role_arm)\"?\s*(?:=|==|!=|<>|IN\s*\([^)]*\)|=\s*'[^']*'|=\s*\"[^\"]*\")\s*[^()]*|"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)?\"?schErrCode\"?\s*(?:=|==)\s*0(?:\.0+)?|"
+    r"[A-Za-z_\"][A-Za-z0-9_\[\]\".]*\s+IS\s+NOT\s+NULL)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_outer_parens(expr: str) -> str:
+    raw = str(expr or "").strip()
+    while raw.startswith("(") and raw.endswith(")"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return ""
+        depth = 0
+        balanced = True
+        in_sq = False
+        for ch in inner:
+            if ch == "'":
+                in_sq = not in_sq
+            elif not in_sq:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth < 0:
+                        balanced = False
+                        break
+        if balanced and depth == 0:
+            raw = inner
+        else:
+            break
+    return raw
+
+
+def _split_top_level_and(expr: str) -> list[str]:
+    """Split a SQL WHERE expression on top-level `AND` keywords outside quotes/parentheses."""
+    s = _strip_outer_parens(expr)
+    if not s:
+        return []
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_sq = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "'":
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq:
+            if ch == "(":
+                depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+                i += 1
+                continue
+            if (
+                depth == 0
+                and s[i : i + 3].upper() == "AND"
+                and (i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_"))
+                and (i + 3 == n or not (s[i + 3].isalnum() or s[i + 3] == "_"))
+            ):
+                chunk = "".join(buf).strip()
+                if chunk:
+                    parts.append(_strip_outer_parens(chunk))
+                buf = []
+                i += 3
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(_strip_outer_parens(tail))
+    return parts
+
 
 def _validate_where_fragment_fallback(where_sql: str, view: str = "v_l1_srs_valid") -> str:
     """Direct safe_sql AST guard for WHERE fragments (matches stat_tools.validate_where_fragment)."""
@@ -99,8 +189,15 @@ def _validate_where_fragment_fallback(where_sql: str, view: str = "v_l1_srs_vali
     return raw
 
 
-def validate_cohort_where_sql(where_sql: str, base_view: str = "v_l1_srs_valid") -> str:
-    """Validate cohort `base_view` and `where_sql` via `validate_where_fragment` before persisting or mounting."""
+def validate_cohort_where_sql(
+    where_sql: str,
+    base_view: str = "v_l1_srs_valid",
+    *,
+    allowed_columns: Iterable[str] | None = None,
+) -> str:
+    """Validate cohort `base_view` and `where_sql` via `validate_where_fragment` + AST `COLUMN_REF` guard
+    (rejecting foreign table qualifiers and nonexistent base-view columns when `allowed_columns` is provided).
+    """
     clean_view = str(base_view or "v_l1_srs_valid").strip().lower()
     if clean_view not in ALLOWED_COHORT_BASE_VIEWS:
         raise UnsafeSqlError(
@@ -112,40 +209,43 @@ def validate_cohort_where_sql(where_sql: str, base_view: str = "v_l1_srs_valid")
     try:
         from ..tools.stat_tools import validate_where_fragment
 
-        return validate_where_fragment(raw, view=clean_view)
+        clean = validate_where_fragment(raw, view=clean_view)
     except ImportError:
-        return _validate_where_fragment_fallback(raw, view=clean_view)
+        clean = _validate_where_fragment_fallback(raw, view=clean_view)
+
+    validate_where_ast_columns(clean, clean_view, allowed_columns=allowed_columns)
+    return clean
 
 
 def is_meaningful_cohort_where(where_sql: str | None) -> bool:
-    """Return True if `where_sql` contains at least one non-trivial business filter predicate."""
-    raw = str(where_sql or "").strip()
+    """Return True if `where_sql` contains at least one non-trivial filter predicate."""
+    raw = _strip_outer_parens(str(where_sql or ""))
     if not raw:
         return False
-    # Strip balanced outer parentheses
-    while raw.startswith("(") and raw.endswith(")"):
-        inner = raw[1:-1].strip()
-        if not inner:
-            return False
-        depth = 0
-        balanced = True
-        for ch in inner:
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth < 0:
-                    balanced = False
-                    break
-        if balanced and depth == 0:
-            raw = inner
-        else:
-            break
     if _TRIVIAL_WHERE_CLAUSE_RE.match(raw):
         return False
-    # Split top-level AND clauses; if every clause is trivial boilerplate, return False
-    parts = re.split(r"\bAND\b", raw, flags=re.IGNORECASE)
-    return any(p.strip() and not _TRIVIAL_WHERE_CLAUSE_RE.match(p.strip()) for p in parts)
+    parts = _split_top_level_and(raw)
+    return any(p and not _TRIVIAL_WHERE_CLAUSE_RE.match(p) for p in parts)
+
+
+def is_baseline_only_cohort_where(where_sql: str | None) -> bool:
+    """Return True if `where_sql` is empty or contains ONLY baseline/routing predicates
+    (`TRUE`, `1=1`, `IS NOT NULL`, `dataset_id`, `role_arm`, `schErrCode = 0` / `== 0`).
+    """
+    raw = _strip_outer_parens(str(where_sql or ""))
+    if not raw:
+        return True
+    parts = _split_top_level_and(raw)
+    if not parts:
+        return True
+    return all(bool(_BASELINE_WHERE_ATOM_RE.match(p)) and not re.search(r"\bOR\b", p, re.IGNORECASE) for p in parts)
+
+
+def is_substantive_cohort_where(where_sql: str | None) -> bool:
+    """Return True if `where_sql` contains at least one substantive business subset predicate
+    (beyond pure `dataset_id` / `role_arm` / `schErrCode = 0` / `IS NOT NULL` baseline filters).
+    """
+    return is_meaningful_cohort_where(where_sql) and not is_baseline_only_cohort_where(where_sql)
 
 
 def _normalize_where_clause(where_sql: str) -> str:
@@ -162,10 +262,15 @@ def build_cohort_recipe(
     row_count: int | None = None,
     parent_cohort_id: str | None = None,
     narrowing_history: list[str] | None = None,
+    allowed_columns: Iterable[str] | None = None,
 ) -> CohortRecipe:
     """Validate and construct a `CohortRecipe` ready for persistence and DuckDB mounting."""
     clean_view = str(base_view or "v_l1_srs_valid").strip().lower()
-    clean_where = validate_cohort_where_sql(where_sql, base_view=clean_view)
+    clean_where = validate_cohort_where_sql(
+        where_sql,
+        base_view=clean_view,
+        allowed_columns=allowed_columns,
+    )
     norm_win: tuple[float, float] | None = None
     if isinstance(anchor_window, (tuple, list)) and len(anchor_window) == 2:
         try:
@@ -197,6 +302,7 @@ def narrow_cohort_recipe(
     key_grain: str | None = None,
     label: str = "",
     row_count: int | None = None,
+    allowed_columns: Iterable[str] | None = None,
 ) -> CohortRecipe:
     """Progressively narrow an existing `CohortRecipe` (or initialize a new one) with AST-validated WHERE SQL."""
     prev: CohortRecipe | None = None
@@ -213,7 +319,11 @@ def narrow_cohort_recipe(
             else (prev.base_view if prev else "v_l1_srs_valid")
         )
 
-    add_clean = validate_cohort_where_sql(additional_where_sql, base_view=eff_view)
+    add_clean = validate_cohort_where_sql(
+        additional_where_sql,
+        base_view=eff_view,
+        allowed_columns=allowed_columns,
+    )
     if prev is None:
         return build_cohort_recipe(
             base_view=eff_view,
@@ -223,6 +333,7 @@ def narrow_cohort_recipe(
             label=label or f"焦点子集 ({add_clean[:80]})",
             row_count=row_count,
             narrowing_history=[add_clean] if add_clean.upper() != "TRUE" else [],
+            allowed_columns=allowed_columns,
         )
 
     prev_where = validate_cohort_where_sql(prev.where_sql, base_view=eff_view)
@@ -281,18 +392,28 @@ def update_plan_cohort_from_sql(
     row_count: int | None = None,
     label: str = "",
     force_set: bool = False,
+    save_as_focus_cohort: bool = False,
+    cohort_hit_ratio: float | None = None,
+    explain_validated: bool | None = None,
+    is_direct_base_table: bool | None = None,
+    allowed_columns: Iterable[str] | None = None,
 ) -> CohortRecipe | None:
-    """Update or progressively narrow `plan.active_cohort_recipe` from a validated Investigator SQL execution.
+    """Update or progressively narrow `plan.active_cohort_recipe` under Design Topic 2 Hybrid Policy:
 
-    - Queries against `v_focus_cohort` / `v_focus_segment_window` with a new business `WHERE` clause
-      progressively narrow the existing cohort recipe (`(old) AND (new)`).
-    - Queries against a single base view with a meaningful business `WHERE` clause initialize (or when
-      `force_set=True`, replace) `active_cohort_recipe` — ONLY when `where_expr` passes `validate_cohort_where_sql`
-      and does not return an empty 0-row result.
+    1. Explicit save (`save_as_focus_cohort=True` or `force_set=True`): highest priority; creates/replaces
+       `active_cohort_recipe` (or narrows when querying `v_focus_cohort`/`v_focus_segment_window`) once AST + EXPLAIN pass.
+    2. Controlled auto-init (when NO active cohort exists yet): ONLY auto-init on a direct single-base-table
+       query passing `<1ms EXPLAIN`, with a substantive business subset filter (NOT pure `dataset_id`/`role_arm`/
+       `schErrCode=0` baseline filters) AND `cohort_hit_ratio < 0.80` (when ratio is available).
+    3. Strict narrowing (when an active cohort ALREADY exists): ONLY narrow when the SQL explicitly queries
+       `v_focus_cohort` or `v_focus_segment_window` (or `save_as_focus_cohort=True`). Exploratory queries
+       against raw base tables NEVER blindly `AND`-stack onto the existing cohort!
     """
     if plan is None:
         return None
     if row_count is not None and int(row_count) <= 0:
+        return plan.active_cohort_recipe
+    if explain_validated is False or is_direct_base_table is False:
         return plan.active_cohort_recipe
     if not is_meaningful_cohort_where(where_expr):
         return plan.active_cohort_recipe
@@ -302,9 +423,13 @@ def update_plan_cohort_from_sql(
         return plan.active_cohort_recipe
 
     clean_where = str(where_expr or "").strip()
+    explicit_save = bool(force_set or save_as_focus_cohort)
     uses_focus_view = any(v in ("v_focus_cohort", "v_focus_segment_window") for v in views)
     try:
+        # 1) Narrowing an existing active cohort via v_focus_cohort / v_focus_segment_window
         if uses_focus_view and plan.active_cohort_recipe is not None:
+            if not explicit_save and not is_substantive_cohort_where(clean_where):
+                return plan.active_cohort_recipe
             target_view = (
                 "v_segment_window"
                 if "v_focus_segment_window" in views
@@ -317,6 +442,7 @@ def update_plan_cohort_from_sql(
                 key_grain=_infer_key_grain_from_view(target_view),
                 label=label,
                 row_count=row_count,
+                allowed_columns=allowed_columns,
             )
             plan.active_cohort_recipe = updated
             return updated
@@ -324,27 +450,38 @@ def update_plan_cohort_from_sql(
         base_candidates = [v for v in views if v in ALLOWED_COHORT_BASE_VIEWS]
         if len(base_candidates) == 1:
             base_v = base_candidates[0]
-            if plan.active_cohort_recipe is None or force_set:
+            # 2) Explicit save (`save_as_focus_cohort=True` / `force_set=True`): create or replace
+            if explicit_save:
                 created = build_cohort_recipe(
                     base_view=base_v,
                     where_sql=clean_where,
                     key_grain=_infer_key_grain_from_view(base_v),
                     label=label or f"{base_v} 子集",
                     row_count=row_count,
+                    allowed_columns=allowed_columns,
                 )
                 plan.active_cohort_recipe = created
                 return created
-            if plan.active_cohort_recipe.base_view == base_v:
-                updated = narrow_cohort_recipe(
-                    plan.active_cohort_recipe,
-                    additional_where_sql=clean_where,
+
+            # 3) Controlled auto-init: ONLY when no active cohort exists yet + substantive filter + hit_ratio < 0.80
+            if plan.active_cohort_recipe is None:
+                if not is_substantive_cohort_where(clean_where):
+                    return None
+                if cohort_hit_ratio is not None and float(cohort_hit_ratio) >= 0.80:
+                    return None
+                created = build_cohort_recipe(
                     base_view=base_v,
+                    where_sql=clean_where,
                     key_grain=_infer_key_grain_from_view(base_v),
-                    label=label,
+                    label=label or f"{base_v} 子集",
                     row_count=row_count,
+                    allowed_columns=allowed_columns,
                 )
-                plan.active_cohort_recipe = updated
-                return updated
+                plan.active_cohort_recipe = created
+                return created
+
+            # 4) Strict narrowing: exploratory queries on raw base tables MUST NOT blindly AND-stack!
+            return plan.active_cohort_recipe
     except UnsafeSqlError:
         return plan.active_cohort_recipe
     except Exception:
@@ -376,7 +513,7 @@ def format_focus_cohort_brief(
 
     lines = [
         "## Active Focus Cohort View (`v_focus_cohort`)",
-        f"- View: `v_focus_cohort` = `SELECT * FROM {base_view} WHERE {where_sql}`",
+        f"- View: `v_focus_cohort` = `SELECT * FROM {base_view} WHERE {where_sql}` (same schema as `{base_view}`)",
         f"- Exact Cohort Row Count: `N={row_str}` | key_grain=`{grain}`" + (f" | label=`{label}`" if label else ""),
     ]
     if isinstance(anchor_win, (list, tuple)) and len(anchor_win) == 2:
@@ -582,14 +719,35 @@ def inject_cohort_and_ledger_into_turn_context(
     turn_ctx: str,
     state: dict[str, Any],
 ) -> str:
-    """Append `Active Focus Cohort View` & `HypothesisLedger` sections into dynamic `messages[1]` context."""
+    """Append `Active Focus Cohort View` & `HypothesisLedger` sections into dynamic `messages[1]` context,
+    and collapse redundant `v_focus_cohort` / `v_focus_segment_window` column listings into `same schema as {base_view}`.
+    """
     asm = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
     wm = state.get("working_memory") if isinstance(state.get("working_memory"), dict) else {}
     ap = wm.get("active_plan") if isinstance(wm.get("active_plan"), dict) else {}
+    rec = asm.get("active_cohort_recipe") or ap.get("active_cohort_recipe")
+    rec_base_view = (
+        str(rec.get("base_view") or "").strip()
+        if isinstance(rec, dict)
+        else (str(getattr(rec, "base_view", "") or "").strip() if rec is not None else "")
+    )
+    if rec_base_view and "`v_focus_cohort`" in turn_ctx:
+        turn_ctx = re.sub(
+            r"^(  - `v_focus_cohort`)\s+\([^)]+\):.*$",
+            rf"\1: same schema as `{rec_base_view}`",
+            turn_ctx,
+            flags=re.MULTILINE,
+        )
+    if "`v_focus_segment_window`" in turn_ctx:
+        turn_ctx = re.sub(
+            r"^(  - `v_focus_segment_window`)\s+\([^)]+\):.*$",
+            r"\1: same schema as `v_segment_window`",
+            turn_ctx,
+            flags=re.MULTILINE,
+        )
 
     cohort_brief = str(asm.get("focus_cohort_brief") or "").strip()
     if not cohort_brief:
-        rec = asm.get("active_cohort_recipe") or ap.get("active_cohort_recipe")
         if isinstance(rec, dict) and rec.get("base_view"):
             mounted_src = {str(s).lower() for s in (asm.get("mounted_sources") or [])}
             cohort_brief = format_focus_cohort_brief(
@@ -1410,7 +1568,9 @@ __all__ = [
     "format_hypothesis_ledger_brief",
     "get_layer_exclusive_catalog_columns",
     "inject_cohort_and_ledger_into_turn_context",
+    "is_baseline_only_cohort_where",
     "is_meaningful_cohort_where",
+    "is_substantive_cohort_where",
     "merge_hypothesis_ledger",
     "narrow_cohort_recipe",
     "record_causal_probe_into_focus_state_25",

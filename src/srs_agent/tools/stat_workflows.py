@@ -1280,10 +1280,16 @@ def _exec_domain_workflow(
             norm_summary["child_chart_refs"] = child_refs
             norm_summary["child_chart_artifact_ids"] = child_ids
             norm_summary["chart_artifact_ids"] = child_ids
+            obs_row_count = int(delegated.row_count or 0)
+            sg_list_cli = delegated.summary_dict.get("subgroups")
+            if isinstance(sg_list_cli, list) and sg_list_cli:
+                sg_obs_sum = sum(int(sg.get("n") or 0) for sg in sg_list_cli if isinstance(sg, dict))
+                if sg_obs_sum > obs_row_count:
+                    obs_row_count = sg_obs_sum
             norm_claims = _select_top_claims(
                 delegated.claimable_metrics,
                 digest=digest,
-                default_sample_size=delegated.row_count,
+                default_sample_size=obs_row_count,
                 priority_keywords=(
                     "tdd_remote_cli_fingerprint",
                     "ktc_spread",
@@ -1309,7 +1315,7 @@ def _exec_domain_workflow(
                     drill_level=DrillLevel.SYM_RB,
                     scope=scope,
                 ),
-                row_count=delegated.row_count,
+                row_count=obs_row_count,
                 brief_highlights=f"{delegated.brief_highlights} | 已产出 {len(child_ids)} 张时频干扰套图",
                 summary_dict=norm_summary,
                 claimable_metrics=norm_claims,
@@ -1418,13 +1424,14 @@ def _exec_domain_workflow(
         det = _detect_tdd_remote_cli_decay(sym_list)
         claims = {}
         if det:
+            det_n = (int(det.get("early_n") or 0) + int(det.get("late_n") or 0)) or n_tot
             claims["$.tdd_remote_cli_fingerprint.decay_db"] = _make_claim(
                 path="$.tdd_remote_cli_fingerprint.decay_db",
                 value=det["decay_db"],
                 unit="dB",
                 label=f"TDD远端CLI符号衰减量 (sym{det['early_sym']}→sym{det['late_sym']})",
                 digest=digest,
-                sample_size=n_tot,
+                sample_size=det_n,
                 coverage_status=cov_status,
             )
         return rt.register_artifact(

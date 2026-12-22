@@ -58,11 +58,14 @@ from ..tools.registry import ToolRuntime
 from . import harness_nodes as _nodes
 from .harness_nodes import (
     EventCallback,
+    ReasoningContentBuffer,
     bind_turn_event_callback,
     emit_turn_event,
+    get_active_reasoning_buffer,
     is_v70_codeagent_enabled,
     reset_turn_event_callback,
     resolve_target_dataset_ids,
+    turn_reasoning_buffer_scope,
 )
 from .memory import finalize_plan_after_turn
 from .state import (
@@ -123,11 +126,54 @@ def fold_old_tool_messages(
     return out
 
 
+def _strip_reasoning_for_serde(obj: Any) -> Any:
+    """Recursively strip any `reasoning_content` key before LangGraph checkpoint serialization,
+    preserving exact container types / NamedTuples for `LANGGRAPH_STRICT_MSGPACK=true` (0 B stderr).
+    """
+    if isinstance(obj, dict):
+        if "reasoning_content" in obj or any(
+            isinstance(v, (dict, list, tuple)) or hasattr(v, "additional_kwargs")
+            for v in obj.values()
+        ):
+            return {
+                k: _strip_reasoning_for_serde(v)
+                for k, v in obj.items()
+                if k != "reasoning_content"
+            }
+        return obj
+    if isinstance(obj, list):
+        if any(
+            isinstance(it, (dict, list, tuple)) or hasattr(it, "additional_kwargs")
+            for it in obj
+        ):
+            return [_strip_reasoning_for_serde(it) for it in obj]
+        return obj
+    if type(obj) is tuple:
+        if any(
+            isinstance(it, (dict, list, tuple)) or hasattr(it, "additional_kwargs")
+            for it in obj
+        ):
+            return tuple(_strip_reasoning_for_serde(it) for it in obj)
+        return obj
+    ak = getattr(obj, "additional_kwargs", None)
+    if isinstance(ak, dict) and "reasoning_content" in ak and callable(getattr(obj, "model_copy", None)):
+        clean_ak = {k: _strip_reasoning_for_serde(v) for k, v in ak.items() if k != "reasoning_content"}
+        return obj.model_copy(update={"additional_kwargs": clean_ak})
+    return obj
+
+
+class _ZeroReasoningJsonPlusSerializer(JsonPlusSerializer):
+    """Defense-in-depth serializer guaranteeing 0 B `reasoning_content` ever reaches SQLite checkpoints."""
+
+    def dumps_typed(self, obj: Any) -> tuple[str, bytes]:
+        return super().dumps_typed(_strip_reasoning_for_serde(obj))
+
+
 def _create_checkpointer(
     checkpoint_db_path: Path,
 ) -> tuple[Any, sqlite3.Connection | None]:
     """优先启用 WAL + INCREMENTAL auto_vacuum + secure_delete 模式 SqliteSaver (langgraph_checkpoints.sqlite)；受限环境优雅降级至 MemorySaver。"""
-    serde = JsonPlusSerializer(allowed_msgpack_modules=_ALLOWED_MSGPACK_MODULES)
+    serde = _ZeroReasoningJsonPlusSerializer(allowed_msgpack_modules=_ALLOWED_MSGPACK_MODULES)
     try:
         from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -165,12 +211,14 @@ def prune_session_checkpoints(
     protected_thread_ids: set[str] | None = None,
     keep_recent_completed: int = 3,
     lock: Any | None = None,
+    drop_entire_thread: bool = False,
 ) -> dict[str, int]:
-    """ROB-02 检查点容量治理：
-    1. 对刚完结/中止的 `completed_thread_id` 仅保留最新终态 checkpoint（删除全部中间 superstep 快照与 writes 写入日志），
-       100% 保持 `compiled_graph.get_state(cfg)` 可读性；
-    2. 对同一 `session_id` 下除 `WAITING_HITL` 保护线程外的所有已完结线程，按时间滑动窗口仅保留最近 `keep_recent_completed` 轮，
-       彻底消除 20~100 轮长会话 `langgraph_checkpoints.sqlite` 线性/二次膨胀；
+    """ROB-02 & Breakpoint 4 检查点容量与零落盘治理：
+    1. 对刚完结的 `completed_thread_id`：
+       - `drop_entire_thread=True`（FAILED / CANCELLED 非可恢复中止轮次）：彻底删除该 `thread_id` 的全部 checkpoints
+         （含 `latest_cid`）与 writes 并执行 `PRAGMA incremental_vacuum`；
+       - `drop_entire_thread=False`（正常终态轮次）：仅保留最新终态 checkpoint，删除中间 superstep 与 writes；
+    2. 对同一 `session_id` 下除 `WAITING_HITL` 保护线程外的所有已完结线程，按时间滑动窗口仅保留最近 `keep_recent_completed` 轮；
     3. 触发 `PRAGMA incremental_vacuum` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 即时归还磁盘空间。
     """
     stats = {"pruned_supersteps": 0, "pruned_writes": 0, "pruned_old_threads": 0}
@@ -180,19 +228,26 @@ def prune_session_checkpoints(
     guard = lock if lock is not None else contextlib.nullcontext()
     with contextlib.suppress(Exception):
         with guard:
-            # 1) 压缩当前已终结线程：只保留最新终态 checkpoint，清除中间 superstep 与全部 writes
+            # 1) 压缩或彻底清除当前已终结线程
             if completed_thread_id and completed_thread_id not in protected:
-                row_latest = conn.execute(
-                    "SELECT MAX(checkpoint_id) FROM checkpoints WHERE thread_id = ?",
-                    (completed_thread_id,),
-                ).fetchone()
-                latest_cid = row_latest[0] if row_latest else None
-                if latest_cid is not None:
+                if drop_entire_thread:
                     cur1 = conn.execute(
-                        "DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id != ?",
-                        (completed_thread_id, latest_cid),
+                        "DELETE FROM checkpoints WHERE thread_id = ?",
+                        (completed_thread_id,),
                     )
                     stats["pruned_supersteps"] += max(0, int(cur1.rowcount or 0))
+                else:
+                    row_latest = conn.execute(
+                        "SELECT MAX(checkpoint_id) FROM checkpoints WHERE thread_id = ?",
+                        (completed_thread_id,),
+                    ).fetchone()
+                    latest_cid = row_latest[0] if row_latest else None
+                    if latest_cid is not None:
+                        cur1 = conn.execute(
+                            "DELETE FROM checkpoints WHERE thread_id = ? AND checkpoint_id != ?",
+                            (completed_thread_id, latest_cid),
+                        )
+                        stats["pruned_supersteps"] += max(0, int(cur1.rowcount or 0))
                 cur_w = conn.execute(
                     "DELETE FROM writes WHERE thread_id = ?",
                     (completed_thread_id,),
@@ -223,6 +278,7 @@ def prune_session_checkpoints(
                 stats["pruned_supersteps"] > 0
                 or stats["pruned_writes"] > 0
                 or stats["pruned_old_threads"] > 0
+                or drop_entire_thread
             ):
                 # 必须显式消费游标并在无活跃事务下执行，SQLite 才会即时归还 freelist 空闲页并截断 WAL 文件
                 av_row = conn.execute("PRAGMA auto_vacuum;").fetchone()
@@ -467,12 +523,13 @@ def resume_hitl_turn_safely(
         "refreshed_mounts": [m.model_dump(mode="json") for m in sess.mounted_datasets],
         "refreshed_working_memory": latest_memory.model_dump(mode="json"),
         "resumed_at_monotonic": t0,
+        "hitl_user_boundary": True,
     }
 
     tok = cancel_token or CancellationToken()
     cb_token = bind_turn_event_callback(event_callback)
     try:
-        with tok.activate(), start_turn_llm_usage_scope(), rt.turn_cache_hit_scope():
+        with tok.activate(), start_turn_llm_usage_scope(), rt.turn_cache_hit_scope(), turn_reasoning_buffer_scope():
             tok.check()
             has_live_ckpt = False
             try:
@@ -627,7 +684,7 @@ class SRSOrchestrator:
         tok = cancel_token or CancellationToken()
         cb_token = bind_turn_event_callback(event_callback)
         try:
-            with tok.activate(), start_turn_llm_usage_scope(), self.rt.turn_cache_hit_scope():
+            with tok.activate(), start_turn_llm_usage_scope(), self.rt.turn_cache_hit_scope(), turn_reasoning_buffer_scope():
                 tok.check()
                 final_state = dict(self.compiled_graph.invoke(initial_state, config=config))
 
@@ -752,7 +809,11 @@ class SRSOrchestrator:
                 budget=self.budget,
             )
             if isinstance(res, dict) and res.get("status") == "CANCELLED":
-                self._prune_turn_checkpoints(session_id=session_id, completed_thread_id=f"{session_id}:{analysis_id}")
+                self._prune_turn_checkpoints(
+                    session_id=session_id,
+                    completed_thread_id=f"{session_id}:{analysis_id}",
+                    drop_entire_thread=True,
+                )
             return res
         except OperationCancelledError as cancel_exc:
             self._persist_aborted_turn(
@@ -895,7 +956,11 @@ class SRSOrchestrator:
                 "latency_ms": round(latency_ms, 2),
             },
         )
-        self._prune_turn_checkpoints(session_id=session_id, completed_thread_id=f"{session_id}:{analysis_id}")
+        self._prune_turn_checkpoints(
+            session_id=session_id,
+            completed_thread_id=f"{session_id}:{analysis_id}",
+            drop_entire_thread=(status in ("FAILED", "CANCELLED")),
+        )
 
     def _finalize_and_persist_turn(
         self,
@@ -1175,8 +1240,14 @@ class SRSOrchestrator:
         self._prune_turn_checkpoints(session_id=session_id, completed_thread_id=f"{session_id}:{analysis_id}")
         return result_payload
 
-    def _prune_turn_checkpoints(self, *, session_id: str, completed_thread_id: str) -> None:
-        """ROB-02：轮次进入终态后压缩当前线程的中间 superstep 与 writes，并按窗口清理历史已完结线程（严格保护 WAITING_HITL）。"""
+    def _prune_turn_checkpoints(
+        self,
+        *,
+        session_id: str,
+        completed_thread_id: str,
+        drop_entire_thread: bool = False,
+    ) -> None:
+        """ROB-02 & Breakpoint 4：轮次进入终态后压缩/清理当前线程检查点，并按窗口清理历史已完结线程（严格保护 WAITING_HITL）。"""
         if self._ckpt_conn is None or not session_id:
             return
         protected: set[str] = set()
@@ -1192,15 +1263,20 @@ class SRSOrchestrator:
             protected_thread_ids=protected,
             keep_recent_completed=3,
             lock=ckpt_lock,
+            drop_entire_thread=drop_entire_thread,
         )
 
 
 __all__ = [
+    "ReasoningContentBuffer",
     "SRSOrchestrator",
+    "_ZeroReasoningJsonPlusSerializer",
     "build_srs_state_graph",
     "evaluate_causal_hypotheses",
     "fold_and_append_messages",
     "fold_old_tool_messages",
+    "get_active_reasoning_buffer",
     "prune_session_checkpoints",
     "resume_hitl_turn_safely",
+    "turn_reasoning_buffer_scope",
 ]

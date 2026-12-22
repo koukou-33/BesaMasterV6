@@ -57,17 +57,17 @@ def _detect_tdd_remote_cli_decay(
         [(int(sy), float(p50), int(n)) for sy, p50, n in sym_p50_rows if sy is not None and p50 is not None and n >= 1],
         key=lambda x: x[0],
     )
-    early = [(sy, p50) for sy, p50, _ in valid if sy <= 11]
-    late = [(sy, p50) for sy, p50, _ in valid if sy >= 12]
+    early = [(sy, p50, n) for sy, p50, n in valid if sy <= 11]
+    late = [(sy, p50, n) for sy, p50, n in valid if sy >= 12]
     if not early or not late:
         return None
-    early_sym, early_p50 = max(early, key=lambda x: x[1])
-    late_sym, late_p50 = min(late, key=lambda x: x[1])
+    early_sym, early_p50, early_n = max(early, key=lambda x: x[1])
+    late_sym, late_p50, late_n = min(late, key=lambda x: x[1])
     decay_db = round(early_p50 - late_p50, 3)
     if decay_db < min_decay_db:
         return None
-    early_mean = sum(p for _, p in early) / len(early)
-    late_mean = sum(p for _, p in late) / len(late)
+    early_mean = sum(p for _, p, _ in early) / len(early)
+    late_mean = sum(p for _, p, _ in late) / len(late)
     if early_mean <= late_mean:
         return None
     # 确保从高干扰前序符号向后序符号总体呈衰减回落（无后序符号显著反超前序峰值）
@@ -76,8 +76,11 @@ def _detect_tdd_remote_cli_decay(
     return {
         "early_sym": int(early_sym),
         "early_p50": round(float(early_p50), 3),
+        "early_n": int(early_n),
         "late_sym": int(late_sym),
         "late_p50": round(float(late_p50), 3),
+        "late_n": int(late_n),
+        "total_n": sum(n for _, _, n in valid),
         "decay_db": decay_db,
     }
 
@@ -390,7 +393,8 @@ def run_compute_stats(
                 summary_dict["metric"] = m
                 summary_dict["group_col"] = grp_col
                 summary_dict["subgroups"] = ranked
-                row_count = len(ranked)
+                total_obs_n = sum(int(sg.get("n") or 0) for sg in ranked)
+                row_count = total_obs_n
                 if ranked:
                     top = ranked[0]
                     claims["$.subgroups[0].effect_size"] = ClaimableMetric(
@@ -398,16 +402,19 @@ def run_compute_stats(
                         value=top["effect_size"],
                         unit="",
                         label=f"Top-1 异常子群 {grp_col}={top['group_value']} 效应量",
+                        sample_size=int(top.get("n") or 0) or total_obs_n,
                     )
                     # 注册 Top-6 子群的 P50 / 均值 / 样本数，支撑时频域（如 symIdx）零幻觉定量报告（IB-01）
                     for s_idx, sg in enumerate(ranked[:6]):
                         gv = sg.get("group_value")
+                        sg_n = int(sg["n"]) if sg.get("n") is not None else None
                         if sg.get("p50") is not None:
                             claims[f"$.subgroups[{s_idx}].p50"] = ClaimableMetric(
                                 metric_path=f"$.subgroups[{s_idx}].p50",
                                 value=round(float(sg["p50"]), 3),
                                 unit=unit_sg,
                                 label=f"子群 {grp_col}={gv} {m} P50",
+                                sample_size=sg_n,
                             )
                         elif sg.get("mean") is not None:
                             claims[f"$.subgroups[{s_idx}].mean"] = ClaimableMetric(
@@ -415,23 +422,25 @@ def run_compute_stats(
                                 value=round(float(sg["mean"]), 3),
                                 unit=unit_sg,
                                 label=f"子群 {grp_col}={gv} {m} 均值",
+                                sample_size=sg_n,
                             )
-                        if sg.get("n") is not None:
+                        if sg_n is not None:
                             claims[f"$.subgroups[{s_idx}].n"] = ClaimableMetric(
                                 metric_path=f"$.subgroups[{s_idx}].n",
-                                value=int(sg["n"]),
+                                value=sg_n,
                                 unit="条",
                                 label=f"子群 {grp_col}={gv} 样本数",
+                                sample_size=sg_n,
                             )
                     # 计算 Top-1 与最平稳子群（或其余子群中位）的极差，突出 TDD 符号/子带干扰差
                     sg_p50s = [
-                        (sg.get("group_value"), float(sg["p50"]))
+                        (sg.get("group_value"), float(sg["p50"]), int(sg.get("n") or 0))
                         for sg in ranked
                         if sg.get("p50") is not None
                     ]
                     if len(sg_p50s) >= 2:
-                        hi_g, hi_v = max(sg_p50s, key=lambda x: x[1])
-                        lo_g, lo_v = min(sg_p50s, key=lambda x: x[1])
+                        hi_g, hi_v, hi_n = max(sg_p50s, key=lambda x: x[1])
+                        lo_g, lo_v, lo_n = min(sg_p50s, key=lambda x: x[1])
                         spread = round(hi_v - lo_v, 3)
                         summary_dict["subgroup_spread"] = {
                             "high_group": hi_g,
@@ -445,6 +454,7 @@ def run_compute_stats(
                             value=spread,
                             unit="dB" if "dB" in unit_sg else unit_sg,
                             label=f"{grp_col} 最高({hi_g})与最低({lo_g})子群 {m} P50 极差",
+                            sample_size=(hi_n + lo_n) or total_obs_n,
                         )
                     highlights = (
                         f"Top-1 局部差异子群: {grp_col}={top['group_value']} "
@@ -524,15 +534,18 @@ def run_compute_stats(
                     if ambr_profiles:
                         summary_dict["ambr_profiles"] = ambr_profiles
                         summary_dict["ambr_count"] = len(ambr_profiles)
+                        ambr_total_n = sum(int(ap.get("n") or 0) for ap in ambr_profiles)
                         claims["$.ambr_count"] = ClaimableMetric(
                             metric_path="$.ambr_count",
                             value=len(ambr_profiles),
                             unit="个",
                             label="已识别 AMBR 总数",
+                            sample_size=ambr_total_n or None,
                         )
                         d_unit = "dB" if "dB" in unit_sg else unit_sg
                         for a_idx, ap in enumerate(ambr_profiles[:8]):
                             ak_s = ap["ambr"]
+                            ap_n = int(ap["n"])
                             for fld, u_val, lbl_sfx in (
                                 ("p50", unit_sg, "P50"),
                                 ("p95", unit_sg, "P95"),
@@ -548,12 +561,14 @@ def run_compute_stats(
                                         value=ap[fld],
                                         unit=u_val,
                                         label=f"AMBR={ak_s} {m} {lbl_sfx}",
+                                        sample_size=ap_n,
                                     )
                             claims[f"$.ambr_profiles[{a_idx}].n"] = ClaimableMetric(
                                 metric_path=f"$.ambr_profiles[{a_idx}].n",
-                                value=int(ap["n"]),
+                                value=ap_n,
                                 unit="条",
                                 label=f"AMBR={ak_s} 有效样本数",
+                                sample_size=ap_n,
                             )
                             if ap.get("crnti_count"):
                                 claims[f"$.ambr_profiles[{a_idx}].crnti_count"] = ClaimableMetric(
@@ -561,6 +576,7 @@ def run_compute_stats(
                                     value=int(ap["crnti_count"]),
                                     unit="个",
                                     label=f"AMBR={ak_s} 关联 C-RNTI 数",
+                                    sample_size=ap_n,
                                 )
                         highlights = (
                             f"已按 AMBR 拆解 {m} 的变化趋势与分布，共覆盖 {len(ambr_profiles)} 个 AMBR"
@@ -633,15 +649,21 @@ def run_compute_stats(
                         if not items:
                             continue
                         per_cell_subgroups[ck] = items
-                        c_p50s = [(it.get("group_value"), float(it["p50"])) for it in items if it.get("p50") is not None]
+                        c_p50s = [
+                            (it.get("group_value"), float(it["p50"]), int(it.get("n") or 0))
+                            for it in items
+                            if it.get("p50") is not None
+                        ]
                         if len(c_p50s) >= 2:
-                            c_hi_g, c_hi_v = max(c_p50s, key=lambda x: x[1])
-                            c_lo_g, c_lo_v = min(c_p50s, key=lambda x: x[1])
+                            c_hi_g, c_hi_v, c_hi_n = max(c_p50s, key=lambda x: x[1])
+                            c_lo_g, c_lo_v, c_lo_n = min(c_p50s, key=lambda x: x[1])
                             per_cell_spread[ck] = {
                                 "high_group": c_hi_g,
                                 "high_p50": round(c_hi_v, 3),
+                                "high_n": c_hi_n,
                                 "low_group": c_lo_g,
                                 "low_p50": round(c_lo_v, 3),
+                                "low_n": c_lo_n,
                                 "delta": round(c_hi_v - c_lo_v, 3),
                             }
                     if per_cell_subgroups:
@@ -657,39 +679,47 @@ def run_compute_stats(
                         summary_dict["top_anomalous_cell"] = top_cell
                         for ck in ranked_cells[:6]:
                             sp = per_cell_spread[ck]
+                            sp_hi_n = int(sp.get("high_n") or 0)
+                            sp_lo_n = int(sp.get("low_n") or 0)
                             claims[f"$.per_cell_spread.{ck}.delta"] = ClaimableMetric(
                                 metric_path=f"$.per_cell_spread.{ck}.delta",
                                 value=sp["delta"],
                                 unit=delta_unit_sg,
                                 label=f"小区 {ck} {grp_col} 最高({sp['high_group']})与最低({sp['low_group']})子群 {m} P50 极差",
+                                sample_size=(sp_hi_n + sp_lo_n) or total_obs_n,
                             )
                             claims[f"$.per_cell_spread.{ck}.high_p50"] = ClaimableMetric(
                                 metric_path=f"$.per_cell_spread.{ck}.high_p50",
                                 value=sp["high_p50"],
                                 unit=unit_sg,
                                 label=f"小区 {ck} 最高子群 {grp_col}={sp['high_group']} {m} P50",
+                                sample_size=sp_hi_n or total_obs_n,
                             )
                             claims[f"$.per_cell_spread.{ck}.low_p50"] = ClaimableMetric(
                                 metric_path=f"$.per_cell_spread.{ck}.low_p50",
                                 value=sp["low_p50"],
                                 unit=unit_sg,
                                 label=f"小区 {ck} 最低子群 {grp_col}={sp['low_group']} {m} P50",
+                                sample_size=sp_lo_n or total_obs_n,
                             )
                         for s_idx, sg in enumerate((per_cell_subgroups.get(top_cell) or [])[:6]):
                             gv = sg.get("group_value")
+                            sg_cn = int(sg["n"]) if sg.get("n") is not None else None
                             if sg.get("p50") is not None:
                                 claims[f"$.per_cell_subgroups.{top_cell}[{s_idx}].p50"] = ClaimableMetric(
                                     metric_path=f"$.per_cell_subgroups.{top_cell}[{s_idx}].p50",
                                     value=round(float(sg["p50"]), 3),
                                     unit=unit_sg,
                                     label=f"最高异常小区 {top_cell} 子群 {grp_col}={gv} {m} P50",
+                                    sample_size=sg_cn,
                                 )
-                            if sg.get("n") is not None:
+                            if sg_cn is not None:
                                 claims[f"$.per_cell_subgroups.{top_cell}[{s_idx}].n"] = ClaimableMetric(
                                     metric_path=f"$.per_cell_subgroups.{top_cell}[{s_idx}].n",
-                                    value=int(sg["n"]),
+                                    value=sg_cn,
                                     unit="条",
                                     label=f"最高异常小区 {top_cell} 子群 {grp_col}={gv} 样本数",
+                                    sample_size=sg_cn,
                                 )
                         top_sp = per_cell_spread[top_cell]
                         highlights += (
@@ -734,6 +764,7 @@ def run_compute_stats(
                                 value=fs["p50"],
                                 unit="dBm",
                                 label=f"频域干扰数组 {fs['col']} P50",
+                                sample_size=int(fs["valid_cnt"]),
                             )
                         if len(freq_stats) >= 2:
                             hi_f = max(freq_stats, key=lambda x: x["p50"])
@@ -751,6 +782,7 @@ def run_compute_stats(
                                 value=f_spread,
                                 unit="dB",
                                 label=f"频域干扰数组最高({hi_f['col']})与最低({lo_f['col']})极差",
+                                sample_size=min(int(hi_f["valid_cnt"]), int(lo_f["valid_cnt"])),
                             )
                             highlights += f"；频域数组 {hi_f['col']}(P50={hi_f['p50']}) vs {lo_f['col']}(P50={lo_f['p50']}, Δ={f_spread} dB)"
 
@@ -800,8 +832,10 @@ def run_compute_stats(
                                     c_sp = {
                                         "high_col": c_hi["col"],
                                         "high_p50": c_hi["p50"],
+                                        "high_n": int(c_hi["valid_cnt"]),
                                         "low_col": c_lo["col"],
                                         "low_p50": c_lo["p50"],
+                                        "low_n": int(c_lo["valid_cnt"]),
                                         "delta": round(c_hi["p50"] - c_lo["p50"], 3),
                                     }
                                 per_cell_freq_ni[ck] = {"arrays": c_arr, "spread": c_sp}
@@ -814,23 +848,28 @@ def run_compute_stats(
                             )
                             for ck in spread_cells[:6]:
                                 sp = per_cell_freq_ni[ck]["spread"]
+                                sp_fn_hi = int(sp.get("high_n") or 0)
+                                sp_fn_lo = int(sp.get("low_n") or 0)
                                 claims[f"$.per_cell_freq_ni.{ck}.spread.delta"] = ClaimableMetric(
                                     metric_path=f"$.per_cell_freq_ni.{ck}.spread.delta",
                                     value=sp["delta"],
                                     unit="dB",
                                     label=f"小区 {ck} 频域干扰数组({sp['high_col']} vs {sp['low_col']})极差",
+                                    sample_size=min(sp_fn_hi, sp_fn_lo) if (sp_fn_hi and sp_fn_lo) else total_obs_n,
                                 )
                                 claims[f"$.per_cell_freq_ni.{ck}.spread.high_p50"] = ClaimableMetric(
                                     metric_path=f"$.per_cell_freq_ni.{ck}.spread.high_p50",
                                     value=sp["high_p50"],
                                     unit="dBm",
                                     label=f"小区 {ck} 频域干扰数组最高频段 {sp['high_col']} P50",
+                                    sample_size=sp_fn_hi or total_obs_n,
                                 )
                                 claims[f"$.per_cell_freq_ni.{ck}.spread.low_p50"] = ClaimableMetric(
                                     metric_path=f"$.per_cell_freq_ni.{ck}.spread.low_p50",
                                     value=sp["low_p50"],
                                     unit="dBm",
                                     label=f"小区 {ck} 频域干扰数组最低频段 {sp['low_col']} P50",
+                                    sample_size=sp_fn_lo or total_obs_n,
                                 )
 
                 if is_ni_metric:
@@ -936,6 +975,7 @@ def run_compute_stats(
                                                 value=k_delta,
                                                 unit="dB",
                                                 label=f"小区 {ck} 梳齿 {kc}({hi_k['value']} vs {lo_k['value']}) {m} P50 极差",
+                                                sample_size=int(hi_k["n"]) + int(lo_k["n"]),
                                             )
                                 if sp_map:
                                     ktc_spread[kc] = sp_map
@@ -992,6 +1032,9 @@ def run_compute_stats(
 
                         if cli_candidates:
                             best_ck, best_det = max(cli_candidates, key=lambda item: item[1]["decay_db"])
+                            det_early_n = int(best_det.get("early_n") or 0)
+                            det_late_n = int(best_det.get("late_n") or 0)
+                            det_pair_n = (det_early_n + det_late_n) or int(best_det.get("total_n") or 0) or total_obs_n
                             summary_dict["tdd_remote_cli_fingerprint"] = {
                                 "detected": True,
                                 "cell_key": best_ck,
@@ -1007,18 +1050,21 @@ def run_compute_stats(
                                 value=best_det["decay_db"],
                                 unit="dB",
                                 label=f"TDD远端CLI符号衰减量(小区{best_ck} sym{best_det['early_sym']}→sym{best_det['late_sym']})",
+                                sample_size=det_pair_n,
                             )
                             claims["$.tdd_remote_cli_fingerprint.early_p50"] = ClaimableMetric(
                                 metric_path="$.tdd_remote_cli_fingerprint.early_p50",
                                 value=best_det["early_p50"],
                                 unit=unit_sg or "dBm",
                                 label=f"小区{best_ck} 前序高干扰符号 symIdx={best_det['early_sym']} {m} P50",
+                                sample_size=det_early_n or total_obs_n,
                             )
                             claims["$.tdd_remote_cli_fingerprint.late_p50"] = ClaimableMetric(
                                 metric_path="$.tdd_remote_cli_fingerprint.late_p50",
                                 value=best_det["late_p50"],
                                 unit=unit_sg or "dBm",
                                 label=f"小区{best_ck} 后序回落符号 symIdx={best_det['late_sym']} {m} P50",
+                                sample_size=det_late_n or total_obs_n,
                             )
                             highlights += (
                                 f"；命中TDD远端CLI符号衰减指纹(小区{best_ck}: sym{best_det['early_sym']} "

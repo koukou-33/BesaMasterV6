@@ -212,8 +212,8 @@ function buildCausalCouplingOption(spec, containerEl, opts) {
   const yAxes = panels.map((p, i) => {
     const ysSpec = spec.y_axes?.[i] || {};
     const th = p.threshold || ysSpec.threshold || null;
-    let yMin = undefined;
-    let yMax = undefined;
+    let yMin = null;
+    let yMax = null;
     if (th && typeof th.value === "number" && Number.isFinite(th.value) && panelYMin[i] != null && panelYMax[i] != null) {
       const lo = Math.min(panelYMin[i], th.value);
       const hi = Math.max(panelYMax[i], th.value);
@@ -225,16 +225,17 @@ function buildCausalCouplingOption(spec, containerEl, opts) {
       type: "value",
       gridIndex: i,
       scale: true,
-      min: yMin,
-      max: yMax,
       name: ysSpec.name || p.metric || "",
       nameLocation: "middle",
       nameGap: 52,
       nameTextStyle: { fontSize: 11, color: "#94a3b8" },
       axisLine: { lineStyle: { color: "#334155" } },
+      axisTick: { lineStyle: { color: "#334155" } },
       splitLine: { lineStyle: { color: "rgba(148,163,184,0.12)" } },
       axisLabel: { fontSize: 10, color: "#94a3b8" }
     };
+    if (yMin != null) ya.min = yMin;
+    if (yMax != null) ya.max = yMax;
     if (isIntegerAxisSpec(ysSpec, p.metric || p.panel_title)) {
       ya.minInterval = 1;
     }
@@ -448,13 +449,13 @@ function buildCausalCouplingOption(spec, containerEl, opts) {
       type: "value",
       gridIndex: i,
       scale: spec.x_unit === "epoch_ms",
-      min: xBounds ? xBounds[0] : undefined,
-      max: xBounds ? xBounds[1] : undefined,
+      ...(xBounds ? { min: xBounds[0], max: xBounds[1] } : {}),
       name: i === nPanels - 1 ? spec.x_axis_name : "",
       nameLocation: "middle",
       nameGap: 26,
       nameTextStyle: { fontSize: 11, color: "#94a3b8" },
       axisLine: { lineStyle: { color: "#334155" } },
+      axisTick: { lineStyle: { color: "#334155" } },
       splitLine: { lineStyle: { color: "rgba(148,163,184,0.10)" } },
       axisLabel: {
         formatter: v => formatSlotTime(v, spec, false),
@@ -490,14 +491,40 @@ function buildCustomEChartsOption(rawOpt, spec, opts) {
   const cbMeta = (spec && spec.children_breakdown && spec.children_breakdown.meta) || (spec && spec.meta) || {};
   const xColLow = String(cbMeta.x_col || "").trim().toLowerCase();
   const xAxes = Array.isArray(opt.xAxis) ? opt.xAxis : (opt.xAxis ? [opt.xAxis] : []);
+  const yAxes = Array.isArray(opt.yAxis) ? opt.yAxis : (opt.yAxis ? [opt.yAxis] : []);
   const hasTimeX = xAxes.some(ax => ax && ax.type === "time") || (spec && spec.x_unit === "epoch_ms") || xColLow === "ts_epoch_ms";
   const hasRadioSlotX = !hasTimeX && xColLow === "radio_slot" && xAxes.some(ax => ax && ax.type === "value");
   const hasSlotDim = Boolean(cbMeta.has_slot_dim);
   const hasSymDim = Boolean(cbMeta.has_sym_dim);
 
-  if (opt.legend && opt.legend.show !== false && opt.legend.itemGap == null) {
-    opt.legend.itemGap = 16;
+  if (opt.legend && opt.legend.show !== false) {
+    if (opt.legend.itemGap == null) opt.legend.itemGap = 16;
+    opt.legend.textStyle = opt.legend.textStyle || {};
+    if (!opt.legend.textStyle.color) opt.legend.textStyle.color = th.subColor;
+    opt.legend.pageTextStyle = opt.legend.pageTextStyle || {};
+    if (!opt.legend.pageTextStyle.color) opt.legend.pageTextStyle.color = th.subColor;
   }
+
+  xAxes.concat(yAxes).forEach(ax => {
+    if (!ax || typeof ax !== "object") return;
+    ax.axisLabel = ax.axisLabel || {};
+    if (!ax.axisLabel.color) ax.axisLabel.color = th.subColor;
+    ax.axisLine = ax.axisLine || {};
+    ax.axisLine.lineStyle = ax.axisLine.lineStyle || {};
+    if (!ax.axisLine.lineStyle.color) ax.axisLine.lineStyle.color = th.sliderBorder;
+    ax.axisTick = ax.axisTick || {};
+    ax.axisTick.lineStyle = ax.axisTick.lineStyle || {};
+    if (!ax.axisTick.lineStyle.color) ax.axisTick.lineStyle.color = th.sliderBorder;
+    if (ax.name) {
+      ax.nameTextStyle = ax.nameTextStyle || {};
+      if (!ax.nameTextStyle.color) ax.nameTextStyle.color = th.subColor;
+    }
+    if (ax.splitLine == null || ax.splitLine.show !== false) {
+      ax.splitLine = ax.splitLine || {};
+      ax.splitLine.lineStyle = ax.splitLine.lineStyle || {};
+      if (!ax.splitLine.lineStyle.color) ax.splitLine.lineStyle.color = th.gridLine;
+    }
+  });
 
   const grids = Array.isArray(opt.grid) ? opt.grid : (opt.grid ? [opt.grid] : []);
   const hasNumericX = hasTimeX || hasRadioSlotX || xAxes.some(ax => ax && ax.type === "value");
@@ -695,7 +722,7 @@ function buildEChartsOption(spec, containerEl) {
       top: th.workbench ? 8 : 6,
       textStyle: {
         fontSize: th.workbench ? (isNarrow ? 13 : 14) : 13,
-        fontWeight: th.workbench ? 600 : undefined,
+        fontWeight: 600,
         color: th.titleColor
       },
       subtextStyle: { fontSize: th.workbench ? 11.5 : 11, color: th.subColor }
@@ -706,17 +733,15 @@ function buildEChartsOption(spec, containerEl) {
       borderColor: th.tooltipBorder,
       textStyle: { color: th.titleColor, fontSize: 12 }
     },
-    legend: th.workbench
-      ? {
-          top: isNarrow ? 34 : 50,
-          left: 14,
-          right: isNarrow ? 14 : 96,
-          type: "scroll",
-          itemGap: 16,
-          pageTextStyle: { color: th.subColor },
-          textStyle: { fontSize: 11.5, color: th.subColor }
-        }
-      : { top: 48, type: "scroll", itemGap: 16, textStyle: { fontSize: 11 } }
+    legend: {
+      top: th.workbench ? (isNarrow ? 34 : 50) : 48,
+      left: 14,
+      right: th.workbench ? (isNarrow ? 14 : 96) : 110,
+      type: "scroll",
+      itemGap: 16,
+      pageTextStyle: { color: th.subColor },
+      textStyle: { fontSize: th.workbench ? 11.5 : 11, color: th.subColor }
+    }
   };
 
   if (spec.chart_type === "scatter") {
@@ -728,8 +753,8 @@ function buildEChartsOption(spec, containerEl) {
       show: !isNarrow,
       right: th.workbench ? 14 : 16,
       top: 8,
-      iconStyle: th.workbench ? { borderColor: th.subColor } : undefined,
-      emphasis: th.workbench ? { iconStyle: { borderColor: th.axisAccent } } : undefined,
+      iconStyle: { borderColor: th.subColor },
+      emphasis: { iconStyle: { borderColor: th.axisAccent } },
       feature: {
         brush: { type: ["lineX", "clear"], title: { lineX: "横向框选时间区间", clear: "清除框选" } },
         restore: { title: "重置缩放" }
@@ -776,21 +801,21 @@ function buildEChartsOption(spec, containerEl) {
       type: "value",
       gridIndex: i,
       scale: spec.x_unit === "epoch_ms",
-      min: xBounds ? xBounds[0] : undefined,
-      max: xBounds ? xBounds[1] : undefined,
-      splitNumber: th.workbench ? (isNarrow ? 3 : 5) : undefined,
-      axisLine: th.workbench ? { lineStyle: { color: th.sliderBorder } } : undefined,
-      splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined,
+      ...(xBounds ? { min: xBounds[0], max: xBounds[1] } : {}),
+      ...(th.workbench ? { splitNumber: isNarrow ? 3 : 5 } : {}),
+      axisLine: { lineStyle: { color: th.sliderBorder } },
+      axisTick: { lineStyle: { color: th.sliderBorder } },
+      splitLine: { lineStyle: { color: th.gridLine } },
       name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
       nameLocation: "middle",
       nameGap: th.workbench ? 22 : 26,
-      nameTextStyle: th.workbench ? { fontSize: 11, color: th.subColor } : undefined,
+      nameTextStyle: { fontSize: 11, color: th.subColor },
       axisLabel: {
         formatter: v => formatSlotTime(v, spec, false),
         fontSize: th.workbench ? 10.5 : 10,
-        color: th.workbench ? th.subColor : undefined,
+        color: th.subColor,
         hideOverlap: true,
-        showMaxLabel: th.workbench ? false : undefined
+        ...(th.workbench ? { showMaxLabel: false } : {})
       }
     }));
 
@@ -841,14 +866,13 @@ function buildEChartsOption(spec, containerEl) {
         type: "value",
         gridIndex: i,
         scale: !(hasMin && hasMax),
-        axisLine: th.workbench ? { lineStyle: { color: th.sliderBorder } } : undefined,
-        splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined,
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
+        splitLine: { lineStyle: { color: th.gridLine } },
         name: ys.panel_title || ys.name || `小区 ${ck}`,
         nameGap: 14,
-        nameTextStyle: th.workbench
-          ? { fontSize: 11.5, color: th.axisAccent, fontWeight: 600, align: "left" }
-          : { fontSize: 11, color: "#38bdf8" },
-        axisLabel: th.workbench ? { fontSize: 10.5, color: th.subColor } : undefined
+        nameTextStyle: { fontSize: th.workbench ? 11.5 : 11, color: th.axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { fontSize: th.workbench ? 10.5 : 10, color: th.subColor }
       };
       if (hasMin) obj.min = yMinVal;
       if (hasMax) obj.max = yMaxVal;
@@ -865,9 +889,11 @@ function buildEChartsOption(spec, containerEl) {
           min: 0,
           max: 1.25,
           interval: 1,
+          axisLine: { lineStyle: { color: th.sliderBorder } },
+          axisTick: { lineStyle: { color: th.sliderBorder } },
           splitLine: { show: false },
           name: "标志位",
-          nameGap: th.workbench ? 8 : undefined,
+          nameGap: 8,
           nameTextStyle: { fontSize: 10, color: flagColor },
           axisLabel: { fontSize: th.workbench ? 9.5 : 9, color: flagColor, formatter: v => (v === 0 || v === 1 ? String(v) : "") }
         });
@@ -881,10 +907,10 @@ function buildEChartsOption(spec, containerEl) {
         xAxisIndex: allXIdx,
         bottom: th.workbench ? 6 : 8,
         height: th.workbench ? 16 : 18,
-        backgroundColor: th.workbench ? th.sliderBg : undefined,
-        borderColor: th.workbench ? th.sliderBorder : undefined,
-        fillerColor: th.workbench ? th.sliderFill : undefined,
-        textStyle: th.workbench ? { color: th.subColor, fontSize: 10 } : undefined,
+        backgroundColor: th.sliderBg,
+        borderColor: th.sliderBorder,
+        fillerColor: th.sliderFill,
+        textStyle: { color: th.subColor, fontSize: 10 },
         labelFormatter: v => formatSlotTime(v, spec, false)
       }
     ];
@@ -905,6 +931,9 @@ function buildEChartsOption(spec, containerEl) {
         data = data.map(p => [p[0], Number(yTop.toFixed(3)), p[2]]);
       }
       const flagColor = th.light ? "#6d28d9" : "#a78bfa";
+      const scatterItemStyle = isSent
+        ? { color: th.workbench ? "#e54865" : "#f43f5e" }
+        : (s.channel_role === "extreme" ? { color: "#f59e0b" } : (data.length <= 500 ? { opacity: 0.92 } : null));
       const sObj = isFlag ? {
         name: s.name,
         type: "line",
@@ -936,12 +965,10 @@ function buildEChartsOption(spec, containerEl) {
         type: "scatter",
         xAxisIndex: gi,
         yAxisIndex: gi,
-        large: s.large,
-        symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
+        ...(s.large != null ? { large: s.large } : {}),
+        ...(s.symbol != null ? { symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol } : {}),
         symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : (data.length <= 500 ? 7 : 6)) : 10,
-        itemStyle: isSent
-          ? { color: th.workbench ? "#e54865" : "#f43f5e" }
-          : (s.channel_role === "extreme" ? { color: "#f59e0b" } : (data.length <= 500 ? { opacity: 0.92 } : undefined)),
+        ...(scatterItemStyle ? { itemStyle: scatterItemStyle } : {}),
         data: data
       });
       if (!isSent && !isFlag && !mlAttached[gi]) {
@@ -1042,18 +1069,23 @@ function buildEChartsOption(spec, containerEl) {
     option.xAxis = cells.map((_, i) => ({
       type: "value",
       gridIndex: i,
-      splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined,
+      axisLine: { lineStyle: { color: th.sliderBorder } },
+      axisTick: { lineStyle: { color: th.sliderBorder } },
+      splitLine: { lineStyle: { color: th.gridLine } },
       name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
-      axisLabel: th.workbench ? { color: th.subColor, hideOverlap: true } : undefined
+      nameTextStyle: { fontSize: 11, color: th.subColor },
+      axisLabel: { color: th.subColor, hideOverlap: true }
     }));
     option.yAxis = cells.map((ck, i) => ({
       type: "value",
       gridIndex: i,
       min: 0, max: 1,
-      splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined,
+      axisLine: { lineStyle: { color: th.sliderBorder } },
+      axisTick: { lineStyle: { color: th.sliderBorder } },
+      splitLine: { lineStyle: { color: th.gridLine } },
       name: (spec.y_axes && spec.y_axes[i]?.name) || `CDF (${ck})`,
-      nameTextStyle: th.workbench ? { color: th.axisAccent, fontWeight: 600, align: "left" } : undefined,
-      axisLabel: th.workbench ? { color: th.subColor } : undefined
+      nameTextStyle: { color: th.axisAccent, fontWeight: 600, align: "left" },
+      axisLabel: { color: th.subColor }
     }));
     option.series = (spec.series || []).map(s => ({
       name: s.name,
@@ -1163,6 +1195,8 @@ function buildEChartsOption(spec, containerEl) {
         nameLocation: "middle",
         nameGap: xLabels.length > 10 ? 44 : (th.workbench ? 26 : 28),
         nameTextStyle: { fontSize: 11, color: th.subColor },
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
         axisLabel: { color: th.subColor, fontSize: 10, rotate: xLabels.length > 10 ? 32 : 0, hideOverlap: true }
       }));
       option.yAxis = cells.map((ck, i) => {
@@ -1174,8 +1208,10 @@ function buildEChartsOption(spec, containerEl) {
           name: multiKtcAll
             ? `RB×Ktc (${ckTag})`
             : (hasKtc && activeKtc !== "all" ? `RB · ${ktcCol}=${activeKtc} (${ckTag})` : `RB (${ckTag})`),
-          nameGap: th.workbench ? 8 : undefined,
-          nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: th.workbench ? 600 : undefined, align: "left" },
+          nameGap: 8,
+          nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: 600, align: "left" },
+          axisLine: { lineStyle: { color: th.sliderBorder } },
+          axisTick: { lineStyle: { color: th.sliderBorder } },
           axisLabel: { color: th.subColor, fontSize: 10 }
         };
       });
@@ -1236,7 +1272,9 @@ function buildEChartsOption(spec, containerEl) {
         name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
         nameLocation: "middle",
         nameGap: 30,
-        nameTextStyle: th.workbench ? { fontSize: 11, color: th.subColor } : undefined,
+        nameTextStyle: { fontSize: 11, color: th.subColor },
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
         axisLabel: { color: th.subColor, fontSize: 10, hideOverlap: true }
       }));
       option.yAxis = cells.map((ck, i) => ({
@@ -1244,8 +1282,10 @@ function buildEChartsOption(spec, containerEl) {
         gridIndex: i,
         data: yLabels,
         name: (spec.y_axes && spec.y_axes[i]?.name) || `RB (${ck})`,
-        nameGap: th.workbench ? 8 : undefined,
-        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: th.workbench ? 600 : undefined, align: "left" },
+        nameGap: 8,
+        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: 600, align: "left" },
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
         axisLabel: { color: th.subColor, fontSize: 10 }
       }));
       option.visualMap = {
@@ -1269,21 +1309,30 @@ function buildEChartsOption(spec, containerEl) {
     }
   } else if (spec.chart_type === "pie") {
     const cats = spec.series[0]?.data || [];
-    option.tooltip = { trigger: "item", formatter: "{b}: {c} ({d}%)" };
-    if (th.workbench) {
-      option.legend = { type: "scroll", bottom: 8, textStyle: { color: th.subColor, fontSize: 12 } };
-    }
+    option.tooltip = {
+      trigger: "item",
+      backgroundColor: th.tooltipBg,
+      borderColor: th.tooltipBorder,
+      textStyle: { color: th.titleColor, fontSize: 12 },
+      formatter: "{b}: {c} ({d}%)"
+    };
+    option.legend = {
+      type: "scroll",
+      bottom: 8,
+      pageTextStyle: { color: th.subColor },
+      textStyle: { color: th.subColor, fontSize: 12 }
+    };
     option.series = [{
       type: "pie",
       radius: ["40%", "66%"],
       center: ["50%", th.workbench ? "54%" : "55%"],
       label: {
         show: true,
-        color: th.workbench ? th.titleColor : undefined,
-        fontSize: th.workbench ? 12 : undefined,
+        color: th.titleColor,
+        fontSize: 12,
         formatter: "{b}\n{c} ({d}%)"
       },
-      labelLine: th.workbench ? { show: true, length: 12, length2: 14 } : undefined,
+      labelLine: { show: true, length: 12, length2: 14 },
       data: cats.map(c => ({ name: c.name || c.key, value: c.value ?? c.count }))
     }];
   } else if (spec.children_breakdown && spec.children_breakdown.mode === "joint_group_compare") {
@@ -1320,6 +1369,7 @@ function buildEChartsOption(spec, containerEl) {
       top: th.workbench ? (isNarrow ? 34 : 50) : 44,
       left: th.workbench ? 14 : 16,
       data: [la, lb],
+      pageTextStyle: { color: th.subColor },
       textStyle: { fontSize: th.workbench ? 11.5 : 11, color: th.subColor }
     };
     option.grid = isNarrow
@@ -1338,42 +1388,51 @@ function buildEChartsOption(spec, containerEl) {
         type: "category",
         gridIndex: 0,
         data: deltaItems.map(x => x.name),
-        axisLine: th.workbench ? { lineStyle: { color: th.sliderBorder } } : undefined,
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
         axisLabel: { color: th.subColor, fontSize: th.workbench ? 10.5 : 10, rotate: deltaItems.length > 7 ? (th.workbench ? 18 : 20) : 0 }
       },
       {
         type: "category",
         gridIndex: 1,
         data: ratioItems.map(x => x.name),
-        axisLine: th.workbench ? { lineStyle: { color: th.sliderBorder } } : undefined,
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
         axisLabel: { color: th.subColor, fontSize: 10, rotate: 18 }
       },
       {
         type: "category",
         gridIndex: 2,
         data: perfItems.map(x => x.name),
-        axisLine: th.workbench ? { lineStyle: { color: th.sliderBorder } } : undefined,
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
         axisLabel: { color: th.subColor, fontSize: 10, rotate: 18 }
       }
     ];
     option.yAxis = [
       {
         type: "value", gridIndex: 0, name: "跨组变化 (% / pp / dB)",
-        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: th.workbench ? 600 : undefined, align: th.workbench ? "left" : undefined },
-        axisLabel: th.workbench ? { color: th.subColor, fontSize: 10.5 } : undefined,
-        splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
+        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { color: th.subColor, fontSize: 10.5 },
+        splitLine: { lineStyle: { color: th.gridLine } }
       },
       {
         type: "value", gridIndex: 1, min: 0, max: 100, name: "比例对比 (%)",
-        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: th.workbench ? 600 : undefined, align: th.workbench ? "left" : undefined },
-        axisLabel: th.workbench ? { color: th.subColor, fontSize: 10.5 } : undefined,
-        splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
+        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { color: th.subColor, fontSize: 10.5 },
+        splitLine: { lineStyle: { color: th.gridLine } }
       },
       {
         type: "value", gridIndex: 2, name: "调度与增益实测",
-        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: th.workbench ? 600 : undefined, align: th.workbench ? "left" : undefined },
-        axisLabel: th.workbench ? { color: th.subColor, fontSize: 10.5 } : undefined,
-        splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined
+        axisLine: { lineStyle: { color: th.sliderBorder } },
+        axisTick: { lineStyle: { color: th.sliderBorder } },
+        nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: 600, align: "left" },
+        axisLabel: { color: th.subColor, fontSize: 10.5 },
+        splitLine: { lineStyle: { color: th.gridLine } }
       }
     ];
     option.series = [
@@ -1441,6 +1500,7 @@ function buildEChartsOption(spec, containerEl) {
       top: th.workbench ? (isNarrow ? 34 : 50) : 48,
       left: th.workbench ? 14 : 16,
       data: armLabels,
+      pageTextStyle: { color: th.subColor },
       textStyle: { fontSize: th.workbench ? 11.5 : 11, color: th.subColor }
     };
     option.grid = {
@@ -1452,7 +1512,8 @@ function buildEChartsOption(spec, containerEl) {
     option.xAxis = {
       type: "category",
       data: items.map(it => `AMBR ${it.ambr}`),
-      axisLine: th.workbench ? { lineStyle: { color: th.sliderBorder } } : undefined,
+      axisLine: { lineStyle: { color: th.sliderBorder } },
+      axisTick: { lineStyle: { color: th.sliderBorder } },
       axisLabel: { color: th.subColor, fontSize: 10.5, rotate: items.length > 8 ? 28 : 0 }
     };
     option.yAxis = {
@@ -1460,9 +1521,11 @@ function buildEChartsOption(spec, containerEl) {
       min: 0,
       max: 100,
       name: "非空有效生效比例 (%)",
-      nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: th.workbench ? 600 : undefined, align: th.workbench ? "left" : undefined },
-      axisLabel: th.workbench ? { color: th.subColor, fontSize: 10.5 } : undefined,
-      splitLine: th.workbench ? { lineStyle: { color: th.gridLine } } : undefined
+      axisLine: { lineStyle: { color: th.sliderBorder } },
+      axisTick: { lineStyle: { color: th.sliderBorder } },
+      nameTextStyle: { fontSize: 11, color: th.axisAccent, fontWeight: 600, align: "left" },
+      axisLabel: { color: th.subColor, fontSize: 10.5 },
+      splitLine: { lineStyle: { color: th.gridLine } }
     };
     option.series = armLabels.map((lbl, ai) => ({
       name: lbl,
@@ -1502,6 +1565,9 @@ function buildEChartsOption(spec, containerEl) {
       option.tooltip = {
         trigger: "axis",
         axisPointer: { type: "shadow" },
+        backgroundColor: th.tooltipBg,
+        borderColor: th.tooltipBorder,
+        textStyle: { color: th.titleColor, fontSize: 12 },
         formatter: (params) => {
           const p = Array.isArray(params) ? params[0] : params;
           const raw = cats[p?.dataIndex] || {};
@@ -1513,12 +1579,20 @@ function buildEChartsOption(spec, containerEl) {
     } else {
       option.grid = { left: leftPad, right: 86, top: 72, bottom: 32 };
     }
-    option.xAxis = { type: "value", axisLabel: th.workbench ? { color: th.subColor } : undefined };
+    option.xAxis = {
+      type: "value",
+      axisLine: { lineStyle: { color: th.sliderBorder } },
+      axisTick: { lineStyle: { color: th.sliderBorder } },
+      splitLine: { lineStyle: { color: th.gridLine } },
+      axisLabel: { color: th.subColor }
+    };
     option.yAxis = {
       type: "category",
       inverse: true,
       data: cats.map(c => c.name || c.key),
-      axisLabel: th.workbench ? { color: th.subColor, fontSize: 12 } : undefined
+      axisLine: { lineStyle: { color: th.sliderBorder } },
+      axisTick: { lineStyle: { color: th.sliderBorder } },
+      axisLabel: { color: th.subColor, fontSize: 12 }
     };
     option.series = [{
       type: "bar",
@@ -1527,8 +1601,8 @@ function buildEChartsOption(spec, containerEl) {
       label: {
         show: true,
         position: "right",
-        color: th.workbench ? th.titleColor : undefined,
-        fontSize: th.workbench ? 12 : undefined,
+        color: th.titleColor,
+        fontSize: 12,
         formatter: p => (p && p.data && p.data.pct != null) ? `${p.value} (${p.data.pct}%)` : `${p.value}`
       }
     }];

@@ -774,53 +774,63 @@ def compute_l2_537_user_kpis(
             "rank_scissors_flag": scissors_flag,
         }
 
-    rows = con.execute(
-        f"""
-        SELECT
-            TRIM(CAST({aq} AS VARCHAR)) AS ambr_key,
-            {agg_select_tail}
-        FROM v_l2_537_valid
-        WHERE dataset_id = '{ds_lit}'
-          AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
-          AND ({drb_all_cond})
-          AND ({ov_where})
-        GROUP BY ambr_key
-        ORDER BY ambr_key
-        """
-    ).fetchall()
-
     per_ambr: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        ak = str(r[0])
-        per_ambr[ak] = {"ambr": ak, **_unpack_kpi_row(1, r)}
-
-    # Per-CRNTI L2 细粒度拆分（消除同 AMBR 多 UE 混叠盲区，捕获单 UE Rank 剪刀差与 BLER 劣化）
     per_crnti_all: dict[str, dict[str, Any]] = {}
     if crnti_c:
         cq = sql_ident(crnti_c)
-        c_rows = con.execute(
+        gs_rows = con.execute(
+            f"""
+            WITH _l2_base AS (
+                SELECT
+                    *,
+                    TRIM(CAST({aq} AS VARCHAR)) AS __joint_ambr_key,
+                    NULLIF(TRIM(CAST({cq} AS VARCHAR)), '') AS __joint_crnti_key
+                FROM v_l2_537_valid
+                WHERE dataset_id = '{ds_lit}'
+                  AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
+                  AND ({drb_all_cond})
+                  AND ({ov_where})
+            )
+            SELECT
+                __joint_ambr_key AS ambr_key,
+                __joint_crnti_key AS crnti_key,
+                GROUPING(__joint_crnti_key) AS is_ambr_total,
+                {agg_select_tail}
+            FROM _l2_base
+            GROUP BY GROUPING SETS ((__joint_ambr_key), (__joint_ambr_key, __joint_crnti_key))
+            ORDER BY ambr_key, is_ambr_total DESC, crnti_key
+            """
+        ).fetchall()
+        for r in gs_rows:
+            ak = str(r[0])
+            ck_raw = r[1]
+            is_total = int(r[2] or 0) == 1
+            if is_total:
+                per_ambr[ak] = {"ambr": ak, **_unpack_kpi_row(3, r)}
+            elif ck_raw is not None and str(ck_raw) != "":
+                ck = str(ck_raw)
+                c_kpi = {"ambr": ak, "crnti": ck, **_unpack_kpi_row(3, r)}
+                if ak in per_ambr:
+                    per_ambr[ak].setdefault("per_crnti", {})[ck] = c_kpi
+                per_crnti_all[f"{ak}:{ck}"] = c_kpi
+    else:
+        rows = con.execute(
             f"""
             SELECT
                 TRIM(CAST({aq} AS VARCHAR)) AS ambr_key,
-                TRIM(CAST({cq} AS VARCHAR)) AS crnti_key,
                 {agg_select_tail}
             FROM v_l2_537_valid
             WHERE dataset_id = '{ds_lit}'
               AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
-              AND {cq} IS NOT NULL AND TRIM(CAST({cq} AS VARCHAR)) != ''
               AND ({drb_all_cond})
               AND ({ov_where})
-            GROUP BY ambr_key, crnti_key
-            ORDER BY ambr_key, crnti_key
+            GROUP BY ambr_key
+            ORDER BY ambr_key
             """
         ).fetchall()
-        for r in c_rows:
+        for r in rows:
             ak = str(r[0])
-            ck = str(r[1])
-            c_kpi = {"ambr": ak, "crnti": ck, **_unpack_kpi_row(2, r)}
-            if ak in per_ambr:
-                per_ambr[ak].setdefault("per_crnti", {})[ck] = c_kpi
-            per_crnti_all[f"{ak}:{ck}"] = c_kpi
+            per_ambr[ak] = {"ambr": ak, **_unpack_kpi_row(1, r)}
 
     ordered_per_ambr = {k: per_ambr[k] for k in sorted(per_ambr.keys(), key=_natural_ambr_sort_key)}
     return {
@@ -849,21 +859,7 @@ def _sort_and_downsample(points: list[list[Any]], max_points: int) -> list[list[
     return _stride_downsample(pts_sorted, max_points)
 
 
-def extract_l2_537_user_series(
-    con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
-    ambr: str,
-    l2_cols: set[str],
-    *,
-    scs_khz: int = 30,
-    max_points: int = 4000,
-    overlap_bounds_ms: tuple[int, int, str] | None = None,
-) -> dict[str, Any]:
-    """步骤 3：按时间/tti 升序提取指定 AMBR 的有效 DRB 时序数据（图1: suRank/schRank；图2: cw0SuMcs/tb0SchMcs），并支持按小区区分与严格交集裁切。"""
-    ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
-    if not ambr_c:
-        return {"available": False, "cells": [], "rank_series": {}, "mcs_series": {}, "rank_series_by_cell": {}, "mcs_series_by_cell": {}}
-
+def _l2_series_select_exprs(l2_cols: set[str]) -> str:
     tti_c = _ci_col(l2_cols, "tti", "uwTtiCnt1", "radio_slot")
     date_c = _ci_col(l2_cols, "uwDate", "date")
     time_c = _ci_col(l2_cols, "uwTime", "time", "timestamp")
@@ -874,12 +870,6 @@ def extract_l2_537_user_series(
     shr_c = _ci_col(l2_cols, "schRank", "schedRank")
     sum_c = _ci_col(l2_cols, "cw0SuMcs")
     shm_c = _ci_col(l2_cols, "tb0SchMcs", "dlMcs")
-
-    ds_lit = dataset_id.replace("'", "''")
-    ambr_lit = str(ambr).strip().replace("'", "''")
-    drb_cond = _drb_valid_where_sql(l2_cols)
-    ov_where = _overlap_sql_where(l2_cols, overlap_bounds_ms)
-    aq = sql_ident(ambr_c)
 
     tti_expr = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)" if tti_c else "file_row_id"
     date_expr = f"CAST({sql_ident(date_c)} AS VARCHAR)" if date_c else "NULL"
@@ -892,9 +882,7 @@ def extract_l2_537_user_series(
     sum_expr = f"TRY_CAST({sql_ident(sum_c)} AS DOUBLE)" if sum_c else "NULL"
     shm_expr = f"TRY_CAST({sql_ident(shm_c)} AS DOUBLE)" if shm_c else "NULL"
 
-    rows = con.execute(
-        f"""
-        SELECT
+    return f"""
             {tti_expr} AS tti_ord,
             {date_expr} AS dt_v,
             {time_expr} AS tm_v,
@@ -905,15 +893,15 @@ def extract_l2_537_user_series(
             {cell_expr} AS cell_k,
             {ts_ms_expr} AS ts_ms,
             {wall_hms_expr} AS wall_hms
-        FROM v_l2_537_valid
-        WHERE dataset_id = '{ds_lit}'
-          AND TRIM(CAST({aq} AS VARCHAR)) = '{ambr_lit}'
-          AND ({drb_cond})
-          AND ({ov_where})
-        ORDER BY tti_ord ASC, file_row_id ASC
-        """
-    ).fetchall()
+    """
 
+
+def _build_l2_series_from_rows(
+    rows: list[tuple[Any, ...]],
+    *,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+) -> dict[str, Any]:
     parsed_rows: list[tuple[int, str, str, int, Any]] = []
     for idx_r, r in enumerate(rows):
         ts_raw = r[8]
@@ -993,6 +981,117 @@ def extract_l2_537_user_series(
     }
 
 
+def extract_l2_537_user_series(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    ambr: str,
+    l2_cols: set[str],
+    *,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+    overlap_bounds_ms: tuple[int, int, str] | None = None,
+) -> dict[str, Any]:
+    """步骤 3：按时间/tti 升序提取指定 AMBR 的有效 DRB 时序数据（图1: suRank/schRank；图2: cw0SuMcs/tb0SchMcs），并支持按小区区分与严格交集裁切。"""
+    ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
+    if not ambr_c:
+        return {"available": False, "cells": [], "rank_series": {}, "mcs_series": {}, "rank_series_by_cell": {}, "mcs_series_by_cell": {}}
+
+    ds_lit = dataset_id.replace("'", "''")
+    ambr_lit = str(ambr).strip().replace("'", "''")
+    drb_cond = _drb_valid_where_sql(l2_cols)
+    ov_where = _overlap_sql_where(l2_cols, overlap_bounds_ms)
+    aq = sql_ident(ambr_c)
+
+    rows = con.execute(
+        f"""
+        SELECT
+            {_l2_series_select_exprs(l2_cols)}
+        FROM v_l2_537_valid
+        WHERE dataset_id = '{ds_lit}'
+          AND TRIM(CAST({aq} AS VARCHAR)) = '{ambr_lit}'
+          AND ({drb_cond})
+          AND ({ov_where})
+        ORDER BY tti_ord ASC, file_row_id ASC
+        """
+    ).fetchall()
+    return _build_l2_series_from_rows(rows, scs_khz=scs_khz, max_points=max_points)
+
+
+def extract_l2_537_batch_series(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    ambr_list: list[str],
+    l2_cols: set[str],
+    *,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+    overlap_bounds_ms: tuple[int, int, str] | None = None,
+    cropped_ambrs: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """步骤 3（O(D) 批处理版）：单次 SQL 扫描批量提取指定出图 AMBR 集合的 L2 537 时序数据，
+    支持同数据集内混合交集窗裁切（有 L1 匹配的 AMBR 严格裁切，无 L1 匹配的纯 L2 AMBR 保留全量）。"""
+    clean_ambrs = [str(a).strip() for a in ambr_list if str(a).strip()]
+    if not clean_ambrs:
+        return {}
+    ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
+    if not ambr_c:
+        empty_obj = {
+            "available": False,
+            "cells": [],
+            "rank_series": {},
+            "mcs_series": {},
+            "rank_series_by_cell": {},
+            "mcs_series_by_cell": {},
+        }
+        return {ak: dict(empty_obj) for ak in clean_ambrs}
+
+    ds_lit = dataset_id.replace("'", "''")
+    drb_cond = _drb_valid_where_sql(l2_cols)
+    ov_where = _overlap_sql_where(l2_cols, overlap_bounds_ms)
+    aq = sql_ident(ambr_c)
+    ambr_in_sql = ", ".join("'" + ak.replace("'", "''") + "'" for ak in clean_ambrs)
+
+    if ov_where == "TRUE":
+        ov_clause = "TRUE"
+    elif cropped_ambrs is None:
+        ov_clause = f"({ov_where})"
+    else:
+        eff_cropped = [ak for ak in clean_ambrs if ak in cropped_ambrs]
+        if not eff_cropped:
+            ov_clause = "TRUE"
+        elif len(eff_cropped) == len(clean_ambrs):
+            ov_clause = f"({ov_where})"
+        else:
+            crop_in_sql = ", ".join("'" + ak.replace("'", "''") + "'" for ak in eff_cropped)
+            ov_clause = f"(TRIM(CAST({aq} AS VARCHAR)) NOT IN ({crop_in_sql}) OR ({ov_where}))"
+
+    rows = con.execute(
+        f"""
+        SELECT
+            {_l2_series_select_exprs(l2_cols)},
+            TRIM(CAST({aq} AS VARCHAR)) AS ambr_key
+        FROM v_l2_537_valid
+        WHERE dataset_id = '{ds_lit}'
+          AND TRIM(CAST({aq} AS VARCHAR)) IN ({ambr_in_sql})
+          AND ({drb_cond})
+          AND ({ov_clause})
+        ORDER BY ambr_key ASC, tti_ord ASC, file_row_id ASC
+        """
+    ).fetchall()
+
+    rows_by_ambr: dict[str, list[tuple[Any, ...]]] = {ak: [] for ak in clean_ambrs}
+    for r in rows:
+        ak = str(r[10])
+        bucket = rows_by_ambr.get(ak)
+        if bucket is not None:
+            bucket.append(r[:10])
+
+    return {
+        ak: _build_l2_series_from_rows(rows_by_ambr[ak], scs_khz=scs_khz, max_points=max_points)
+        for ak in clean_ambrs
+    }
+
+
 def _in_tod_window(x_tod: int, lo_tod: int, hi_tod: int, tol_ms: int) -> bool:
     if lo_tod <= hi_tod:
         if lo_tod - tol_ms <= x_tod <= hi_tod + tol_ms:
@@ -1032,92 +1131,45 @@ def _matches_crnti_windows(
     return False
 
 
-def compute_l1_srs_user_summary_and_series(
-    con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
-    ambr_entry: dict[str, Any],
+def _empty_l1_user_result(reason: str, unmatched_reason: str, feature_flag_field: str) -> dict[str, Any]:
+    return {
+        "available": False,
+        "reason": reason,
+        "cells": [],
+        "summary": {
+            "matched_srs_rows": 0,
+            "raw_crnti_srs_rows": 0,
+            "time_window_filtered_rows": 0,
+            "feature_flag_field": feature_flag_field,
+            "feature_flag_available": False,
+            "feature_on_cnt": 0,
+            "feature_off_cnt": 0,
+            "feature_other_cnt": 0,
+            "feature_null_cnt": 0,
+            "feature_non_null_cnt": 0,
+            "dtx_excluded_cnt": 0,
+            "feature_evaluated_rows": 0,
+            "feature_activation_ratio_pct": None,
+            "feature_activation_ratio_incl_null_pct": None,
+            "feature_null_ratio_pct": None,
+            "l1_match_status": "no_srs_match",
+            "l1_unmatched_reason": unmatched_reason,
+            "per_crnti": {},
+        },
+        "series": {},
+        "series_by_cell": {},
+        "bwp_mark_lines": [],
+        "bwp_mark_lines_by_cell": {},
+    }
+
+
+def _build_l1_srs_select_sql(
     l1_cols: set[str],
-    *,
-    feature_flag_field: str = "codeUsrSpfFlag",
-    shared_crntis: set[str] | None = None,
-    time_window_tol_ms: int = 0,
-    overlap_bounds_ms: tuple[int, int, str] | None = None,
-    scs_khz: int = 30,
-    max_points: int = 4000,
-) -> dict[str, Any]:
-    """步骤 4：根据 AMBR 对应的全部 CRNTI（及严格交集活跃时间段）统计 L1 SRS 汇总指标（含 per_crnti 拆分）
-    与 3 组按小区区分、按墙钟升序对齐的纯散点时序数据，并按 (小区, CRNTI) 独立检测 bwpId 切换点或 bwpReConfigFlag==1。
-    """
-    crnti_c = _ci_col(l1_cols, "crnti")
-    if not crnti_c:
-        return {
-            "available": False,
-            "reason": "L1 SRS 缺少 crnti 列",
-            "cells": [],
-            "summary": {
-                "matched_srs_rows": 0,
-                "raw_crnti_srs_rows": 0,
-                "time_window_filtered_rows": 0,
-                "feature_flag_field": feature_flag_field,
-                "feature_flag_available": False,
-                "feature_on_cnt": 0,
-                "feature_off_cnt": 0,
-                "feature_other_cnt": 0,
-                "feature_null_cnt": 0,
-                "feature_non_null_cnt": 0,
-                "dtx_excluded_cnt": 0,
-                "feature_evaluated_rows": 0,
-                "feature_activation_ratio_pct": None,
-                "feature_activation_ratio_incl_null_pct": None,
-                "feature_null_ratio_pct": None,
-                "l1_match_status": "no_srs_match",
-                "l1_unmatched_reason": "L1 SRS 数据缺少 crnti 列，无法按 CRNTI 关联该 AMBR",
-                "per_crnti": {},
-            },
-            "series": {},
-            "series_by_cell": {},
-            "bwp_mark_lines": [],
-            "bwp_mark_lines_by_cell": {},
-        }
-
-    crnti_entries = ambr_entry.get("crntis") or []
-    crnti_list = [str(c["crnti"]) for c in crnti_entries]
-    if not crnti_list:
-        return {
-            "available": False,
-            "reason": "AMBR 未关联到任何 crnti",
-            "cells": [],
-            "summary": {
-                "matched_srs_rows": 0,
-                "raw_crnti_srs_rows": 0,
-                "time_window_filtered_rows": 0,
-                "feature_flag_field": feature_flag_field,
-                "feature_flag_available": False,
-                "feature_on_cnt": 0,
-                "feature_off_cnt": 0,
-                "feature_other_cnt": 0,
-                "feature_null_cnt": 0,
-                "feature_non_null_cnt": 0,
-                "dtx_excluded_cnt": 0,
-                "feature_evaluated_rows": 0,
-                "feature_activation_ratio_pct": None,
-                "feature_activation_ratio_incl_null_pct": None,
-                "feature_null_ratio_pct": None,
-                "l1_match_status": "no_srs_match",
-                "l1_unmatched_reason": "537 跟踪中该 AMBR 未关联到有效 crnti",
-                "per_crnti": {},
-            },
-            "series": {},
-            "series_by_cell": {},
-            "bwp_mark_lines": [],
-            "bwp_mark_lines_by_cell": {},
-        }
-
-    ds_lit = dataset_id.replace("'", "''")
+    crnti_c: str,
+    feature_flag_field: str,
+) -> tuple[str, str | None]:
+    """构造单次 L1 SRS 扫描的规范 SELECT 投影列表，返回 (select_list_sql, resolved_flag_col)。"""
     cq = sql_ident(crnti_c)
-    crnti_in_sql = ", ".join("'" + c.replace("'", "''") + "'" for c in crnti_list)
-
-    # 识别全部需要的 L1 SRS 字段（含小区键 cell_key / logicCellId）
     cell_key_c = _ci_col(l1_cols, "cell_key")
     logic_cell_c = _ci_col(l1_cols, "logicCellId")
     date_c = _ci_col(l1_cols, "uwDate", "date")
@@ -1151,9 +1203,7 @@ def compute_l1_srs_user_summary_and_series(
     else:
         cell_expr = "'default_cell'"
 
-    rows = con.execute(
-        f"""
-        SELECT
+    select_sql = f"""
             TRIM(CAST({cq} AS VARCHAR)) AS crnti_v,
             radio_slot,
             {_str(date_c)} AS dt_v,
@@ -1181,12 +1231,26 @@ def compute_l1_srs_user_summary_and_series(
             {_num(bf_cs[3])} AS bf3,
             {_num(ts_ms_c)} AS ts_ms,
             {_str(wall_hms_c)} AS wall_hms
-        FROM v_l1_srs_valid
-        WHERE dataset_id = '{ds_lit}'
-          AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})
-        ORDER BY radio_slot ASC, file_row_id ASC
-        """
-    ).fetchall()
+    """
+    return select_sql, flag_c
+
+
+def _aggregate_l1_rows_for_ambr(
+    rows: list[tuple[Any, ...]],
+    ambr_entry: dict[str, Any],
+    *,
+    flag_c: str | None,
+    feature_flag_field: str = "codeUsrSpfFlag",
+    shared_crntis: set[str] | None = None,
+    time_window_tol_ms: int = 0,
+    overlap_bounds_ms: tuple[int, int, str] | None = None,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+    cov_status: str = "complete",
+    build_series: bool = True,
+) -> dict[str, Any]:
+    crnti_entries = ambr_entry.get("crntis") or []
+    crnti_list = [str(c["crnti"]) for c in crnti_entries]
 
     # V-72 Decision 2: 墙钟存在时严格执行零 padding (tol_ms=0) 的 L1∩L2 交集过滤，杜绝 ±2s 非重叠泄露；
     # 仅在纯相对 TTI/slot 模式下对复用 CRNTI 保留容差。
@@ -1236,13 +1300,6 @@ def compute_l1_srs_user_summary_and_series(
 
     parsed_l1 = _filter_epoch_consistency(parsed_l1)
     parsed_l1.sort(key=lambda item: (item[2], item[0], item[3], int(item[4][20] or 0)))
-
-    # 检查数据集流控审计行数决定 coverage_status
-    try:
-        aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{ds_lit}'").fetchone()[0])
-    except Exception:
-        aud_cnt = 0
-    cov_status = "partial" if aud_cnt > 0 else "complete"
 
     # 聚合指标容器（支持 2 流与 4 流自适应 + per_crnti 细粒度拆分）
     rsrp_vals: list[float] = []
@@ -1549,9 +1606,23 @@ def compute_l1_srs_user_summary_and_series(
         summary["mean_instBfSinrGain_2"] = _mean(bf_vals[2])
         summary["mean_instBfSinrGain_3"] = _mean(bf_vals[3])
 
+    bwp_marks_by_cell: dict[str, list[dict[str, Any]]] = {
+        cell_k: sorted(cell_buckets[cell_k]["bwp_marks"], key=lambda m: m["x_ms"])[:40]
+        for cell_k in cells_sorted
+    }
+    if not build_series:
+        return {
+            "available": True,
+            "cells": cells_sorted,
+            "summary": summary,
+            "bwp_mark_lines": sorted(bwp_mark_lines, key=lambda m: m["x_ms"])[:40],
+            "bwp_mark_lines_by_cell": bwp_marks_by_cell,
+            "series": {},
+            "series_by_cell": {},
+        }
+
     flag_ds = _sort_and_downsample(flag_pts, max_points) if flag_pts else []
     series_by_cell: dict[str, Any] = {}
-    bwp_marks_by_cell: dict[str, list[dict[str, Any]]] = {}
     for cell_k in cells_sorted:
         cb = cell_buckets[cell_k]
         c_flag_ds = _sort_and_downsample(cb["flag"], max_points) if cb["flag"] else []
@@ -1576,7 +1647,6 @@ def compute_l1_srs_user_summary_and_series(
                 "feature_flag": c_flag_ds,
             },
         }
-        bwp_marks_by_cell[cell_k] = sorted(cb["bwp_marks"], key=lambda m: m["x_ms"])[:40]
 
     g_rho_map: dict[str, Any] = {
         f"cheReliaRho[{i}]": _sort_and_downsample(rho_pts[i], max_points)
@@ -1608,6 +1678,203 @@ def compute_l1_srs_user_summary_and_series(
         },
         "series_by_cell": series_by_cell,
     }
+
+
+def compute_l1_srs_user_summary_and_series(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    ambr_entry: dict[str, Any],
+    l1_cols: set[str],
+    *,
+    feature_flag_field: str = "codeUsrSpfFlag",
+    shared_crntis: set[str] | None = None,
+    time_window_tol_ms: int = 0,
+    overlap_bounds_ms: tuple[int, int, str] | None = None,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+    audit_cnt: int | None = None,
+) -> dict[str, Any]:
+    """步骤 4：根据 AMBR 对应的全部 CRNTI（及严格交集活跃时间段）统计 L1 SRS 汇总指标（含 per_crnti 拆分）
+    与 3 组按小区区分、按墙钟升序对齐的纯散点时序数据，并按 (小区, CRNTI) 独立检测 bwpId 切换点或 bwpReConfigFlag==1。
+    """
+    crnti_c = _ci_col(l1_cols, "crnti")
+    if not crnti_c:
+        return _empty_l1_user_result(
+            "L1 SRS 缺少 crnti 列",
+            "L1 SRS 数据缺少 crnti 列，无法按 CRNTI 关联该 AMBR",
+            feature_flag_field,
+        )
+
+    crnti_entries = ambr_entry.get("crntis") or []
+    crnti_list = [str(c["crnti"]) for c in crnti_entries]
+    if not crnti_list:
+        return _empty_l1_user_result(
+            "AMBR 未关联到任何 crnti",
+            "537 跟踪中该 AMBR 未关联到有效 crnti",
+            feature_flag_field,
+        )
+
+    ds_lit = dataset_id.replace("'", "''")
+    cq = sql_ident(crnti_c)
+    crnti_in_sql = ", ".join("'" + c.replace("'", "''") + "'" for c in crnti_list)
+    select_sql, flag_c = _build_l1_srs_select_sql(l1_cols, crnti_c, feature_flag_field)
+
+    rows = con.execute(
+        f"""
+        SELECT
+            {select_sql}
+        FROM v_l1_srs_valid
+        WHERE dataset_id = '{ds_lit}'
+          AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})
+        ORDER BY radio_slot ASC, file_row_id ASC
+        """
+    ).fetchall()
+
+    if audit_cnt is None:
+        try:
+            eff_aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{ds_lit}'").fetchone()[0])
+        except Exception:
+            eff_aud_cnt = 0
+    else:
+        eff_aud_cnt = int(audit_cnt)
+    cov_status = "partial" if eff_aud_cnt > 0 else "complete"
+
+    return _aggregate_l1_rows_for_ambr(
+        rows,
+        ambr_entry,
+        flag_c=flag_c,
+        feature_flag_field=feature_flag_field,
+        shared_crntis=shared_crntis,
+        time_window_tol_ms=time_window_tol_ms,
+        overlap_bounds_ms=overlap_bounds_ms,
+        scs_khz=scs_khz,
+        max_points=max_points,
+        cov_status=cov_status,
+        build_series=True,
+    )
+
+
+def compute_l1_srs_batch_summary_and_series(
+    con: duckdb.DuckDBPyConnection,
+    dataset_id: str,
+    ambr_entries: dict[str, dict[str, Any]],
+    l1_cols: set[str],
+    *,
+    feature_flag_field: str = "codeUsrSpfFlag",
+    shared_crntis: set[str] | None = None,
+    time_window_tol_ms: int = 0,
+    overlap_bounds_ms: tuple[int, int, str] | None = None,
+    scs_khz: int = 30,
+    max_points: int = 4000,
+    audit_cnt: int | None = None,
+    build_series: bool = True,
+    series_ambrs: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """步骤 4（O(D) 批处理版）：单次 SQL 扫描整份数据集的 L1 SRS 行，并在内存中按 AMBR 关联全部 CRNTI
+    完成精确聚合与时序提取，消除 O(K*D) N+1 SQL 与重复 v_audit_rows 查询，数值口径与单 AMBR 入口 100% 一致。"""
+    if not ambr_entries:
+        return {}
+
+    crnti_c = _ci_col(l1_cols, "crnti")
+    if not crnti_c:
+        return {
+            ak: _empty_l1_user_result(
+                "L1 SRS 缺少 crnti 列",
+                "L1 SRS 数据缺少 crnti 列，无法按 CRNTI 关联该 AMBR",
+                feature_flag_field,
+            )
+            for ak in ambr_entries
+        }
+
+    all_crntis_set: set[str] = set()
+    for entry in ambr_entries.values():
+        for ce in (entry.get("crntis") or []):
+            ck = str(ce.get("crnti") or "").strip()
+            if ck:
+                all_crntis_set.add(ck)
+
+    if not all_crntis_set:
+        return {
+            ak: _empty_l1_user_result(
+                "AMBR 未关联到任何 crnti",
+                "537 跟踪中该 AMBR 未关联到有效 crnti",
+                feature_flag_field,
+            )
+            for ak in ambr_entries
+        }
+
+    ds_lit = dataset_id.replace("'", "''")
+    cq = sql_ident(crnti_c)
+    select_sql, flag_c = _build_l1_srs_select_sql(l1_cols, crnti_c, feature_flag_field)
+
+    all_crntis_sorted = sorted(all_crntis_set)
+    if len(all_crntis_sorted) <= 1000:
+        crnti_in_sql = ", ".join("'" + c.replace("'", "''") + "'" for c in all_crntis_sorted)
+        crnti_where = f"AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})"
+    else:
+        crnti_where = f"AND {cq} IS NOT NULL"
+
+    rows = con.execute(
+        f"""
+        SELECT
+            {select_sql}
+        FROM v_l1_srs_valid
+        WHERE dataset_id = '{ds_lit}'
+          {crnti_where}
+        ORDER BY radio_slot ASC, file_row_id ASC
+        """
+    ).fetchall()
+
+    if audit_cnt is None:
+        try:
+            eff_aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{ds_lit}'").fetchone()[0])
+        except Exception:
+            eff_aud_cnt = 0
+    else:
+        eff_aud_cnt = int(audit_cnt)
+    cov_status = "partial" if eff_aud_cnt > 0 else "complete"
+
+    rows_by_crnti: dict[str, list[tuple[Any, ...]]] = {}
+    for r in rows:
+        ck = str(r[0])
+        if ck in all_crntis_set:
+            rows_by_crnti.setdefault(ck, []).append(r)
+
+    results: dict[str, dict[str, Any]] = {}
+    for ak, entry in ambr_entries.items():
+        crnti_entries = entry.get("crntis") or []
+        crnti_list = [str(c["crnti"]) for c in crnti_entries if str(c.get("crnti") or "").strip()]
+        if not crnti_list:
+            results[ak] = _empty_l1_user_result(
+                "AMBR 未关联到任何 crnti",
+                "537 跟踪中该 AMBR 未关联到有效 crnti",
+                feature_flag_field,
+            )
+            continue
+        if len(crnti_list) == 1:
+            ambr_rows = rows_by_crnti.get(crnti_list[0], [])
+        else:
+            ambr_rows = []
+            seen_cks: set[str] = set()
+            for ck in crnti_list:
+                if ck not in seen_cks:
+                    seen_cks.add(ck)
+                    ambr_rows.extend(rows_by_crnti.get(ck, []))
+        want_series = build_series and (series_ambrs is None or ak in series_ambrs)
+        results[ak] = _aggregate_l1_rows_for_ambr(
+            ambr_rows,
+            entry,
+            flag_c=flag_c,
+            feature_flag_field=feature_flag_field,
+            shared_crntis=shared_crntis,
+            time_window_tol_ms=time_window_tol_ms,
+            overlap_bounds_ms=overlap_bounds_ms,
+            scs_khz=scs_khz,
+            max_points=max_points,
+            cov_status=cov_status,
+            build_series=want_series,
+        )
+    return results
 
 
 def compare_joint_ambr_ab(

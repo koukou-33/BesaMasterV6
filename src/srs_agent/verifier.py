@@ -1079,10 +1079,75 @@ def _collect_table_typed_entity_spans(text: str) -> list[tuple[str, int, int, st
     return spans
 
 
+_V3_STRONG_PHYSICAL_OR_RATIO_UNITS: frozenset[str] = frozenset(
+    {
+        "%",
+        "pp",
+        "百分点",
+        "个百分点",
+        "db",
+        "dbm",
+        "ms",
+        "毫秒",
+        "us",
+        "μs",
+        "ns",
+        "s",
+        "sec",
+        "秒",
+        "mbps",
+        "gbps",
+        "kbps",
+        "ts",
+        "rb",
+        "prb",
+        "rbs",
+        "prbs",
+        "mhz",
+        "khz",
+        "hz",
+        "m",
+        "km",
+    }
+)
+
+_V3_DISCRETE_COUNT_QUANTIFIERS: frozenset[str] = frozenset(
+    {
+        "个",
+        "条",
+        "行",
+        "次",
+        "用户",
+        "小区",
+        "组",
+        "帧",
+        "槽",
+        "符号",
+        "笔",
+        "项",
+        "count",
+        "rows",
+        "records",
+        "samples",
+        "样本",
+    }
+)
+
+
 def _unit_compatible_for_v3(token_unit: str, ledger_unit: str) -> bool:
     tu = (token_unit or "").strip().lower()
     lu = (ledger_unit or "").strip().lower()
-    if not tu or not lu:
+    if lu in ("raw", "dimensionless", "无量纲"):
+        lu = ""
+    if not tu:
+        return True
+    if not lu:
+        # Boundary Addition #2 Safeguard #1: allow generic discrete count quantifiers on dimensionless counts
+        if tu in _V3_DISCRETE_COUNT_QUANTIFIERS:
+            return True
+        # Redline B: dimensionless/raw ledger metrics MUST NOT be dressed with strong physical or ratio units
+        if tu in _V3_STRONG_PHYSICAL_OR_RATIO_UNITS:
+            return False
         return True
     if tu == lu:
         return True

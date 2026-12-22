@@ -21,6 +21,7 @@ from ..data.duckdb_session import _parquet_list_sql
 from ..data.header_norm import sql_ident
 from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM
 from ..data.waveform import _is_monotonic_clock_or_counter, _is_non_physical_column
+from ..knowledge.catalog import fmt_col_zh, sql_col_ref
 from ..schemas import (
     ClaimableMetric,
     DrillLevel,
@@ -423,7 +424,7 @@ def exec_scan_t0_switches_and_comutations(
             unit="次",
             label="变点 t0 处主动配置开关翻转总次数",
             digest=digest,
-            sample_size=len(static_switches_audit),
+            sample_size=None,
             coverage_status=cov_status,
         )
 
@@ -757,7 +758,7 @@ def exec_scan_t0_switches_and_comutations(
                 unit="户",
                 label="同小区参与对比用户总数",
                 digest=digest,
-                sample_size=int(peer_ue_audit["total_ue_count"]),
+                sample_size=None,
                 coverage_status=cov_status,
             )
             claims["peer_ue.degraded_ue_count"] = _make_claim(
@@ -766,7 +767,7 @@ def exec_scan_t0_switches_and_comutations(
                 unit="户",
                 label="同小区同刻劣化用户数",
                 digest=digest,
-                sample_size=int(peer_ue_audit["total_ue_count"]),
+                sample_size=None,
                 coverage_status=cov_status,
             )
             if peer_ue_audit.get("peer_ue_cooccurrence_rate") is not None:
@@ -776,7 +777,7 @@ def exec_scan_t0_switches_and_comutations(
                     unit="ratio",
                     label="同小区伴随用户共现率",
                     digest=digest,
-                    sample_size=int(peer_ue_audit["peer_ue_count"]),
+                    sample_size=None,
                     coverage_status=cov_status,
                 )
 
@@ -784,6 +785,8 @@ def exec_scan_t0_switches_and_comutations(
     drilldown_candidates: list[dict[str, Any]] = []
     deg_crntis = list(peer_ue_audit.get("degraded_crntis") or [])
     if deg_crntis and int(peer_ue_audit.get("total_ue_count") or 0) > len(deg_crntis):
+        peer_m = probe_metric_for_peer or "usrRsrp"
+        peer_m_ref = sql_col_ref(peer_m)
         for uid in deg_crntis[:2]:
             drilldown_candidates.append(
                 build_drilldown_candidate(
@@ -797,13 +800,14 @@ def exec_scan_t0_switches_and_comutations(
                         f"CRNTI={uid} 在 t0 局部劣化（同小区 {peer_ue_audit['degraded_ue_count']}/{peer_ue_audit['total_ue_count']} 户劣化），"
                         "建议用 run_sql 按 crnti 对比目标用户与完好用户差异"
                     ),
-                    suggested_sql_hint=f"SELECT crnti, COUNT(*), AVG({probe_metric_for_peer or 'usrRsrp'}) FROM {view} GROUP BY crnti",
+                    suggested_sql_hint=f"SELECT crnti, COUNT(*), AVG({peer_m_ref}) FROM {view} GROUP BY crnti",
                 )
             )
     for vc in verified_comutations[:2]:
         if float(vc.get("effect_size") or 0.0) >= 0.30 or vc.get("verdict") == "DEGRADED":
             vcol = str(vc["column"])
-            vzh = str(vc.get("zh_name") or vcol)
+            v_disp = fmt_col_zh(vcol, vc.get("zh_name"))
+            v_ref = sql_col_ref(vcol)
             drilldown_candidates.append(
                 build_drilldown_candidate(
                     kind="verified_comutation",
@@ -812,17 +816,18 @@ def exec_scan_t0_switches_and_comutations(
                     metric=vcol,
                     column=vcol,
                     status=str(vc.get("status") or "VERIFIED"),
-                    suggested_where=f"{sql_ident(vcol)} IS NOT NULL",
+                    suggested_where=f"{v_ref} IS NOT NULL",
                     reason=(
-                        f"已核实物理列 {vcol}({vzh}) 在 t0 高跳变 "
+                        f"已核实物理列 {v_disp} 在 t0 高跳变 "
                         f"({vc['val_before']}→{vc['val_after']}{vc.get('unit') or ''}, δ={vc['cliffs_delta']:+.2f}, {vc['verdict']})，"
                         f"建议用 run_sql 按子实体/时间窗验证 {vcol} 与主指标的因果耦合"
                     ),
-                    suggested_sql_hint=f"SELECT crnti, AVG({sql_ident(vcol)}) FROM {view} WHERE {sql_ident(vcol)} IS NOT NULL GROUP BY 1",
+                    suggested_sql_hint=f"SELECT crnti, AVG({v_ref}) FROM {view} WHERE {v_ref} IS NOT NULL GROUP BY 1",
                 )
             )
     for ul in unmapped_raw_leads[:2]:
         ucol = str(ul["column"])
+        u_ref = sql_col_ref(ucol)
         drilldown_candidates.append(
             build_drilldown_candidate(
                 kind="unmapped_raw_lead",
@@ -831,12 +836,12 @@ def exec_scan_t0_switches_and_comutations(
                 metric=ucol,
                 column=ucol,
                 status="UNMAPPED_FIELD",
-                suggested_where=f"{sql_ident(ucol)} IS NOT NULL",
+                suggested_where=f"{u_ref} IS NOT NULL",
                 reason=(
                     f"未入典原始列 {ucol} 在 t0 同步跳变 ({ul['before_to_after']}, |δ|={ul['effect_size']:.2f})，"
                     "字典暂无定义（勿臆测含义），建议用 run_sql 核对其与各子实体/时间窗的共现分布"
                 ),
-                suggested_sql_hint=f"SELECT {sql_ident(ucol)}, COUNT(*) FROM {view} WHERE {sql_ident(ucol)} IS NOT NULL GROUP BY 1",
+                suggested_sql_hint=f"SELECT {u_ref}, COUNT(*) FROM {view} WHERE {u_ref} IS NOT NULL GROUP BY 1",
             )
         )
 

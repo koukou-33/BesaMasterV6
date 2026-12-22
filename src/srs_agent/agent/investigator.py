@@ -37,6 +37,7 @@ from .critic_gate import evaluate_dispersion_signal_flags, is_query_in_dispersio
 
 DEFAULT_MAX_TOOL_RESULT_CHARS: int = 1800
 DEFAULT_SQL_ERROR_CIRCUIT_BREAKER: int = 3
+DEFAULT_INVESTIGATOR_MAX_TOKENS: int = 4096
 
 _DEFAULT_SKILL_INDEX: tuple[dict[str, str], ...] = (
     {"skill_id": "spf_audit", "title": "SPF特性审计", "when_to_use": "SPF生效率、OFF拆解、3D/4D及A/B增益"},
@@ -112,7 +113,10 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "Execute a single read-only DuckDB SELECT/WITH query over pre-cleaned multi-grain views "
                 "(v_l1_ue_sounding_round, v_l1_srs_resource, v_l1_srs_valid, v_l1_timefreq_ni, "
-                "v_l1_srs_raw, v_audit_rows, v_l2_537_tti, v_l2_537_valid, v_segment_window). "
+                "v_l1_srs_raw, v_audit_rows, v_l2_537_tti, v_l2_537_valid, v_segment_window, "
+                "v_focus_cohort, v_focus_segment_window). "
+                "When an active focus cohort exists, query v_focus_cohort / v_focus_segment_window directly "
+                "for follow-up subset analysis and cross-layer alignment. "
                 "NEVER query v_l1_srs_arrays here. NEVER cast date-less uwTime to TIMESTAMP — use "
                 "built-in ts_epoch_ms, ts_rel_sec, wall_time_hms, radio_time_label. Always use "
                 "rf_dbm_mean(col)/rf_p50(col) for dBm fields, double-quote bracketed columns, "
@@ -129,6 +133,10 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "purpose": {
                         "type": "string",
                         "description": "Short explanation of what hypothesis or metric this query verifies.",
+                    },
+                    "save_as_focus_cohort": {
+                        "type": "boolean",
+                        "description": "可选。设为 true 时显式将本次单底表过滤结果保存/更新为会话活跃焦点队列 v_focus_cohort。",
                     },
                 },
                 "required": ["sql"],
@@ -302,9 +310,11 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "propose_conclusion",
             "description": (
-                "Submit the structured investigation conclusion to Node 4 anti-bias critic gate "
-                "once all required SQL/statistical evidence, confounder checks, and premise "
-                "verifications are complete."
+                "Submit the final diagnostic conclusion from the Investigator (the sole reasoning and "
+                "report-writing brain) directly via `draft_report_markdown` + `draft_chat_summary` to "
+                "Node 4 anti-bias critic gate once all required SQL/statistical evidence, confounder checks, "
+                "and premise verifications are complete. Node 5 finalizes `draft_report_markdown` and "
+                "`draft_chat_summary` directly after Verifier 3.0 validation with 0 extra LLM calls."
             ),
             "parameters": {
                 "type": "object",
@@ -391,49 +401,60 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "phenomenon_and_scope": {
                         "type": "string",
                         "description": (
-                            "Structured causal section 1 (现象范围): locked anomaly phenomenon, "
-                            "native wall-clock time window / entity scope, and core verified quantitative metrics."
+                            "Optional brief bullet for section 1 (现象范围); do NOT repeat full prose "
+                            "already written in `draft_report_markdown`."
                         ),
                     },
                     "causal_chain_steps": {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Structured causal section 2 (逐级实证链): ordered step-by-step verified signal-chain "
-                            "propagation from observed symptom down to root physical layer."
+                            "Optional brief bullets for section 2 (逐级实证链); do NOT repeat full prose "
+                            "already written in `draft_report_markdown`."
                         ),
                     },
                     "eliminated_hypotheses": {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "Structured causal section 3 (已定量排除项): quantitatively ruled-out hypotheses "
-                            "(e.g. 0 active switch flips, stable noise floor NI, unchanged bandwidth)."
+                            "Optional brief bullets for section 3 (已定量排除项); do NOT repeat full prose "
+                            "already written in `draft_report_markdown`."
                         ),
                     },
                     "companion_leads_and_boundary": {
                         "type": "string",
                         "description": (
-                            "Structured causal section 4 (伴随线索与观测边界): in-table companion co-mutating leads "
-                            "and honest observation boundary of mounted tables."
+                            "Optional brief bullet for section 4 (伴随线索与观测边界); do NOT repeat full "
+                            "prose already written in `draft_report_markdown`."
                         ),
                     },
                     "draft_report_markdown": {
                         "type": "string",
                         "description": (
-                            "Complete natural-Chinese diagnostic report draft written directly from full "
-                            "investigation memory (use ### headings only, cite real verified values/units, "
-                            "zero {{claim:id}} tags). When valid, v70_synthesizer finalizes directly with 0 extra LLM calls."
+                            "REQUIRED complete natural-Chinese final report written directly from full "
+                            "investigation memory (sole brain). For causal reports, structure prose directly "
+                            "using the 4 standard `###` headings (`### 现象范围`, `### 逐级实证链`, "
+                            "`### 已定量排除项`, `### 伴随线索与观测边界`); keep the 4 optional sub-fields "
+                            "(`phenomenon_and_scope`, `causal_chain_steps`, `eliminated_hypotheses`, "
+                            "`companion_leads_and_boundary`) as brief optional bullets or omit them so you "
+                            "never write the full report twice in one JSON tool call. Cite ONLY ledger-verified "
+                            "values/units (zero `{{claim:id}}` tags, zero `ts_rel_sec`/`ts_epoch_ms`, zero mental math)."
                         ),
                     },
                     "draft_chat_summary": {
                         "type": "string",
                         "description": (
-                            "Concise 3-5 bullet Chinese summary for chat sidebar (<= 400 chars, no em-dash ——/—)."
+                            "REQUIRED concise 3-5 bullet Chinese summary for chat sidebar (<= 400 chars, "
+                            "no em-dash ——/—, ledger-verified values only)."
                         ),
                     },
                 },
-                "required": ["conclusion_kind", "summary_points"],
+                "required": [
+                    "conclusion_kind",
+                    "summary_points",
+                    "draft_report_markdown",
+                    "draft_chat_summary",
+                ],
             },
         },
     },
@@ -531,6 +552,8 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "| `v_l1_timefreq_ni` | Time-frequency interference (`slotIdx`, `symIdx`, `ktcIdx`, `freqUserRbStart`, `freqUserRbNum`, `srsUeNiDb`) |\n"
         "| `v_l2_537_tti` (`v_l2_537_valid`) | L2 TTI scheduling (`tb_total_bytes`, `se_byte_per_rb`, `bler_pct`, `suRank`, MCS) |\n"
         "| `v_segment_window` | Time-aligned cross-layer L1+L2 segment window |\n"
+        "| `v_focus_cohort` | Active session focus cohort view (saved filtered subset) — query directly for follow-up subset analysis |\n"
+        "| `v_focus_segment_window` | Time-aligned cross-layer L1+L2 window restricted to `v_focus_cohort` — query directly for cross-layer follow-up alignment |\n"
         "| `v_l1_srs_arrays` | Long antenna/subband arrays — NEVER in `run_sql`; ONLY via `run_stat_tool(op='array_channel_stats')` |\n"
         "| `v_audit_rows` | Flow-control/audit loss rows (disclose partial coverage when `> 0`) |\n\n"
         "## Four Non-Negotiable Physical Redlines\n"
@@ -552,11 +575,19 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "4. **Anti-Sycophancy & In-Boundary Honesty**: Directly refute false premises (`REFUTED`/`BOTH_REFUTED`, "
         "including `flips = 0`, Simpson reversal, or tiny `N < 10`). Never guess physical meanings of "
         "`UNMAPPED_FIELD` abbreviations or fabricate out-of-table root causes in strict observable mode.\n\n"
+        "## Verifier 3.0 Direct-Writing Redlines (0-LLM Finalize)\n"
+        "- **Ledger-Only Values & Zero Mental Math**: Cite ONLY numbers/deltas/counts verified in tool outputs / `active_claims_digest`; compute every delta/ratio in SQL `SELECT`.\n"
+        "- **No Unverified p-values**: NEVER write `p<0.05` or claim statistical significance unless an engine-computed `p_value` claim exists in the ledger.\n"
+        "- **No Internal Time Coords**: NEVER output `ts_rel_sec`, `ts_epoch_ms`, or 13-digit epoch ms; report native `wall_time_hms` + `SFN/Slot`.\n"
+        "- **Strict Unit Fidelity**: Match ledger units verbatim; NEVER attach `%`/`dB`/`dBm`/`ms` to dimensionless `raw`/count/enum fields, and NEVER print pseudo-unit `raw`.\n"
+        "- **Entity & Cohort Honesty**: Cite ONLY queried in-cohort entities (`crnti`/`cell_key`/`resourceId`); never print excluded low-sample entity IDs.\n"
+        "- **Single-Pass Structure**: Write the complete natural-Chinese report directly in `draft_report_markdown` (`###` headings only, zero `{{claim:id}}` tags) and concise `draft_chat_summary` (`<= 400` chars, no `——`/`—`).\n\n"
         "## 4-Part Causal Direct-Finalize Contract (`propose_conclusion`)\n"
-        "Fill `phenomenon_and_scope` (现象范围), `causal_chain_steps` (逐级实证链), `eliminated_hypotheses` "
-        "(已定量排除项), and `companion_leads_and_boundary` (伴随线索与观测边界), plus complete natural-Chinese "
-        "`draft_report_markdown` (`###` headings only, real verified values/units, zero `{{claim:id}}` tags) "
-        "and concise `draft_chat_summary` (`<= 400` chars) so finalization completes with 0 extra LLM calls."
+        "Structure causal prose directly inside `draft_report_markdown` using the 4 `###` headings "
+        "(`### 现象范围`, `### 逐级实证链`, `### 已定量排除项`, `### 伴随线索与观测边界`), and submit "
+        "concise `draft_chat_summary` (`<= 400` chars); keep optional `phenomenon_and_scope` / "
+        "`causal_chain_steps` / `eliminated_hypotheses` / `companion_leads_and_boundary` brief (or omit) "
+        "to avoid double-writing truncation so finalization completes with 0 extra LLM calls."
     )
 
 
@@ -1221,7 +1252,7 @@ def build_turn_user_context(state: dict[str, Any]) -> str:
 
 
 def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
-    """Serialize tool payload cleanly within `max_chars` without dropping critical metadata."""
+    """Serialize tool payload cleanly within `max_chars` without dropping critical metadata or `active_claims_digest`."""
     raw_str = (
         payload_dict
         if isinstance(payload_dict, str)
@@ -1232,7 +1263,10 @@ def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
 
     if isinstance(payload_dict, dict):
         compact = copy.deepcopy(sanitize_json_value(payload_dict))
-        # Step 1: Trim bulky row lists first while preserving headers & hints.
+        has_digest = "active_claims_digest" in compact and compact.get("active_claims_digest") not in (None, "", [], {})
+        digest_val = compact.get("active_claims_digest") if has_digest else None
+
+        # Step 1: Trim bulky row lists first while preserving headers, hints, and active_claims_digest.
         for list_key in ("rows", "sample_rows", "matched_columns", "top_rules"):
             val = compact.get(list_key)
             if isinstance(val, list) and len(val) > 6:
@@ -1257,11 +1291,84 @@ def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
         candidate = safe_json_dumps(compact)
         if len(candidate) <= max_chars:
             return candidate
+
+        # Step 3 (V-76 Constraint 1): If `active_claims_digest` is present, trim non-digest bulky fields
+        # instead of raw-slicing the JSON tail and losing `active_claims_digest`!
+        if has_digest:
+            for list_key in ("rows", "sample_rows", "matched_columns", "top_rules"):
+                val = compact.get(list_key)
+                if isinstance(val, list) and len(val) > 1:
+                    compact[list_key] = val[:1]
+            for claims_key in ("claimable_metrics", "registered_claims"):
+                claims = compact.get(claims_key)
+                if isinstance(claims, dict) and len(claims) > 4:
+                    keys = list(claims.keys())[:4]
+                    compact[claims_key] = {k: claims[k] for k in keys}
+            for str_key in list(compact.keys()):
+                if str_key == "active_claims_digest":
+                    continue
+                sv = compact.get(str_key)
+                if isinstance(sv, str) and len(sv) > 240:
+                    compact[str_key] = sv[:220] + "... [truncated]"
+            compact["active_claims_digest"] = digest_val
+            candidate = safe_json_dumps(compact)
+            if len(candidate) <= max_chars:
+                return candidate
+            # Still over budget (e.g. digest itself is large): return compact JSON preserving active_claims_digest intact
+            minimal: dict[str, Any] = {}
+            for keep_k in ("status", "artifact_id", "row_count", "brief_highlights", "error", "budget_hint"):
+                if keep_k in compact:
+                    kv = compact[keep_k]
+                    minimal[keep_k] = (kv[:180] + "...") if isinstance(kv, str) and len(kv) > 180 else kv
+            minimal["truncated"] = True
+            minimal["active_claims_digest"] = digest_val
+            return safe_json_dumps(minimal)
+
         raw_str = candidate
 
     suffix = "... [truncated]"
     keep = max(0, max_chars - len(suffix))
     return raw_str[:keep] + suffix
+
+
+def _apply_sliding_active_claims_digest(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """V-76 Constraint 1: Keep `active_claims_digest` ONLY on the latest `role='tool'` message
+    that carries it, and strip `active_claims_digest` cleanly from all earlier historical `role='tool'`
+    messages without mutating caller input or `messages[0]`."""
+    if not messages:
+        return []
+    import json as _json
+
+    parsed_tool_payloads: dict[int, dict[str, Any]] = {}
+    last_digest_idx = -1
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        raw_content = msg.get("content")
+        if not isinstance(raw_content, str) or "active_claims_digest" not in raw_content:
+            continue
+        try:
+            obj = _json.loads(raw_content)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and "active_claims_digest" in obj:
+            parsed_tool_payloads[idx] = obj
+            last_digest_idx = idx
+
+    if len(parsed_tool_payloads) <= 1:
+        return list(messages)
+
+    out: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if idx in parsed_tool_payloads and idx < last_digest_idx:
+            trimmed_obj = dict(parsed_tool_payloads[idx])
+            trimmed_obj.pop("active_claims_digest", None)
+            new_msg = dict(msg)
+            new_msg["content"] = safe_json_dumps(trimmed_obj)
+            out.append(new_msg)
+        else:
+            out.append(msg)
+    return out
 
 
 def append_tool_result_message(
@@ -1294,7 +1401,7 @@ def append_tool_result_message(
             "content": content,
         }
     )
-    return out
+    return _apply_sliding_active_claims_digest(out)
 
 
 def record_sql_error_state(
@@ -1599,6 +1706,36 @@ def _extract_preserved_premise_verdicts(state: dict[str, Any]) -> list[PremiseVe
     return preserved
 
 
+def _build_concise_chat_summary_from_prose(prose: str, *, max_chars: int = 400) -> str:
+    """Derive a concise 3-5 bullet Chinese chat summary (<= max_chars, no em-dash) from plain assistant prose."""
+    bullets: list[str] = []
+    for raw_line in str(prose or "").splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("#") or s.startswith("|") or re.fullmatch(r"[\s|:\-]+", s):
+            continue
+        clean = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", s).strip()
+        clean = clean.replace("——", "，").replace("—", "，").strip()
+        if len(clean) < 4:
+            continue
+        bullets.append(f"- {clean}")
+        if len(bullets) >= 5:
+            break
+    if not bullets:
+        return ""
+    kept: list[str] = []
+    total = 0
+    for b in bullets:
+        add = len(b) + (1 if kept else 0)
+        if total + add <= max_chars:
+            kept.append(b)
+            total += add
+        else:
+            if not kept:
+                kept.append(b[: max_chars - 1].rstrip("，,") + "。")
+            break
+    return "\n".join(kept)[:max_chars]
+
+
 def _synthesize_fallback_proposal(
     state: dict[str, Any],
     *,
@@ -1606,11 +1743,12 @@ def _synthesize_fallback_proposal(
     assistant_text: str = "",
 ) -> dict[str, Any]:
     """Synthesize a valid `ConclusionProposal` dict when LLM returns plain text or hits budget."""
+    raw_prose = str(assistant_text or "").strip()
     points: list[str] = []
-    if assistant_text.strip():
-        for line in assistant_text.strip().splitlines():
+    if raw_prose:
+        for line in raw_prose.splitlines():
             clean = line.strip().lstrip("-•* ").strip()
-            if clean:
+            if clean and not clean.startswith("#"):
                 points.append(clean[:320])
             if len(points) >= 5:
                 break
@@ -1633,14 +1771,32 @@ def _synthesize_fallback_proposal(
         else ConclusionKind.DESCRIPTIVE_OBSERVATION
     )
     preserved_verdicts = _extract_preserved_premise_verdicts(state)
+    draft_md = raw_prose if raw_prose else ""
+    draft_cs = _build_concise_chat_summary_from_prose(raw_prose, max_chars=400) if raw_prose else ""
     proposal = ConclusionProposal(
         conclusion_kind=kind,
         summary_points=points,
         premise_verdicts=preserved_verdicts,
         memory_facts_to_upsert=[],
         next_mining_leads=_sanitize_mining_leads(state.get("next_mining_leads")),
+        draft_report_markdown=draft_md,
+        draft_chat_summary=draft_cs,
     )
     return proposal.model_dump(mode="json")
+
+
+def _resolve_investigator_max_tokens(settings: Any, llm_client: Any) -> int:
+    """Resolve Investigator LLM `max_tokens` with a hard floor of `DEFAULT_INVESTIGATOR_MAX_TOKENS` (4096)."""
+    cfg = settings if settings is not None else getattr(llm_client, "settings", None)
+    raw_mt = (
+        getattr(cfg, "v70_investigator_max_tokens", None)
+        or getattr(cfg, "llm_max_tokens", None)
+    )
+    try:
+        parsed = int(raw_mt) if raw_mt is not None else 0
+    except (TypeError, ValueError):
+        parsed = 0
+    return max(DEFAULT_INVESTIGATOR_MAX_TOKENS, parsed)
 
 
 def _resolve_investigator_llm_routing(
@@ -1684,35 +1840,38 @@ def _call_chat_messages_compat(
     tools: list[dict[str, Any]],
     temperature: float,
     protocol: str,
+    max_tokens: int | None = None,
     model: str | None = None,
     timeout_s: float | None = None,
     preserve_intra_turn_reasoning: bool = False,
 ) -> Any:
-    """Call `llm_client.chat_messages`, forwarding OPT-08 kwargs only when accepted by the callable."""
+    """Call `llm_client.chat_messages`, forwarding optional kwargs only when accepted by the callable."""
     call_fn = llm_client.chat_messages
     kwargs: dict[str, Any] = {
         "tools": tools,
         "temperature": temperature,
         "protocol": protocol,
     }
-    if model is not None or timeout_s is not None or preserve_intra_turn_reasoning:
+    eff_max_tokens = max(DEFAULT_INVESTIGATOR_MAX_TOKENS, int(max_tokens)) if max_tokens is not None else DEFAULT_INVESTIGATOR_MAX_TOKENS
+    accepts_varkw = False
+    param_names: set[str] = set()
+    try:
+        sig = inspect.signature(call_fn)
+        for pname, p in sig.parameters.items():
+            param_names.add(pname)
+            if p.kind == inspect.Parameter.VAR_KEYWORD:
+                accepts_varkw = True
+    except (TypeError, ValueError):
         accepts_varkw = False
-        param_names: set[str] = set()
-        try:
-            sig = inspect.signature(call_fn)
-            for pname, p in sig.parameters.items():
-                param_names.add(pname)
-                if p.kind == inspect.Parameter.VAR_KEYWORD:
-                    accepts_varkw = True
-        except (TypeError, ValueError):
-            accepts_varkw = False
 
-        if model is not None and (accepts_varkw or "model" in param_names):
-            kwargs["model"] = model
-        if timeout_s is not None and (accepts_varkw or "timeout_s" in param_names):
-            kwargs["timeout_s"] = timeout_s
-        if preserve_intra_turn_reasoning and (accepts_varkw or "preserve_intra_turn_reasoning" in param_names):
-            kwargs["preserve_intra_turn_reasoning"] = True
+    if accepts_varkw or "max_tokens" in param_names:
+        kwargs["max_tokens"] = eff_max_tokens
+    if model is not None and (accepts_varkw or "model" in param_names):
+        kwargs["model"] = model
+    if timeout_s is not None and (accepts_varkw or "timeout_s" in param_names):
+        kwargs["timeout_s"] = timeout_s
+    if preserve_intra_turn_reasoning and (accepts_varkw or "preserve_intra_turn_reasoning" in param_names):
+        kwargs["preserve_intra_turn_reasoning"] = True
 
     return call_fn(messages, **kwargs)
 
@@ -1751,6 +1910,7 @@ def run_investigator_step(
         settings,
         llm_client,
     )
+    investigator_max_tokens = _resolve_investigator_max_tokens(settings, llm_client)
 
     # Copy list shallowly so caller's state is never mutated in place; messages[0] stays byte-locked.
     msgs: list[dict[str, Any]] = list(state.get("investigator_messages") or [])
@@ -1775,10 +1935,14 @@ def run_investigator_step(
                 "content": (
                     "【反偏差门禁回环整改指令】\n"
                     f"{critic_feedback.strip()}\n"
-                    "请先执行所需补证工具，完成后再重新调用 `propose_conclusion`。"
+                    "请先执行所需补证工具；完成整改后重新调用 `propose_conclusion`，"
+                    "并务必同步提交更新后的完整 `draft_report_markdown` 与精简 `draft_chat_summary`（确保与最新核验数据一致）。"
                 ),
             }
         )
+
+    # V-76 Constraint 1: Keep only the single latest `active_claims_digest` snapshot across tool messages.
+    msgs = _apply_sliding_active_claims_digest(msgs)
 
     steps_done = int(state.get("investigator_steps") or 0)
     llm_calls_done = int(state.get("llm_calls_count") or 0)
@@ -1847,6 +2011,7 @@ def run_investigator_step(
         tools=V70_TOOL_SCHEMAS,
         temperature=0.0,
         protocol="auto",
+        max_tokens=investigator_max_tokens,
         model=routed_model,
         timeout_s=routed_timeout_s,
         preserve_intra_turn_reasoning=reasoning_routing_active,

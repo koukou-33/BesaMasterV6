@@ -83,6 +83,324 @@ _SYSTEM_COORD_COLS_LOWER: frozenset[str] = frozenset(
     }
 )
 
+_L2_CYCLE_OFFSET_CACHE: dict[str, tuple[dict[Any, int], int]] = {}
+
+
+def _cycle_slots_for_scs(scs_khz: int = 30) -> int:
+    eff_scs = int(scs_khz) if scs_khz and int(scs_khz) >= 15 else 30
+    slots_per_subframe = max(1, eff_scs // 15)
+    return 1024 * 10 * slots_per_subframe
+
+
+def _median_float(vals: list[float]) -> float:
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
+
+
+def compute_l2_cycle_offset_by_cell(
+    l1_ref_by_key: dict[Any, tuple[int | float, float]],
+    l2_samples_by_key: dict[Any, list[tuple[int | float, float]]],
+    *,
+    cycle_slots: int = 20480,
+    slot_sec: float | None = None,
+    max_residual_cycles: float = 0.35,
+) -> dict[Any, int]:
+    """按小区（或 (dataset_id, cell_key)）计算 L2 相对 L1 的整数 SFN-1024 周期偏移 k_hat：
+    k_hat = round(MEDIAN((delta_t_wall - delta_s_local * slot_sec) / 10.24))，
+    内置跨午夜 ±86400s 折返修正、负偏移支持与非相干残差护栏（纯 Python <0.1ms，零 numpy/scipy）。
+    """
+    c_slots = int(cycle_slots) if cycle_slots and int(cycle_slots) > 0 else 20480
+    eff_slot_sec = float(slot_sec) if (slot_sec is not None and float(slot_sec) > 0.0) else (10.24 / float(c_slots))
+    cycle_sec = float(c_slots) * eff_slot_sec
+    offsets: dict[Any, int] = {}
+
+    for key, samples in l2_samples_by_key.items():
+        ref = l1_ref_by_key.get(key)
+        if ref is None or not samples:
+            continue
+        l1_s, l1_t = float(ref[0]), float(ref[1])
+        if not (math.isfinite(l1_s) and math.isfinite(l1_t)):
+            continue
+        k_ests: list[float] = []
+        for l2_s_raw, l2_t_raw in samples:
+            l2_s, l2_t = float(l2_s_raw), float(l2_t_raw)
+            if not (math.isfinite(l2_s) and math.isfinite(l2_t)):
+                continue
+            dt = l2_t - l1_t
+            if -129600.0 < dt < -43200.0:
+                dt += 86400.0
+            elif 43200.0 < dt < 129600.0:
+                dt -= 86400.0
+            if abs(dt) > 43200.0:
+                continue
+            ds = l2_s - l1_s
+            k_ests.append((dt - ds * eff_slot_sec) / cycle_sec)
+        if not k_ests:
+            continue
+        med_k = _median_float(k_ests)
+        k_int = int(round(med_k))
+        if abs(med_k - float(k_int)) <= float(max_residual_cycles):
+            offsets[key] = k_int
+    return offsets
+
+
+def build_l2_cycle_offset_sql(
+    offsets_by_key: dict[Any, int],
+    *,
+    cycle_slots: int = 20480,
+    src_alias: str = "src",
+) -> str | None:
+    """将非零整数周期偏移映射构造为零拷贝 DuckDB `radio_slot` 补偿表达式；无非零偏移时返回 None。"""
+    nonzero = [(k, int(v)) for k, v in offsets_by_key.items() if int(v) != 0]
+    if not nonzero:
+        return None
+    c_slots = int(cycle_slots) if cycle_slots and int(cycle_slots) > 0 else 20480
+    pfx = f"{src_alias}." if src_alias else ""
+    whens: list[str] = []
+    for key, k_int in nonzero:
+        delta_slots = k_int * c_slots
+        if isinstance(key, tuple) and len(key) == 2:
+            ds_lit = str(key[0]).replace("'", "''")
+            ck_lit = str(key[1]).replace("'", "''")
+            whens.append(
+                f"WHEN CAST({pfx}dataset_id AS VARCHAR) = '{ds_lit}' "
+                f"AND CAST({pfx}cell_key AS VARCHAR) = '{ck_lit}' THEN {delta_slots}"
+            )
+        else:
+            ck_lit = str(key).replace("'", "''")
+            whens.append(f"WHEN CAST({pfx}cell_key AS VARCHAR) = '{ck_lit}' THEN {delta_slots}")
+    if not whens:
+        return None
+    return (
+        f"CASE WHEN {pfx}radio_slot IS NULL THEN NULL "
+        f"ELSE CAST(TRY_CAST({pfx}radio_slot AS BIGINT) + (CASE {' '.join(whens)} ELSE 0 END) AS BIGINT) END"
+    )
+
+
+def _wall_sec_sql_expr_for_cols(cols: list[str] | set[str], *, use_date: bool) -> str | None:
+    col_ci = {c.lower(): c for c in cols}
+    time_c = col_ci.get("uwtime") or col_ci.get("time") or col_ci.get("timestamp")
+    if not time_c:
+        return None
+    tq_raw = f"TRIM(CAST({sql_ident(time_c)} AS VARCHAR))"
+    t_part = f"(CASE WHEN CONTAINS({tq_raw}, ' ') THEN SPLIT_PART({tq_raw}, ' ', 2) ELSE {tq_raw} END)"
+    t_hms = f"SPLIT_PART({t_part}, '.', 1)"
+    tod_expr = (
+        f"CASE WHEN NULLIF({t_part}, '') IS NOT NULL "
+        f"AND TRY_CAST(SPLIT_PART({t_hms}, ':', 1) AS DOUBLE) IS NOT NULL "
+        f"THEN TRY_CAST(SPLIT_PART({t_hms}, ':', 1) AS DOUBLE) * 3600.0 "
+        f"+ COALESCE(TRY_CAST(SPLIT_PART({t_hms}, ':', 2) AS DOUBLE), 0.0) * 60.0 "
+        f"+ COALESCE(TRY_CAST(SPLIT_PART({t_hms}, ':', 3) AS DOUBLE), 0.0) "
+        f"+ CASE WHEN CONTAINS({t_part}, '.') AND LENGTH(SPLIT_PART({t_part}, '.', 2)) > 0 "
+        f"THEN COALESCE(TRY_CAST('0.' || SPLIT_PART({t_part}, '.', 2) AS DOUBLE), 0.0) ELSE 0.0 END "
+        f"ELSE NULL END"
+    )
+    if not use_date:
+        return tod_expr
+    date_c = col_ci.get("uwdate") or col_ci.get("date")
+    if not date_c:
+        return tod_expr
+    dq_raw = f"REPLACE(TRIM(CAST({sql_ident(date_c)} AS VARCHAR)), '/', '-')"
+    date_sec = (
+        f"COALESCE("
+        f"CAST(EPOCH(TRY_CAST({dq_raw} AS DATE)) AS DOUBLE), "
+        f"CAST(EPOCH(TRY_STRPTIME({dq_raw}, '%Y-%m-%d')) AS DOUBLE), "
+        f"0.0)"
+    )
+    return f"CASE WHEN ({tod_expr}) IS NOT NULL THEN ({date_sec}) + ({tod_expr}) ELSE NULL END"
+
+
+def _paths_sig(paths: list[str] | None) -> str:
+    if not paths:
+        return ""
+    parts: list[str] = []
+    for p in sorted(paths):
+        try:
+            st = os.stat(p)
+            parts.append(f"{p}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append(p)
+    return "|".join(parts)
+
+
+def detect_l2_cycle_offsets_duckdb(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    l1_read_src_sql: str,
+    l1_cols: list[str],
+    l2_read_src_sql: str,
+    l2_cols: list[str],
+    scs_khz: int = 30,
+    by_dataset: bool = True,
+    l1_paths: list[str] | None = None,
+    l2_paths: list[str] | None = None,
+) -> tuple[dict[Any, int], int]:
+    """在已挂载的 DuckDB 连接上轻量探测 L2 相对 L1 的每小区周期偏移（支持同库附加与双独立数据集挂载）。"""
+    l1_ci = {c.lower(): c for c in l1_cols}
+    l2_ci = {c.lower(): c for c in l2_cols}
+    c_slots = _cycle_slots_for_scs(scs_khz)
+    if "radio_slot" not in l1_ci or "radio_slot" not in l2_ci or "cell_key" not in l1_ci or "cell_key" not in l2_ci:
+        return {}, c_slots
+
+    cache_key = ""
+    if l1_paths and l2_paths:
+        cache_key = f"{_paths_sig(l1_paths)}||{_paths_sig(l2_paths)}||{int(scs_khz)}||{int(by_dataset)}"
+        cached = _L2_CYCLE_OFFSET_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached[0]), cached[1]
+
+    both_date = bool((l1_ci.get("uwdate") or l1_ci.get("date")) and (l2_ci.get("uwdate") or l2_ci.get("date")))
+    l1_wsec = _wall_sec_sql_expr_for_cols(l1_cols, use_date=both_date)
+    l2_wsec = _wall_sec_sql_expr_for_cols(l2_cols, use_date=both_date)
+    if not l1_wsec or not l2_wsec:
+        return {}, c_slots
+
+    has_ds = by_dataset and ("dataset_id" in l1_ci) and ("dataset_id" in l2_ci)
+    l1_ds_sel = "CAST(dataset_id AS VARCHAR)" if has_ds else "'__all__'"
+    l2_ds_sel = "CAST(dataset_id AS VARCHAR)" if has_ds else "'__all__'"
+    l1_flow_cond = " AND flow_status = 'VALID_FLOW'" if "flow_status" in l1_ci else ""
+    l1_scs_sel = "TRY_CAST(scs_khz AS INTEGER)" if "scs_khz" in l1_ci else f"{int(scs_khz)}"
+
+    try:
+        l1_rows = con.execute(
+            f"""
+            SELECT {l1_ds_sel} AS ds, CAST(cell_key AS VARCHAR) AS ck,
+                   FIRST({{'s': TRY_CAST(radio_slot AS BIGINT), 't': ({l1_wsec}), 'scs': {l1_scs_sel}}}) AS ref
+            FROM {l1_read_src_sql}
+            WHERE radio_slot IS NOT NULL AND cell_key IS NOT NULL AND ({l1_wsec}) IS NOT NULL{l1_flow_cond}
+            GROUP BY 1, 2
+            """
+        ).fetchall()
+    except Exception:
+        return {}, c_slots
+
+    if not l1_rows:
+        return {}, c_slots
+
+    l1_by_ds_cell: dict[tuple[str, str], tuple[int, float]] = {}
+    l1_by_cell: dict[str, tuple[int, float]] = {}
+    l1_ds_set: set[str] = set()
+    eff_scs = int(scs_khz) if scs_khz and int(scs_khz) >= 15 else 30
+    for ds_v, ck_v, ref_obj in l1_rows:
+        if not isinstance(ref_obj, dict) or ref_obj.get("s") is None or ref_obj.get("t") is None:
+            continue
+        ds_s, ck_s = str(ds_v), str(ck_v)
+        pair = (int(ref_obj["s"]), float(ref_obj["t"]))
+        l1_by_ds_cell[(ds_s, ck_s)] = pair
+        l1_by_cell.setdefault(ck_s, pair)
+        l1_ds_set.add(ds_s)
+        if ref_obj.get("scs") is not None and int(ref_obj["scs"]) >= 15:
+            eff_scs = int(ref_obj["scs"])
+    c_slots = _cycle_slots_for_scs(eff_scs)
+
+    try:
+        l2_fl_rows = con.execute(
+            f"""
+            SELECT {l2_ds_sel} AS ds, CAST(cell_key AS VARCHAR) AS ck,
+                   FIRST({{'s': TRY_CAST(radio_slot AS BIGINT), 't': ({l2_wsec})}}) AS p0,
+                   LAST({{'s': TRY_CAST(radio_slot AS BIGINT), 't': ({l2_wsec})}}) AS p1
+            FROM {l2_read_src_sql}
+            WHERE radio_slot IS NOT NULL AND cell_key IS NOT NULL AND ({l2_wsec}) IS NOT NULL
+            GROUP BY 1, 2
+            """
+        ).fetchall()
+        l2_sample_rows = con.execute(
+            f"""
+            SELECT {l2_ds_sel} AS ds, CAST(cell_key AS VARCHAR) AS ck,
+                   TRY_CAST(radio_slot AS BIGINT) AS s, ({l2_wsec}) AS t
+            FROM (
+                SELECT * FROM {l2_read_src_sql}
+                WHERE radio_slot IS NOT NULL AND cell_key IS NOT NULL AND ({l2_wsec}) IS NOT NULL
+            ) USING SAMPLE 512 ROWS
+            """
+        ).fetchall()
+    except Exception:
+        return {}, c_slots
+
+    l2_samples: dict[Any, list[tuple[int, float]]] = {}
+    for ds_v, ck_v, p0, p1 in l2_fl_rows:
+        key: Any = (str(ds_v), str(ck_v)) if has_ds else str(ck_v)
+        bucket = l2_samples.setdefault(key, [])
+        for p in (p0, p1):
+            if isinstance(p, dict) and p.get("s") is not None and p.get("t") is not None:
+                bucket.append((int(p["s"]), float(p["t"])))
+    for ds_v, ck_v, s_v, t_v in l2_sample_rows:
+        if s_v is None or t_v is None:
+            continue
+        key = (str(ds_v), str(ck_v)) if has_ds else str(ck_v)
+        l2_samples.setdefault(key, []).append((int(s_v), float(t_v)))
+
+    l1_matched: dict[Any, tuple[int, float]] = {}
+    for key in l2_samples:
+        if has_ds:
+            ds_s, ck_s = key
+            if (ds_s, ck_s) in l1_by_ds_cell:
+                l1_matched[key] = l1_by_ds_cell[(ds_s, ck_s)]
+            elif ds_s not in l1_ds_set and ck_s in l1_by_cell:
+                # Boundary Addition #1: 双独立数据集挂载（L1 与 L2 归属不同 dataset_id）按 cell_key 跨数据集对齐
+                l1_matched[key] = l1_by_cell[ck_s]
+        else:
+            if key in l1_by_cell:
+                l1_matched[key] = l1_by_cell[key]
+
+    offsets_all = compute_l2_cycle_offset_by_cell(
+        l1_matched,
+        l2_samples,
+        cycle_slots=c_slots,
+        slot_sec=10.24 / float(c_slots),
+    )
+    nonzero = {k: v for k, v in offsets_all.items() if v != 0}
+    if cache_key:
+        if len(_L2_CYCLE_OFFSET_CACHE) > 256:
+            _L2_CYCLE_OFFSET_CACHE.clear()
+        _L2_CYCLE_OFFSET_CACHE[cache_key] = (dict(nonzero), c_slots)
+    return nonzero, c_slots
+
+
+def _align_l2_parquet_to_parent_l1(
+    l2_parquet_path: str,
+    l1_parquet_paths: list[str],
+    *,
+    scs_khz: int = 30,
+) -> dict[Any, int]:
+    """在 attach_l2_537_to_dataset 入库阶段将新写入的 L2 Parquet radio_slot 与父数据集 L1 Parquet 整数周期对齐。"""
+    if not l1_parquet_paths or not l2_parquet_path or not Path(l2_parquet_path).exists():
+        return {}
+    l1_plist = "[" + ", ".join("'" + p.replace("\\", "/").replace("'", "''") + "'" for p in l1_parquet_paths) + "]"
+    l1_src = f"read_parquet({l1_plist})" if len(l1_parquet_paths) == 1 else f"read_parquet({l1_plist}, union_by_name=true)"
+    l2_sql_p = l2_parquet_path.replace("\\", "/").replace("'", "''")
+    l2_src = f"read_parquet('{l2_sql_p}')"
+    with duckdb.connect(":memory:") as con:
+        l1_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM {l1_src} LIMIT 0").fetchall()]
+        l2_cols = [str(r[0]) for r in con.execute(f"DESCRIBE SELECT * FROM {l2_src} LIMIT 0").fetchall()]
+        offsets, c_slots = detect_l2_cycle_offsets_duckdb(
+            con,
+            l1_read_src_sql=l1_src,
+            l1_cols=l1_cols,
+            l2_read_src_sql=l2_src,
+            l2_cols=l2_cols,
+            scs_khz=scs_khz,
+            by_dataset=False,
+        )
+        offset_expr = build_l2_cycle_offset_sql(offsets, cycle_slots=c_slots, src_alias="src")
+        if not offset_expr:
+            return {}
+        tmp_pq = Path(l2_parquet_path).with_suffix(".aligned.tmp.parquet")
+        tmp_sql = str(tmp_pq).replace("\\", "/").replace("'", "''")
+        try:
+            con.execute(
+                f"COPY (SELECT src.* REPLACE ({offset_expr} AS radio_slot) FROM {l2_src} AS src) "
+                f"TO '{tmp_sql}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000);"
+            )
+            os.replace(tmp_pq, l2_parquet_path)
+        finally:
+            tmp_pq.unlink(missing_ok=True)
+    return offsets
+
 
 def _detect_csv_quote_char(csv_path: Path) -> str:
     """抽样首 32KB 判断 CSV 是否使用标准双引号包裹字段（无未闭合引号时启用 quote='\"'，否则回退 quote='' 防错列）。"""
@@ -728,6 +1046,24 @@ def attach_l2_537_to_dataset(
         raise
 
     out = [results_by_idx[i] for i in range(1, total_files + 1)]
+    parent_l1_parquets = [
+        sf["main_parquet"]
+        for sf in db.get_source_files(dataset_id)
+        if sf.get("status") == "READY"
+        and sf.get("source_type") != "l2_537"
+        and sf.get("main_parquet")
+        and Path(sf["main_parquet"]).exists()
+    ]
+    if parent_l1_parquets:
+        for res in out:
+            mp = str(res.get("main_parquet") or "")
+            if mp:
+                try:
+                    aligned_off = _align_l2_parquet_to_parent_l1(mp, parent_l1_parquets, scs_khz=eff_scs_khz)
+                    if aligned_off:
+                        res["l2_cycle_offsets"] = {str(k): int(v) for k, v in aligned_off.items()}
+                except Exception:
+                    pass
     _emit_job(_snapshot("COMMITTING", f"[L2 537] 正在写入 SQLite 元数据（共 {len(out)} 份文件）..."))
     for res in out:
         db.record_source_file(

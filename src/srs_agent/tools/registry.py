@@ -396,7 +396,7 @@ class ToolRuntime:
             sample_rows=sample_rows or [],
             units=units or {},
         )
-        summary_path.write_text(art.model_dump_json(indent=2), encoding="utf-8")
+        summary_path.write_text(art.model_dump_json(exclude_defaults=True), encoding="utf-8")
         with self._cache_lock:
             self._cache[query_fingerprint] = art
         if cache_hit:

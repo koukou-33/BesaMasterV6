@@ -35,6 +35,7 @@ from ..data.metrics import (
     LINEAR_POWER_MIN_DBM,
     is_linear_power_field,
 )
+from ..knowledge.catalog import fmt_col_zh, sql_col_ref
 from ..knowledge.causal_graph import find_causal_graph_for_metric
 from ..safe_sql import (
     ALLOWED_VIEWS,
@@ -1250,6 +1251,7 @@ def _exec_decision_stump_scan(
 
         for f_idx, fname in enumerate(features):
             col_pos = f_idx + 1
+            fref = sql_col_ref(fname)
             is_num = _is_numeric_duckdb_type(col_types[fname])
             sent_f = _get_sentinels_set(rt, fname, view)
             feat_candidates: list[dict[str, Any]] = []
@@ -1280,16 +1282,16 @@ def _exec_decision_stump_scan(
                     for u_i, v_u in enumerate(sorted_uniq):
                         m_eq = val_to_mask[v_u]
                         if len(sorted_uniq) <= 12:
-                            ev = _eval_mask(m_eq, f"{fname} = {_format_num_threshold(v_u)}", [fname])
+                            ev = _eval_mask(m_eq, f"{fref} = {_format_num_threshold(v_u)}", [fname])
                             if ev:
                                 feat_candidates.append(ev)
                         if u_i > 0:
                             # `< v_u` 与 `>= v_u` 精确边界（可直接命中如 freqUserRbNum < 32！）
-                            ev_lt = _eval_mask(prefix_mask, f"{fname} < {_format_num_threshold(v_u)}", [fname])
+                            ev_lt = _eval_mask(prefix_mask, f"{fref} < {_format_num_threshold(v_u)}", [fname])
                             if ev_lt:
                                 feat_candidates.append(ev_lt)
                             m_ge = all_valid_mask ^ prefix_mask
-                            ev_ge = _eval_mask(m_ge, f"{fname} >= {_format_num_threshold(v_u)}", [fname])
+                            ev_ge = _eval_mask(m_ge, f"{fref} >= {_format_num_threshold(v_u)}", [fname])
                             if ev_ge:
                                 feat_candidates.append(ev_ge)
                         prefix_mask |= m_eq
@@ -1307,11 +1309,11 @@ def _exec_decision_stump_scan(
                         while ptr < len(sorted_items) and sorted_items[ptr][0] <= cp:
                             prefix_mask |= sorted_items[ptr][1]
                             ptr += 1
-                        ev_le = _eval_mask(prefix_mask, f"{fname} <= {_format_num_threshold(cp)}", [fname])
+                        ev_le = _eval_mask(prefix_mask, f"{fref} <= {_format_num_threshold(cp)}", [fname])
                         if ev_le:
                             feat_candidates.append(ev_le)
                         m_gt = all_valid_mask ^ prefix_mask
-                        ev_gt = _eval_mask(m_gt, f"{fname} > {_format_num_threshold(cp)}", [fname])
+                        ev_gt = _eval_mask(m_gt, f"{fref} > {_format_num_threshold(cp)}", [fname])
                         if ev_gt:
                             feat_candidates.append(ev_gt)
             else:
@@ -1326,7 +1328,7 @@ def _exec_decision_stump_scan(
                     continue
                 for cv, cm in cat_masks.items():
                     cv_esc = cv.replace("'", "''")
-                    ev = _eval_mask(cm, f"{fname} = '{cv_esc}'", [fname])
+                    ev = _eval_mask(cm, f"{fref} = '{cv_esc}'", [fname])
                     if ev:
                         feat_candidates.append(ev)
 
@@ -1733,7 +1735,10 @@ def _exec_co_moving_causal_scan(
         pe_abs = abs(float(item["pearson_r"])) if item.get("pearson_r") is not None else 0.0
         if max(sp_abs, pe_abs) >= 0.35:
             cname = str(item["column"])
-            zh_c = str(item.get("zh_name") or cname)
+            is_unmapped_c = not rt.catalog.is_mapped_field(cname, st_name)
+            c_disp = fmt_col_zh(cname, item.get("zh_name"), is_unmapped=is_unmapped_c)
+            c_ref = sql_col_ref(cname)
+            t_ref = sql_col_ref(real_target)
             drilldown_candidates.append(
                 build_drilldown_candidate(
                     kind="co_moving_lead",
@@ -1741,13 +1746,13 @@ def _exec_co_moving_causal_scan(
                     dimension=cname,
                     column=cname,
                     metric=real_target,
-                    suggested_where=f"{sql_ident(cname)} IS NOT NULL",
+                    suggested_where=f"{c_ref} IS NOT NULL",
                     reason=(
-                        f"{cname}({zh_c}) 与 {real_target} 显著共变 "
+                        f"{c_disp} 与 {real_target} 显著共变 "
                         f"(ρ={item['spearman_r']}, r={item['pearson_r']}, n={item['n_pairs']})，"
                         f"建议用 run_sql 按 {cname} 分桶或按 crnti/resourceId 分层核查混杂与因果方向"
                     ),
-                    suggested_sql_hint=f"SELECT crnti, AVG({sql_ident(cname)}), AVG({sql_ident(real_target)}) FROM {view} WHERE {sql_ident(cname)} IS NOT NULL GROUP BY 1",
+                    suggested_sql_hint=f"SELECT crnti, AVG({c_ref}), AVG({t_ref}) FROM {view} WHERE {c_ref} IS NOT NULL GROUP BY 1",
                 )
             )
 

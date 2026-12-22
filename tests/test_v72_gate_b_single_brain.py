@@ -301,7 +301,7 @@ def test_opt04_propose_conclusion_schema_and_investigator_step_preservation() ->
         "next_mining_leads",
     ):
         assert field in props, f"Missing field {field} in propose_conclusion schema"
-    assert required == ["conclusion_kind", "summary_points"]
+    assert required == ["conclusion_kind", "summary_points", "draft_report_markdown", "draft_chat_summary"]
 
     class _SingleBrainMockLLM:
         is_live = True

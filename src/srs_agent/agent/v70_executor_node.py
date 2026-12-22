@@ -475,6 +475,80 @@ def _merge_artifact_claims_into_registry(
     return new_briefs, added_cnt
 
 
+_DIMENSIONLESS_UNIT_ANNOTATION: str = "无量纲原始刻度（严禁添加 %/dB/ms 等单位）"
+
+
+def _format_digest_unit(raw_unit: Any) -> str:
+    u = str(raw_unit or "").strip()
+    if not u or u.lower() in ("raw", "dimensionless", "none", "n/a"):
+        return _DIMENSIONLESS_UNIT_ANNOTATION
+    return u
+
+
+def _build_active_claims_digest(
+    claim_registry: dict[str, dict[str, Any]] | None,
+    auto_derived_deltas: list[dict[str, Any]] | None = None,
+    *,
+    registered_claims: dict[str, dict[str, Any]] | None = None,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    """Build a compact ~25-entry prioritized `metric/value/unit` digest for Investigator grounding."""
+    reg = claim_registry if isinstance(claim_registry, dict) else {}
+    recent_cids = set((registered_claims or {}).keys())
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    items = list(reg.items())
+    for order_idx, (cid, c) in enumerate(items):
+        if not isinstance(c, dict):
+            continue
+        status = str(c.get("status") or "ACTIVE").strip().upper()
+        if status != "ACTIVE" or bool(c.get("suspect_sentinel_unfiltered")):
+            continue
+        val = c.get("value")
+        if val is None or isinstance(val, bool):
+            continue
+        raw_unit = str(c.get("unit") or "").strip()
+        is_count = raw_unit in ("条", "行", "次", "个")
+        # Priority: 0 = newly registered non-count, 1 = other non-count, 2 = newly registered count, 3 = older count
+        tier = (0 if not is_count else 2) + (0 if cid in recent_cids else 1)
+        metric_lbl = str(c.get("label") or c.get("metric_path") or cid).strip()[:64]
+        entry: dict[str, Any] = {
+            "claim_id": str(cid),
+            "metric": metric_lbl,
+            "value": val,
+            "unit": _format_digest_unit(raw_unit),
+        }
+        scored.append((tier, -order_idx, entry))
+
+    scored.sort(key=lambda t: (t[0], t[1]))
+    delta_cap = min(5, max(0, limit // 5)) if auto_derived_deltas else 0
+    claim_cap = max(1, limit - delta_cap)
+    digest: list[dict[str, Any]] = [e for _, _, e in scored[:claim_cap]]
+
+    seen_deltas: set[tuple[str, Any]] = set()
+    for d in reversed(auto_derived_deltas or []):
+        if len(digest) >= limit:
+            break
+        if not isinstance(d, dict):
+            continue
+        col = str(d.get("column") or "").strip()
+        sdelta = d.get("signed_delta")
+        if not col or sdelta is None:
+            continue
+        dk = (col, sdelta)
+        if dk in seen_deltas:
+            continue
+        seen_deltas.add(dk)
+        digest.append(
+            {
+                "metric": f"Δ{col}"[:64],
+                "value": sdelta,
+                "unit": _format_digest_unit(d.get("unit")),
+                "kind": "auto_delta",
+            }
+        )
+    return digest[:limit]
+
+
 def _build_compact_v70_tool_payload(
     *,
     tool_name: str,
@@ -483,6 +557,9 @@ def _build_compact_v70_tool_payload(
     registered_claims: dict[str, dict[str, Any]],
     child_chart_refs: list[dict[str, Any]] | None = None,
     anti_dilution_warning: str | None = None,
+    claim_registry: dict[str, dict[str, Any]] | None = None,
+    auto_derived_deltas: list[dict[str, Any]] | None = None,
+    cohort_update_notice: str | None = None,
 ) -> dict[str, Any]:
     """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 1800 chars，削减冗余字段控制单轮 Token）。"""
     sd = artifact.summary_dict if isinstance(artifact.summary_dict, dict) else {}
@@ -496,6 +573,8 @@ def _build_compact_v70_tool_payload(
     }
     if anti_dilution_warning:
         payload["anti_dilution_warning"] = anti_dilution_warning
+    if cohort_update_notice:
+        payload["focus_cohort_status"] = cohort_update_notice
     if registered_claims:
         payload["registered_claims"] = registered_claims
     if artifact.limitations:
@@ -559,6 +638,16 @@ def _build_compact_v70_tool_payload(
     else:
         if sd:
             payload["summary"] = sd
+
+    if claim_registry is not None or auto_derived_deltas:
+        digest = _build_active_claims_digest(
+            claim_registry,
+            auto_derived_deltas,
+            registered_claims=registered_claims,
+            limit=25,
+        )
+        if digest:
+            payload["active_claims_digest"] = digest
     return sanitize_json_value(payload)
 
 
@@ -755,28 +844,77 @@ def _sync_sql_cohort_and_coverage(
     if aud_val is None:
         aud_val = sd.get("audit_row_cnt")
     audit_row_count = max(audit_row_count, int(aud_val or 0))
-    # OPT-09: 渐进式缩窄/更新当前调查计划的动态焦点子集配方
+    # OPT-09 + V-76 Breakpoint 2: Direct base-table EXPLAIN-validated hybrid init/narrow policy
+    assembled_ctx.pop("_last_cohort_update_notice", None)
     if memory.active_plan is not None and art.row_count > 0:
-        sql_scope_d = sd.get("sql_scope") if isinstance(sd.get("sql_scope"), dict) else {}
+        prev_coh = memory.active_plan.active_cohort_recipe
+        prev_sig = (prev_coh.base_view, prev_coh.where_sql) if prev_coh is not None else None
+        if "cohort_where_candidate" in sd:
+            cand_where = sd.get("cohort_where_candidate")
+            explain_ok = sd.get("cohort_explain_ok")
+            is_direct = sd.get("cohort_is_direct_base_table")
+        else:
+            from ..safe_sql import extract_direct_cohort_where_from_ast
+
+            cand_where = extract_direct_cohort_where_from_ast(sql_str)
+            explain_ok = None
+            is_direct = cand_where is not None
+
+        save_flag = bool(
+            args.get("save_as_focus_cohort")
+            or args.get("set_focus_cohort")
+            or args.get("update_cohort")
+        )
+        eff_row_count = (
+            sd.get("cohort_matched_rows")
+            if sd.get("cohort_matched_rows") is not None
+            else (
+                sd.get("focus_cohort_rows")
+                if sd.get("focus_cohort_rows") is not None
+                else art.row_count
+            )
+        )
         upd_cohort_fn = _resolve_hook("update_plan_cohort_from_sql", update_plan_cohort_from_sql)
         fmt_cohort_fn = _resolve_hook("format_focus_cohort_brief", format_focus_cohort_brief)
-        upd_coh = upd_cohort_fn(
-            memory.active_plan,
-            referenced_views=sd.get("referenced_views") or [],
-            where_expr=sql_scope_d.get("where_expr"),
-            row_count=sd.get("focus_cohort_rows") if sd.get("focus_cohort_rows") is not None else art.row_count,
-            label=purpose_str,
-            force_set=bool(args.get("set_focus_cohort") or args.get("update_cohort")),
-        )
+        upd_kwargs: dict[str, Any] = {
+            "referenced_views": sd.get("referenced_views") or [],
+            "where_expr": cand_where,
+            "row_count": eff_row_count,
+            "label": purpose_str,
+            "force_set": save_flag,
+        }
+        try:
+            upd_sig = inspect.signature(upd_cohort_fn).parameters
+            if "save_as_focus_cohort" in upd_sig:
+                upd_kwargs["save_as_focus_cohort"] = save_flag
+            if "cohort_hit_ratio" in upd_sig:
+                upd_kwargs["cohort_hit_ratio"] = sd.get("cohort_hit_ratio")
+            if "explain_validated" in upd_sig:
+                upd_kwargs["explain_validated"] = explain_ok
+            if "is_direct_base_table" in upd_sig:
+                upd_kwargs["is_direct_base_table"] = is_direct
+        except (TypeError, ValueError):
+            pass
+
+        upd_coh = upd_cohort_fn(memory.active_plan, **upd_kwargs)
         if upd_coh is not None:
+            new_sig = (upd_coh.base_view, upd_coh.where_sql)
             assembled_ctx["active_cohort_recipe"] = upd_coh.model_dump(mode="json")
             mounted_s = {str(x).lower() for x in (assembled_ctx.get("mounted_sources") or [])}
+            eff_n = sd.get("cohort_matched_rows") or sd.get("focus_cohort_rows") or upd_coh.row_count
             assembled_ctx["focus_cohort_brief"] = fmt_cohort_fn(
                 upd_coh,
-                focus_cohort_rows=sd.get("focus_cohort_rows") or upd_coh.row_count,
+                focus_cohort_rows=eff_n,
                 focus_segment_window_rows=sd.get("focus_segment_window_rows"),
                 has_l1_and_l2=("l1_srs" in mounted_s and "l2_537" in mounted_s),
             )
+            if new_sig != prev_sig:
+                verb = "更新" if prev_sig is not None else "创建"
+                n_str = str(int(eff_n)) if isinstance(eff_n, int) and not isinstance(eff_n, bool) else "N/A"
+                assembled_ctx["_last_cohort_update_notice"] = (
+                    f"已{verb}焦点子集视图 v_focus_cohort (N={n_str}, base={upd_coh.base_view}, "
+                    f"WHERE {upd_coh.where_sql[:120]})；本轮后续 SQL/统计/出图可直接查询 v_focus_cohort。"
+                )
     return audit_row_count
 
 
@@ -1262,6 +1400,7 @@ def v70_tool_executor_node(
     compact_payload_fn = _resolve_hook("_build_compact_v70_tool_payload", _build_compact_v70_tool_payload)
 
     last_tc_idx = len(pending_calls) - 1
+    hitl_clarification_user_msg: str | None = None
 
     for idx_tc, tc in enumerate(pending_calls):
         tok = get_active_cancel_token()
@@ -1411,15 +1550,42 @@ def v70_tool_executor_node(
                     if _anc_cur.changepoint_ts_ms is not None and tuple(_anc_cur.ref_ts_ms) != tuple(_anc_cur.anom_ts_ms):
                         stat_params["anchor"] = _anc_cur.model_dump(mode="json")
 
-                stat_fn = _resolve_hook("run_stat_tool", run_stat_tool)
-                art = stat_fn(
-                    rt,
-                    op=stat_op,
-                    dataset_ids=call_ds_ids,
-                    params=stat_params,
-                    mounts=mounts,
-                    scope=eff_scope,
+                cur_cohort = (
+                    memory.active_plan.active_cohort_recipe
+                    if (memory.active_plan is not None and memory.active_plan.active_cohort_recipe is not None)
+                    else assembled_ctx.get("active_cohort_recipe")
                 )
+                stat_view_s = str(stat_params.get("view") or "").strip().lower()
+                stat_uses_cohort = (
+                    stat_view_s in ("v_focus_cohort", "v_focus_segment_window")
+                    or "v_focus_cohort" in safe_json_dumps(stat_params)
+                    or "v_focus_segment_window" in safe_json_dumps(stat_params)
+                )
+                stat_fn = _resolve_hook("run_stat_tool", run_stat_tool)
+                stat_kwargs: dict[str, Any] = {
+                    "op": stat_op,
+                    "dataset_ids": call_ds_ids,
+                    "params": stat_params,
+                    "mounts": mounts,
+                    "scope": eff_scope,
+                }
+                if cur_cohort is not None and stat_uses_cohort:
+                    try:
+                        stat_sig = inspect.signature(stat_fn)
+                        if "active_cohort_recipe" in stat_sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in stat_sig.parameters.values()
+                        ):
+                            stat_kwargs["active_cohort_recipe"] = cur_cohort
+                        else:
+                            stat_params.setdefault(
+                                "active_cohort_recipe",
+                                cur_cohort.model_dump(mode="json")
+                                if hasattr(cur_cohort, "model_dump")
+                                else cur_cohort,
+                            )
+                    except (TypeError, ValueError):
+                        pass
+                art = stat_fn(rt, **stat_kwargs)
                 produced_arts = [art]
                 sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
                 audit_row_count = _sync_stat_anchor_and_coverage(
@@ -1445,6 +1611,11 @@ def v70_tool_executor_node(
                     if isinstance(raw_y, list)
                     else ([str(raw_y)] if raw_y else [])
                 )
+                cur_cohort = (
+                    memory.active_plan.active_cohort_recipe
+                    if (memory.active_plan is not None and memory.active_plan.active_cohort_recipe is not None)
+                    else assembled_ctx.get("active_cohort_recipe")
+                )
                 emit_fn = _resolve_hook("run_emit_chart", run_emit_chart)
                 emit_kwargs: dict[str, Any] = {
                     "dataset_ids": call_ds_ids,
@@ -1460,15 +1631,21 @@ def v70_tool_executor_node(
                     "scope": eff_scope,
                     "prior_artifacts": prior_loaded_arts,
                 }
-                if args.get("dual_panel_metrics") is not None:
-                    try:
-                        emit_sig = inspect.signature(emit_fn)
-                        if "dual_panel_metrics" in emit_sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in emit_sig.parameters.values()
-                        ):
-                            emit_kwargs["dual_panel_metrics"] = args.get("dual_panel_metrics")
-                    except (TypeError, ValueError):
-                        pass
+                try:
+                    emit_sig = inspect.signature(emit_fn)
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in emit_sig.parameters.values()
+                    )
+                    if args.get("dual_panel_metrics") is not None and (
+                        "dual_panel_metrics" in emit_sig.parameters or has_var_kw
+                    ):
+                        emit_kwargs["dual_panel_metrics"] = args.get("dual_panel_metrics")
+                    if cur_cohort is not None and (
+                        "active_cohort_recipe" in emit_sig.parameters or has_var_kw
+                    ):
+                        emit_kwargs["active_cohort_recipe"] = cur_cohort
+                except (TypeError, ValueError):
+                    pass
                 art = emit_fn(rt, **emit_kwargs)
                 produced_arts = [art]
 
@@ -1632,6 +1809,10 @@ def v70_tool_executor_node(
                         tool_name=tool_name,
                         payload_dict=clar_ack,
                     )
+                    hitl_clarification_user_msg = (
+                        f"【用户澄清确认】{user_choice_s or missing_slot}。"
+                        "请基于以上澄清结果继续完成当前诊断。"
+                    )
                 emit_turn_event(
                     "sql_or_tool_step",
                     state,
@@ -1754,14 +1935,28 @@ def v70_tool_executor_node(
         if not is_shortcut_run:
             has_chart_so_far = any(bool(getattr(r, "chart_spec_path", None)) for r in new_refs)
             footer_for_msg = _build_round_budget_footer(has_chart_so_far) if idx_tc == last_tc_idx else None
-            compact_payload = compact_payload_fn(
-                tool_name=tool_name,
-                op_label=op_label,
-                artifact=primary_art,
-                registered_claims=merged_briefs,
-                child_chart_refs=collected_child_chart_refs or None,
-                anti_dilution_warning=tool_anti_dilution_warn,
-            )
+            cohort_notice = assembled_ctx.pop("_last_cohort_update_notice", None)
+            compact_kwargs: dict[str, Any] = {
+                "tool_name": tool_name,
+                "op_label": op_label,
+                "artifact": primary_art,
+                "registered_claims": merged_briefs,
+                "child_chart_refs": collected_child_chart_refs or None,
+                "anti_dilution_warning": tool_anti_dilution_warn,
+            }
+            try:
+                cp_sig = inspect.signature(compact_payload_fn).parameters
+                if idx_tc == last_tc_idx and "claim_registry" in cp_sig:
+                    compact_kwargs["claim_registry"] = claim_registry
+                if idx_tc == last_tc_idx and "auto_derived_deltas" in cp_sig:
+                    art_deltas = list((primary_art.summary_dict or {}).get("auto_derived_deltas") or [])
+                    prev_deltas = list(assembled_ctx.get("auto_derived_deltas") or [])
+                    compact_kwargs["auto_derived_deltas"] = prev_deltas + art_deltas
+                if cohort_notice and "cohort_update_notice" in cp_sig:
+                    compact_kwargs["cohort_update_notice"] = cohort_notice
+            except (TypeError, ValueError):
+                pass
+            compact_payload = compact_payload_fn(**compact_kwargs)
             investigator_messages = append_msg_fn(
                 investigator_messages,
                 call_id=call_id,
@@ -1769,6 +1964,11 @@ def v70_tool_executor_node(
                 payload_dict=compact_payload,
                 budget_footer=footer_for_msg,
             )
+
+    if hitl_clarification_user_msg and not is_shortcut_run:
+        # Cross-process HITL resume boundary: append a concise role="user" turn so DeepSeek-Reasoner
+        # resumes cleanly without needing historical reasoning_content from before the interrupt.
+        investigator_messages = [*investigator_messages, {"role": "user", "content": hitl_clarification_user_msg}]
 
     if batch_sql_ok > 0 or batch_sql_errs:
         rec_sql_round = _resolve_hook("record_sql_batch_round", record_sql_batch_round)

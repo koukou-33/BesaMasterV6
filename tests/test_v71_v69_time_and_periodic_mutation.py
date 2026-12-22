@@ -580,8 +580,8 @@ def test_v69_n1_small_sample_boundary_flood_collapsed() -> None:
     )
     assert len(claims) == 150
     small_lines = [b for b in boundaries if "小样本风险" in b]
-    assert len(small_lines) == 6
-    assert any("另有 145 项小样本指标" in b and "最小 N=1" in b for b in small_lines)
+    assert len(small_lines) == 1
+    assert any("150 项" in b and "最小 N=1" in b for b in small_lines)
 
 
 def test_v69_verifier_accepts_ueSymPos_and_slot_in_frame() -> None:

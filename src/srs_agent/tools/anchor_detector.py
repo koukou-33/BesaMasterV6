@@ -18,6 +18,7 @@ import duckdb
 
 from ..data.header_norm import sql_ident
 from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM
+from ..knowledge.catalog import fmt_col_zh, sql_col_ref
 from ..schemas import (
     CHART_TYPE_TO_EVIDENCE,
     ChartMarkLine,
@@ -937,20 +938,22 @@ def _scan_anchor_subdim_skew(
             best = max(buckets, key=lambda b: b[2])
         wk_raw = worst[0]
         where_lit = wk_raw if re.fullmatch(r"-?\d+(?:\.\d+)?", wk_raw) else ("'" + wk_raw.replace("'", "''") + "'")
+        d_ref = sql_col_ref(real_dim)
+        m_ref = sql_col_ref(metric_col)
         out.append(
             build_drilldown_candidate(
                 kind="sub_entity_skew",
                 view=view,
                 dimension=real_dim,
                 metric=metric_col,
-                suggested_where=f"{real_dim} = {where_lit}",
+                suggested_where=f"{d_ref} = {where_lit}",
                 reason=(
                     f"异常窗内按 {real_dim} 显著偏斜：{real_dim}={wk_raw} 均值={worst[2]:.2f}{unit} (n={worst[1]}) "
                     f"vs {best[0]}={best[2]:.2f}{unit} (跨度={spread:.2f}{diff_unit})，"
                     f"建议用 run_sql 按 {real_dim} 分组核查局部异常"
                 ),
                 resource_id=int(wk_raw) if (real_dim.lower() == "resourceid" and re.fullmatch(r"-?\d+", wk_raw)) else None,
-                suggested_sql_hint=f"SELECT {real_dim}, COUNT(*), AVG({metric_col}) FROM {view} GROUP BY {real_dim}",
+                suggested_sql_hint=f"SELECT {d_ref}, COUNT(*), AVG({m_ref}) FROM {view} GROUP BY {d_ref}",
             )
         )
     return out
@@ -1524,34 +1527,37 @@ def exec_anchor_anomaly_window(
                 f"{am['metric']}: {dom_dim}={am['g_hi']}({am['val_hi']:.2f}{am['unit']}) vs {dom_dim}={am['g_lo']}({am['val_lo']:.2f}{am['unit']}), Δ={am['paired_jump']:.2f}{am['diff_unit']}"
                 for am in periodic_res["affected_metrics"][:4]
             )
+            dom_ref = sql_col_ref(dom_dim)
+            pm_ref = sql_col_ref(pm)
             p_drilldown_candidates: list[dict[str, Any]] = [
                 build_drilldown_candidate(
                     kind="periodic_dim_skew",
                     view="v_l1_srs_valid",
                     dimension=dom_dim,
                     metric=pm,
-                    suggested_where=f"{dom_dim} = {ph['g_hi']}",
+                    suggested_where=f"{dom_ref} = {ph['g_hi']}",
                     reason=(
                         f"周期性{pairing_zh}分裂主维度 {dom_dim}：{dom_dim}={ph['g_hi']}({ph['val_hi']:.2f}{pm_unit}) "
                         f"vs {dom_dim}={ph['g_lo']}({ph['val_lo']:.2f}{pm_unit}), 持续命中率={ph['persistence_ratio'] * 100.0:.1f}%，"
                         f"建议用 run_sql 按 {dom_dim} 分组核查伴随参数与资源配置"
                     ),
-                    suggested_sql_hint=f"SELECT {dom_dim}, COUNT(*), AVG({sql_ident(pm)}) FROM v_l1_srs_valid GROUP BY 1",
+                    suggested_sql_hint=f"SELECT {dom_ref}, COUNT(*), AVG({pm_ref}) FROM v_l1_srs_valid GROUP BY 1",
                 )
             ]
             for cdim in co_dims[:2]:
+                cdim_ref = sql_col_ref(str(cdim))
                 p_drilldown_candidates.append(
                     build_drilldown_candidate(
                         kind="periodic_co_dim",
                         view="v_l1_srs_valid",
                         dimension=str(cdim),
                         metric=pm,
-                        suggested_where=f"{dom_dim} IN ({ph['g_hi']}, {ph['g_lo']})",
+                        suggested_where=f"{dom_ref} IN ({ph['g_hi']}, {ph['g_lo']})",
                         reason=(
                             f"周期性分裂伴随耦合维度 {cdim} 与主维度 {dom_dim} 同步分裂，"
                             f"建议用 run_sql 按 ({dom_dim}, {cdim}) 联合交叉分组验证因果归属"
                         ),
-                        suggested_sql_hint=f"SELECT {dom_dim}, {cdim}, COUNT(*), AVG({sql_ident(pm)}) FROM v_l1_srs_valid GROUP BY 1, 2",
+                        suggested_sql_hint=f"SELECT {dom_ref}, {cdim_ref}, COUNT(*), AVG({pm_ref}) FROM v_l1_srs_valid GROUP BY 1, 2",
                     )
                 )
             p_dd_hl = format_drilldown_highlights(p_drilldown_candidates, max_items=3)
@@ -2051,7 +2057,7 @@ def exec_anchor_anomaly_window(
                         f"({a['val_before']:.2f}→{a['val_after']:.2f}{unit}, Δ={a['delta']:+.2f}{diff_unit}, δ={a['cliffs_delta']:+.2f})，"
                         f"建议用 run_sql 按 crnti={uid} 切片排查其子维与伴随参数"
                     ),
-                    suggested_sql_hint=f"SELECT crnti, COUNT(*), AVG({sql_ident(m_best)}) FROM {view} WHERE crnti = {uid} GROUP BY 1",
+                    suggested_sql_hint=f"SELECT crnti, COUNT(*), AVG({sql_col_ref(m_best)}) FROM {view} WHERE crnti = {uid} GROUP BY 1",
                 )
             )
         if len(drilldown_candidates) < 4:

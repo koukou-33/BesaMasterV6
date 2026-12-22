@@ -1506,6 +1506,7 @@ def _check_inv7_subentity_dispersion(
 
 
 def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) -> list[str]:
+    """Collect Layer A diagnostic small-sample notes (not forwarded into synthesizer boundaries)."""
     warnings: list[str] = []
     for cid, claim in claim_registry.items():
         if not isinstance(claim, dict):
@@ -1556,7 +1557,7 @@ def _check_inv3_cross_layer_subset_consistency(
     (not aligned via `v_segment_window` / `v_focus_segment_window` / `v_focus_cohort`), require either
     cross-layer aligned subset querying OR filter-layer KPI evidence + explicit scope boundary disclosure.
     """
-    if not claim_registry:
+    if not claim_registry and not artifacts:
         return None
     user_query = str(state.get("user_query") or state.get("question") or "").strip()
     if not user_query:
@@ -2175,6 +2176,20 @@ def evaluate_layer_b_skeptic(
 # ---------------- Unified Critic Gate Entrypoint ----------------
 
 
+def _strip_dup_small_sample_warnings(res: dict[str, Any]) -> dict[str, Any]:
+    """Keep `synthesizer_post.py` as the single source of truth for window-level aggregated small-sample
+    notices in `boundaries`, eliminating dual-source duplicates from `gate_outcome["warnings"]`.
+    """
+    out = dict(res)
+    raw_w = list(out.get("warnings") or [])
+    non_ss = [w for w in raw_w if not str(w).startswith("小样本提示")]
+    ss = [w for w in raw_w if str(w).startswith("小样本提示")]
+    out["warnings"] = non_ss
+    if ss:
+        out["small_sample_diagnostics"] = ss
+    return out
+
+
 def evaluate_critic_gate(
     state: dict[str, Any],
     *,
@@ -2183,7 +2198,7 @@ def evaluate_critic_gate(
     """Evaluate 2-layer Anti-Bias Critic Gate (Layer A always; Layer B only on DEEP_DIVE)."""
     layer_a = evaluate_layer_a_gate(state)
     if layer_a["verdict"] != "PASS":
-        return layer_a
+        return _strip_dup_small_sample_warnings(layer_a)
 
     effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
     max_loopbacks = _max_loopbacks_for_tier(effort_tier)
@@ -2209,9 +2224,9 @@ def evaluate_critic_gate(
             result["warnings"] = merged_warnings
         if layer_b.get("issues"):
             result["issues"] = layer_b["issues"]
-        return result
+        return _strip_dup_small_sample_warnings(result)
 
-    return layer_a
+    return _strip_dup_small_sample_warnings(layer_a)
 
 
 __all__ = [

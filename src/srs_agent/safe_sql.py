@@ -22,7 +22,7 @@ import json
 import re
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 import duckdb
 
@@ -1259,4 +1259,246 @@ def run_sandboxed_sql(
         timer.cancel()
 
     return [sanitize_json_value(dict(zip(cols, r))) for r in rows]
+
+
+def _slice_ast_node_sql(raw_sql_bytes: bytes, node: Any) -> str | None:
+    """Slice raw SQL text covering an AST node's query_location byte span."""
+    if not isinstance(node, dict):
+        return None
+    spans: list[tuple[int, int]] = []
+
+    def _collect(obj: Any) -> None:
+        if isinstance(obj, list):
+            for it in obj:
+                _collect(it)
+            return
+        if not isinstance(obj, dict):
+            return
+        loc = obj.get("query_location")
+        ln = obj.get("query_location_length")
+        if isinstance(loc, int) and isinstance(ln, int) and loc >= 0 and ln > 0 and loc + ln <= len(raw_sql_bytes):
+            spans.append((loc, loc + ln))
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _collect(v)
+
+    _collect(node)
+    if not spans:
+        return None
+    start = min(s for s, _ in spans)
+    end = max(e for _, e in spans)
+    txt = raw_sql_bytes[start:end].decode("utf-8", errors="replace").strip()
+    while txt.count("(") > txt.count(")") and end < len(raw_sql_bytes):
+        next_ch = raw_sql_bytes[end : end + 1].decode("utf-8", errors="replace")
+        if next_ch in (" ", "\t", "\n", "\r", ")"):
+            end += 1
+            txt = raw_sql_bytes[start:end].decode("utf-8", errors="replace").strip()
+        else:
+            break
+    txt = re.sub(r"\s+", " ", txt)
+    return txt or None
+
+
+def _parse_single_select_ast(sql: str) -> dict[str, Any] | None:
+    clean_sql = str(sql or "").strip()
+    if not clean_sql:
+        return None
+    try:
+        row = _get_ast_parser_conn().execute("SELECT json_serialize_sql(?)", [clean_sql]).fetchone()
+        obj = json.loads(row[0]) if (row and row[0]) else None
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or obj.get("error") is not False:
+        return None
+    stmts = obj.get("statements") or []
+    if not isinstance(stmts, list) or len(stmts) != 1 or not isinstance(stmts[0], dict):
+        return None
+    top_node = stmts[0].get("node")
+    return top_node if isinstance(top_node, dict) else None
+
+
+def extract_direct_cohort_where_from_ast(
+    sql: str,
+    base_view: str | None = None,
+) -> str | None:
+    """Extract ONLY the WHERE predicate from a direct single-BASE_TABLE SELECT targeting `base_view`
+    (or `v_focus_cohort` / `v_focus_segment_window`), completely ignoring CTE-local or outer
+    CTE-referencing WHERE clauses (immune to `r.rn`, `t0.rn0`, `prev_ta`).
+    """
+    clean_sql = str(sql or "").strip()
+    if not clean_sql:
+        return None
+    top_node = _parse_single_select_ast(clean_sql)
+    if not isinstance(top_node, dict) or top_node.get("type") != "SELECT_NODE":
+        return None
+
+    cte_names: set[str] = set()
+    for entry in (top_node.get("cte_map") or {}).get("map") or []:
+        if isinstance(entry, dict):
+            ck = str(entry.get("key") or "").strip().lower()
+            if ck:
+                cte_names.add(ck)
+
+    from_table = top_node.get("from_table")
+    if not isinstance(from_table, dict) or from_table.get("type") != "BASE_TABLE":
+        return None
+
+    tbl_name = str(from_table.get("table_name") or "").strip().lower()
+    if not tbl_name or tbl_name in cte_names:
+        return None
+
+    target_low = str(base_view or "").strip().lower()
+    if target_low:
+        allowed_targets = {target_low, "v_focus_cohort", "v_focus_segment_window"}
+    else:
+        allowed_targets = set(ALLOWED_VIEWS) | {"v_focus_cohort", "v_focus_segment_window"}
+    if tbl_name not in allowed_targets:
+        return None
+
+    where_node = top_node.get("where_clause")
+    if not isinstance(where_node, dict):
+        return None
+
+    # Reject WHERE predicates that reference any CTE (via subquery) or foreign table qualifiers (e.g. r.rn / alias.col)
+    allowed_qualifiers = {tbl_name} | ({target_low} if target_low else set())
+    invalid_ref = False
+
+    def _check_where_ast(obj: Any, *, in_subquery: bool = False) -> None:
+        nonlocal invalid_ref
+        if invalid_ref:
+            return
+        if isinstance(obj, list):
+            for it in obj:
+                _check_where_ast(it, in_subquery=in_subquery)
+            return
+        if not isinstance(obj, dict):
+            return
+        otype = obj.get("type")
+        oclass = obj.get("class")
+        if otype == "BASE_TABLE":
+            tn = str(obj.get("table_name") or "").strip().lower()
+            if tn and tn in cte_names:
+                invalid_ref = True
+                return
+        if otype == "SUBQUERY" or oclass == "SUBQUERY":
+            if cte_names:
+                _check_where_ast(obj.get("subquery"), in_subquery=True)
+            return
+        if not in_subquery and (otype == "COLUMN_REF" or oclass == "COLUMN_REF"):
+            cnames = obj.get("column_names") or []
+            if isinstance(cnames, list) and len(cnames) >= 2:
+                if len(cnames) > 2 or str(cnames[0] or "").strip().lower() not in allowed_qualifiers:
+                    invalid_ref = True
+                    return
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _check_where_ast(v, in_subquery=in_subquery)
+
+    _check_where_ast(where_node)
+    if invalid_ref:
+        return None
+
+    return _slice_ast_node_sql(clean_sql.encode("utf-8"), where_node)
+
+
+def validate_where_ast_columns(
+    where_sql: str,
+    base_view: str,
+    *,
+    allowed_columns: Iterable[str] | None = None,
+) -> list[str]:
+    """Inspect DuckDB AST `COLUMN_REF` nodes inside a cohort `WHERE` fragment:
+    - Reject foreign table qualifiers (anything other than unqualified or `base_view`).
+    - When `allowed_columns` is provided, verify every referenced column exists in `base_view`.
+    """
+    clean_view = str(base_view or "").strip().lower()
+    raw = str(where_sql or "").strip()
+    if not raw:
+        return []
+    top_node = _parse_single_select_ast(f"SELECT 1 FROM {clean_view} WHERE ({raw})")
+    if not isinstance(top_node, dict) or top_node.get("type") != "SELECT_NODE":
+        raise UnsafeSqlError("WHERE 条件片段 AST 解析失败")
+    where_node = top_node.get("where_clause")
+    if not isinstance(where_node, dict):
+        return []
+
+    allowed_cols_lower: set[str] | None = (
+        {str(c).strip().lower() for c in allowed_columns if str(c).strip()}
+        if allowed_columns is not None
+        else None
+    )
+    referenced: list[str] = []
+
+    def _walk_refs(obj: Any) -> None:
+        if isinstance(obj, list):
+            for it in obj:
+                _walk_refs(it)
+            return
+        if not isinstance(obj, dict):
+            return
+        otype = obj.get("type")
+        oclass = obj.get("class")
+        # Stop at nested subqueries; their column refs belong to inner FROM tables
+        if otype == "SUBQUERY" or oclass == "SUBQUERY":
+            return
+        if otype == "COLUMN_REF" or oclass == "COLUMN_REF":
+            cnames = obj.get("column_names") or []
+            if isinstance(cnames, list) and cnames:
+                if len(cnames) > 2:
+                    raise UnsafeSqlError(
+                        f"WHERE 条件片段包含非法多级表限定符: {'.'.join(str(x) for x in cnames)!r}"
+                    )
+                if len(cnames) == 2:
+                    qual = str(cnames[0] or "").strip().lower()
+                    if qual != clean_view:
+                        raise UnsafeSqlError(
+                            f"WHERE 条件片段包含非法外表限定符 {qual!r}（列 {'.'.join(str(x) for x in cnames)!r}，"
+                            f"仅允许无限定符或 {clean_view!r}）"
+                        )
+                col_name = str(cnames[-1] or "").strip()
+                if col_name:
+                    if allowed_cols_lower is not None and col_name.lower() not in allowed_cols_lower:
+                        raise UnsafeSqlError(
+                            f"WHERE 条件片段引用了视图 {clean_view!r} 中不存在的列: {col_name!r}"
+                        )
+                    referenced.append(col_name)
+            return
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _walk_refs(v)
+
+    _walk_refs(where_node)
+    return referenced
+
+
+def extract_count_star_aliases_from_ast(sql: str) -> list[str]:
+    """Extract output column names/aliases corresponding to unfiltered, non-distinct `COUNT(*)` / `COUNT(1)` projections."""
+    top_node = _parse_single_select_ast(sql)
+    if not isinstance(top_node, dict) or top_node.get("type") != "SELECT_NODE":
+        return []
+    aliases: list[str] = []
+    for expr in top_node.get("select_list") or []:
+        if not isinstance(expr, dict):
+            continue
+        if expr.get("class") != "FUNCTION" and expr.get("type") != "FUNCTION":
+            continue
+        fn = str(expr.get("function_name") or "").strip().lower()
+        if expr.get("distinct") is True or expr.get("filter") is not None:
+            continue
+        is_count_star = fn == "count_star"
+        if not is_count_star and fn == "count":
+            args = expr.get("arguments") or []
+            if len(args) == 1 and isinstance(args[0], dict):
+                arg_expr = args[0].get("expression") if "expression" in args[0] else args[0]
+                if isinstance(arg_expr, dict) and arg_expr.get("class") == "CONSTANT":
+                    is_count_star = True
+        if not is_count_star:
+            continue
+        alias = str(expr.get("alias") or "").strip()
+        if alias:
+            aliases.append(alias)
+        else:
+            aliases.append("count_star()")
+    return aliases
+
 

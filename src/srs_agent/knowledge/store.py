@@ -9,7 +9,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from .catalog import KnowledgeCatalog
+from .catalog import KnowledgeCatalog, _clean_zh_name
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
 
@@ -53,17 +53,19 @@ class HybridKnowledgeStore:
                 meta = meta or {}
                 status = str(meta.get("status") or "UNMAPPED_FIELD")
                 aliases = " ".join(str(a) for a in (meta.get("aliases") or []))
+                zh = _clean_zh_name(meta.get("zh_name"))
                 body = (
-                    f"{fname} {meta.get('zh_name', '')} {aliases} "
+                    f"{fname} {zh} {aliases} "
                     f"role={meta.get('physical_role', '')} level={meta.get('data_level', '')} "
                     f"unit={meta.get('unit', '')} scale={meta.get('scale', '')} {meta.get('notes', '')}"
                 )
+                title = f"{fname} ({zh})" if (zh and zh.lower() != fname.lower()) else fname
                 self._add_doc(
                     doc_id=f"field:{st}:{fname}",
                     asset_type="field",
                     source_type=st,
                     status=status,
-                    title=f"{fname} ({meta.get('zh_name', '')})",
+                    title=title,
                     body=body,
                     meta=meta,
                 )
@@ -71,13 +73,16 @@ class HybridKnowledgeStore:
             for fam, meta in arrays.items():
                 meta = meta or {}
                 status = str(meta.get("status") or "UNMAPPED_FIELD")
-                body = f"{fam} {meta.get('zh_name', '')} length={meta.get('length')} {meta.get('notes', '')}"
+                zh = _clean_zh_name(meta.get("zh_name"))
+                body = f"{fam} {zh} length={meta.get('length')} {meta.get('notes', '')}"
+                arr_lbl = f"{fam}[0..{int(meta.get('length', 1))-1}]"
+                title = f"{arr_lbl} ({zh})" if (zh and zh.lower() != fam.lower()) else arr_lbl
                 self._add_doc(
                     doc_id=f"array:{st}:{fam}",
                     asset_type="field",
                     source_type=st,
                     status=status,
-                    title=f"{fam}[0..{int(meta.get('length', 1))-1}] ({meta.get('zh_name', '')})",
+                    title=title,
                     body=body,
                     meta=meta,
                 )

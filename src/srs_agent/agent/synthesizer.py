@@ -81,6 +81,7 @@ from .synthesizer_post import (  # noqa: F401
     _ROW_INDEX_PATH_RE,
     _TRAILING_T0_SUFFIX_RE,
     _art_field,
+    _build_aggregated_small_sample_boundaries,
     _build_compact_verified_metrics_appendix,
     _build_deterministic_compact_chat_summary,
     _collect_state_boundaries,
@@ -116,10 +117,12 @@ from .synthesizer_post import (  # noqa: F401
     _redact_internal_time_coords,
     _redact_local_paths,
     _sanitize_derived_deltas,
+    _sanitize_metric_table_label,
     _strip_raw_pseudo_unit,
     _synthesize_simpson_fallback_verdicts,
     _TArtRef,
     _trim_verified_chat_summary,
+    apply_authoritative_cohort_precedence,
     apply_surgical_sentence_degradation,
     build_anti_sycophancy_banners,
     build_universal_deterministic_fallback_report,
@@ -1633,7 +1636,19 @@ def synthesize_v70_report(
         claim_registry=claim_registry,
         artifacts=artifacts,
         allow_raw_ref_compare=allow_raw_ref,
+        include_small_sample_boundaries=False,
     )
+    claims, registry, queried_entities, auto_derived_deltas, cohort_excluded_groups = (
+        apply_authoritative_cohort_precedence(
+            claims=claims,
+            registry=registry,
+            artifacts=artifacts,
+            queried_entities=queried_entities,
+            auto_derived_deltas=auto_derived_deltas,
+        )
+    )
+    if isinstance(state, dict) and isinstance(state.get("assembled_context"), dict) and queried_entities:
+        state["assembled_context"]["queried_entity_whitelist"] = {k: list(v) for k, v in queried_entities.items()}
     if allow_raw_ref:
         # 方案 B：自动补充未清洗原始参考值与清洗后净值之间的成对差值，确保文本直写“差值 1637.66”一次通过
         raw_ref_vals = [
@@ -1902,6 +1917,14 @@ def synthesize_v70_report(
     if isinstance(state, dict) and isinstance(state.get("assembled_context"), dict) and auto_derived_deltas:
         state["assembled_context"]["auto_derived_deltas"] = list(auto_derived_deltas)
 
+    # V-76 Breakpoint 5: 单源聚合且匿名化的小样本边界（绝不泄露被排除实体字面 ID）
+    boundaries.extend(
+        _build_aggregated_small_sample_boundaries(
+            claims,
+            excluded_low_sample_groups=cohort_excluded_groups,
+        )
+    )
+
     validated_verdicts: list[PremiseVerdict] = []
     has_defect_premise = bool(_PV_DEFECT_WORST_PREMISE_RE.search(question))
     has_simpson_rev = _has_simpson_reversal_in_context(state, artifacts)
@@ -1949,25 +1972,32 @@ def synthesize_v70_report(
         initial_diags: list[dict[str, Any]],
         initial_offending: list[str] | None = None,
     ) -> tuple[str | None, str | None, bool]:
-        """v7.2 OPT-05：最多 2 遍单句手术刀降级 + 强制 Verifier 3.0 复核，确保 0 幻觉且 100% 保留合规因果段落。"""
+        """v7.6：最多 2 遍单句手术刀降级 + 强制 Verifier 3.0 复核；仅在正文过审后再追加洁净核验指标附表。"""
         cur_md = str(draft_md or "").strip()
         cur_diags = list(initial_diags or [])
         cur_off = list(initial_offending or [])
         if not cur_md or not cur_diags:
             return None, None, False
-        for pass_idx in range(2):
+        for _ in range(2):
             surg_md, meta = apply_surgical_sentence_degradation(
                 cur_md,
                 cur_diags,
                 claims,
                 offending_sentences=cur_off,
-                append_metrics_table=(pass_idx == 0),
+                append_metrics_table=False,
             )
             if not meta.get("applied"):
                 return None, None, False
             recheck = _verify_text(surg_md, target_field="report_markdown")
             if bool(recheck["is_valid"]):
                 rendered_s = _strip_raw_pseudo_unit(str(recheck.get("rendered_text") or surg_md))
+                if claims and "### 核验指标参考表" not in surg_md:
+                    appendix = _build_compact_verified_metrics_appendix(claims, max_rows=12)
+                    if appendix:
+                        with_app = f"{surg_md}\n\n{appendix}"
+                        app_chk = _verify_text(with_app, target_field="report_markdown")
+                        if bool(app_chk["is_valid"]):
+                            return with_app, _strip_raw_pseudo_unit(str(app_chk.get("rendered_text") or with_app)), True
                 return surg_md, rendered_s, True
             cur_md = surg_md
             cur_diags = list(recheck.get("diagnostics") or [])
@@ -1977,7 +2007,9 @@ def synthesize_v70_report(
     def _verify_or_trim_chat_summary(raw_cs: str | None) -> tuple[str | None, str | None, bool, list[dict[str, Any]]]:
         if not isinstance(raw_cs, str) or len(raw_cs.strip()) < 8:
             return None, None, False, []
-        cleaned_cs = _strip_raw_pseudo_unit(sanitize_chat_summary_text(_redact_local_paths(raw_cs)))
+        cleaned_cs = _strip_raw_pseudo_unit(
+            sanitize_chat_summary_text(_redact_internal_time_coords(_redact_local_paths(raw_cs)))
+        )
         cs_diag = _verify_text(cleaned_cs, target_field="chat_summary")
         cs_rendered_len = len(str(cs_diag.get("rendered_text") or ""))
         if bool(cs_diag["is_valid"]) and cs_rendered_len > 450:
@@ -2057,7 +2089,7 @@ def synthesize_v70_report(
     # =========================================================================
     # v7.2 OPT-04 / Gate B: 1-Pass Direct Finalize (0-LLM 主路径)
     # 当 Investigator 通过 propose_conclusion 提交了 draft_report_markdown 或四段因果骨架时，
-    # 直接进入 Verifier 3.0 核验；过审即 0 次额外 LLM 调用直出终稿！
+    # 先执行确定性内部时间坐标脱敏再进 Verifier 3.0；系统 boundaries 留待核验后渲染，严禁核验前注入正文！
     # =========================================================================
     has_direct_draft = bool(proposal_draft.get("has_direct_draft"))
     if has_direct_draft and claims:
@@ -2065,11 +2097,11 @@ def synthesize_v70_report(
         if len(raw_direct_md) < 10:
             raw_direct_md = render_structured_causal_proposal_markdown(
                 proposal_draft,
-                boundaries=boundaries,
+                boundaries=None,
                 summary_points=summary_points,
             )
         direct_md_clean = _strip_raw_pseudo_unit(
-            _normalize_direct_answer_headings(_redact_local_paths(raw_direct_md))
+            _normalize_direct_answer_headings(_redact_internal_time_coords(_redact_local_paths(raw_direct_md)))
         )
         direct_diag = _verify_text(direct_md_clean, target_field="report_markdown")
         if bool(direct_diag["is_valid"]):
@@ -2192,9 +2224,9 @@ def synthesize_v70_report(
                     continue
                 break
 
-            # 先执行标题规范化、本地路径脱敏与伪单位清洗，再送入 Verifier 3.0 核验
+            # 先执行标题规范化、内部时间坐标/本地路径脱敏与伪单位清洗，再送入 Verifier 3.0 核验
             cand_rep_clean = _strip_raw_pseudo_unit(
-                _normalize_direct_answer_headings(_redact_local_paths(cand_rep.strip()))
+                _normalize_direct_answer_headings(_redact_internal_time_coords(_redact_local_paths(cand_rep.strip())))
             )
 
             rep_diag = _verify_text(cand_rep_clean, target_field="report_markdown")

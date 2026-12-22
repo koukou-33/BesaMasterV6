@@ -18,6 +18,8 @@ from ..safe_sql import (
     ALLOWED_VIEWS as _SAFE_SQL_ALLOWED_VIEWS,
     UnsafeSqlError,
     analyze_and_validate_readonly_sql,
+    extract_count_star_aliases_from_ast,
+    extract_direct_cohort_where_from_ast,
     run_sandboxed_sql,
 )
 
@@ -200,22 +202,49 @@ _SAMPLE_SIZE_COL_NAMES: frozenset[str] = frozenset(
         "cnt",
         "n",
         "n_rows",
+        "n_samples",
+        "n_records",
         "row_cnt",
+        "row_count",
+        "rows_cnt",
+        "rows_count",
         "sample_cnt",
+        "sample_count",
+        "samples_cnt",
         "sample_size",
         "total_rows",
+        "total_cnt",
+        "total_count",
+        "total_samples",
+        "total_records",
         "rows",
         "count",
-        "total",
         "records",
+        "record_cnt",
+        "record_count",
         "num_records",
+        "num_rows",
+        "num_samples",
         "record_num",
         "sample_num",
         "row_num",
+        "total",
+        "count_star()",
     }
 )
 
-_RATIO_COL_RE = re.compile(r"(pct|ratio|rate)", re.IGNORECASE)
+_PHYSICAL_CARDINALITY_COL_RE = re.compile(
+    r"^(?:"
+    r"n_(?:ue|ues|crnti|crntis|cell|cells|rb|rbs|prb|prbs|res|resource|resources|"
+    r"stream|streams|layer|layers|ant|ants|port|ports|bwp|bwps|sym|syms|slot|slots|"
+    r"frame|frames|switch|switches|flip|flips|jump|jumps)|"
+    r".*(?:^|_)(?:active_resource|resource|res|ue|crnti|cell|switch|flip|rb|prb|"
+    r"stream|layer|ant|port|sym|slot|bwp|frame|jump|err|error|anomaly|off|on)s?_(?:cnt|count)"
+    r")$",
+    re.IGNORECASE,
+)
+
+_RATIO_COL_RE = re.compile(r"(pct|percent|ratio|rate|share)", re.IGNORECASE)
 _MEM_LIMIT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(mb|mib|gb|gib|kb|kib)\s*$", re.IGNORECASE)
 _BINDER_COL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r'Referenced column "([^"]+)" not found', re.IGNORECASE),
@@ -370,10 +399,17 @@ def _infer_sql_column_unit(col_k: str, val: Any, *, catalog: Any | None = None) 
 
     if col_low.endswith("_pp") or "delta_pp" in col_low:
         return "pp"
-    if col_low.endswith("_pct") or "pct" in col_low:
+    if "pct" in col_low or "percent" in col_low:
         return "ratio" if (isinstance(val, float) and 0.0 < abs(fval) <= 1.0) else "%"
-    if col_low.endswith("_ratio") or "ratio" in col_low or col_low.endswith("_rate"):
-        return "ratio"
+    if (
+        "bitrate" not in col_low
+        and "datarate" not in col_low
+        and (
+            col_low.endswith(("_ratio", "_rate", "_share"))
+            or re.search(r"(?:^|_)(?:ratio|rate|share)(?:$|_)", col_low)
+        )
+    ):
+        return "%" if abs(fval) > 1.0 else "ratio"
     if col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES:
         return "条"
     if col_low.endswith(("_spread_db", "_diff_db", "_delta_db", "_gap_db", "_range_db", "_iqr_db", "_std_db", "_db")):
@@ -1356,31 +1392,58 @@ def classify_sql_population_scope(
 
 
 
+_EXPLICIT_NON_AGG_SAMPLE_COLS: frozenset[str] = frozenset(
+    {"sample_cnt", "sample_count", "sample_size", "sample_num", "n_samples", "total_samples"}
+)
+
+
 def _extract_row_sample_size(
     row: dict[str, Any],
     default_n: int,
     *,
     is_aggregated: bool = False,
+    count_star_aliases: Iterable[str] | None = None,
 ) -> int | None:
-    """若 SQL 结果行包含样本计数列（如 cnt/n/sample_cnt），提取该分组样本量 N；
-    若为聚合查询且未显式返回计数列，则返回 None（严禁拿分组行数 len(rows) 冒充样本量 N）。
+    """提取 SQL 结果行样本量 N：
+    - 非聚合明细/单点查询（`is_aggregated=False`）严禁拿 `len(rows)=1` 冒充样本量，
+      仅当查询显式投影了 `sample_cnt`/`sample_size` 列时采用该值，否则统一返回 `None`；
+    - 聚合查询优先匹配 AST `COUNT(*)` 投影列，其次严格匹配样本计数白名单，
+      显式屏蔽物理基数列（`active_resource_cnt`, `n_ue`, `n_cells`, `switch_cnt`, `rb_cnt`, `prb_cnt`, `ue_cnt`, `cell_cnt` 等）。
     """
+    _ = default_n
+    if not is_aggregated:
+        for k, v in row.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            k_low = str(k).strip().lower()
+            if k_low in _EXPLICIT_NON_AGG_SAMPLE_COLS:
+                iv = int(v)
+                if iv >= 0:
+                    return iv
+        return None
+
+    alias_lows = {str(a).strip().lower() for a in (count_star_aliases or ()) if str(a).strip()}
+    if alias_lows:
+        for k, v in row.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            k_low = str(k).strip().lower()
+            if k_low in alias_lows and not _PHYSICAL_CARDINALITY_COL_RE.match(k_low):
+                iv = int(v)
+                if iv >= 0:
+                    return iv
+
     for k, v in row.items():
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             continue
-        k_low = str(k).lower()
-        if (
-            k_low in _SAMPLE_SIZE_COL_NAMES
-            or k_low.endswith("_cnt")
-            or k_low.endswith("_count")
-            or k_low.startswith("n_")
-        ):
+        k_low = str(k).strip().lower()
+        if _PHYSICAL_CARDINALITY_COL_RE.match(k_low):
+            continue
+        if k_low in _SAMPLE_SIZE_COL_NAMES:
             iv = int(v)
             if iv >= 0:
                 return iv
-    if is_aggregated:
-        return None
-    return int(default_n)
+    return None
 
 
 def run_explain_result(
@@ -1757,6 +1820,16 @@ def run_safe_sql_tool(
     focus_cohort_rows_meta: int | None = None
     focus_segment_window_rows_meta: int | None = None
     materialized_cols_map: dict[str, list[str]] = {}
+    star_truncated_views: set[str] = set()
+    cohort_where_candidate: str | None = None
+    cohort_candidate_view: str | None = None
+    cohort_explain_ok: bool = False
+    cohort_is_direct_base_table: bool = False
+    cohort_hit_ratio: float | None = None
+    cohort_matched_rows: int | None = None
+    cohort_base_total_rows: int | None = None
+    cohort_is_baseline_only: bool = True
+    cohort_is_substantive: bool = False
     mat_ms = 0.0
     from ..data import duckdb_session as _duckdb_session_mod
 
@@ -1879,6 +1952,7 @@ def run_safe_sql_tool(
                     else:
                         con.execute(f"CREATE TEMP TABLE __mat_{vname} AS SELECT * FROM {vname} LIMIT {mat_lim};")
                     materialized_cols_map[vname] = [f"* (LIMIT {mat_lim})"]
+                    star_truncated_views.add(vname)
                 else:
                     if use_recipe and recipe is not None:
                         mat_sql = _build_narrow_recipe_select_sql(
@@ -2018,6 +2092,52 @@ def run_safe_sql_tool(
                 rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
             raise
 
+        # 4b. Breakpoint 2: Direct base-table cohort WHERE extraction + <1ms EXPLAIN bind check + hit_ratio
+        if len(plan.referenced_views) == 1:
+            _cand_v = next(iter(plan.referenced_views))
+            _cand_w = extract_direct_cohort_where_from_ast(plan.clean_sql, _cand_v)
+            if _cand_w:
+                from ..agent.focus_cohort import (
+                    ALLOWED_COHORT_BASE_VIEWS,
+                    is_baseline_only_cohort_where,
+                    is_substantive_cohort_where,
+                    validate_cohort_where_sql,
+                )
+
+                _eff_bv = (
+                    str((cohort_dict or {}).get("base_view") or "").strip().lower()
+                    if _cand_v == "v_focus_cohort"
+                    else ("v_segment_window" if _cand_v == "v_focus_segment_window" else _cand_v)
+                )
+                if _eff_bv in ALLOWED_COHORT_BASE_VIEWS:
+                    try:
+                        validate_cohort_where_sql(
+                            _cand_w,
+                            base_view=_eff_bv,
+                            allowed_columns=real_view_cols_by_view.get(_cand_v),
+                        )
+                        con.execute(f"EXPLAIN SELECT 1 FROM {_cand_v} WHERE ({_cand_w})")
+                        cohort_where_candidate = _cand_w
+                        cohort_candidate_view = _cand_v
+                        cohort_explain_ok = True
+                        cohort_is_direct_base_table = True
+                        cohort_is_baseline_only = is_baseline_only_cohort_where(_cand_w)
+                        cohort_is_substantive = is_substantive_cohort_where(_cand_w)
+                        if _cand_v not in star_truncated_views:
+                            _m_row = con.execute(
+                                f"SELECT COUNT(*) FROM {_cand_v} WHERE ({_cand_w})"
+                            ).fetchone()
+                            _t_row = con.execute(f"SELECT COUNT(*) FROM {_cand_v}").fetchone()
+                            _m_cnt = int(_m_row[0] or 0) if _m_row else 0
+                            _t_cnt = int(_t_row[0] or 0) if _t_row else 0
+                            if _t_cnt > 0:
+                                cohort_matched_rows = _m_cnt
+                                cohort_base_total_rows = _t_cnt
+                                cohort_hit_ratio = round(float(_m_cnt) / float(_t_cnt), 6)
+                    except Exception:
+                        cohort_where_candidate = None
+                        cohort_explain_ok = False
+
     # 5. 引擎单向 Auto-Claim 2.0 + Verifier 3.0 双账本（分桶实体白名单 + 小分组同列差值自动注册 + 脏均值标记）
     claims: dict[str, ClaimableMetric] = {}
     sql_rows_for_summary = rows[:_AUTO_CLAIM_MAX_ROWS]
@@ -2032,6 +2152,7 @@ def run_safe_sql_tool(
     sql_scope["scope_source_layer"] = scope_source_layer
     scope_tag = str(sql_scope.get("scope_tag") or "")
     sql_is_aggregated = _is_aggregated_sql(plan.clean_sql)
+    count_star_aliases = extract_count_star_aliases_from_ast(plan.clean_sql) if sql_is_aggregated else []
     is_scoped_filtered_query = bool(
         sql_scope["has_having"]
         or sql_scope["has_where"]
@@ -2119,7 +2240,12 @@ def run_safe_sql_tool(
         if not isinstance(row, dict):
             continue
         grp_lbl = _extract_chinese_group_tag(row)
-        row_sample_n = _extract_row_sample_size(row, len(rows), is_aggregated=sql_is_aggregated)
+        row_sample_n = _extract_row_sample_size(
+            row,
+            len(rows),
+            is_aggregated=sql_is_aggregated,
+            count_star_aliases=count_star_aliases,
+        )
         for col_k, val in row.items():
             if isinstance(val, bool) or not isinstance(val, (int, float)):
                 continue
@@ -2210,6 +2336,15 @@ def run_safe_sql_tool(
         "queried_entity_whitelist": queried_entity_whitelist,
         "auto_derived_deltas": auto_derived_deltas,
         "is_unfiltered_raw_query": is_unfiltered_raw_query,
+        "cohort_where_candidate": cohort_where_candidate,
+        "cohort_candidate_view": cohort_candidate_view,
+        "cohort_explain_ok": cohort_explain_ok,
+        "cohort_is_direct_base_table": cohort_is_direct_base_table,
+        "cohort_hit_ratio": cohort_hit_ratio,
+        "cohort_matched_rows": cohort_matched_rows,
+        "cohort_base_total_rows": cohort_base_total_rows,
+        "cohort_is_baseline_only": cohort_is_baseline_only,
+        "cohort_is_substantive": cohort_is_substantive,
     }
     if focus_cohort_rows_meta is not None:
         summary_dict["focus_cohort_rows"] = focus_cohort_rows_meta

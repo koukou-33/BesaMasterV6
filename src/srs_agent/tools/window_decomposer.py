@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from ..data.header_norm import sql_ident
 from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM
+from ..knowledge.catalog import fmt_col_zh, sql_col_ref
 from ..schemas import (
     ClaimableMetric,
     DrillLevel,
@@ -769,18 +770,19 @@ def exec_decompose_window_contrast(
                             best_b = max(fbuckets, key=lambda b: b[2]) if is_lower_bad else min(fbuckets, key=lambda b: b[2])
                             wk = worst_b[0]
                             wlit = wk if re.fullmatch(r"-?\d+(?:\.\d+)?", wk) else ("'" + wk.replace("'", "''") + "'")
+                            fdim_ref = sql_col_ref(fdim)
                             freq_bwp_skew_leads.append(
                                 build_drilldown_candidate(
                                     kind="rb_bwp_skew",
                                     view="v_l1_srs_valid",
                                     dimension=fdim,
                                     metric=probe_m_l1,
-                                    suggested_where=f"{fdim} = {wlit}",
+                                    suggested_where=f"{fdim_ref} = {wlit}",
                                     reason=(
                                         f"异常窗内按 {fdim} 存在显著偏斜：{fdim}={wk} 均值={worst_b[2]:.2f}{probe_unit} (n={worst_b[1]}) "
                                         f"vs {best_b[0]}={best_b[2]:.2f}{probe_unit} (跨度={fspread:.2f}dB)，建议 run_sql 按 {fdim} 切片核查"
                                     ),
-                                    suggested_sql_hint=f"SELECT {fdim}, COUNT(*), {probe_agg} FROM v_l1_srs_valid GROUP BY {fdim}",
+                                    suggested_sql_hint=f"SELECT {fdim_ref}, COUNT(*), {probe_agg} FROM v_l1_srs_valid GROUP BY {fdim_ref}",
                                 )
                             )
 
@@ -819,6 +821,7 @@ def exec_decompose_window_contrast(
     tf_list = list(l1_section.get("sym_ktc_ni_contrast") or [])
     if tf_list:
         sym_k_name = "ueSymPos" if "ueSymPos" in tf_list[0] else "symIdx"
+        sym_k_ref = sql_col_ref(sym_k_name)
         tf_with_delta = [x for x in tf_list if x.get("ni_delta_db") is not None]
         tf_with_anom = [x for x in tf_list if x.get("ni_anom_dbm") is not None]
         best_tf: dict[str, Any] | None = None
@@ -849,24 +852,26 @@ def exec_decompose_window_contrast(
                     view="v_l1_srs_valid",
                     dimension=f"{sym_k_name}/ktcIdx",
                     metric="srsUeNiDb",
-                    suggested_where=f"{sym_k_name} = {best_tf[sym_k_name]} AND ktcIdx = {best_tf['ktcIdx']}",
+                    suggested_where=f"{sym_k_ref} = {best_tf[sym_k_name]} AND ktcIdx = {best_tf['ktcIdx']}",
                     reason=tf_reason,
-                    suggested_sql_hint=f"SELECT {sym_k_name}, ktcIdx, rf_dbm_mean(srsUeNiDb) FROM v_l1_srs_valid GROUP BY 1, 2",
+                    suggested_sql_hint=f"SELECT {sym_k_ref}, ktcIdx, rf_dbm_mean(srsUeNiDb) FROM v_l1_srs_valid GROUP BY 1, 2",
                 )
             )
     if anomalous_streams:
         s0 = sorted(anomalous_streams)[0]
+        s0_col = f"instBfSinrGain[{s0}]"
+        s0_ref = sql_col_ref(s0_col)
         drilldown_candidates.append(
             build_drilldown_candidate(
                 kind="stream_skew",
                 view="v_l1_srs_valid",
                 dimension="stream",
-                metric=f"instBfSinrGain[{s0}]",
-                suggested_where=f"\"instBfSinrGain[{s0}]\" IS NOT NULL",
+                metric=s0_col,
+                suggested_where=f"{s0_ref} IS NOT NULL",
                 reason=(
                     f"L1 异常空间流={sorted(anomalous_streams)} 出现显著劣化，建议用 run_sql 按 crnti/resourceId 联合核查各流增益与通道相关性"
                 ),
-                suggested_sql_hint=f"SELECT crnti, resourceId, AVG(\"instBfSinrGain[{s0}]\") FROM v_l1_srs_valid GROUP BY 1, 2",
+                suggested_sql_hint=f"SELECT crnti, resourceId, AVG({s0_ref}) FROM v_l1_srs_valid GROUP BY 1, 2",
             )
         )
     drilldown_candidates.extend(freq_bwp_skew_leads[:2])

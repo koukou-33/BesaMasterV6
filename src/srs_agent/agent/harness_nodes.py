@@ -13,6 +13,7 @@ v6.2 确定性/Playbook 五节点旧轨已拆分至 `v62_legacy_nodes.py`，并�
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import datetime as dt
 import hashlib
@@ -88,6 +89,7 @@ from .investigator import (
     build_turn_user_context,
     is_carried_confounder_audit_applicable,
     run_investigator_step,
+    strip_reasoning_content_from_messages,
 )
 from .memory import (
     normalize_incoming_fact,
@@ -105,6 +107,87 @@ _CTX_TURN_EVENT_CALLBACK: contextvars.ContextVar[EventCallback | None] = context
     "turn_event_callback",
     default=None,
 )
+
+
+class ReasoningContentBuffer:
+    """Turn-scoped in-memory side-channel for DeepSeek-Reasoner intra-turn `reasoning_content`.
+
+    Keeps `reasoning_content` strictly in RAM (keyed by stable `assistant_msg["tool_calls"][0]["id"]`
+    with index fallback) so `AgentGraphState` and SQLite checkpoints stay 0 B `reasoning_content` at all times.
+    """
+
+    def __init__(self) -> None:
+        self._by_key: dict[str, str] = {}
+
+    @staticmethod
+    def message_key(msg: dict[str, Any], idx: int) -> str:
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            first = tcs[0]
+            if isinstance(first, dict):
+                tc_id = str(first.get("id") or "").strip()
+                if tc_id:
+                    return f"tc:{tc_id}"
+        return f"idx:{idx}"
+
+    def clear(self) -> None:
+        self._by_key.clear()
+
+    def store_from_messages(self, messages: list[dict[str, Any]]) -> None:
+        last_user_idx = -1
+        for i, m in enumerate(messages or []):
+            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user":
+                last_user_idx = i
+        for i, m in enumerate(messages or []):
+            if i <= last_user_idx or not isinstance(m, dict):
+                continue
+            if str(m.get("role") or "").strip().lower() != "assistant":
+                continue
+            rc = m.get("reasoning_content")
+            if isinstance(rc, str) and rc:
+                self._by_key[self.message_key(m, i)] = rc
+
+    def hydrate_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        last_user_idx = -1
+        for i, m in enumerate(messages or []):
+            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user":
+                last_user_idx = i
+        out: list[dict[str, Any]] = []
+        for i, m in enumerate(messages or []):
+            if not isinstance(m, dict):
+                out.append(m)
+                continue
+            cp = dict(m)
+            if i > last_user_idx and str(cp.get("role") or "").strip().lower() == "assistant":
+                if not cp.get("reasoning_content"):
+                    rc = self._by_key.get(self.message_key(cp, i))
+                    if rc:
+                        cp["reasoning_content"] = rc
+            out.append(cp)
+        return out
+
+
+_CTX_REASONING_BUFFER: contextvars.ContextVar[ReasoningContentBuffer | None] = contextvars.ContextVar(
+    "turn_reasoning_content_buffer",
+    default=None,
+)
+
+
+def get_active_reasoning_buffer() -> ReasoningContentBuffer | None:
+    return _CTX_REASONING_BUFFER.get()
+
+
+@contextlib.contextmanager
+def turn_reasoning_buffer_scope() -> Any:
+    """Context manager scoping a fresh in-memory `ReasoningContentBuffer` for a single turn/resume."""
+    buf = ReasoningContentBuffer()
+    token = _CTX_REASONING_BUFFER.set(buf)
+    try:
+        yield buf
+    finally:
+        buf.clear()
+        _CTX_REASONING_BUFFER.reset(token)
+
 
 # 进程内轻量数据集物理元数据缓存：fingerprint -> (known_cells, l1_columns, total_slots)
 _DATASET_PHYSICAL_META_CACHE: dict[str, tuple[list[str], set[str], int]] = {}
@@ -523,6 +606,7 @@ def _snapshot_workspace_metadata(
         "focus_cohort_recipe": None,
         "focus_cohort_rows": None,
         "focus_segment_window_rows": None,
+        "focus_cohort_warning": None,
     }
     if not dataset_ids:
         return empty
@@ -676,6 +760,7 @@ def _snapshot_workspace_metadata(
                     "focus_cohort_recipe": meta.get("focus_cohort_recipe"),
                     "focus_cohort_rows": meta.get("focus_cohort_rows"),
                     "focus_segment_window_rows": meta.get("focus_segment_window_rows"),
+                    "focus_cohort_warning": meta.get("focus_cohort_warning"),
                 }
             )
     except Exception:
@@ -1034,6 +1119,7 @@ def v70_intake_node(
         "focus_cohort_recipe": None,
         "focus_cohort_rows": None,
         "focus_segment_window_rows": None,
+        "focus_cohort_warning": None,
     }
     if intake_route == "INVESTIGATOR" and target_ds_ids:
         ws_meta = _snapshot_workspace_metadata(
@@ -1050,7 +1136,19 @@ def v70_intake_node(
     auto_detected_sentinels: dict[str, Any] = dict(ws_meta.get("auto_detected_sentinels") or {})
     scaled_columns: dict[str, Any] = dict(ws_meta.get("scaled_columns") or {})
     subentity_dispersion_signal: dict[str, Any] = dict(ws_meta.get("subentity_dispersion_signal") or {})
-    if (
+    cohort_warning = str(ws_meta.get("focus_cohort_warning") or "").strip()
+    if cohort_warning and active_cohort_for_turn is not None:
+        # Contract B with Track 3: fail-soft mount reported invalid/unmountable cohort -> auto-clear so N=N/A never leaks
+        if memory.active_plan is not None:
+            memory.active_plan.active_cohort_recipe = None
+        active_cohort_for_turn = None
+        ws_meta["focus_cohort_recipe"] = None
+        ws_meta["focus_cohort_rows"] = None
+        ws_meta["focus_segment_window_rows"] = None
+        active_view_columns.pop("v_focus_cohort", None)
+        active_view_columns.pop("v_focus_segment_window", None)
+        available_views = [v for v in available_views if v not in ("v_focus_cohort", "v_focus_segment_window")]
+    elif (
         active_cohort_for_turn is not None
         and memory.active_plan is not None
         and memory.active_plan.active_cohort_recipe is not None
@@ -1382,6 +1480,17 @@ def v70_investigator_node(
             {"role": "system", "content": static_prefix},
             {"role": "user", "content": turn_ctx},
         ]
+
+    # Breakpoint 4 (Zero-Disk reasoning_content): hydrate in-memory side-channel onto a local working copy
+    rc_buf = get_active_reasoning_buffer()
+    if rc_buf is not None:
+        if state.get("critic_feedback"):
+            rc_buf.clear()
+        elif inv_state.get("investigator_messages"):
+            inv_state["investigator_messages"] = rc_buf.hydrate_messages(
+                list(inv_state["investigator_messages"])
+            )
+
     step_out = run_investigator_step(
         inv_state,
         llm_client=llm_client,
@@ -1397,6 +1506,16 @@ def v70_investigator_node(
     cache_hits = max(int(ctx_cache_hits or 0), int(step_out.get("prompt_cache_hit_tokens") or 0))
 
     action = str(step_out.get("investigator_action") or "PROPOSE_CONCLUSION")
+    raw_inv_msgs = list(step_out.get("investigator_messages") or [])
+    if rc_buf is not None:
+        if action == "EXECUTE_TOOLS":
+            rc_buf.store_from_messages(raw_inv_msgs)
+        else:
+            rc_buf.clear()
+    clean_inv_msgs = [
+        _strip_reasoning_content_recursive(m)
+        for m in strip_reasoning_content_from_messages(raw_inv_msgs)
+    ]
     pending = list(step_out.get("pending_tool_calls") or [])
     cb_reason = step_out.get("circuit_breaker_reason")
     budget_exhausted = bool(step_out.get("investigator_budget_exhausted"))
@@ -1547,7 +1666,7 @@ def v70_investigator_node(
     asm_ctx_out["investigator_llm_calls"] = inv_llm_calls
 
     updates: dict[str, Any] = {
-        "investigator_messages": step_out["investigator_messages"],
+        "investigator_messages": clean_inv_msgs,
         "investigator_steps": int(step_out.get("investigator_steps") or inv_steps),
         "llm_calls_count": llm_calls,
         "llm_tokens_in": tokens_in,

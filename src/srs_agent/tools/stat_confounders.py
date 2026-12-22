@@ -56,6 +56,75 @@ from .stat_tools import (
 )
 
 # ---------------------------------------------------------------------------
+# 2b. Schema-Driven View Auto-Selection Helper (Breakpoint 6)
+# ---------------------------------------------------------------------------
+
+
+def _infer_view_from_schema(
+    con: duckdb.DuckDBPyConnection,
+    target_col: str | None,
+    extra_cols: Sequence[str] = (),
+    *,
+    default_view: str = "v_l1_srs_valid",
+    prefer_segment_window_for_extra: bool = False,
+) -> str:
+    """根据已挂载 DuckDB 视图的实际列 Schema 自动路由目标视图：
+    - 当 `target_col` 不在 `v_l1_srs_valid` 但存在于 `v_l2_537_valid` 时自动路由到 `v_l2_537_valid`
+      （在 `compare_groups` 下若附加列如 `strata_col` 仅存在于 `v_segment_window` 则路由至 `v_segment_window`）；
+    - 纯 L2 数据集（未挂载 L1）时自动回退至 `v_l2_537_valid`。
+    """
+    candidates = ("v_l1_srs_valid", "v_l2_537_valid", "v_segment_window", "v_l2_537_tti", "v_l1_ue_sounding_round")
+    view_cols: dict[str, dict[str, str]] = {}
+    for v in candidates:
+        if _view_exists(con, v):
+            view_cols[v] = _describe_view_cols(con, v)
+    if not view_cols:
+        return default_view
+
+    def _has_col(v: str, col: str) -> bool:
+        ct = view_cols.get(v)
+        return bool(ct and _resolve_col_name(col, ct) is not None)
+
+    req_target = str(target_col or "").strip()
+    extras = [str(c).strip() for c in extra_cols if str(c or "").strip()]
+
+    if req_target:
+        if _has_col("v_l1_srs_valid", req_target):
+            return "v_l1_srs_valid"
+        if _has_col("v_l2_537_valid", req_target):
+            if (
+                prefer_segment_window_for_extra
+                and extras
+                and "v_segment_window" in view_cols
+                and _has_col("v_segment_window", req_target)
+                and any(not _has_col("v_l2_537_valid", ec) and _has_col("v_segment_window", ec) for ec in extras)
+            ):
+                return "v_segment_window"
+            return "v_l2_537_valid"
+        for v in ("v_segment_window", "v_l2_537_tti", "v_l1_ue_sounding_round"):
+            if _has_col(v, req_target):
+                return v
+
+    if extras:
+        if "v_l1_srs_valid" in view_cols and any(_has_col("v_l1_srs_valid", ec) for ec in extras):
+            if not (
+                "v_l2_537_valid" in view_cols
+                and all(_has_col("v_l2_537_valid", ec) for ec in extras)
+                and not all(_has_col("v_l1_srs_valid", ec) for ec in extras)
+            ):
+                return "v_l1_srs_valid"
+        for v in ("v_l2_537_valid", "v_segment_window", "v_l2_537_tti", "v_l1_ue_sounding_round"):
+            if v in view_cols and any(_has_col(v, ec) for ec in extras):
+                return v
+
+    if default_view in view_cols:
+        return default_view
+    if "v_l2_537_valid" in view_cols:
+        return "v_l2_537_valid"
+    return next(iter(view_cols.keys()))
+
+
+# ---------------------------------------------------------------------------
 # 3. Op 1: compare_groups
 # ---------------------------------------------------------------------------
 
@@ -71,7 +140,8 @@ def _exec_compare_groups(
     digest: str,
     t0: float,
 ) -> ToolArtifact:
-    view = str(params.get("view") or "v_l1_srs_valid").strip().lower()
+    req_view_raw = str(params.get("view") or "").strip().lower()
+    view = req_view_raw or "v_l1_srs_valid"
     metric_raw = str(params.get("metric_col") or params.get("metric") or "").strip()
     if not metric_raw:
         raise ValueError("compare_groups 缺少必填参数 metric_col")
@@ -107,6 +177,17 @@ def _exec_compare_groups(
     ) as (con, meta):
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
+        if not req_view_raw:
+            inferred = _infer_view_from_schema(
+                con,
+                metric_raw,
+                [str(strata_raw)] if strata_raw else (),
+                prefer_segment_window_for_extra=True,
+            )
+            if inferred != view:
+                view = inferred
+                where_a = validate_where_fragment(str(group_a_raw), view=view)
+                where_b = validate_where_fragment(str(group_b_raw), view=view)
         if not _view_exists(con, view):
             raise ValueError(f"视图 {view} 在当前挂载数据集中不可用")
 
@@ -579,7 +660,8 @@ def _exec_audit_confounders(
     digest: str,
     t0: float,
 ) -> ToolArtifact:
-    view = str(params.get("view") or "v_l1_srs_valid").strip().lower()
+    req_view_raw = str(params.get("view") or "").strip().lower()
+    view = req_view_raw or "v_l1_srs_valid"
     if view not in ALLOWED_VIEWS:
         raise UnsafeSqlError(f"非白名单视图: {view!r}")
 
@@ -611,6 +693,19 @@ def _exec_audit_confounders(
     ) as (con, meta):
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
+        if not req_view_raw:
+            extra_hints: list[str] = []
+            if strata_raw:
+                extra_hints.append(str(strata_raw))
+            if group_col_raw:
+                extra_hints.append(str(group_col_raw))
+            if isinstance(cand_raw, (list, tuple)):
+                extra_hints.extend(str(c) for c in cand_raw if c)
+            view = _infer_view_from_schema(
+                con,
+                str(target_metric_raw).strip() if target_metric_raw else None,
+                extra_hints,
+            )
         if not _view_exists(con, view):
             raise ValueError(f"视图 {view} 在当前挂载数据集中不可用")
 

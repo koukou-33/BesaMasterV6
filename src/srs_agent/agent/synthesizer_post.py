@@ -306,27 +306,29 @@ def render_structured_causal_proposal_markdown(
     """v7.2 OPT-04 确定性 0-LLM 四段式因果诊断报告渲染器：
     将 `propose_conclusion` 的四段因果骨架确定性渲染为标准中文报告（现象范围 / 逐级实证链 / 已定量排除项 / 伴随线索与观测边界）。
     """
-    phenomenon = _strip_raw_pseudo_unit(_redact_local_paths(str(proposal_draft.get("phenomenon_and_scope") or "").strip()))
+    phenomenon = _strip_raw_pseudo_unit(
+        _redact_internal_time_coords(_redact_local_paths(str(proposal_draft.get("phenomenon_and_scope") or "").strip()))
+    )
     chain_steps = [
-        _strip_raw_pseudo_unit(_redact_local_paths(str(s).strip()))
+        _strip_raw_pseudo_unit(_redact_internal_time_coords(_redact_local_paths(str(s).strip())))
         for s in (proposal_draft.get("causal_chain_steps") or [])
         if str(s).strip()
     ]
     elim_items = [
-        _strip_raw_pseudo_unit(_redact_local_paths(str(s).strip()))
+        _strip_raw_pseudo_unit(_redact_internal_time_coords(_redact_local_paths(str(s).strip())))
         for s in (proposal_draft.get("eliminated_hypotheses") or [])
         if str(s).strip()
     ]
     companion = _strip_raw_pseudo_unit(
-        _redact_local_paths(str(proposal_draft.get("companion_leads_and_boundary") or "").strip())
+        _redact_internal_time_coords(_redact_local_paths(str(proposal_draft.get("companion_leads_and_boundary") or "").strip()))
     )
     clean_sps = [
-        _strip_raw_pseudo_unit(_redact_local_paths(str(sp).strip()))
+        _strip_raw_pseudo_unit(_redact_internal_time_coords(_redact_local_paths(str(sp).strip())))
         for sp in (summary_points or [])
         if str(sp).strip()
     ]
     clean_bounds = [
-        _strip_raw_pseudo_unit(_redact_local_paths(str(b).strip()))
+        _strip_raw_pseudo_unit(_redact_internal_time_coords(_redact_local_paths(str(b).strip())))
         for b in (boundaries or [])
         if str(b).strip()
     ]
@@ -715,6 +717,7 @@ def _collect_v70_claims_and_registry(
     claim_registry: dict[str, ClaimableMetric | dict[str, Any]] | None,
     artifacts: Sequence[ToolArtifact] | None,
     allow_raw_ref_compare: bool = False,
+    include_small_sample_boundaries: bool = True,
 ) -> tuple[list[VerifiedClaim], dict[str, ClaimableMetric], list[str], list[ArtifactRef]]:
     """统一汇聚 artifacts 与 claim_registry 中的 Provenance 2.0 指标、边界提示与产物指针（含图表），按 (artifact_id, metric_path) 隔离严防跨产物覆写。"""
     claims: list[VerifiedClaim] = []
@@ -843,25 +846,65 @@ def _collect_v70_claims_and_registry(
             registry.setdefault(f"{norm_vc.artifact_id}::{inner_mp}", cm_equiv)
             registry.setdefault(norm_vc.metric_path, cm_equiv)
 
-    # INV-5 小样本风险边界自动注入（N < 10；超过 5 条时折叠汇总，避免短窗/多指标场景刷屏 150+ 条）
-    small_sample_claims = [
-        c for c in claims if isinstance(c.sample_size, int) and 0 < c.sample_size < 10
-    ]
-    _MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS = 5
-    for c in small_sample_claims[:_MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS]:
-        boundaries.append(
-            f"小样本风险提示：指标 `{c.claim_text}`（`{c.claim_id}`）有效样本量 N={c.sample_size}（样本量偏小），"
-            "结论仅供参考，严禁过度归因。"
-        )
-    if len(small_sample_claims) > _MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS:
-        extra_cnt = len(small_sample_claims) - _MAX_INDIVIDUAL_SMALL_SAMPLE_WARNINGS
-        min_n = min(int(c.sample_size) for c in small_sample_claims if isinstance(c.sample_size, int))
-        boundaries.append(
-            f"小样本风险汇总：另有 {extra_cnt} 项小样本指标（有效样本量 N<10，最小 N={min_n}）已自动折叠汇总，"
-            "相关明细均仅作参考，严禁过度归因。"
-        )
+    # INV-5 单源聚合且匿名化的小样本风险边界（按 (artifact_id, window/cohort) 合并，绝不泄露实体字面 ID）
+    if include_small_sample_boundaries:
+        boundaries.extend(_build_aggregated_small_sample_boundaries(claims))
 
     return claims, registry, list(dict.fromkeys(b for b in boundaries if b.strip())), art_refs
+
+
+_WINDOW_TAG_RE = re.compile(
+    r"(?:W_ref|W_anom|(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?\s*[~\-至到]\s*(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?)",
+    re.IGNORECASE,
+)
+
+
+def _build_aggregated_small_sample_boundaries(
+    claims: Sequence[VerifiedClaim],
+    *,
+    excluded_low_sample_groups: Sequence[dict[str, Any]] | None = None,
+    max_group_notices: int = 5,
+) -> list[str]:
+    """V-76 Breakpoint 5: 单源按 (artifact_id, window/cohort) 聚合小样本边界，被排除低样本分组仅输出匿名统计（禁印字面实体 ID）。"""
+    out: list[str] = []
+    grouped: dict[str, tuple[str, list[int]]] = {}
+    for c in claims:
+        if isinstance(c.sample_size, int) and not isinstance(c.sample_size, bool) and 0 < c.sample_size < 10:
+            aid = str(getattr(c, "artifact_id", "") or "v70_registry").strip()
+            m_win = _WINDOW_TAG_RE.search(f"{c.metric_path or ''} {c.claim_text or ''}")
+            if m_win:
+                w_lbl = re.sub(r"\s+", "", m_win.group(0))
+                gkey, disp = f"{aid}|{w_lbl}", f"窗口 `{w_lbl}` 内"
+            else:
+                gkey = f"{aid}|{str(getattr(c, 'population_scope', 'FULL_MOUNT') or 'FULL_MOUNT').strip()}"
+                disp = "当前统计窗/分组内"
+            grouped.setdefault(gkey, (disp, []))[1].append(int(c.sample_size))
+
+    items = list(grouped.items())
+    for _, (disp, ns) in items[:max_group_notices]:
+        min_n, cnt = min(ns), len(ns)
+        out.append(
+            f"小样本风险提示：{disp}存在 1 项小样本指标（有效样本量 N={min_n} < 10），结论仅供参考，严禁过度归因。"
+            if cnt == 1
+            else f"小样本风险汇总：{disp}共有 {cnt} 项指标有效样本量 N<10（最小 N={min_n}），已合并提示，相关明细均仅作参考，严禁过度归因。"
+        )
+    if len(items) > max_group_notices:
+        rem = items[max_group_notices:]
+        out.append(
+            f"小样本风险汇总：另有 {len(rem)} 个分析窗/分组共 {sum(len(ns) for _, (_, ns) in rem)} 项小样本指标"
+            f"（最小 N={min(min(ns) for _, (_, ns) in rem)}）已自动折叠汇总，仅作参考。"
+        )
+    for grp in excluded_low_sample_groups or []:
+        ex_cnt = int(grp.get("excluded_count") or 0) if isinstance(grp, dict) else 0
+        if ex_cnt <= 0:
+            continue
+        min_n_val = grp.get("min_n")
+        out.append(
+            f"低样本/阈值过滤边界：另有 {ex_cnt} 个低样本分组（最小 N={min_n_val}）未纳入阈值统计。"
+            if isinstance(min_n_val, int) and not isinstance(min_n_val, bool) and min_n_val > 0
+            else f"低样本/阈值过滤边界：另有 {ex_cnt} 个未满足门槛或排名限制的分组未纳入阈值统计。"
+        )
+    return list(dict.fromkeys(out))
 
 
 _TArtRef = TypeVar("_TArtRef")
@@ -1691,8 +1734,7 @@ def build_universal_deterministic_fallback_report(
             "| --- | --- | --- |",
         ]
         for c in display_claims:
-            zh_lbl = _humanize_claim_label_for_zh_fallback(c)
-            metric_cell = _escape_md_cell(zh_lbl)
+            metric_cell = _sanitize_metric_table_label(c)
             raw_u_fb = str(c.unit or "").strip()
             if raw_u_fb.lower() == "ratio" and isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
                 fval_fb = float(c.value)
@@ -1961,6 +2003,20 @@ def _filter_queried_entities_for_llm(
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；;!\?])\s*")
 _BULLET_PREFIX_RE = re.compile(r"^(\s*(?:[-*•]|\d+\.)\s+)(.*)$")
+_BULLET_SUBJECT_HEAD_RE = re.compile(r"^(.{2,48}?(?:：|:(?![0-9/]))\s*)(.+)$")
+_TABLE_TITLE_LINE_RE = re.compile(r"^\*\*[^*]{2,36}(?:表|一览|汇总|明细)\*\*[：:]?$")
+_SQL_SCOPE_BRACKET_RE = re.compile(r"\s*\[(?:(?:WHERE|HAVING|LIMIT)\([^]]*\)(?:\s*\|\s*)?)+\]", re.IGNORECASE)
+_SQL_SCOPE_INLINE_RE = re.compile(r"\b(?:WHERE|HAVING|LIMIT)\s*\([^)]*\)", re.IGNORECASE)
+
+
+def _sanitize_metric_table_label(claim: VerifiedClaim) -> str:
+    """共享 Metric 列标签净化：转规范中文并剥离 `[WHERE(...)]` / `[HAVING(...)]` / `[LIMIT(...)]` SQL 子句数字。"""
+    zh_lbl = _humanize_claim_label_for_zh_fallback(claim)
+    cleaned = _SQL_SCOPE_BRACKET_RE.sub("", zh_lbl)
+    cleaned = _SQL_SCOPE_INLINE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\[\s*\|\s*\]|\[\s*\]", "", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return _escape_md_cell(cleaned or f"核验指标({claim.claim_id})")
 
 
 def _build_compact_verified_metrics_appendix(
@@ -1968,7 +2024,7 @@ def _build_compact_verified_metrics_appendix(
     *,
     max_rows: int = 12,
 ) -> str:
-    """构建紧凑的引擎实测核验指标附表（用于单句手术刀降级后补充精确真值，严禁替换原有合规因果分析段落）。"""
+    """构建紧凑的引擎实测核验指标附表（复用 Metric 标签净化，严禁夹带 `[WHERE(...)]`/`[HAVING(...)]` 子句数字）。"""
     active = [
         c
         for c in _prioritize_claims_for_display(list(claims))
@@ -1982,8 +2038,7 @@ def _build_compact_verified_metrics_appendix(
         "| --- | --- | --- | --- | --- |",
     ]
     for c in active:
-        zh_lbl = _humanize_claim_label_for_zh_fallback(c)
-        metric_cell = _escape_md_cell(zh_lbl)
+        metric_cell = _sanitize_metric_table_label(c)
         raw_u = str(c.unit or "").strip()
         if raw_u.lower() == "ratio" and isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
             fval = float(c.value)
@@ -2009,6 +2064,33 @@ def _sentence_matches_token(sentence: str, token: str) -> bool:
     return tok in sentence
 
 
+def _strip_empty_markdown_tables(lines: list[str]) -> tuple[list[str], int, int]:
+    """扫描连续 Markdown 表格子块（含混排正文内嵌表），剔除仅余表头/分隔线（0 数据行，`len(non_sep) <= 1`）的空表。"""
+    out: list[str] = []
+    dropped_h, dropped_c, i, n = 0, 0, 0, len(lines)
+    while i < n:
+        st = lines[i].strip()
+        if st.startswith("|") and st.endswith("|"):
+            run: list[str] = []
+            while i < n and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                run.append(lines[i])
+                i += 1
+            non_sep = [bl for bl in run if not re.fullmatch(r"[\s|:\-]+", bl.strip())]
+            if len(non_sep) <= 1:
+                dropped_h += len(non_sep)
+                dropped_c += sum(len(bl.strip()) for bl in non_sep)
+                while out and not out[-1].strip():
+                    out.pop()
+                if out and _TABLE_TITLE_LINE_RE.match(out[-1].strip()):
+                    out.pop()
+                continue
+            out.extend(run)
+        else:
+            out.append(lines[i])
+            i += 1
+    return out, dropped_h, dropped_c
+
+
 def apply_surgical_sentence_degradation(
     report_text: str,
     diagnostics: Sequence[dict[str, Any]],
@@ -2017,89 +2099,75 @@ def apply_surgical_sentence_degradation(
     offending_sentences: Sequence[str] | None = None,
     append_metrics_table: bool = True,
 ) -> tuple[str, dict[str, Any]]:
-    """v7.2 OPT-05 单句手术刀降级器（严禁整篇坍塌为 5 列机械保底表）：
-    - 仅精准识别并对齐/剔除 `Verifier` 标记的极个别违规单句（优先处理内部时间坐标脱敏，其余精确切除违规单句）；
-    - 100% 完整保留其余所有合规因果分析段落与章节结构；
-    - 在文末追加紧凑核验指标参考表作为定量补充；
-    - 若全篇无任何实质性合规正文可保留（如 1 句全编造），返回 `applied=False` 交由外层按离线/熔断路径保底。
-    """
+    """v7.6 单句手术刀降级器：列表项主语头保护 + 收紧反向子串匹配 + 0 行空表与孤立标题清理。"""
     raw = str(report_text or "").strip()
     if not raw:
         return raw, {"applied": False, "removed_sentences": [], "kept_sentences": 0, "reason": "empty_report"}
 
     working = raw
-    has_ts_leak = any(
-        str(d.get("error_kind") or "") == "INTERNAL_TIME_COORD_LEAK"
-        for d in (diagnostics or [])
-        if isinstance(d, dict)
-    )
+    has_ts_leak = any(isinstance(d, dict) and str(d.get("error_kind") or "") == "INTERNAL_TIME_COORD_LEAK" for d in (diagnostics or []))
     if has_ts_leak:
-        redacted = _redact_internal_time_coords(working)
-        if redacted != working:
-            working = redacted
+        working = _redact_internal_time_coords(working)
 
-    # 收集违规单句（同时兼容顶层 offending_sentences 与 diagnostics[*].offending_sentence）
-    off_sent_set: list[str] = []
-    seen_off_s: set[str] = set()
-    for s in offending_sentences or []:
-        ss = str(s or "").strip()
-        if len(ss) >= 4 and ss not in seen_off_s:
-            seen_off_s.add(ss)
-            off_sent_set.append(ss)
-    unmatched_tokens: list[str] = []
+    off_sent_set: list[str] = list(dict.fromkeys(ss for s in (offending_sentences or []) if len(ss := str(s or "").strip()) >= 4))
+    seen_off_s = set(off_sent_set)
+    all_violation_tokens: list[str] = []
+    all_diag_tokens: list[str] = []
+    off_tokens_by_sent: dict[str, list[str]] = {}
     for d in diagnostics or []:
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or (str(d.get("error_kind") or "") == "INTERNAL_TIME_COORD_LEAK" and has_ts_leak):
             continue
-        if str(d.get("error_kind") or "") == "INTERNAL_TIME_COORD_LEAK" and has_ts_leak:
-            continue
+        tok = str(d.get("offending_token") or "").strip()
         os_txt = str(d.get("offending_sentence") or "").strip()
+        if tok and tok not in all_violation_tokens:
+            all_violation_tokens.append(tok)
         if len(os_txt) >= 4:
             if os_txt not in seen_off_s:
                 seen_off_s.add(os_txt)
                 off_sent_set.append(os_txt)
-        else:
-            tok = str(d.get("offending_token") or "").strip()
-            if tok and tok not in unmatched_tokens:
-                unmatched_tokens.append(tok)
-
-    # 先检查哪些 offending_sentence 能在文本中直接命中；对未命中的诊断再回退至 token 级单句匹配
-    all_diag_tokens: list[str] = list(unmatched_tokens)
-    for d in diagnostics or []:
-        if not isinstance(d, dict):
-            continue
-        if str(d.get("error_kind") or "") == "INTERNAL_TIME_COORD_LEAK" and has_ts_leak:
-            continue
-        tok = str(d.get("offending_token") or "").strip()
-        os_txt = str(d.get("offending_sentence") or "").strip()
-        if tok and (not os_txt or os_txt not in working) and tok not in all_diag_tokens:
+            if tok:
+                os_nb = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", os_txt).strip()
+                if tok not in off_tokens_by_sent.setdefault(os_nb, []):
+                    off_tokens_by_sent[os_nb].append(tok)
+        if tok and (len(os_txt) < 4 or os_txt not in working) and tok not in all_diag_tokens:
             all_diag_tokens.append(tok)
+
+    def _subject_head_is_offending(head: str) -> bool:
+        h_clean = head.strip()
+        if not h_clean:
+            return False
+        if any(_sentence_matches_token(h_clean, tok) for tok in all_violation_tokens):
+            return True
+        return any(
+            len(off_nb := re.sub(r"^(?:[-*•]|\d+\.)\s+", "", off_s).strip()) >= 6 and (off_nb == h_clean or off_nb in h_clean)
+            for off_s in off_sent_set
+        )
 
     def _is_offending_sentence(sent: str) -> bool:
         s_clean = sent.strip()
         if not s_clean:
             return False
-        s_nobullet = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", s_clean).strip()
+        s_nb = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", s_clean).strip()
         for off_s in off_sent_set:
-            off_nobullet = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", off_s).strip()
-            if (
-                off_s == s_clean
-                or off_nobullet == s_nobullet
-                or (len(off_nobullet) >= 6 and (off_nobullet in s_nobullet or s_nobullet in off_nobullet))
-            ):
+            off_nb = re.sub(r"^(?:[-*•]|\d+\.)\s+", "", off_s).strip()
+            if off_s == s_clean or off_nb == s_nb or (len(off_nb) >= 6 and off_nb in s_nb):
                 return True
-        if all_diag_tokens:
-            for tok in all_diag_tokens:
-                if _sentence_matches_token(s_nobullet, tok):
-                    return True
-        return False
+            if len(s_nb) >= 4 and len(off_nb) >= 6 and s_nb in off_nb:
+                assoc = off_tokens_by_sent.get(off_nb) or all_violation_tokens
+                if assoc:
+                    if any(_sentence_matches_token(s_nb, t) for t in assoc):
+                        return True
+                else:
+                    m_oh = _BULLET_SUBJECT_HEAD_RE.match(off_nb)
+                    if (m_oh and m_oh.group(2).strip() == s_nb) or len(s_nb) >= int(0.75 * len(off_nb)):
+                        return True
+        return any(_sentence_matches_token(s_nb, tok) for tok in all_diag_tokens)
 
-    # 按章节块扫描，保留标题并在正文全被切除时自动清理孤立空标题
     sections: list[tuple[str | None, list[str]]] = []
     cur_heading: str | None = None
     cur_body_lines: list[str] = []
     removed_sentences: list[str] = []
-    kept_sentences = 0
-    kept_chars = 0
+    kept_sentences, kept_chars = 0, 0
 
     for raw_line in working.splitlines():
         line = raw_line.rstrip()
@@ -2111,10 +2179,8 @@ def apply_surgical_sentence_degradation(
         if stripped.startswith("#"):
             if cur_heading is not None or cur_body_lines:
                 sections.append((cur_heading, cur_body_lines))
-            cur_heading = stripped
-            cur_body_lines = []
+            cur_heading, cur_body_lines = stripped, []
             continue
-        # 表格行：仅剔除命中违规的明细行，保留表头与合规行
         if stripped.startswith("|") and stripped.endswith("|"):
             if re.fullmatch(r"[\s|:\-]+", stripped):
                 cur_body_lines.append(line)
@@ -2130,48 +2196,40 @@ def apply_surgical_sentence_degradation(
         m_bul = _BULLET_PREFIX_RE.match(line)
         prefix = m_bul.group(1) if m_bul else ""
         body = m_bul.group(2).strip() if m_bul else stripped
+        eff_prefix, clause_src = prefix, body
+        if m_bul and (m_head := _BULLET_SUBJECT_HEAD_RE.match(body)):
+            subj_head, trailing = m_head.group(1), m_head.group(2).strip()
+            if _subject_head_is_offending(subj_head):
+                removed_sentences.append(body)
+                continue
+            eff_prefix, clause_src = prefix + subj_head, trailing
 
-        parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(body) if p and p.strip()]
-        if not parts:
-            continue
         kept_parts: list[str] = []
-        for p in parts:
+        for p in (x.strip() for x in _SENTENCE_SPLIT_RE.split(clause_src) if x and x.strip()):
             if _is_offending_sentence(p):
                 removed_sentences.append(p)
             else:
                 kept_parts.append(p)
         if kept_parts:
-            rebuilt = prefix + "".join(kept_parts)
-            cur_body_lines.append(rebuilt)
+            cur_body_lines.append(eff_prefix + "".join(kept_parts))
             kept_sentences += len(kept_parts)
             kept_chars += sum(len(kp) for kp in kept_parts)
 
     if cur_heading is not None or cur_body_lines:
         sections.append((cur_heading, cur_body_lines))
 
-    # 清理空章节（避免残留光秃秃的 `### ` 标题）
     rebuilt_blocks: list[str] = []
     for heading, b_lines in sections:
-        non_empty = [bl for bl in b_lines if bl.strip()]
-        # 若只有表格表头+分隔线而无数据行，丢弃该空表
-        non_sep = [bl for bl in non_empty if not re.fullmatch(r"[\s|:\-]+", bl.strip())]
-        if not non_sep:
+        cleaned_lines, drop_h, drop_c = _strip_empty_markdown_tables(b_lines)
+        kept_sentences = max(0, kept_sentences - drop_h)
+        kept_chars = max(0, kept_chars - drop_c)
+        non_empty = [bl for bl in cleaned_lines if bl.strip()]
+        if not non_empty:
             continue
-        block_lines: list[str] = []
-        if heading is not None:
-            block_lines.append(heading)
-        block_lines.extend(non_empty)
-        rebuilt_blocks.append("\n".join(block_lines))
+        rebuilt_blocks.append("\n".join(([heading] if heading is not None else []) + non_empty))
 
-    # 若既未剔除任何句子也未通过时间脱敏修改，或剩余无实质性正文，则放弃手术刀降级
-    changed = bool(removed_sentences) or (working != raw)
-    if not changed or kept_sentences < 1 or kept_chars < 15 or not rebuilt_blocks:
-        return report_text, {
-            "applied": False,
-            "removed_sentences": removed_sentences,
-            "kept_sentences": kept_sentences,
-            "reason": "no_substantive_prose_remaining",
-        }
+    if (not removed_sentences and working == raw) or kept_sentences < 1 or kept_chars < 15 or not rebuilt_blocks:
+        return report_text, {"applied": False, "removed_sentences": removed_sentences, "kept_sentences": kept_sentences, "reason": "no_substantive_prose_remaining"}
 
     cleaned_body = "\n\n".join(rebuilt_blocks).strip()
     if append_metrics_table and claims and "### 核验指标参考表" not in cleaned_body:
@@ -2186,4 +2244,230 @@ def apply_surgical_sentence_degradation(
         "kept_sentences": kept_sentences,
         "appended_metrics_table": "### 核验指标参考表" in cleaned_body,
     }
+
+
+_COHORT_ENTITY_DIM_MAP: dict[str, str] = {
+    "crnti": "crnti", "cell_key": "cell_key", "logiccellid": "logicCellId", "cellid": "cellId",
+    "resourceid": "resourceId", "bwpid": "bwpId", "ambr": "ambr", "symidx": "symIdx",
+    "uesympos": "ueSymPos", "slotidx": "slotIdx", "slot_in_frame": "slot_in_frame", "ktcidx": "ktcIdx",
+}
+_HAVING_MIN_N_RE = re.compile(r"(?:count\s*\([^)]*\)|\b(?:n|cnt|count|rows_cnt|samples?)\b)\s*(>=|>)\s*(\d{1,6})", re.IGNORECASE)
+_SAMPLE_N_KEYS_LOW = frozenset({"n", "cnt", "count", "rows_cnt", "sample_n", "sample_size", "sched_cnt", "tti_cnt"})
+
+
+def _collect_ast_col_refs(node: Any) -> set[str]:
+    cols: set[str] = set()
+    stack: list[Any] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            if cur.get("type") == "COLUMN_REF" and cur.get("column_names"):
+                cols.add(str(cur["column_names"][-1]).strip().lower())
+            stack.extend(v for v in cur.values() if isinstance(v, (dict, list)))
+    return cols
+
+
+def _extract_group_dims_from_select_node(qnode: dict[str, Any]) -> tuple[bool, tuple[str, ...]]:
+    gexprs = qnode.get("group_expressions") or []
+    if not isinstance(gexprs, list) or not gexprs:
+        return False, ()
+    slist, dims = qnode.get("select_list") or [], []
+    for g in gexprs:
+        if not isinstance(g, dict):
+            continue
+        col_low = ""
+        if g.get("type") == "COLUMN_REF" and g.get("column_names"):
+            col_low = str(g["column_names"][-1]).strip().lower()
+        elif g.get("type") == "VALUE_CONSTANT":
+            txt = str((g.get("literal") or {}).get("text") or "").strip()
+            if txt.isdigit() and 0 <= int(txt) - 1 < len(slist) and isinstance(slist[int(txt) - 1], dict):
+                sn = slist[int(txt) - 1]
+                col_low = str(sn["column_names"][-1] if sn.get("column_names") else (sn.get("alias") or "")).strip().lower()
+        if (canon := _COHORT_ENTITY_DIM_MAP.get(col_low)) and canon not in dims:
+            dims.append(canon)
+    return True, tuple(dims)
+
+
+def _inspect_sql_cohort_ast(sql: str, sql_scope: dict[str, Any] | None = None) -> dict[str, Any]:
+    """V-76 Breakpoint 5: 基于 DuckDB AST 提取分组实体维度、HAVING/ORDER-LIMIT 严格度及 WHERE 实体直滤特征。"""
+    from ..tools.drilldown_and_sql import _extract_limit_from_ast_node, _get_sql_scope_ast_conn, extract_sql_scope_from_ast
+
+    clean_sql = str(sql or "").strip()
+    scope = dict(sql_scope) if isinstance(sql_scope, dict) and sql_scope else (extract_sql_scope_from_ast(clean_sql) if clean_sql else {})
+    has_having, having_expr = bool(scope.get("has_having")), str(scope.get("having_expr") or "")
+    limit_n = scope.get("limit_n") if isinstance(scope.get("limit_n"), int) else None
+    is_grouped, group_dims, has_order_by = False, (), False
+    where_filtered_dims: set[str] = set()
+
+    if clean_sql:
+        try:
+            row = _get_sql_scope_ast_conn().execute("SELECT json_serialize_sql(?)", [clean_sql]).fetchone()
+            obj = json.loads(row[0]) if (row and row[0]) else None
+        except Exception:
+            obj = None
+        top = (obj.get("statements") or [{}])[0].get("node") if (isinstance(obj, dict) and obj.get("error") is False and obj.get("statements")) else None
+        if isinstance(top, dict) and top.get("type") == "SELECT_NODE":
+            has_order_by = any(isinstance(m, dict) and m.get("type") == "ORDER_MODIFIER" for m in (top.get("modifiers") or []))
+            if (ast_lim := _extract_limit_from_ast_node(top)) is not None:
+                limit_n = ast_lim
+            has_having = has_having or (top.get("having") is not None)
+            top_wcols = _collect_ast_col_refs(top.get("where_clause"))
+            where_filtered_dims.update(_COHORT_ENTITY_DIM_MAP[c] for c in top_wcols if c in _COHORT_ENTITY_DIM_MAP)
+            is_grouped, group_dims = _extract_group_dims_from_select_node(top)
+            if not is_grouped:
+                for ce in ((top.get("cte_map") or {}).get("map") or []):
+                    qn = (ce.get("value") or {}).get("query_node") if isinstance(ce, dict) else None
+                    if isinstance(qn, dict) and qn.get("type") == "SELECT_NODE":
+                        cg, cdims = _extract_group_dims_from_select_node(qn)
+                        if cg and cdims:
+                            is_grouped, group_dims = True, cdims
+                            where_filtered_dims.update(_COHORT_ENTITY_DIM_MAP[c] for c in _collect_ast_col_refs(qn.get("where_clause")) if c in _COHORT_ENTITY_DIM_MAP)
+                            has_having = has_having or (qn.get("having") is not None)
+                            if top.get("where_clause") is not None and not (top_wcols & set(_COHORT_ENTITY_DIM_MAP)):
+                                has_having = True
+                                having_expr = having_expr or str(scope.get("where_expr") or "")
+                            break
+
+    m_hn = _HAVING_MIN_N_RE.search(having_expr)
+    having_min_n = (int(m_hn.group(2)) + (1 if m_hn.group(1) == ">" else 0)) if m_hn else None
+    return {
+        "is_grouped": is_grouped, "group_dims": group_dims, "has_having": has_having,
+        "having_min_n": having_min_n, "has_order_by": has_order_by, "limit_n": limit_n,
+        "where_filtered_dims": frozenset(where_filtered_dims),
+    }
+
+
+def apply_authoritative_cohort_precedence(
+    *,
+    claims: list[VerifiedClaim],
+    registry: dict[str, ClaimableMetric] | None,
+    artifacts: Sequence[ToolArtifact | dict[str, Any]] | None,
+    queried_entities: dict[str, list[Any]] | None,
+    auto_derived_deltas: list[dict[str, Any]] | None = None,
+) -> tuple[list[VerifiedClaim], dict[str, ClaimableMetric], dict[str, list[Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """V-76 Breakpoint 5: 通用 `sql_scope` 权威队列优先级（零单题硬编码 + Anti-Friendly-Fire 单实体下钻保护）。"""
+    reg_out = dict(registry or {})
+    ent_out = {str(k): list(v) for k, v in (queried_entities or {}).items() if isinstance(v, list)}
+    deltas_out = list(auto_derived_deltas or [])
+    if not artifacts:
+        return list(claims), reg_out, ent_out, deltas_out, []
+
+    sql_arts: list[dict[str, Any]] = []
+    for art in artifacts:
+        aid = str(_art_field(art, "artifact_id", "") or "").strip()
+        sd = _art_field(art, "summary_dict", None) if isinstance(_art_field(art, "summary_dict", None), dict) else {}
+        sql_s = str(sd.get("executed_sql") or sd.get("sql") or _art_field(art, "executed_sql", "") or "").strip()
+        if not aid or not sql_s:
+            continue
+        rows = sd.get("sql_rows") if isinstance(sd.get("sql_rows"), list) else (sd.get("rows") if isinstance(sd.get("rows"), list) else _art_field(art, "sample_rows", None))
+        rows_list = [r for r in (rows or []) if isinstance(r, dict)]
+        ast_info = _inspect_sql_cohort_ast(sql_s, sd.get("sql_scope"))
+        if not ast_info["is_grouped"] or not ast_info["group_dims"] or not rows_list:
+            continue
+        ent_by_dim: dict[str, set[str]] = {}
+        row_dim_vals, row_sample_ns = [], []
+        for r in rows_list:
+            r_map: dict[str, str] = {}
+            r_n: int | None = None
+            for rk, rv in r.items():
+                rk_low = str(rk).strip().lower()
+                if rk_low in _COHORT_ENTITY_DIM_MAP and rv is not None and not isinstance(rv, bool):
+                    if sv := str(rv).strip():
+                        r_map[_COHORT_ENTITY_DIM_MAP[rk_low]] = sv
+                        ent_by_dim.setdefault(_COHORT_ENTITY_DIM_MAP[rk_low], set()).add(sv)
+                elif rk_low in _SAMPLE_N_KEYS_LOW and isinstance(rv, int) and not isinstance(rv, bool):
+                    r_n = rv
+            row_dim_vals.append(r_map)
+            row_sample_ns.append(r_n)
+        sql_arts.append({"aid": aid, "ast": ast_info, "ent_by_dim": ent_by_dim, "row_dim_vals": row_dim_vals, "row_sample_ns": row_sample_ns})
+
+    if len(sql_arts) < 2:
+        return list(claims), reg_out, ent_out, deltas_out, []
+
+    superseded_by_aid: dict[str, dict[str, set[str]]] = {}
+    excluded_by_dim: dict[str, set[str]] = {}
+    excluded_ns_by_dim: dict[str, list[int]] = {}
+
+    for later_idx in range(1, len(sql_arts)):
+        later = sql_arts[later_idx]
+        l_ast, l_dims = later["ast"], later["ast"]["group_dims"]
+        for dim in l_dims:
+            # Anti-Friendly-Fire Guard: WHERE targeting `dim` (e.g. WHERE crnti = 60002) is drilldown, NOT cohort ranking!
+            if dim in l_ast["where_filtered_dims"] or not (l_ents := later["ent_by_dim"].get(dim)):
+                continue
+            for earlier in sql_arts[:later_idx]:
+                e_ast = earlier["ast"]
+                e_ents = earlier["ent_by_dim"].get(dim)
+                if e_ast["group_dims"] != l_dims or dim in e_ast["where_filtered_dims"] or not e_ents or not (e_ents & l_ents):
+                    continue
+                is_stricter = (
+                    (l_ast["has_having"] and not e_ast["has_having"])
+                    or (l_ast["has_order_by"] and l_ast["limit_n"] is not None and (e_ast["limit_n"] is None or l_ast["limit_n"] < e_ast["limit_n"]))
+                    or (l_ast["has_having"] and e_ast["has_having"] and l_ast["having_min_n"] is not None and (e_ast["having_min_n"] is None or l_ast["having_min_n"] > e_ast["having_min_n"]))
+                )
+                ex_vals = (e_ents - l_ents) if is_stricter else set()
+                if not ex_vals:
+                    continue
+                superseded_by_aid.setdefault(earlier["aid"], {}).setdefault(dim, set()).update(ex_vals)
+                excluded_by_dim.setdefault(dim, set()).update(ex_vals)
+                excluded_ns_by_dim.setdefault(dim, []).extend(
+                    r_n for r_map, r_n in zip(earlier["row_dim_vals"], earlier["row_sample_ns"])
+                    if r_map.get(dim) in ex_vals and isinstance(r_n, int) and r_n > 0
+                )
+
+    if not superseded_by_aid:
+        return list(claims), reg_out, ent_out, deltas_out, []
+
+    art_rows_lookup = {a["aid"]: a["row_dim_vals"] for a in sql_arts}
+
+    def _claim_is_excluded(aid_s: str, mp_s: str, lbl_s: str) -> bool:
+        ex_map = superseded_by_aid.get(aid_s)
+        if not ex_map:
+            return False
+        if (m_row := _ROW_INDEX_PATH_RE.search(mp_s)) and 0 <= int(m_row.group(1)) < len(art_rows_lookup.get(aid_s) or []):
+            rmap = art_rows_lookup[aid_s][int(m_row.group(1))]
+            return any(rmap.get(d) in ex_vs for d, ex_vs in ex_map.items())
+        return any(
+            re.search(rf"(?:\[{re.escape(ev)}\]|(?:{re.escape(d)}\s*[=:：]?\s*{re.escape(ev)}\b))", lbl_s, re.IGNORECASE)
+            for d, ex_vs in ex_map.items() for ev in ex_vs
+        )
+
+    kept_claims: list[VerifiedClaim] = []
+    removed_cids, removed_mpaths = set(), set()
+    for c in claims:
+        mp_s = str(getattr(c, "metric_path", "") or "").strip()
+        aid_s = str(getattr(c, "artifact_id", "") or "").strip() or (mp_s.split("::", 1)[0].strip() if "::" in mp_s else "")
+        if _claim_is_excluded(aid_s, mp_s, str(c.claim_text or "")):
+            removed_cids.add(c.claim_id)
+            if mp_s:
+                removed_mpaths.add(mp_s)
+            if isinstance(c.sample_size, int) and c.sample_size > 0:
+                for d in superseded_by_aid.get(aid_s, {}):
+                    excluded_ns_by_dim.setdefault(d, []).append(c.sample_size)
+            continue
+        kept_claims.append(c)
+
+    if removed_cids or removed_mpaths:
+        reg_out = {
+            rk: rv for rk, rv in reg_out.items()
+            if rk not in removed_cids and rk not in removed_mpaths
+            and str(getattr(rv, "metric_path", "") or "") not in removed_mpaths
+            and not _claim_is_excluded(
+                str(getattr(rv, "metric_path", "") or "").split("::", 1)[0].strip() if "::" in str(getattr(rv, "metric_path", "") or "") else "",
+                str(getattr(rv, "metric_path", "") or ""),
+                str(getattr(rv, "label", "") or ""),
+            )
+        }
+    for dim, ex_vs in excluded_by_dim.items():
+        if dim in ent_out:
+            ent_out[dim] = [v for v in ent_out[dim] if str(v).strip() not in ex_vs]
+    all_ex = {ev for ex_vs in excluded_by_dim.values() for ev in ex_vs}
+    if all_ex and deltas_out:
+        deltas_out = [d_it for d_it in deltas_out if not any(str(d_it.get(fk) or "").strip() in all_ex for fk in ("group_a", "group_b"))]
+    ex_meta = [{"dim": d, "excluded_count": len(evs), "min_n": min(excluded_ns_by_dim[d]) if excluded_ns_by_dim.get(d) else None} for d, evs in excluded_by_dim.items()]
+    return kept_claims, reg_out, ent_out, deltas_out, ex_meta
+
+
 
