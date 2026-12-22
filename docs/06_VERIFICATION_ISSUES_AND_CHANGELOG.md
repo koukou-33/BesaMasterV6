@@ -1548,6 +1548,12 @@
   - 新增 3 份 Phase 2 自动化套件并补齐 Gate A 全仓 `<= 2,500L` 守卫（共新增 **47** 项）：[`test_v72_gate_c_cohort_and_cross_layer.py`](../tests/test_v72_gate_c_cohort_and_cross_layer.py)（8 项）、[`test_v72_gate_d_reasoner_protocol.py`](../tests/test_v72_gate_d_reasoner_protocol.py)（31 项）、[`test_v72_opt07_drilldown_and_splits.py`](../tests/test_v72_opt07_drilldown_and_splits.py)（7 项），[`test_v72_gate_a_static_audit.py`](../tests/test_v72_gate_a_static_audit.py) 扩充至 **9 项**（含全仓 `.py <= 2,500L` 与 `_WEAK_FIELD_SUBSET_QUERY_RE` 清零硬校验）；
   - 至此 `v7.2` `Gate A ~ Gate E + OPT-07` 共计 **6 文件 69 项**，全量离线 `pytest -m "not live_deepseek"` 基线达 **527 项（48 个测试文件）**；`srs-agent validate` PASS、`evals/run_eval.py` **30/30**、`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` **7/7（`0 B` stderr）**、`eval-holdout --mode mock` **30/30 + 30/30**、`eval-v71 --mode mock` **32/32 + 32/32**。
 
+---
 
+### V-76（设计基线增补）：Phase 2（`6d902ec`）收口四项设计裁定、两项物理边界补丁与 `OPT-16`（UDT vs CDT `CRNTI` 时空拓扑交叉核验）定稿
 
-
+- **基线文档**：已合入 [`docs/13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md)（`OPT-16`、`Gate C/D` 扩充及**附录 B**）：
+  1. **新增 `OPT-16`（`<2ms` `CRNTI` 时空并发度 0-LLM 预画像 + `UDT vs CDT` 双向交叉核验 + `treat_crntis_as_single_ue` 串联开关）**：
+     - `v70_intake` 元数据快照自动计算多 `crnti` 活跃时间窗重叠率并区分 `SEQUENTIAL_HANDOFF_SINGLE_UE`（真 UDT 切换接力）、`CONCURRENT_MULTI_UE`（真 CDT 多终端同帧并发）与 `DOMINANT_UE_WITH_BACKGROUND`；
+     - 补齐简写 `UDT / 单用户拉网` 词表并执行“文本声明 × 数据拓扑”交叉对齐：**真 UDT** 首步开启 `treat_crntis_as_single_ue=True` 全局串联检测跨 `crnti` 切换跳变（0 误拆、0 误弹 HITL）；**真 CDT 被误称 UDT** 时严禁强行合并伪造瞬移锯齿，直接按独立 `crnti` 分组呈现并置顶 `REFUTED` 前提纠偏（超大并发 CDT 触发 HITL 澄清），同步纳入 `Gate C` 对偶验收红线。
+  2. **`V-76` 四项设计议题拍板与两项物理边界补丁（附录 B）**：锁定 `propose_conclusion` 草稿必填 + 最新未折叠步单份 `active_claims_digest`、`v_focus_cohort` `<1ms EXPLAIN` 真实绑定校验与受控初始化/缩窄、`Authoritative Cohort Precedence` 区分“同排行门槛收紧”与“单实体下钻”防误杀 + 匿名小样本 `boundaries`、`per-AMBR` `O(D)` 批量 SQL 与 `exclude_defaults=True` 紧凑落盘、双独立数据集挂载视图层 L2 `radio_slot` 周期校准及 Redline B `lu == ""` 离散量词/比例派生列白名单。

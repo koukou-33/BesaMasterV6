@@ -29,7 +29,7 @@ flowchart LR
 
 ---
 
-## 二、六大优化方向与 15 项详细优化清单（`OPT-01 ~ OPT-15`）
+## 二、六大优化方向与 16 项详细优化清单（`OPT-01 ~ OPT-16`）
 
 ### 方向一：脚手架“去考题特判化”——将后置打地鼠正则退回通用数据契约层
 
@@ -214,6 +214,24 @@ flowchart LR
     3. 报告因果链逻辑完整性与 `Verify-Repair` 首轮直通率（目标一次通过率 `>= 95%`，0 无故退化机械表）。
 - **优化目的**：让验收标准真正对齐“现网未知问题识别准、无偏差、挖得深”的最终业务目标。
 
+#### `OPT-16`：`CRNTI` 时空重叠度 `<2ms` 零 LLM 预画像与 UDT（单终端多 `crnti` 接力）vs CDT（多终端并发）双向交叉核验
+- **现状痛点与代码定位**：
+  1. **真 UDT（单用户拉网/路测）误拆与漏检开销**：单台物理终端在切换/RRC 重建时会分配多个新 `crnti`（例如含 6 个时间首尾相接的 `crnti`）。当前 [`redlines.py`](../src/srs_agent/agent/redlines.py) `ASSERTION_CLAUSE_RE` 未识别简写 `"这是一份udt"`，且 [`anchor_detector.py`](../src/srs_agent/tools/anchor_detector.py) 见多 `crnti` 即默认拆成 `per-crnti` 独立序列扫描——既多跑 6 遍冗余分组、漏检**恰好发生在切换换 `crnti` 交界处的 TA/RSRP 阶跃跳变**，又容易诱发 Investigator 多花 1~2 步重型 SQL 返工重串时间轴或误弹 HITL 反问“指哪一个 CRNTI”；
+  2. **假 UDT / 真 CDT（工程师口误或贴错文件）盲目合并风险**：若外场实际传入的是 **CDT（小区级多用户同帧并发跟踪，如同一时刻近点 `TA=15` 与远点 `TA=160` 6 个不同手机同时在线）**，而用户口误描述为 `"这是一份udt，这个用户的ta怎么变化的"`，若只做纯文本阅读理解盲信合并，会把多用户并发 TA 揉成荒谬的毫秒级瞬移锯齿假突变。
+- **具体优化方案（零额外串行 LLM 调用，“文本声明 × 数据拓扑”同脑交叉核验）**：
+  1. **`v70_intake` `<2ms` `CRNTI` 时空并发拓扑预画像（`0-LLM`）**：
+     - 在 `_snapshot_workspace_metadata` 中对 `distinct_crnti_cnt >= 2` 的挂载表顺手执行 1 条轻量聚合（统计各 `crnti` 的 `[min_ts, max_ts]` 区间重叠率 `crnti_time_overlap_ratio` 与同秒活跃并发数），客观判定三类数据拓扑并写入 `Workspace Brief`：
+       - `SEQUENTIAL_HANDOFF_SINGLE_UE`：各 `crnti` 时间窗首尾相接、几乎不重叠（`overlap_ratio < 0.05`），符合单物理终端切换/重接入接力特征；
+       - `CONCURRENT_MULTI_UE`：多 `crnti` 在同一时段/同帧高度并发重叠（`overlap_ratio >= 0.25` 或同秒多活跃 `crnti`），符合小区级 CDT 多终端并发特征；
+       - `DOMINANT_UE_WITH_BACKGROUND`：1 条贯穿全时段的主 `crnti`（或接力链）伴随少量局部短驻留并发背景 `crnti`。
+  2. **扩展 `UDT` 单终端前提词表与双向交叉响应规则**：
+     - 在 `redlines.py` / `harness_nodes.py` 补齐 `UDT / 单用户拉网 / 单终端路测` 前提提取，并与数据拓扑交叉提示 `Investigator`：
+       - **前提吻合（用户称 UDT/单用户 × 数据实测 `SEQUENTIAL_HANDOFF_SINGLE_UE`）**：简报确认单终端接力，`Investigator` 第 1 步直接启用全局连续时间轴串联口径（0 返工、0 误弹 HITL）；
+       - **前提冲突（用户误称 UDT/“这个用户” × 数据实测 `CONCURRENT_MULTI_UE` 真 CDT）**：简报直接亮出 `[Premise Conflict Alert: K concurrent time-overlapping CRNTIs detected (CDT multi-UE pattern)]`——**严禁强行合并不同位置并发终端**！并发用户较少（如 `K <= 8`）时第 1 步直接按独立 `crnti` 分组呈现并触发 `PremiseVerdict = REFUTED`（首句置顶 `【前提纠偏：实测为多用户并发 CDT】`）；并发用户极多（`K > 8`）时第 1 步调用 `request_clarification` 请用户指定目标 `crnti` 或切换全小区分布。
+  3. **探针与绘图新增单物理终端接力开关 `treat_crntis_as_single_ue: bool = False`**：
+     - 在 `anchor_anomaly_window`、`decompose_window_contrast`、`domain_workflow(op="ta_causal" | "changepoint")` 与 `emit_chart` 支持 `treat_crntis_as_single_ue=True`：开启后不按 `crnti` 切碎序列，按全局 `ts_epoch_ms` 串联检测完整演进与**跨 `crnti` 切换边界跳变**，并在时序图上将 `crnti` 变更时刻标注为切换/重接入参考点。
+- **优化目的**：无需增加前置串行阅读理解 LLM 节点（0 额外延迟税），同时一次性根治**“真 UDT 多 `crnti` 误拆返工/漏检切换跳变”**与**“真 CDT 误称 UDT 盲信合并造出假突变”**两大对偶难题。
+
 ---
 
 ## 三、建议研发排期优先级（三阶段平滑落地路线）
@@ -224,7 +242,7 @@ flowchart LR
 | 阶段 | 包含优化项 | 核心交付目标与量化验收线 |
 | :--- | :--- | :--- |
 | **Phase 1（P0 核心突破 + 人工补典底座）：<br>查思写单脑化 + Verifier 靶向减负 + 去单题正则 + `VERIFIED` 写保护** | `OPT-01`、`OPT-03`、`OPT-04`、`OPT-05`、`OPT-06`、`OPT-11a`（`VERIFIED` 写保护 + `catalog-gap-report` 骨架工具）、`OPT-12`、`OPT-14` | • 打通 Investigator 因果草稿直出，单轮减少 1~2 次 LLM 调用，P50 耗时下降 `25%+`；<br>• 清理 `OM-01/BT-01/BT-09/BT-10` 特判隐患与第 2 步硬催收口紧箍咒；`Verify-Repair` 返工率压至 `< 5%`，消灭非离线整篇跌落机械表；<br>• 落地 `crystallizer.py` 对手工 `VERIFIED` 字段的防覆盖硬锁与活跃列缺口导出工具，支撑专家同步手工补典及未映射列双层安全输出；存量 421 单测与 30 Holdout 全绿。 |
-| **Phase 2（P1 深度推理与跨轮接力）：<br>`deepseek-reasoner` 双档路由 + `v_focus_cohort` 动态子集 + 跨层通用作用域** | `OPT-02`、`OPT-07`、`OPT-08`、`OPT-09`、`OPT-10`、`OPT-13` | • 提纯静态 System Prompt，正式打通 `DEEP_DIVE` 档位 `deepseek-reasoner` 轮内 `reasoning_content` 保活与原生多步 Tools 路由；<br>• 上线 `v_focus_cohort` 零拷贝会话子集视图与结构化 `HypothesisLedger`，打通 `preSinr/taValue/usrRsrp` 全通用跨层子集分析，并完成超大模块解耦拆分。 |
+| **Phase 2 & `V-76` 收口（P1 深度推理、跨轮接力与拓扑核验）：<br>`deepseek-reasoner` 双档路由 + `v_focus_cohort` + `UDT/CDT` 拓扑核验** | `OPT-02`、`OPT-07`、`OPT-08`、`OPT-09`、`OPT-10`、`OPT-13`、`OPT-16` | • 提纯静态 System Prompt，正式打通 `DEEP_DIVE` 档位 `deepseek-reasoner` 轮内 `reasoning_content` 内存侧通道保活与零落盘保证；<br>• 上线 `v_focus_cohort` 真实绑定校验子集视图、结构化 `HypothesisLedger`、`preSinr/taValue/usrRsrp` 通用跨层子集分析与 `UDT vs CDT` `<2ms` `CRNTI` 时空拓扑交叉核验，完成全仓 `<= 2,500L` 模块化拆分。 |
 | **Phase 3（投产前知识全量灌装 & 终验）：<br>外部基带 CodeAgent 批量刷典 + 开放黑盒盲测** | `OPT-11b`（投产前外部 CodeAgent 批量补全 `CODE_VERIFIED`）、`OPT-15` | • 投产前由外部基带源码 CodeAgent 消费 `catalog-gap-report` 分批刷满剩余活跃 `UNMAPPED_FIELD`（零破坏已手工录入的 `VERIFIED` 字段）；<br>• 通过测试团队独立维护的“非标未知故障 × 可变口语 × `STANDARD`/`DEEP_DIVE` 双档”黑盒盲测签收。 |
 
 ---
@@ -238,10 +256,10 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Gate A：<br>静态去特判与净瘦身审计**<br>*(防暗留考题补丁)* | 确认单题打地鼠正则已被通用数据契约彻底替换，超大文件完成真解耦 | 1. AST / `rg` 静态扫描 `src/srs_agent/`；<br>2. 单测断言合法 `P50`、小样本切片值、未对齐全量值不进入 `forbidden_tainted_values`；<br>3. 统计核心文件行数与 `agent/ + verifier.py` 净代码量。 | • `_collect_om01_excluded_crntis`、`_filter_unrequested_bimodal_power_median`、`_extract_bt10_forbidden_coord_cols`、`_WEAK_FIELD_SUBSET_QUERY_RE` 及 `inv_steps_now >= 2 and has_chart_now` 硬催收口分支 **100% 清零**；<br>• `ForbiddenTaintedValues` 100% 仅含真物理哨兵污染值与裸算术 `AVG(dBm)`；<br>• 解耦后主干单文件上限 **`<= 2,500` 行**，上层控制与合成层实现代码净减重。 |
 | **Gate B：<br>“查思写一体”单脑遥测与因果结构验收**<br>*(防隐式二次 LLM 重写与机械表退化)* | 确认 5 节点拓扑未变、真正由 `Investigator` 直出终稿且消除无故跌落保底表 | 1. 检查 `graph.py` 编译节点集；<br>2. 在 `turn_metrics` 拆分统计 `investigator_llm_calls` 与 `synthesizer_repair_llm_calls`；<br>3. 校验因果诊断报告四段骨架非空。 | • 维持 5 节点环图，**0 新增**分步子报告节点或二次整合 LLM 节点；<br>• `Investigator` 正常提交 `propose_conclusion` 时，末端合成节点首轮重写 LLM 调用次数 **`== 0`**；<br>• 实网 `Verify-Repair` 触发率 **`<= 5%`**（首轮直通率 **`>= 95%`**），非 LLM 离线/硬熔断下整篇退化 5 列机械保底表比例 **`== 0%`**；<br>• 同题集 `STANDARD` 档单轮平均少调 `>= 1` 次 LLM，端到端 P50 时延较 `V-72` 下降 **`>= 25%`**；<br>• 因果诊断报告 100% 完整包含 **现象范围 → 逐级实证链 → 已定量排除项 → 伴随线索与观测边界**。 |
-| **Gate C：<br>弹性深挖与跨层/跨轮状态接力验收**<br>*(防浅尝辄止与口径漂移)* | 确认简单问题快收口、未知复杂问题敢写多步 SQL 追击、跨轮跨层样本零漂移 | 1. 对比平稳单维题与非标多跳异常题的 `investigator_steps` 轨迹；<br>2. 跑 `>= 3` 轮非时间窗条件递进会话核对 `v_focus_cohort` 行数 `N`；<br>3. 用 4 类不同物理列测试跨层条件提问。 | • **双态节奏**：平稳无突变/单维盘点 **`<= 2` 步**收口；初筛仅露局部线索的非标复合异常自主执行 **`3 ~ 6` 步** `discover_workspace / run_sql` 锁定细分子维真因；<br>• **跨轮零漂移**：T2/T3 自动命中 `v_focus_cohort` / `v_focus_segment_window`，样本数 `N` 与过滤口径 **100% 一致**，`HypothesisLedger` 已排除分支后续轮次 **0 重复无效重查**；<br>• **跨层真泛化**：分别以 `preSinr < X`、`usrRsrp < Y`、`taValue > Z`、`srsUeNiDb > W` 跨层问 L2 指标，无需改代码 **4/4 一致**触发跨层对齐或诚实作用域定界。 |
-| **Gate D：<br>`DEEP_DIVE` 推理模型协议验收**<br>*(防 HTTP 400 误降级与存储膨胀)* | 确认 `deepseek-reasoner` 原生多步 Tools 与 `Critic` 回环全链路跑通 | 配置 `SRS_LLM_REASONING_MODEL=deepseek-reasoner` 实跑 `>= 3` 步工具调用及 `Critic Gate` 打回补证用例，并检查 SQLite 检查点库。 | • 全程 `protocol_used == "native_tools"`（**0 次 HTTP 400、0 次误降级 `json_codeact`**）；<br>• 轮末落盘后 `langgraph_checkpoints.sqlite` 已完结轮次中 `reasoning_content` 残留字节数 **`== 0`**。 |
+| **Gate C：<br>弹性深挖、状态接力与 UDT/CDT 拓扑核验**<br>*(防浅尝辄止、口径漂移与盲信口误)* | 确认简单问题快收口、未知复杂问题敢写多步 SQL 追击、跨轮跨层样本零漂移、真假 UDT 精准分辨 | 1. 对比平稳单维题与非标多跳异常题的 `investigator_steps` 轨迹；<br>2. 跑 `>= 3` 轮非时间窗条件递进会话核对 `v_focus_cohort` 行数 `N`；<br>3. 用 4 类不同物理列测试跨层条件提问；<br>4. 跑 **真 UDT（6 段接力 `crnti`）** vs **真 CDT（6 并发 `crnti` 误称 UDT）** 对偶测试。 | • **双态节奏**：平稳无突变/单维盘点 **`<= 2` 步**收口；初筛仅露局部线索的非标复合异常自主执行 **`3 ~ 6` 步** `discover_workspace / run_sql` 锁定细分子维真因；<br>• **跨轮零漂移**：T2/T3 自动命中 `v_focus_cohort` / `v_focus_segment_window`，样本数 `N` 与过滤口径 **100% 一致**，`HypothesisLedger` 已排除分支后续轮次 **0 重复无效重查**；<br>• **跨层真泛化**：分别以 `preSinr < X`、`usrRsrp < Y`、`taValue > Z`、`srsUeNiDb > W` 跨层问 L2 指标，无需改代码 **4/4 一致**触发跨层对齐或诚实作用域定界；<br>• **UDT vs CDT 对偶核验**：真 UDT 一步串联检出跨 `crnti` 切换边界跳变（0 误拆/0 误反问）；真 CDT 误称 UDT 时 **0 强行合并伪锯齿**，100% 触发 `REFUTED` 前提纠偏并分 `crnti` 呈现（或大并发触发 HITL）。 |
+| **Gate D：<br>`DEEP_DIVE` 推理模型协议验收**<br>*(防 HTTP 400 误降级与崩溃残留)* | 确认 `deepseek-reasoner` 原生多步 Tools 与 `Critic` 回环全链路跑通且崩溃零落盘 | 配置 `SRS_LLM_REASONING_MODEL=deepseek-reasoner` 实跑 `>= 3` 步工具调用、`Critic Gate` 打回补证及中途异常中断用例，检查 SQLite 检查点库。 | • 全程 `protocol_used == "native_tools"`（**0 次 HTTP 400、0 次误降级 `json_codeact`**）；<br>• 正常完结与中途异常中断（如 HTTP 402/取消）线程在 `langgraph_checkpoints.sqlite` 中 `reasoning_content` 残留字节数均严格 **`== 0`**。 |
 | **Gate E：<br>双阶段字典保护与未映射列边界验收**<br>*(防冲掉人工成果与防瞎猜缩写)* | 确认手工 `VERIFIED` 字段绝对安全，未入典伴随跳变列诚实上报不臆测 | 1. 模拟 `actor="CODE_AGENT"` 向手工 `VERIFIED` 字段提交冲突属性/降级补丁；<br>2. 注入 `UNMAPPED_FIELD` 在 $t_0$ 剧烈跳变的数据测伴随归因。 | • 手工 `VERIFIED` 字段的 `status / physical_role / data_level / scale / unit / zh_name` 及 `HUMAN` 哨兵 **100% 零篡改**，冲突项准确落入 `conflict_report`；`srs-agent validate` 100% 通过；<br>• 未映射跳变列 100% 归入 `unmapped_raw_leads` 仅报原始列名与跳变值，正文对其英文缩写的物理含义猜测 **`0` 处**。 |
-| **Gate F：<br>零幻觉底线回归 + 测试独立黑盒盲测**<br>*(防针对已知题面过拟合)* | 确认存量能力零退化，且真正具备现网未知复合故障识别与口语泛化能力 | 1. 全量自动化离线 + 在线存量门禁；<br>2. **由测试团队独立构造并执行研发事前不可见题面的黑盒盲测集**（含可变口语同源异问 + 宏算子未预设的非标复合故障）。 | • **存量底线 100% 全绿**：`pytest`（421+ 单测）PASS、`run_eval` 30/30、`eval-multiturn`（严格 msgpack）7/7（0 B stderr）、30 题 Holdout 实网**核心度量零幻觉率 `100%`** 且辛普森/前提纠偏零退化；<br>• **独立黑盒盲测签收线**：① 同一故障换 3 种无列名提示口语问法的核心结论与数值一致率 **`100%`**；② 宏算子未预设的非标复合故障自主 SQL 真因锁定率 **`>= 85%`**；③ 默认模式表外无据越界定论率 **`0%`**。 |
+| **Gate F：<br>零幻觉底线回归 + 测试独立黑盒盲测**<br>*(防针对已知题面过拟合)* | 确认存量能力零退化，且真正具备现网未知复合故障识别与口语泛化能力 | 1. 全量自动化离线 + 在线存量门禁；<br>2. **由测试团队独立构造并执行研发事前不可见题面的黑盒盲测集**（含可变口语同源异问 + 宏算子未预设的非标复合故障）。 | • **存量底线 100% 全绿**：`pytest`（527+ 单测）PASS、`run_eval` 30/30、`eval-multiturn`（严格 msgpack）7/7（0 B stderr）、30 题 Holdout 实网**核心度量零幻觉率 `100%`** 且辛普森/前提纠偏零退化；<br>• **独立黑盒盲测签收线**：① 同一故障换 3 种无列名提示口语问法的核心结论与数值一致率 **`100%`**；② 宏算子未预设的非标复合故障自主 SQL 真因锁定率 **`>= 85%`**；③ 默认模式表外无据越界定论率 **`0%`**。 |
 
 ---
 
@@ -280,3 +298,17 @@ flowchart LR
       source: HUMAN
       meaning: 未配置或无效周期占位
 ```
+
+---
+
+## 附录 B：`v7.2` Phase 2（`6d902ec`）收口 `V-76` 架构评审裁定与边界补丁
+
+针对 `6d902ec` QA 验收与研发根因方案评审，锁定以下 **4 项设计裁定** 与 **2 项物理边界补丁**（与 `OPT-16` 一并作为 `V-76` 准入契约）：
+1. **Direct Finalize 必填契约与单份滑动快照（议题 1）**：`propose_conclusion` 将 `draft_report_markdown` 与 `draft_chat_summary` 设为 `required` 并同步精炼版 Verifier 写作红线；全局 `active_claims_digest` **仅挂载于最新一步未折叠工具回执末尾**（历史折叠步自动剥离，全轮净增仅 ~300–400 tokens）；因果四段结构直接作为 `draft_report_markdown` 标准 `###` 章节以避免单次 JSON 双写长文截断（确保 `max_tokens >= 4096`）。
+2. **`v_focus_cohort` 创建与缩窄策略（议题 2）**：`run_sql` 新增可选 `save_as_focus_cohort: bool = False`（显式优先）；无活跃 cohort 时的受控自动初始化仅限直连单一底表通过 `<1ms EXPLAIN` 真实绑定校验、且 `WHERE` 属实质业务子集收窄（排除单纯 `dataset_id / role_arm / schErrCode=0` 等全量基线过滤且命中行数 `< 80%` 底表行数）；后续**仅在显式查询 `v_focus_cohort` / `v_focus_segment_window`（或 `save_as_focus_cohort=True`）时才允许 `AND` 缩窄**。
+3. **Authoritative Cohort Precedence 防误杀下钻边界（议题 3）**：仅当后序 SQL 与前序 SQL 属**同一分组排行维度的门槛收紧**（如均为全表 `GROUP BY crnti` 且后序补上 `HAVING COUNT(*) >= K` 或 Top-K `LIMIT`）时淘汰尾部未达标实体；若后序为 `WHERE crnti = X` **单实体定向下钻**，严禁淘汰前序概览中的其余合规实体及 `QueriedEntityWhitelist`；系统自动生成的 `boundaries` 小样本汇总统一采用匿名分组计数，禁止拼入被剔除实体的具体 `CRNTI` 编号。
+4. **`per-AMBR` `O(D)` 批量 SQL 与 `exclude_defaults=True` 紧凑落盘（议题 4）**：批准 `191 -> ~13` 批量 SQL、`K > 10` 分层封顶 `1,500` Claims（`K <= 10` 无损）及 `registry.py` `ClaimableMetric` `exclude_defaults=True` 紧凑序列化。
+5. **两项新增物理边界补丁**：
+   - **双独立数据集挂载 L2 `radio_slot` 零拷贝周期校准**：除 `attach_l2_537_to_dataset` 入库校准外，在 `duckdb_session.py` 双源视图挂载层同步复用 `<1ms` 每小区中位数整数 SFN 周期偏移 $\hat{k}\cdot\text{cycle\_slots}$ 校准，确保“L1 与 L2 作为两个独立数据集分别导入再勾选挂载”时 `l1.radio_slot = l2.radio_slot` 同样 100% 对齐；
+   - **Redline B 封堵 `lu == ""` 的两条合法放行线**：拦截无量纲列配强物理/比例单位（`% / dB / dBm / ms / Mbps / Ts`）的同时，单测锁死 ① 整数配通用离散量词（`个 / 条 / 行 / 次 / 用户 / 小区`）放行；② SQL 自定义比例派生列（别名含 `pct / percent / rate / ratio / share`）入账自动赋予 `%` 或 `ratio` 单位。
+
