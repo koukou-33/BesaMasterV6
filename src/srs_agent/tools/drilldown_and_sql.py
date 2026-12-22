@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import difflib
 import inspect
+import json
 import re
+import threading
 import time
 from typing import Any, Iterable
 
@@ -118,6 +120,10 @@ _AUTO_CLAIM_SKIP_COLS_LOWER: frozenset[str] = frozenset(
         "bwp_id",
         "symidx",
         "sym_idx",
+        "uesympos",
+        "ue_sym_pos",
+        "slot_in_frame",
+        "slotinframe",
         "ktcidx",
         "ktc_idx",
         "logiccellid",
@@ -603,6 +609,10 @@ _DELTA_PAIR_ENTITY_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("resourceId", ("resourceid", "res_id")),
     ("cell_key", ("cell_key", "logiccellid", "cellid", "cell_id")),
     ("crnti", ("crnti", "ue_crnti", "user_crnti")),
+    ("ambr", ("ambr", "ueambr", "dlambr")),
+    ("bwpId", ("bwpid", "bwp_id")),
+    ("ueSymPos", ("uesympos", "ue_sym_pos", "symidx", "sym_idx")),
+    ("slot_in_frame", ("slot_in_frame", "slotinframe")),
 )
 
 
@@ -957,6 +967,140 @@ _SQL_AGGREGATION_RE = re.compile(
 def _is_aggregated_sql(sql_text: str) -> bool:
     """判断 SQL 是否为聚合/汇总查询（GROUP BY 或聚合函数）。"""
     return bool(_SQL_AGGREGATION_RE.search(str(sql_text or "")))
+
+
+_SQL_SCOPE_AST_TLS = threading.local()
+
+
+def _get_sql_scope_ast_conn() -> duckdb.DuckDBPyConnection:
+    con = getattr(_SQL_SCOPE_AST_TLS, "con", None)
+    if con is None:
+        con = duckdb.connect(":memory:")
+        con.execute("SET enable_external_access = false;")
+        _SQL_SCOPE_AST_TLS.con = con
+    return con
+
+
+def _slice_ast_clause(raw_sql_bytes: bytes, node: Any) -> str | None:
+    if not isinstance(node, dict):
+        return None
+    loc = node.get("query_location")
+    ln = node.get("query_location_length")
+    if isinstance(loc, int) and isinstance(ln, int) and loc >= 0 and ln > 0 and loc + ln <= len(raw_sql_bytes):
+        txt = raw_sql_bytes[loc : loc + ln].decode("utf-8", errors="replace").strip()
+        txt = re.sub(r"\s+", " ", txt)
+        return txt or None
+    return None
+
+
+def _extract_limit_from_ast_node(node: dict[str, Any]) -> int | None:
+    for mod in node.get("modifiers") or []:
+        if not isinstance(mod, dict) or mod.get("type") != "LIMIT_MODIFIER":
+            continue
+        limit_type = str(mod.get("limit_type") or "ROW_COUNT").upper()
+        if limit_type not in ("ROW_COUNT", ""):
+            return None
+        lim = mod.get("limit")
+        if not isinstance(lim, dict):
+            continue
+        lit = lim.get("literal")
+        if isinstance(lit, dict) and str(lit.get("kind") or "").upper() in ("INTEGER", "NUMERIC", ""):
+            txt = str(lit.get("text") or "").strip()
+            if txt.isdigit():
+                return int(txt)
+        val = lim.get("value")
+        if isinstance(val, dict) and isinstance(val.get("value"), int):
+            return int(val["value"])
+    return None
+
+
+def extract_sql_scope_from_ast(
+    sql: str,
+    *,
+    fallback_limit: int | None = None,
+) -> dict[str, Any]:
+    """OPT-01 查询过滤自描述：直接从 DuckDB C++ SQL AST 提取 WHERE / HAVING / LIMIT 作用域元数据。"""
+    clean_sql = str(sql or "").strip()
+    where_exprs: list[str] = []
+    having_exprs: list[str] = []
+    limit_n: int | None = int(fallback_limit) if isinstance(fallback_limit, int) else None
+
+    if clean_sql:
+        raw_bytes = clean_sql.encode("utf-8")
+        try:
+            con = _get_sql_scope_ast_conn()
+            row = con.execute("SELECT json_serialize_sql(?)", [clean_sql]).fetchone()
+            obj = json.loads(row[0]) if (row and row[0]) else None
+        except Exception:
+            obj = None
+
+        if isinstance(obj, dict) and obj.get("error") is False:
+            stmts = obj.get("statements") or []
+            top_node = stmts[0].get("node") if (stmts and isinstance(stmts[0], dict)) else None
+
+            def _append_unique(dst: list[str], val: str | None) -> None:
+                if val and val not in dst:
+                    dst.append(val)
+
+            def _walk_scope(qnode: Any, *, is_top: bool = False) -> None:
+                if not isinstance(qnode, dict):
+                    return
+                if is_top:
+                    top_lim = _extract_limit_from_ast_node(qnode)
+                    nonlocal limit_n
+                    if top_lim is not None:
+                        limit_n = top_lim
+
+                ntype = qnode.get("type")
+                if ntype == "SELECT_NODE":
+                    _append_unique(where_exprs, _slice_ast_clause(raw_bytes, qnode.get("where_clause")))
+                    _append_unique(having_exprs, _slice_ast_clause(raw_bytes, qnode.get("having")))
+                    # 遍历 FROM 子查询
+                    def _walk_tref(tref: Any) -> None:
+                        if not isinstance(tref, dict):
+                            return
+                        tt = tref.get("type")
+                        if tt == "JOIN":
+                            _walk_tref(tref.get("left"))
+                            _walk_tref(tref.get("right"))
+                        elif tt == "SUBQUERY":
+                            sq = tref.get("subquery")
+                            if isinstance(sq, dict):
+                                _walk_scope(sq.get("node"), is_top=False)
+                    _walk_tref(qnode.get("from_table"))
+                elif ntype in ("SET_OPERATION_NODE", "RECURSIVE_CTE_NODE"):
+                    _walk_scope(qnode.get("left"), is_top=False)
+                    _walk_scope(qnode.get("right"), is_top=False)
+                    for ch in qnode.get("children") or []:
+                        _walk_scope(ch, is_top=False)
+
+                for cte_entry in ((qnode.get("cte_map") or {}).get("map") or []):
+                    if isinstance(cte_entry, dict):
+                        val = cte_entry.get("value") or {}
+                        _walk_scope(val.get("query_node"), is_top=False)
+
+            _walk_scope(top_node, is_top=True)
+
+    where_expr = " AND ".join(where_exprs) if where_exprs else None
+    having_expr = " AND ".join(having_exprs) if having_exprs else None
+
+    tag_parts: list[str] = []
+    if where_expr:
+        tag_parts.append(f"WHERE({where_expr[:120]})")
+    if having_expr:
+        tag_parts.append(f"HAVING({having_expr[:120]})")
+    if limit_n is not None:
+        tag_parts.append(f"LIMIT({limit_n})")
+    scope_tag = " | ".join(tag_parts)
+
+    return {
+        "has_where": bool(where_expr),
+        "where_expr": where_expr,
+        "has_having": bool(having_expr),
+        "having_expr": having_expr,
+        "limit_n": limit_n,
+        "scope_tag": scope_tag,
+    }
 
 
 def _extract_row_sample_size(
@@ -1593,8 +1737,23 @@ def run_safe_sql_tool(
     # 5. 引擎单向 Auto-Claim 2.0 + Verifier 3.0 双账本（分桶实体白名单 + 小分组同列差值自动注册 + 脏均值标记）
     claims: dict[str, ClaimableMetric] = {}
     sql_rows_for_summary = rows[:_AUTO_CLAIM_MAX_ROWS]
-    sql_digest = plan.clean_sql[:220]
+    sql_scope = extract_sql_scope_from_ast(plan.clean_sql, fallback_limit=plan.top_limit)
+    scope_tag = str(sql_scope.get("scope_tag") or "")
     sql_is_aggregated = _is_aggregated_sql(plan.clean_sql)
+    is_scoped_filtered_query = bool(
+        sql_scope["has_having"]
+        or sql_scope["has_where"]
+        or (sql_is_aggregated and sql_scope["limit_n"] is not None)
+    )
+    if len(plan.clean_sql) <= 220:
+        sql_digest = plan.clean_sql[:220]
+    elif scope_tag and (
+        (sql_scope["has_having"] and "having" not in plan.clean_sql[:220].lower())
+        or (sql_scope["limit_n"] is not None and "limit" not in plan.clean_sql[:220].lower())
+    ):
+        sql_digest = f"{plan.clean_sql[:150]} ... [{scope_tag}]"[:260]
+    else:
+        sql_digest = plan.clean_sql[:220]
     cm_fields = set(getattr(ClaimableMetric, "model_fields", {}).keys())
     has_prov_fields = {"provenance_kind", "sql_or_op_digest", "sample_size"}.issubset(cm_fields)
     has_v3_fields = {"status", "suspect_sentinel_unfiltered", "source_column"}.issubset(cm_fields)
@@ -1607,9 +1766,25 @@ def run_safe_sql_tool(
         "v_l2_537_valid",
         "v_l2_537_tti",
     }
+    _sent_val_pat = r"(?:65535|32767|-32768|60000|30000|2147483647|4294967295|-2147483648)"
     sql_has_explicit_sentinel_filter = bool(
         re.search(
-            r"(?:!=|<>|not\s+in|<)\s*\(?\s*(?:65535|32767|-32768|60000|30000)",
+            rf"(?:!=|<>|not\s+in|<|<=)\s*\(?\s*{_sent_val_pat}\b",
+            plan.clean_sql,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"(?:>|>=)\s*-?(?:32768|2147483648)\b",
+            plan.clean_sql,
+            re.IGNORECASE,
+        )
+        or re.search(
+            rf"\bNULLIF\s*\([^,]+,\s*{_sent_val_pat}\s*\)",
+            plan.clean_sql,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"\bBETWEEN\s+-?\d{1,6}(?:\.\d+)?\s+AND\s+-?\d{1,6}(?:\.\d+)?\b",
             plan.clean_sql,
             re.IGNORECASE,
         )
@@ -1663,6 +1838,8 @@ def run_safe_sql_tool(
             rval = round(fval, 4) if isinstance(val, float) else int(val)
             is_partial_ratio = bool(audit_row_cnt > 0 and _RATIO_COL_RE.search(col_k))
             zh_label = format_chinese_sql_claim_label(col_k, grp_lbl=grp_lbl, catalog=rt.catalog)
+            if is_scoped_filtered_query and scope_tag:
+                zh_label = f"{zh_label} [{scope_tag}]"
             is_suspect_tainted = bool(
                 is_unfiltered_raw_query
                 and not (col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES)
@@ -1685,6 +1862,10 @@ def run_safe_sql_tool(
                 cm_kwargs["status"] = "ACTIVE"
                 cm_kwargs["suspect_sentinel_unfiltered"] = is_suspect_tainted
                 cm_kwargs["source_column"] = _extract_canonical_source_col(col_k)
+            if "notes" in cm_fields and scope_tag:
+                cm_kwargs["notes"] = f"sql_scope: {scope_tag}"
+            if "sql_scope" in cm_fields:
+                cm_kwargs["sql_scope"] = sql_scope
             claims[f"$.sql_rows[{i}].{col_k}"] = ClaimableMetric(**cm_kwargs)
 
     truncation_hint: str | None = None
@@ -1711,6 +1892,8 @@ def run_safe_sql_tool(
         )
 
     hl = f"受控只读 SQL 返回 {len(rows)} 行" + (f" ({purpose})" if purpose else "")
+    if is_scoped_filtered_query and scope_tag:
+        hl = f"{hl} [作用域: {scope_tag}]"
     if truncation_hint:
         hl = f"{truncation_hint} | {hl}"
 
@@ -1719,6 +1902,7 @@ def run_safe_sql_tool(
         "row_count": len(rows),
         "sql": plan.clean_sql,
         "executed_sql": plan.clean_sql,
+        "sql_scope": sql_scope,
         "sql_rows": sql_rows_for_summary,
         "audit_row_count": audit_row_cnt,
         "audit_row_cnt": audit_row_cnt,
@@ -1737,7 +1921,7 @@ def run_safe_sql_tool(
         op="run_safe_sql",
         evidence_type=EvidenceType.SQL_EXPLORATION,
         grain=DrillLevel.RECORD,
-        coverage_status="complete",
+        coverage_status="partial" if audit_row_cnt > 0 else "complete",
         query_fingerprint=qfp,
         semantic_fingerprint=compute_semantic_fingerprint(
             tool_name="drilldown_and_sql",

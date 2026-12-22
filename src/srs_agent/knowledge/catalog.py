@@ -241,8 +241,35 @@ class KnowledgeCatalog:
             return False
         return str(meta.get("status") or "").upper() in {"VERIFIED", "CODE_VERIFIED"}
 
+    _SYSTEM_COORD_NON_PHYSICAL_LOWER: frozenset[str] = frozenset(
+        {
+            "record_id",
+            "file_row_id",
+            "radio_slot",
+            "ts_epoch_ms",
+            "ts_rel_sec",
+            "wall_time_ms",
+            "wall_time_hms",
+            "radio_time_label",
+            "sounding_round_id",
+            "dataset_id",
+            "file_id",
+            "domain_id",
+            "segment_id",
+            "flow_status",
+            "csv_structure_status",
+            "role_arm",
+            "alias_label",
+        }
+    )
+
     def is_non_physical_field(self, field_name: str, source_type: str = "l1_srs") -> bool:
-        """基于字段字典判定是否为非物理元数据/时间坐标/内部身份列（同时识别 VERIFIED 与 CODE_VERIFIED）。"""
+        """基于系统坐标白名单与字段字典判定是否为非物理元数据/时间坐标/内部身份列（同时识别 VERIFIED 与 CODE_VERIFIED）。"""
+        raw_low = str(field_name or "").strip().lower()
+        if not raw_low:
+            return False
+        if raw_low in self._SYSTEM_COORD_NON_PHYSICAL_LOWER:
+            return True
         meta = self.get_field_meta(field_name, source_type)
         if not isinstance(meta, dict):
             return False
@@ -568,11 +595,22 @@ class KnowledgeCatalog:
         if cfg is None:
             # 常见命名兜底（如自定义长尾指标或未入字典列）
             low = base_no_dup.lower()
+            is_ni_metric = (
+                low in ("ni", "nidb", "ni_db", "ni_dbm")
+                or "srsueni" in low
+                or "ni_db" in low
+                or "nidb" in low
+                or low.startswith("ni_")
+                or "_ni_" in low
+                or low.endswith("_ni")
+                or bool(re.search(r"(?:^|[a-z0-9_])Ni(?:$|Db|Dbm|[A-Z_])", base_no_dup))
+            )
             if (
                 "spread" in low
                 or "_diff" in low
                 or low.endswith("diff")
-                or any(tok in low for tok in ("ni", "noise", "interf", "bler", "nack", "delay"))
+                or is_ni_metric
+                or any(tok in low for tok in ("noise", "interf", "bler", "nack", "delay"))
             ):
                 cfg = {
                     "better_direction": "LOWER_IS_BETTER",

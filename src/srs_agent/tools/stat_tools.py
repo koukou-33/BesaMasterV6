@@ -54,6 +54,7 @@ from ..schemas import (
     CHART_TYPE_TO_EVIDENCE,
     AnalyzeSeriesOp,
     ArtifactRef,
+    ChartSeriesSpec,
     ChartSpec,
     ChartType,
     ClaimableMetric,
@@ -120,7 +121,7 @@ def _open_session_duckdb_compat(
 _SQRT_2: float = math.sqrt(2.0)
 _SQRT_2PI: float = math.sqrt(2.0 * math.pi)
 
-# BT-10 / 树桩防泄漏：禁止纳入相关性归因或无监督树桩的坐标/身份/单调递增列
+# 树桩与坐标防泄漏：禁止纳入相关性归因或无监督树桩的坐标/身份/单调递增列
 _NON_PHYSICAL_COORD_COLS_LOWER: frozenset[str] = frozenset(
     {
         "record_id",
@@ -273,6 +274,10 @@ _WORKFLOW_ALIASES: dict[str, str] = {
     "tdd_cli_interference": "tdd_cli",
     "ta_causal": "ta_causal",
     "ta_causal_graph": "ta_causal",
+    "waveform_suite": "waveform_suite",
+    "waveform": "waveform_suite",
+    "multi_stream_waveform": "waveform_suite",
+    "vector_waveform": "waveform_suite",
 }
 
 _RATIO_NAME_RE = re.compile(r"(pct|ratio|rate)", re.IGNORECASE)
@@ -773,7 +778,7 @@ def _is_numeric_duckdb_type(dtype: str) -> bool:
 
 
 def _source_type_for_view(view: str) -> str:
-    return "l2_537" if view.lower() == "v_l2_537_valid" else "l1_srs"
+    return "l2_537" if "l2_537" in view.lower() else "l1_srs"
 
 
 def _detect_is_dbm(rt: ToolRuntime, col: str, view: str, explicit: bool | None) -> bool:
@@ -1067,7 +1072,10 @@ def _exec_compare_groups(
         dm_acc = 0.0
         dp_acc = 0.0
         rev_weight = 0.0
-        rev_cnt = 0
+        rev_w_p50 = 0.0
+        rev_c_p50 = 0
+        rev_w_mean = 0.0
+        rev_c_mean = 0
         for sk in common_keys:
             va_s = strata_a[sk]
             vb_s = strata_b[sk]
@@ -1097,16 +1105,36 @@ def _exec_compare_groups(
                 }
             )
             if diff_p50 is not None and abs(diff_p50) > 1e-6 and (dp_s * diff_p50 < 0):
-                rev_weight += w_s
-                rev_cnt += 1
-            elif diff_mean is not None and abs(diff_mean) > 1e-6 and (dm_s * diff_mean < 0):
-                rev_weight += w_s
-                rev_cnt += 1
+                rev_w_p50 += w_s
+                rev_c_p50 += 1
+            if diff_mean is not None and abs(diff_mean) > 1e-6 and (dm_s * diff_mean < 0):
+                rev_w_mean += w_s
+                rev_c_mean += 1
 
         if w_sum > 0:
             weighted_diff_mean = round(dm_acc / w_sum, 4)
             weighted_diff_p50 = round(dp_acc / w_sum, 4)
-            if len(strata_summary) >= 1 and rev_weight > 0.5 * w_sum and rev_cnt >= max(1, (len(strata_summary) + 1) // 2):
+            n_st = len(strata_summary)
+            maj_cnt = max(1, (n_st + 1) // 2)
+            p50_rev = (
+                n_st >= 1
+                and diff_p50 is not None
+                and abs(diff_p50) > 1e-6
+                and abs(weighted_diff_p50) > 1e-6
+                and (weighted_diff_p50 * diff_p50 < 0)
+                and rev_w_p50 > 0.5 * w_sum
+                and rev_c_p50 >= maj_cnt
+            )
+            mean_rev = (
+                n_st >= 1
+                and diff_mean is not None
+                and abs(diff_mean) > 1e-6
+                and abs(weighted_diff_mean) > 1e-6
+                and (weighted_diff_mean * diff_mean < 0)
+                and rev_w_mean > 0.5 * w_sum
+                and rev_c_mean >= maj_cnt
+            )
+            if p50_rev or mean_rev:
                 simpson_reversal = True
                 limitations.append(
                     f"[SIMPSON_PARADOX] 按 {real_strata} 分层后加权差值(P50={weighted_diff_p50}, Mean={weighted_diff_mean}) "
@@ -1437,12 +1465,16 @@ def _exec_audit_confounders(
                 fa, _ = _filter_samples(rows_a, sentinels=sent_c, is_dbm=is_dbm_c)
                 fb, _ = _filter_samples(rows_b, sentinels=sent_c, is_dbm=is_dbm_c)
                 if fa and fb:
-                    ma = sum(fa) / len(fa)
-                    mb = sum(fb) / len(fb)
+                    ma_arith = sum(fa) / len(fa)
+                    mb_arith = sum(fb) / len(fb)
+                    ma_lin = rf_linear_power_mean(fa) if is_dbm_c else None
+                    mb_lin = rf_linear_power_mean(fb) if is_dbm_c else None
+                    ma = ma_lin if ma_lin is not None else ma_arith
+                    mb = mb_lin if mb_lin is not None else mb_arith
                     mean_a_c = round(ma, 4)
                     mean_b_c = round(mb, 4)
-                    va = sum((x - ma) ** 2 for x in fa) / max(1, len(fa) - 1) if len(fa) > 1 else 0.0
-                    vb = sum((x - mb) ** 2 for x in fb) / max(1, len(fb) - 1) if len(fb) > 1 else 0.0
+                    va = sum((x - ma_arith) ** 2 for x in fa) / max(1, len(fa) - 1) if len(fa) > 1 else 0.0
+                    vb = sum((x - mb_arith) ** 2 for x in fb) / max(1, len(fb) - 1) if len(fb) > 1 else 0.0
                     denom_df = max(1, len(fa) + len(fb) - 2)
                     pooled_var = ((max(0, len(fa) - 1) * va) + (max(0, len(fb) - 1) * vb)) / denom_df
                     s_pool = math.sqrt(max(0.0, pooled_var))
@@ -1594,6 +1626,8 @@ def _exec_audit_confounders(
 
         # 若指定了 target_metric（或回退探测出主 KPI），执行辛普森悖论分层反转审计
         simpson_reversal = False
+        primary_simpson_reversal = False
+        companion_l1_simpson_reversal = False
         strata_summary: list[dict[str, Any]] = []
         eff_strata_col: str | None = real_strata_req
         overall_diff_p50: float | None = None
@@ -1831,8 +1865,9 @@ def _exec_audit_confounders(
                         stratified_diff_mean = chosen_seg["stratified_diff_mean"]
                         strata_summary = chosen_seg["strata_summary"]
                         strat_sample_size = chosen_seg["n_total"]
-                        simpson_reversal = bool(chosen_seg["simpson_reversal"])
-                        if simpson_reversal:
+                        primary_simpson_reversal = bool(chosen_seg["simpson_reversal"])
+                        simpson_reversal = primary_simpson_reversal
+                        if primary_simpson_reversal:
                             limitations.append(
                                 f"[SIMPSON_PARADOX] 跨层时间对齐({seg_view})检出 L2 目标指标 {real_target} "
                                 f"总体差值(P50={overall_diff_p50}, Mean={overall_diff_mean}) "
@@ -1878,8 +1913,10 @@ def _exec_audit_confounders(
                     stratified_diff_p50 = chosen_res["stratified_diff_p50"]
                     stratified_diff_mean = chosen_res["stratified_diff_mean"]
                     strata_summary = chosen_res["strata_summary"]
-                    simpson_reversal = bool(chosen_res["simpson_reversal"])
-                    if simpson_reversal:
+                    strat_sample_size = chosen_res["n_total"]
+                    primary_simpson_reversal = bool(chosen_res["simpson_reversal"])
+                    simpson_reversal = primary_simpson_reversal
+                    if primary_simpson_reversal:
                         limitations.append(
                             f"[SIMPSON_PARADOX] 目标指标 {real_target} 总体差值(P50={overall_diff_p50}, Mean={overall_diff_mean}) "
                             f"与按 {eff_strata_col} 分层加权差值(P50={stratified_diff_p50}, Mean={stratified_diff_mean}) "
@@ -1888,12 +1925,10 @@ def _exec_audit_confounders(
                 elif eff_strata_col is None and strata_candidates:
                     eff_strata_col = strata_candidates[0]
 
-        # V-70 / V-72: 无论当前审计视图是 L2、v_l1_ue_sounding_round 还是 v_l1_srs_valid（如传入非反转目标
-        # srsUeNiDb/usrRsrp/instBfSinrGain[0] 或未反转的 L2 目标），只要尚未检出辛普森反转且同库存在 v_l1_srs_valid，
-        # 自动执行伴随 L1 preSinr -> postSinrPerUe[0]（回退 postSinr / instBfSinrGain[0]）辛普森反转检查；
-        # 当 L2 目标已完成跨层 L1 分层 (l2_cross_strat_succeeded=True) 时，严格仅写入 companion_l1_simpson，
-        # 绝不覆写主 target_metric / strata_summary / stratified_diff_*！
-        if not simpson_reversal and _view_exists(con, "v_l1_srs_valid"):
+        # V-73: 当主目标尚未检出辛普森反转且同库存在 v_l1_srs_valid 时，执行伴随 L1 preSinr -> postSinrPerUe[0]
+        # 辛普森反转检查；结果严格隔离在 companion_l1_simpson 与 companion_l1_simpson_reversal 中，
+        # 绝不覆写主 target_metric / strata_col / strata_summary / stratified_diff_*！
+        if not primary_simpson_reversal and _view_exists(con, "v_l1_srs_valid"):
             l1_view = "v_l1_srs_valid"
             l1_col_types = col_types if view == l1_view else _describe_view_cols(con, l1_view)
             l1_pre_col: str | None = None
@@ -1934,11 +1969,13 @@ def _exec_audit_confounders(
                     if not any(c.lower() == l1_pre_col.lower() for c in imbalanced_confounders):
                         imbalanced_confounders.insert(0, l1_pre_col)
 
+                    companion_l1_simpson_reversal = True
                     simpson_reversal = True
                     companion_l1_simpson = {
                         "view": l1_view,
                         "target_metric": l1_target_col,
                         "strata_col": l1_pre_col,
+                        "simpson_reversal": True,
                         "overall_diff_p50": l1_res["overall_diff_p50"],
                         "overall_diff_mean": l1_res["overall_diff_mean"],
                         "stratified_diff_p50": l1_res["stratified_diff_p50"],
@@ -1946,17 +1983,6 @@ def _exec_audit_confounders(
                         "strata_summary": l1_res["strata_summary"],
                         "n_total": l1_res["n_total"],
                     }
-                    if not l2_cross_strat_succeeded:
-                        eff_strata_col = l1_pre_col
-                        real_target = l1_target_col
-                        target_unit = l1_res["target_unit"]
-                        overall_diff_p50 = l1_res["overall_diff_p50"]
-                        overall_diff_mean = l1_res["overall_diff_mean"]
-                        stratified_diff_p50 = l1_res["stratified_diff_p50"]
-                        stratified_diff_mean = l1_res["stratified_diff_mean"]
-                        strata_summary = l1_res["strata_summary"]
-                        strat_sample_size = l1_res["n_total"]
-                        strat_source_view = l1_view
                     limitations.append(
                         f"[SIMPSON_PARADOX] 伴随 L1 ({l1_view}) 审计检出目标指标 {l1_target_col} 总体差值"
                         f"(P50={l1_res['overall_diff_p50']}, Mean={l1_res['overall_diff_mean']}) 与按 {l1_pre_col} 分层加权差值"
@@ -1976,6 +2002,8 @@ def _exec_audit_confounders(
         "confounders_checked": confounders_checked,
         "imbalanced_confounders": imbalanced_confounders,
         "simpson_reversal": simpson_reversal,
+        "primary_simpson_reversal": primary_simpson_reversal,
+        "companion_l1_simpson_reversal": companion_l1_simpson_reversal,
         "strata_col": eff_strata_col,
         "target_metric": real_target,
         "overall_diff_p50": overall_diff_p50,
@@ -1998,6 +2026,8 @@ def _exec_audit_confounders(
         "imbalanced_confounders": imbalanced_confounders,
         "confounder_details": confounder_details,
         "simpson_reversal": simpson_reversal,
+        "primary_simpson_reversal": primary_simpson_reversal,
+        "companion_l1_simpson_reversal": companion_l1_simpson_reversal,
         "overall_diff_p50": overall_diff_p50,
         "overall_diff_mean": overall_diff_mean,
         "stratified_diff_p50": stratified_diff_p50,
@@ -2083,15 +2113,43 @@ def _exec_audit_confounders(
                 sample_size=st_item["n_a"] + st_item["n_b"],
                 coverage_status=cov_status,
             )
+    if companion_l1_simpson is not None and len(claims) < MAX_STAT_CLAIMS:
+        _c_tgt = companion_l1_simpson["target_metric"]
+        _c_st = companion_l1_simpson["strata_col"]
+        if companion_l1_simpson.get("stratified_diff_p50") is not None:
+            claims["$.companion_l1_simpson.stratified_diff_p50"] = _make_claim(
+                path="$.companion_l1_simpson.stratified_diff_p50",
+                value=companion_l1_simpson["stratified_diff_p50"],
+                unit="dB",
+                label=f"伴随 L1 {_c_tgt} 按 {_c_st} 分层加权 P50 差值 (B-A)",
+                digest=digest,
+                sample_size=int(companion_l1_simpson.get("n_total") or n_total),
+                coverage_status=cov_status,
+            )
 
     highlights = (
         f"audit_confounders({view}): 核查 {len(confounders_checked)} 个协变量，"
         f"失衡={imbalanced_confounders or '无'}"
     )
     if real_target:
+        if primary_simpson_reversal:
+            highlights += (
+                f"；{real_target} 总体ΔP50={overall_diff_p50} vs 分层({eff_strata_col})ΔP50={stratified_diff_p50}，"
+                f"主目标辛普森反转=True"
+            )
+        elif companion_l1_simpson_reversal and companion_l1_simpson is not None:
+            highlights += (
+                f"；{real_target} 总体ΔP50={overall_diff_p50} vs 分层({eff_strata_col})ΔP50={stratified_diff_p50}，"
+                f"主目标未反转（伴随 L1 {companion_l1_simpson['target_metric']} 按 {companion_l1_simpson['strata_col']} 分层检出辛普森反转=True）"
+            )
+        else:
+            highlights += (
+                f"；{real_target} 总体ΔP50={overall_diff_p50} vs 分层({eff_strata_col})ΔP50={stratified_diff_p50}，"
+                f"辛普森反转=False"
+            )
+    elif companion_l1_simpson_reversal and companion_l1_simpson is not None:
         highlights += (
-            f"；{real_target} 总体ΔP50={overall_diff_p50} vs 分层({eff_strata_col})ΔP50={stratified_diff_p50}，"
-            f"辛普森反转={simpson_reversal}"
+            f"；伴随 L1 {companion_l1_simpson['target_metric']} 按 {companion_l1_simpson['strata_col']} 分层检出辛普森反转=True"
         )
 
     return rt.register_artifact(
@@ -2181,23 +2239,28 @@ def _exec_decision_stump_scan(
 
         col_types = _describe_view_cols(con, view)
         st_name = _source_type_for_view(view)
+        excluded_coords: list[str] = []
 
         if isinstance(cand_raw, (list, tuple)) and cand_raw:
-            features = [
-                rc
-                for c in cand_raw
-                if (rc := _resolve_col_name(str(c), col_types)) is not None
-                and rc.lower() not in _NON_PHYSICAL_COORD_COLS_LOWER
-            ]
+            features = []
+            for c in cand_raw:
+                rc = _resolve_col_name(str(c), col_types)
+                if rc is None:
+                    continue
+                if rc.lower() in _NON_PHYSICAL_COORD_COLS_LOWER or rt.catalog.is_non_physical_field(rc, st_name):
+                    excluded_coords.append(rc)
+                    continue
+                features.append(rc)
         else:
             # 自动优选安全标量数值/低基数分类特征（排除 ID/时间坐标列与目标条件自身列）
             mapped_feats: list[str] = []
             other_feats: list[str] = []
             for cname, ctype in col_types.items():
                 clow = cname.lower()
-                if clow in _NON_PHYSICAL_COORD_COLS_LOWER or clow in target_ref_cols_lower:
+                if clow in target_ref_cols_lower:
                     continue
-                if rt.catalog.is_non_physical_field(cname, st_name):
+                if clow in _NON_PHYSICAL_COORD_COLS_LOWER or rt.catalog.is_non_physical_field(cname, st_name):
+                    excluded_coords.append(cname)
                     continue
                 if "[" in ctype or "LIST" in ctype or "STRUCT" in ctype:
                     continue
@@ -2216,6 +2279,7 @@ def _exec_decision_stump_scan(
                 "n_total": 0,
                 "n_positive": 0,
                 "base_rate": 0.0,
+                "excluded_coordinate_count": len(set(excluded_coords)),
                 "top_rules": [],
                 "rows": [],
             }
@@ -2477,6 +2541,7 @@ def _exec_decision_stump_scan(
         "n_positive": n_pos,
         "base_rate": round(base_rate, 4),
         "features_scanned_cnt": len(features),
+        "excluded_coordinate_count": len(set(excluded_coords)),
         "top_rules": top_rules,
         "rows": top_rules,
     }
@@ -3537,6 +3602,63 @@ def _apply_where_to_scope_best_effort(
     return (eff_scope if touched else scope), target_ambrs
 
 
+def _detect_unpushed_where_predicates(clean_where: str) -> str | None:
+    """检测 where_sql 中无法映射到 ScopeFilter/target_ambrs (cell_key/crnti/ambr 等值) 的残余谓词。"""
+    raw = str(clean_where or "").strip()
+    if not raw or raw.upper() in ("TRUE", "1=1", "1 = 1"):
+        return None
+    if re.search(r"\bOR\b", raw, re.IGNORECASE):
+        return raw
+    rem = re.sub(r"\bcell_key\s*=\s*'[^']*'", " ", raw, flags=re.IGNORECASE)
+    rem = re.sub(r"\bcrnti\s*=\s*\d+", " ", rem, flags=re.IGNORECASE)
+    rem = re.sub(r"\bambr\s*=\s*'[^']*'", " ", rem, flags=re.IGNORECASE)
+    rem = re.sub(r"\b(?:AND|TRUE)\b", " ", rem, flags=re.IGNORECASE)
+    rem = re.sub(r"\b1\s*=\s*1\b", " ", rem)
+    rem = re.sub(r"[\s()]+", " ", rem).strip()
+    return rem if rem else None
+
+
+def _extrema_preserving_xy_decimate(pts: list[list[float]], max_pts: int) -> list[list[float]]:
+    """4-tuple (first, min, max, last) per-bucket extrema-preserving decimation on [x, y] pairs (docs/11:232-235)."""
+    n = len(pts)
+    if n <= max_pts or max_pts <= 0:
+        return pts
+    if max_pts < 4:
+        step = (n - 1) / float(max(1, max_pts - 1))
+        return [pts[int(round(i * step))] for i in range(max_pts)]
+    num_buckets = max(1, max_pts // 4)
+    out: list[list[float]] = []
+    for b in range(num_buckets):
+        start = int(b * n / num_buckets)
+        end = int((b + 1) * n / num_buckets)
+        if b == num_buckets - 1:
+            end = n
+        if start >= end:
+            continue
+        bucket = pts[start:end]
+        b_len = len(bucket)
+        if b_len <= 4:
+            out.extend(bucket)
+            continue
+        min_i = 0
+        max_i = 0
+        min_v: float | None = None
+        max_v: float | None = None
+        for idx_i, pt in enumerate(bucket):
+            fy = float(pt[1])
+            if not math.isfinite(fy):
+                continue
+            if min_v is None or fy < min_v:
+                min_v = fy
+                min_i = idx_i
+            if max_v is None or fy > max_v:
+                max_v = fy
+                max_i = idx_i
+        for pi in sorted({0, min_i, max_i, b_len - 1}):
+            out.append(bucket[pi])
+    return out
+
+
 def _build_spf_charts_from_activation(
     rt: ToolRuntime,
     *,
@@ -3712,7 +3834,7 @@ def _exec_domain_workflow(
     workflow = _WORKFLOW_ALIASES.get(raw_wf)
     if not workflow:
         raise ValueError(
-            f"未知 domain_workflow: {raw_wf!r}（支持: spf_audit, changepoint, joint_l1_l2, tdd_cli, ta_causal）"
+            f"未知 domain_workflow: {raw_wf!r}（支持: spf_audit, changepoint, joint_l1_l2, tdd_cli, ta_causal, waveform_suite）"
         )
 
     where_raw = params.get("where_sql")
@@ -4372,6 +4494,7 @@ def _exec_domain_workflow(
         target_ambrs = params.get("target_ambrs")
         focus_mode = str(params.get("focus_mode") or "full")
         eff_scope, where_ambrs = _apply_where_to_scope_best_effort(scope, clean_where)
+        unpushed_where = _detect_unpushed_where_predicates(clean_where)
         eff_target_ambrs = list(target_ambrs) if target_ambrs else where_ambrs
         delegated, chart_arts = run_joint_ambr_analysis(
             rt,
@@ -4392,6 +4515,13 @@ def _exec_domain_workflow(
         norm_summary["child_chart_refs"] = child_refs
         norm_summary["child_chart_artifact_ids"] = child_ids
         norm_summary["chart_artifact_ids"] = child_ids
+        joint_limitations = list(delegated.limitations)
+        if unpushed_where:
+            norm_summary["unpushed_where_predicates"] = unpushed_where
+            joint_limitations.append(
+                f"[WHERE_NOT_PUSHED_DOWN] domain_workflow:joint_l1_l2 仅支持将 cell_key / crnti / ambr 等值条件下推至联合分析范围；"
+                f"其余 where_sql 条件 ({unpushed_where}) 未下推，当前结果覆盖匹配范围内的全量样本。如需按该条件精确切片，请使用 run_sql 或因果探针。"
+            )
         _joint_wl = delegated.summary_dict.get("queried_entity_whitelist")
         if not isinstance(_joint_wl, dict):
             _joint_wl = {}
@@ -4473,7 +4603,7 @@ def _exec_domain_workflow(
             brief_highlights=f"{delegated.brief_highlights} | 已无损透传 {len(child_ids)} 张跨层联动图",
             summary_dict=norm_summary,
             claimable_metrics=norm_claims,
-            limitations=list(delegated.limitations),
+            limitations=joint_limitations,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
@@ -4715,6 +4845,658 @@ def _exec_domain_workflow(
                 "chart_artifact_ids": child_ids,
             },
             claimable_metrics=claims,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    if workflow == "waveform_suite":
+        req_wf_view = str(params.get("view") or "").strip().lower() or None
+        raw_metrics_param = (
+            params.get("metrics")
+            or params.get("y_cols")
+            or params.get("metric")
+            or params.get("metric_col")
+        )
+        max_pts_per_series = max(16, min(4000, int(params.get("max_points_per_series", 2500))))
+        max_streams = max(1, min(8, int(params.get("max_streams", 8))))
+        max_cells = max(1, min(12, int(params.get("max_cells", 6))))
+        sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+        wf_limitations: list[str] = []
+        wf_charts: list[ToolArtifact] = []
+        wf_claims: dict[str, ClaimableMetric] = {}
+        labels = rt.get_dataset_labels(dataset_ids, mounts)
+
+        with _open_session_duckdb_compat(
+            rt,
+            dataset_ids=dataset_ids,
+            mounts=mounts,
+            scope=scope,
+            catalog_sentinels=sentinels_map,
+        ) as (con, meta):
+            audit_cnt = _check_audit_row_count(con, meta)
+            cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
+            if audit_cnt > 0:
+                wf_limitations.append(
+                    f"检测到 v_audit_rows 存在 {audit_cnt} 条流控截断或结构异常行，波形套图已标记 coverage_status='partial'。"
+                )
+
+            if req_wf_view and _view_exists(con, req_wf_view):
+                wf_view = req_wf_view
+            elif req_wf_view in ("l2", "l2_537", "v_l2_537_valid", "v_l2_537_tti") and _view_exists(con, "v_l2_537_valid"):
+                wf_view = "v_l2_537_valid"
+            elif meta.get("has_l1") and _view_exists(con, "v_l1_srs_valid"):
+                wf_view = "v_l1_srs_valid"
+            elif meta.get("has_l2") and _view_exists(con, "v_l2_537_valid"):
+                wf_view = "v_l2_537_valid"
+            else:
+                raise ValueError("waveform_suite 未找到可用 L1/L2 视图")
+
+            wf_where = validate_safe_where_fragment(str(where_raw), view=wf_view) if where_raw else "TRUE"
+            col_types = _describe_view_cols(con, wf_view)
+            has_arr_wf = (not ("l2" in wf_view)) and _view_exists(con, "v_l1_srs_arrays")
+            arr_types_wf = _describe_view_cols(con, "v_l1_srs_arrays") if has_arr_wf else {}
+            wf_scs = resolve_session_scs_khz(rt.db, con, dataset_ids, meta)
+            is_l2_wf = "l2" in wf_view
+            st_wf = "l2_537" if is_l2_wf else "l1_srs"
+            arr_expr_map: dict[str, str] = {}
+
+            def _expand_wf_family(prefix: str) -> list[str]:
+                pat = re.compile(rf"^{re.escape(prefix)}\[(\d+)\]$", re.IGNORECASE)
+                matched = [
+                    (int(m.group(1)), c)
+                    for c in col_types
+                    if (m := pat.match(c)) is not None and _is_numeric_duckdb_type(col_types[c])
+                ]
+                if matched:
+                    matched.sort(key=lambda pair: pair[0])
+                    return [c for _, c in matched[:max_streams]]
+                # 5~8 流长数组由 ETL 折叠存入 v_l1_srs_arrays 的 LIST 列，按 1-indexed 下标无损展开
+                if arr_types_wf:
+                    real_arr = _resolve_col_name(prefix, arr_types_wf)
+                    if real_arr and ("[]" in arr_types_wf[real_arr] or "LIST" in arr_types_wf[real_arr].upper()):
+                        try:
+                            r_len = con.execute(
+                                f"SELECT MAX(len({sql_ident(real_arr)})) FROM v_l1_srs_arrays WHERE {sql_ident(real_arr)} IS NOT NULL"
+                            ).fetchone()
+                            k_len = min(max_streams, int(r_len[0] or 0)) if r_len else 0
+                        except Exception:
+                            k_len = 0
+                        if k_len > 0:
+                            out_cols: list[str] = []
+                            for idx_s in range(k_len):
+                                vcol = f"{real_arr}[{idx_s}]"
+                                arr_expr_map[vcol] = f"TRY_CAST(a.{sql_ident(real_arr)}[{idx_s + 1}] AS DOUBLE)"
+                                out_cols.append(vcol)
+                            return out_cols
+                return []
+
+            # 组装面板定义: list[(panel_id, panel_title, cols_in_panel)]
+            panels: list[tuple[str, str, list[str]]] = []
+            seen_panel_cols: set[str] = set()
+
+            if raw_metrics_param:
+                req_list = (
+                    [str(x).strip() for x in raw_metrics_param if str(x).strip()]
+                    if isinstance(raw_metrics_param, (list, tuple))
+                    else [str(raw_metrics_param).strip()]
+                )
+                grouped_fams: dict[str, list[str]] = {}
+                scalar_bucket: list[str] = []
+                for rm in req_list:
+                    rm_low = rm.lower()
+                    fam_key: str | None = None
+                    if rm_low in ("bfgain", "bf_gain", "instbfsinrgain", "instbfsinrgain[*]"):
+                        fam_key = "instBfSinrGain"
+                    elif rm_low in ("postsinr", "postsinrperue", "postsinrperue[*]"):
+                        fam_key = "postSinrPerUe"
+                    elif rm_low in ("portrsrp", "portfreqrsrpuser", "portfreqrsrpuser[*]"):
+                        fam_key = "portFreqRsrpUser"
+                    elif rm_low in ("chereliarho", "chereliarho[*]"):
+                        fam_key = "cheReliaRho"
+                    elif rm.endswith("[*]"):
+                        fam_key = rm[:-3].strip()
+
+                    if fam_key is not None:
+                        exp_cols = _expand_wf_family(fam_key)
+                        if exp_cols:
+                            grouped_fams.setdefault(fam_key, [])
+                            for ec in exp_cols:
+                                if ec.lower() not in seen_panel_cols:
+                                    seen_panel_cols.add(ec.lower())
+                                    grouped_fams[fam_key].append(ec)
+                            continue
+
+                    rc = _resolve_col_name(rm, col_types)
+                    if rc and _is_numeric_duckdb_type(col_types[rc]) and rc.lower() not in seen_panel_cols:
+                        seen_panel_cols.add(rc.lower())
+                        m_arr = re.match(r"^([A-Za-z0-9_]+)\[\d+\]$", rc)
+                        if m_arr:
+                            grouped_fams.setdefault(m_arr.group(1), []).append(rc)
+                        else:
+                            scalar_bucket.append(rc)
+                    else:
+                        # 支持显式指定某折叠流元素（如 instBfSinrGain[5]）
+                        m_idx_req = re.match(r"^([A-Za-z0-9_]+)\[(\d+)\]$", rm)
+                        if m_idx_req and arr_types_wf:
+                            real_arr = _resolve_col_name(m_idx_req.group(1), arr_types_wf)
+                            s_i = int(m_idx_req.group(2))
+                            if real_arr and s_i < max_streams:
+                                vcol = f"{real_arr}[{s_i}]"
+                                if vcol.lower() not in seen_panel_cols:
+                                    seen_panel_cols.add(vcol.lower())
+                                    arr_expr_map[vcol] = f"TRY_CAST(a.{sql_ident(real_arr)}[{s_i + 1}] AS DOUBLE)"
+                                    grouped_fams.setdefault(real_arr, []).append(vcol)
+                                continue
+                        exp_cols = _expand_wf_family(rm)
+                        if exp_cols:
+                            grouped_fams.setdefault(rm, [])
+                            for ec in exp_cols:
+                                if ec.lower() not in seen_panel_cols:
+                                    seen_panel_cols.add(ec.lower())
+                                    grouped_fams[rm].append(ec)
+
+                for fk, fcols in grouped_fams.items():
+                    if fcols:
+                        fcols.sort(
+                            key=lambda c: int(m.group(1)) if (m := re.search(r"\[(\d+)\]", c)) else 0
+                        )
+                        panels.append((fk, f"{fk} 多流联动波形 ({len(fcols)} 流)", fcols[:max_streams]))
+                if scalar_bucket:
+                    panels.append(("scalar_metrics", f"{', '.join(scalar_bucket[:3])} 多小区联动波形", scalar_bucket[:max_streams]))
+            else:
+                if not is_l2_wf:
+                    for fk, f_zh in (
+                        ("instBfSinrGain", "瞬时赋形增益 instBfSinrGain"),
+                        ("postSinrPerUe", "赋形后 SINR postSinrPerUe"),
+                        ("portFreqRsrpUser", "分端口功率 portFreqRsrpUser"),
+                    ):
+                        exp_cols = _expand_wf_family(fk)
+                        if exp_cols and len(panels) < 2:
+                            panels.append((fk, f"{f_zh} 多流高保真联动波形 ({len(exp_cols)} 流)", exp_cols))
+                            seen_panel_cols.update(c.lower() for c in exp_cols)
+                    for sc_cand, sc_zh in (
+                        ("usrRsrp", "用户接收功率 usrRsrp"),
+                        ("preSinr", "赋形前 preSinr"),
+                        ("srsUeNiDb", "用户底噪 srsUeNiDb"),
+                    ):
+                        rc = _resolve_col_name(sc_cand, col_types)
+                        if rc and _is_numeric_duckdb_type(col_types[rc]) and rc.lower() not in seen_panel_cols:
+                            panels.append((rc, f"{sc_zh} 多小区同步波形", [rc]))
+                            seen_panel_cols.add(rc.lower())
+                            if len(panels) >= 3:
+                                break
+                else:
+                    for sc_cand, sc_zh in (
+                        ("tb0SchMcs", "调度 MCS tb0SchMcs"),
+                        ("dlMcs", "下行 MCS dlMcs"),
+                        ("schRank", "实际调度流数 schRank"),
+                        ("se_byte_per_rb", "单 RB 谱效 se_byte_per_rb"),
+                    ):
+                        rc = _resolve_col_name(sc_cand, col_types)
+                        if rc and _is_numeric_duckdb_type(col_types[rc]) and rc.lower() not in seen_panel_cols:
+                            panels.append((rc, f"{sc_zh} 多小区同步波形", [rc]))
+                            seen_panel_cols.add(rc.lower())
+                            if len(panels) >= 3:
+                                break
+
+            all_needed_cols: list[str] = []
+            seen_all_c: set[str] = set()
+            for _, _, pcols in panels:
+                for c in pcols:
+                    if c.lower() not in seen_all_c:
+                        seen_all_c.add(c.lower())
+                        all_needed_cols.append(c)
+
+            if not all_needed_cols:
+                raise ValueError(f"waveform_suite 在视图 {wf_view} 中未找到可绘制的数值波形列")
+
+            ts_col = "ts_epoch_ms" if "ts_epoch_ms" in col_types else ("radio_slot" if "radio_slot" in col_types else "file_row_id")
+            x_unit: Literal["slot", "epoch_ms"] = "epoch_ms" if ts_col == "ts_epoch_ms" else "slot"
+            wall_col = "wall_time_hms" if "wall_time_hms" in col_types else ("uwTime" if "uwTime" in col_types else None)
+            cell_col = _resolve_col_name("cell_key", col_types) or _resolve_col_name("logicCellId", col_types)
+
+            tsq = sql_ident(ts_col)
+            uses_arr_join = bool(arr_expr_map and any(c in arr_expr_map for c in all_needed_cols))
+            if uses_arr_join and "record_id" in col_types and "record_id" in arr_types_wf:
+                join_cond_wf = "m.record_id = a.record_id"
+                if "dataset_id" in col_types and "dataset_id" in arr_types_wf:
+                    join_cond_wf += " AND m.dataset_id = a.dataset_id"
+                wall_expr = f"CAST(m.{sql_ident(wall_col)} AS VARCHAR)" if wall_col else "''"
+                cell_expr = f"COALESCE(NULLIF(TRIM(CAST(m.{sql_ident(cell_col)} AS VARCHAR)), ''), 'default_cell')" if cell_col else "'default_cell'"
+                m_selects = ", ".join(
+                    arr_expr_map[c] if c in arr_expr_map else f"TRY_CAST(m.{sql_ident(c)} AS DOUBLE)"
+                    for c in all_needed_cols
+                )
+                rows_wf = con.execute(
+                    f"""
+                    SELECT TRY_CAST(m.{tsq} AS DOUBLE), {wall_expr}, {cell_expr}, {m_selects}
+                    FROM (SELECT * FROM {wf_view} WHERE ({wf_where}) AND {tsq} IS NOT NULL) AS m
+                    LEFT JOIN v_l1_srs_arrays AS a ON {join_cond_wf}
+                    ORDER BY TRY_CAST(m.{tsq} AS DOUBLE) ASC
+                    """
+                ).fetchall()
+            else:
+                wall_expr = f"CAST({sql_ident(wall_col)} AS VARCHAR)" if wall_col else "''"
+                cell_expr = f"COALESCE(NULLIF(TRIM(CAST({sql_ident(cell_col)} AS VARCHAR)), ''), 'default_cell')" if cell_col else "'default_cell'"
+                m_selects = ", ".join(f"TRY_CAST({sql_ident(c)} AS DOUBLE)" for c in all_needed_cols)
+                rows_wf = con.execute(
+                    f"""
+                    SELECT TRY_CAST({tsq} AS DOUBLE), {wall_expr}, {cell_expr}, {m_selects}
+                    FROM {wf_view}
+                    WHERE ({wf_where}) AND {tsq} IS NOT NULL
+                    ORDER BY TRY_CAST({tsq} AS DOUBLE) ASC
+                    """
+                ).fetchall()
+
+            if not rows_wf:
+                raise ValueError(f"waveform_suite 在视图 {wf_view} (where={wf_where}) 中无有效数据行")
+
+            col_idx_map = {c: 3 + idx_c for idx_c, c in enumerate(all_needed_cols)}
+            is_dbm_map = {c: _detect_is_dbm(rt, c, wf_view, None) for c in all_needed_cols}
+            sent_map_c = {c: _get_sentinels_set(rt, c, wf_view) for c in all_needed_cols}
+            unit_map_c = {
+                c: _sanitize_display_unit(_get_field_unit_safe(rt, c, wf_view)) or ("dBm" if is_dbm_map[c] else "")
+                for c in all_needed_cols
+            }
+
+            # 按 cell_key 聚拢高精时间序列，确保每个小区、每条流享有独立保极值配额
+            by_cell_col: dict[str, dict[str, list[list[float]]]] = {}
+            by_stream_all: dict[str, list[float]] = {c: [] for c in all_needed_cols}
+            cell_order: list[str] = []
+            seen_cells: set[str] = set()
+            global_min_x: float | None = None
+            global_max_x: float | None = None
+            first_wall = ""
+            last_wall = ""
+            wall_samples: list[str] = []
+            seen_walls: set[str] = set()
+
+            for row in rows_wf:
+                rx = row[0]
+                if rx is None or isinstance(rx, bool):
+                    continue
+                fx = float(rx)
+                if not math.isfinite(fx):
+                    continue
+                ck = str(row[2] or "default_cell").strip() or "default_cell"
+                if ck not in seen_cells:
+                    if len(cell_order) >= max_cells:
+                        continue
+                    seen_cells.add(ck)
+                    cell_order.append(ck)
+                    by_cell_col[ck] = {c: [] for c in all_needed_cols}
+                if global_min_x is None or fx < global_min_x:
+                    global_min_x = fx
+                if global_max_x is None or fx > global_max_x:
+                    global_max_x = fx
+                w_str = str(row[1] or "").strip()
+                if w_str:
+                    w_core = w_str.split(".")[0]
+                    if not first_wall:
+                        first_wall = w_core
+                    last_wall = w_core
+                    if len(wall_samples) < 64 and w_core not in seen_walls:
+                        seen_walls.add(w_core)
+                        wall_samples.append(w_core)
+
+                cell_map = by_cell_col[ck]
+                for c in all_needed_cols:
+                    rv = row[col_idx_map[c]]
+                    if rv is None or isinstance(rv, bool):
+                        continue
+                    fy = float(rv)
+                    if not math.isfinite(fy):
+                        continue
+                    if sent_map_c[c] and fy in sent_map_c[c]:
+                        continue
+                    if is_dbm_map[c] and not (LINEAR_POWER_MIN_DBM <= fy <= LINEAR_POWER_MAX_DBM):
+                        continue
+                    cell_map[c].append([fx, round(fy, 4)])
+                    by_stream_all[c].append(fy)
+
+            per_cell_summary: dict[str, dict[str, Any]] = {}
+            per_stream_summary: dict[str, dict[str, Any]] = {}
+            total_plotted_pts = 0
+            any_downsampled = False
+
+            for c in all_needed_cols:
+                vals_c = by_stream_all[c]
+                if not vals_c:
+                    continue
+                s_vals = sorted(vals_c)
+                is_dbm_c = is_dbm_map[c]
+                mean_c = rf_linear_power_mean(vals_c) if is_dbm_c else (sum(vals_c) / len(vals_c))
+                per_stream_summary[c] = {
+                    "column": c,
+                    "unit": unit_map_c[c],
+                    "is_dbm": is_dbm_c,
+                    "n": len(vals_c),
+                    "p50": round(quantile_linear(s_vals, 0.5), 4),
+                    "mean": round(float(mean_c), 4) if mean_c is not None else None,
+                    "min": round(s_vals[0], 4),
+                    "max": round(s_vals[-1], 4),
+                }
+
+            for p_idx, (panel_id, panel_title, pcols) in enumerate(panels):
+                series_specs: list[ChartSeriesSpec] = []
+                panel_raw_pts = 0
+                panel_plotted_pts = 0
+                panel_downsampled = False
+                multi_cell = len(cell_order) >= 2
+
+                for ck in cell_order:
+                    cell_stat = per_cell_summary.setdefault(ck, {})
+                    for c in pcols:
+                        raw_pts = by_cell_col[ck].get(c) or []
+                        if not raw_pts:
+                            continue
+                        raw_n = len(raw_pts)
+                        panel_raw_pts += raw_n
+                        ys_cell = [p[1] for p in raw_pts]
+                        ys_sorted = sorted(ys_cell)
+                        is_dbm_c = is_dbm_map[c]
+                        mean_cell = rf_linear_power_mean(ys_cell) if is_dbm_c else (sum(ys_cell) / len(ys_cell))
+                        dec_pts = _extrema_preserving_xy_decimate(raw_pts, max_pts_per_series)
+                        is_ds = len(dec_pts) < raw_n
+                        if is_ds:
+                            panel_downsampled = True
+                            any_downsampled = True
+                        panel_plotted_pts += len(dec_pts)
+                        total_plotted_pts += len(dec_pts)
+                        cell_stat[c] = {
+                            "n": raw_n,
+                            "plotted_points": len(dec_pts),
+                            "downsampled": is_ds,
+                            "unit": unit_map_c[c],
+                            "is_dbm": is_dbm_c,
+                            "p50": round(quantile_linear(ys_sorted, 0.5), 4),
+                            "mean": round(float(mean_cell), 4) if mean_cell is not None else None,
+                            "min": round(ys_sorted[0], 4),
+                            "max": round(ys_sorted[-1], 4),
+                        }
+                        s_name = f"小区 {ck} · {c}" if multi_cell else c
+                        s_id = f"wf_{panel_id}_{ck}_{c}".replace("[", "_").replace("]", "")
+                        series_specs.append(
+                            ChartSeriesSpec(
+                                series_id=s_id,
+                                name=s_name,
+                                channel_role="normal",
+                                data=dec_pts,
+                            )
+                        )
+
+                if not series_specs:
+                    continue
+
+                p_unit = unit_map_c.get(pcols[0], "")
+                y_label = f"{panel_id} ({p_unit})" if p_unit else panel_id
+                is_short_win = (
+                    x_unit == "epoch_ms"
+                    and global_min_x is not None
+                    and global_max_x is not None
+                    and (global_max_x - global_min_x) < 5000.0
+                )
+                x_axis_name = (
+                    "时间 (HH:MM:SS.mmm)"
+                    if is_short_win
+                    else ("时间 (HH:MM:SS)" if x_unit == "epoch_ms" else "空口帧-时隙 (SFN / Slot)")
+                )
+                sub_bits = [
+                    f"小区={len(cell_order)} ({', '.join(cell_order[:4])})",
+                    f"序列={len(series_specs)}",
+                    f"SCS={wf_scs}kHz",
+                ]
+                if first_wall and last_wall:
+                    sub_bits.append(f"时间窗={first_wall}~{last_wall}")
+                sub_bits.append(
+                    f"保极值降采样 {panel_raw_pts}→{panel_plotted_pts} 点"
+                    if panel_downsampled
+                    else f"全量无损 {panel_plotted_pts} 点"
+                )
+
+                wf_spec = ChartSpec(
+                    artifact_id="pending",
+                    chart_type=ChartType.SCATTER,
+                    title=panel_title,
+                    subtitle=" · ".join(sub_bits),
+                    x_axis_name=x_axis_name,
+                    y_axes=[{"name": y_label}],
+                    series=series_specs,
+                    mark_lines=[],
+                    dataset_labels=labels,
+                    drill_level=DrillLevel.RESOURCE,
+                    coverage_status=cov_status,
+                    x_unit=x_unit,
+                    scs_khz=wf_scs,
+                )
+                c_qfp = compute_query_fingerprint(
+                    {
+                        "tool": "stat_tool",
+                        "op": "domain_workflow:waveform_suite:chart",
+                        "panel": panel_id,
+                        "idx": p_idx,
+                        "ds": sorted(dataset_ids),
+                        "view": wf_view,
+                        "where": wf_where,
+                        "cols": pcols,
+                        "max_pts": max_pts_per_series,
+                    }
+                )
+                c_art = rt.register_artifact(
+                    tool_name="render_chart",
+                    op=f"waveform_suite:{panel_id}",
+                    evidence_type=CHART_TYPE_TO_EVIDENCE[wf_spec.chart_type],
+                    grain=DrillLevel.RESOURCE,
+                    coverage_status=cov_status,
+                    query_fingerprint=c_qfp,
+                    semantic_fingerprint=compute_semantic_fingerprint(
+                        tool_name="render_chart",
+                        op=f"waveform_suite:{panel_id}",
+                        dataset_ids=dataset_ids,
+                        metrics=pcols[:4],
+                        evidence_type=CHART_TYPE_TO_EVIDENCE[wf_spec.chart_type],
+                        drill_level=DrillLevel.RESOURCE,
+                        scope=scope,
+                    ),
+                    row_count=panel_plotted_pts,
+                    brief_highlights=(
+                        f"已生成 {panel_title}（{len(series_specs)} 条曲线，{panel_plotted_pts} 点，"
+                        f"SCS={wf_scs}kHz，保极值4元组降采样={'是' if panel_downsampled else '否'}）"
+                    ),
+                    summary_dict={
+                        "chart_mode": "waveform_suite",
+                        "panel_id": panel_id,
+                        "title": wf_spec.title,
+                        "cells": cell_order,
+                        "metrics": pcols,
+                        "series_count": len(series_specs),
+                        "raw_points": panel_raw_pts,
+                        "plotted_points": panel_plotted_pts,
+                        "downsampled": panel_downsampled,
+                        "scs_khz": wf_scs,
+                        "x_unit": x_unit,
+                    },
+                    chart_spec=wf_spec,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                wf_charts.append(c_art)
+
+        child_refs, child_ids = _pack_child_chart_refs(wf_charts)
+        n_rows_wf = len(rows_wf)
+        stream_cols_used = [c for c in all_needed_cols if "[" in c]
+
+        # 注册全局、按流、按小区可核验断言
+        wf_claims["$.waveform.cells_count"] = _make_claim(
+            path="$.waveform.cells_count",
+            value=len(cell_order),
+            unit="个",
+            label="波形套图覆盖小区数",
+            digest=digest,
+            sample_size=n_rows_wf,
+            coverage_status=cov_status,
+        )
+        wf_claims["$.waveform.streams_count"] = _make_claim(
+            path="$.waveform.streams_count",
+            value=len(stream_cols_used) if stream_cols_used else len(all_needed_cols),
+            unit="流" if stream_cols_used else "列",
+            label="波形套图覆盖空间流/指标数",
+            digest=digest,
+            sample_size=n_rows_wf,
+            coverage_status=cov_status,
+        )
+        wf_claims["$.waveform.charts_count"] = _make_claim(
+            path="$.waveform.charts_count",
+            value=len(wf_charts),
+            unit="张",
+            label="波形套图产出联动图数",
+            digest=digest,
+            sample_size=n_rows_wf,
+            coverage_status=cov_status,
+        )
+        wf_claims["$.waveform.scs_khz"] = _make_claim(
+            path="$.waveform.scs_khz",
+            value=wf_scs,
+            unit="kHz",
+            label="波形套图子载波间隔 SCS",
+            digest=digest,
+            sample_size=n_rows_wf,
+            coverage_status=cov_status,
+        )
+
+        for c, st_c in per_stream_summary.items():
+            if len(wf_claims) >= MAX_DOMAIN_WORKFLOW_CLAIMS - 12:
+                break
+            u_c = st_c["unit"]
+            n_c = int(st_c["n"])
+            wf_claims[f"$.waveform.stream.{c}.p50"] = _make_claim(
+                path=f"$.waveform.stream.{c}.p50",
+                value=st_c["p50"],
+                unit=u_c,
+                label=f"{c} 全窗中位数 (P50)",
+                digest=digest,
+                sample_size=n_c,
+                coverage_status=cov_status,
+            )
+            if st_c.get("mean") is not None:
+                lbl_m = f"{c} 全窗线性功率均值" if st_c["is_dbm"] else f"{c} 全窗均值"
+                wf_claims[f"$.waveform.stream.{c}.mean"] = _make_claim(
+                    path=f"$.waveform.stream.{c}.mean",
+                    value=st_c["mean"],
+                    unit=u_c,
+                    label=lbl_m,
+                    digest=digest,
+                    sample_size=n_c,
+                    coverage_status=cov_status,
+                )
+            wf_claims[f"$.waveform.stream.{c}.min"] = _make_claim(
+                path=f"$.waveform.stream.{c}.min",
+                value=st_c["min"],
+                unit=u_c,
+                label=f"{c} 全窗最小值",
+                digest=digest,
+                sample_size=n_c,
+                coverage_status=cov_status,
+            )
+            wf_claims[f"$.waveform.stream.{c}.max"] = _make_claim(
+                path=f"$.waveform.stream.{c}.max",
+                value=st_c["max"],
+                unit=u_c,
+                label=f"{c} 全窗最大值",
+                digest=digest,
+                sample_size=n_c,
+                coverage_status=cov_status,
+            )
+
+        for ck in cell_order:
+            c_map = per_cell_summary.get(ck) or {}
+            for c, st_cc in c_map.items():
+                if len(wf_claims) >= MAX_DOMAIN_WORKFLOW_CLAIMS - 4:
+                    break
+                u_c = st_cc["unit"]
+                n_c = int(st_cc["n"])
+                wf_claims[f"$.waveform.cell.{ck}.{c}.p50"] = _make_claim(
+                    path=f"$.waveform.cell.{ck}.{c}.p50",
+                    value=st_cc["p50"],
+                    unit=u_c,
+                    label=f"小区 {ck} {c} 中位数 (P50)",
+                    digest=digest,
+                    sample_size=n_c,
+                    coverage_status=cov_status,
+                )
+                wf_claims[f"$.waveform.cell.{ck}.{c}.min"] = _make_claim(
+                    path=f"$.waveform.cell.{ck}.{c}.min",
+                    value=st_cc["min"],
+                    unit=u_c,
+                    label=f"小区 {ck} {c} 最小值",
+                    digest=digest,
+                    sample_size=n_c,
+                    coverage_status=cov_status,
+                )
+                wf_claims[f"$.waveform.cell.{ck}.{c}.max"] = _make_claim(
+                    path=f"$.waveform.cell.{ck}.{c}.max",
+                    value=st_cc["max"],
+                    unit=u_c,
+                    label=f"小区 {ck} {c} 最大值",
+                    digest=digest,
+                    sample_size=n_c,
+                    coverage_status=cov_status,
+                )
+
+        wf_whitelist: dict[str, list[Any]] = {}
+        if cell_order:
+            wf_whitelist["cell_key"] = list(cell_order)
+        if wall_samples:
+            wf_whitelist["wall_time_hms"] = list(wall_samples)
+
+        wf_hl = (
+            f"waveform_suite({wf_view}): 已完成 {len(cell_order)} 个小区 × {len(all_needed_cols)} 项指标/空间流"
+            f"高保真同步波形审计（SCS={wf_scs}kHz，时间轴={ts_col}，"
+            f"窗={first_wall or 'N/A'}~{last_wall or 'N/A'}），"
+            f"无损产出 {len(child_ids)} 张联动波形图（共 {total_plotted_pts} 点）"
+        )
+        return rt.register_artifact(
+            tool_name="stat_tool",
+            op="domain_workflow:waveform_suite",
+            evidence_type=EvidenceType.SCATTER_CHART,
+            grain=DrillLevel.RESOURCE,
+            coverage_status=cov_status,
+            query_fingerprint=qfp,
+            semantic_fingerprint=compute_semantic_fingerprint(
+                tool_name="stat_tool",
+                op="domain_workflow:waveform_suite",
+                dataset_ids=dataset_ids,
+                metrics=all_needed_cols[:6],
+                evidence_type=EvidenceType.SCATTER_CHART,
+                drill_level=DrillLevel.RESOURCE,
+                scope=scope,
+            ),
+            row_count=n_rows_wf,
+            brief_highlights=wf_hl,
+            summary_dict={
+                "op": "domain_workflow",
+                "workflow": "waveform_suite",
+                "view": wf_view,
+                "where_sql": wf_where,
+                "scs_khz": wf_scs,
+                "x_axis_col": ts_col,
+                "x_unit": x_unit,
+                "decimation": "extrema_4tuple_first_min_max_last",
+                "any_downsampled": any_downsampled,
+                "cells": cell_order,
+                "metrics": all_needed_cols,
+                "streams": stream_cols_used,
+                "synchronized_time_range_ms": [global_min_x, global_max_x]
+                if (global_min_x is not None and global_max_x is not None)
+                else None,
+                "synchronized_wall_range": [first_wall, last_wall] if (first_wall and last_wall) else None,
+                "per_cell_summary": per_cell_summary,
+                "per_stream_summary": per_stream_summary,
+                "queried_entity_whitelist": wf_whitelist,
+                "child_chart_refs": child_refs,
+                "child_chart_artifact_ids": child_ids,
+                "chart_artifact_ids": child_ids,
+            },
+            claimable_metrics=wf_claims,
+            limitations=wf_limitations,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
         )
 

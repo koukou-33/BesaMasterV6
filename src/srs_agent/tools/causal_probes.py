@@ -465,6 +465,60 @@ def _resolve_anchor_window_filters(
     return w_ref, w_anom
 
 
+def _extrema_preserving_indices(ys: Sequence[float], max_pts: int) -> list[int]:
+    """4-tuple (first, min, max, last) per-bucket extrema-preserving index decimation (docs/11:232-235)."""
+    n = len(ys)
+    if n <= max_pts or max_pts <= 0:
+        return list(range(n))
+    if max_pts < 4:
+        step = (n - 1) / float(max(1, max_pts - 1))
+        return [int(round(i * step)) for i in range(max_pts)]
+    num_buckets = max(1, max_pts // 4)
+    idxs: list[int] = []
+    for b in range(num_buckets):
+        start = int(b * n / num_buckets)
+        end = int((b + 1) * n / num_buckets)
+        if b == num_buckets - 1:
+            end = n
+        if start >= end:
+            continue
+        b_len = end - start
+        if b_len <= 4:
+            idxs.extend(range(start, end))
+            continue
+        min_i = start
+        max_i = start
+        min_v: float | None = None
+        max_v: float | None = None
+        for idx_i in range(start, end):
+            yv = ys[idx_i]
+            if yv is None or isinstance(yv, bool):
+                continue
+            try:
+                fy = float(yv)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fy):
+                continue
+            if min_v is None or fy < min_v:
+                min_v = fy
+                min_i = idx_i
+            if max_v is None or fy > max_v:
+                max_v = fy
+                max_i = idx_i
+        idxs.extend(sorted({start, min_i, max_i, end - 1}))
+    return idxs
+
+
+def _extrema_preserving_xy_points(pts: list[list[float]], max_pts: int) -> list[list[float]]:
+    """4-tuple (first, min, max, last) per-bucket extrema-preserving decimation on [x, y] pairs."""
+    if len(pts) <= max_pts or max_pts <= 0:
+        return pts
+    ys = [p[1] for p in pts]
+    idxs = _extrema_preserving_indices(ys, max_pts)
+    return [pts[i] for i in idxs]
+
+
 def _emit_anchor_chart(
     rt: ToolRuntime,
     *,
@@ -488,11 +542,7 @@ def _emit_anchor_chart(
         return None
     n = len(ys)
     max_pts = 1500
-    if n > max_pts:
-        step = (n - 1) / float(max_pts - 1)
-        idxs = [int(round(i * step)) for i in range(max_pts)]
-    else:
-        idxs = list(range(n))
+    idxs = _extrema_preserving_indices(ys, max_pts) if n > max_pts else list(range(n))
 
     zh = rt.catalog.get_semantic_card(metric_name).get("zh_name") or metric_name
 
@@ -712,8 +762,7 @@ def _emit_multi_series_anchor_chart(
         if not pts:
             continue
         if len(pts) > max_pts_per_series:
-            step = (len(pts) - 1) / float(max_pts_per_series - 1)
-            pts = [pts[int(round(i * step))] for i in range(max_pts_per_series)]
+            pts = _extrema_preserving_xy_points(pts, max_pts_per_series)
         all_xs.extend(p[0] for p in pts)
         total_pts += len(pts)
         series_specs.append(
@@ -1175,8 +1224,7 @@ def _emit_periodic_mutation_chart(
         if not pts:
             continue
         if len(pts) > max_pts_per_series:
-            step = (len(pts) - 1) / float(max_pts_per_series - 1)
-            pts = [pts[int(round(i * step))] for i in range(max_pts_per_series)]
+            pts = _extrema_preserving_xy_points(pts, max_pts_per_series)
         all_xs.extend(p[0] for p in pts)
         total_pts += len(pts)
         series_specs.append(
@@ -1365,7 +1413,7 @@ def _scan_periodic_intra_frame_mutation(
         scan_cands_raw.append(req_base)
     if "bfgain" in requested_metric.lower() or "instbfsinrgain" in requested_metric.lower():
         scan_cands_raw.extend(["instBfSinrGain[0]", "instBfSinrGain[1]", "instBfSinrGain[2]", "instBfSinrGain[3]"])
-    scan_cands_raw.extend(["srsUeNiDb", "preSinr", "instBfSinrGain[0]", "postSinrPerUe[0]", "usrRsrp", "cheReliaRho"])
+    scan_cands_raw.extend(["srsUeNiDb", "preSinr", "instBfSinrGain[0]", "postSinrPerUe[0]", "usrRsrp", "cheReliaRho[0]", "cheReliaRho"])
 
     scan_metrics: list[str] = []
     seen_sm: set[str] = set()
@@ -1796,6 +1844,13 @@ def exec_anchor_anomaly_window(
             if not is_pinned_index:
                 req_family = re.sub(r"\[\*\]$", "", req_metric).strip()
                 req_fam_low = req_family.lower()
+                is_bfgain_agg_or_family = req_fam_low in (
+                    "bfgain_stream_spread_db",
+                    "bfgain_min_stream_val",
+                    "bfgain",
+                    "bf_gain",
+                    "instbfsinrgain",
+                )
                 if req_fam_low in ("bfgain", "bf_gain"):
                     arr_cols = _sorted_array_family("instBfSinrGain")
                     if len(arr_cols) >= 2:
@@ -1805,7 +1860,9 @@ def exec_anchor_anomaly_window(
                     if len(arr_cols) >= 2:
                         primary_candidates = arr_cols
 
-                if st == "l1_srs":
+                # 仅当显式请求跨流聚合/BFGain 指标时才回退扫描 instBfSinrGain[0..K-1]/postSinrPerUe[0..K-1]，
+                # 严禁劫持任意平稳标量 L1 指标（如 taValue / usrRsrp / srsUeNiDb / kFactor）！
+                if st == "l1_srs" and is_bfgain_agg_or_family:
                     seen_fb = {c.lower() for c in primary_candidates}
                     for c_raw in (
                         *_sorted_array_family("instBfSinrGain"),
@@ -2948,7 +3005,13 @@ def exec_decompose_window_contrast(
         # ── Part A: L2 537 跨维拆解 ──────────────────────────────────────────
         if meta.get("has_l2") and _view_exists(con, "v_l2_537_valid"):
             l2_cols = _describe_view_cols(con, "v_l2_537_valid")
-            w_l2 = validate_where_fragment(where_raw, view="v_l2_537_valid") if where_raw else "TRUE"
+            w_l2 = _resolve_compatible_where_for_view(
+                con,
+                where_raw=where_raw,
+                target_view="v_l2_537_valid",
+                target_cols=l2_cols,
+                anchor=anchor,
+            )
             w_ref, w_anom = _resolve_anchor_window_filters(con, "v_l2_537_valid", l2_cols, anchor, w_l2)
 
             l2_metrics_map = {
@@ -3169,7 +3232,13 @@ def exec_decompose_window_contrast(
         # ── Part B: L1 SRS 全流 [0..K-1] 与分 resourceId 无稀释拆解 ─────────
         if meta.get("has_l1") and _view_exists(con, "v_l1_srs_valid"):
             l1_cols = _describe_view_cols(con, "v_l1_srs_valid")
-            w_l1 = validate_where_fragment(where_raw, view="v_l1_srs_valid") if where_raw else "TRUE"
+            w_l1 = _resolve_compatible_where_for_view(
+                con,
+                where_raw=where_raw,
+                target_view="v_l1_srs_valid",
+                target_cols=l1_cols,
+                anchor=anchor,
+            )
             w_ref, w_anom = _resolve_anchor_window_filters(con, "v_l1_srs_valid", l1_cols, anchor, w_l1)
 
             # 1) 空间流 [0..K-1] 全流对比
@@ -3450,12 +3519,13 @@ def exec_decompose_window_contrast(
                     for sy, kt, val in qrows:
                         if sy is not None and val is not None and math.isfinite(float(val)):
                             target_m[(int(sy), int(kt or 0))] = round(float(val), 4)
+                sym_out_key = "ueSymPos" if sym_col.lower() == "uesympos" else "symIdx"
                 for key in sorted(set(ref_tf.keys()) | set(anom_tf.keys()))[:24]:
                     vr = ref_tf.get(key)
                     va = anom_tf.get(key)
                     tf_ni_contrast.append(
                         {
-                            "symIdx": key[0],
+                            sym_out_key: key[0],
                             "ktcIdx": key[1],
                             "ni_ref_dbm": vr,
                             "ni_anom_dbm": va,
@@ -3586,6 +3656,41 @@ def exec_decompose_window_contrast(
 # Probe 3: scan_t0_switches_and_comutations (0ms Parquet Metadata Pre-Pruning)
 # ---------------------------------------------------------------------------
 
+# OPT-01: 算子入口硬剔除系统坐标与内部身份列（严禁进入伴随跳变、开关审计、摘要与账本）
+_SYSTEM_COORD_EXCLUDE_LOWER: frozenset[str] = frozenset(
+    {
+        "radio_slot",
+        "record_id",
+        "file_row_id",
+        "ts_epoch_ms",
+        "ts_rel_sec",
+        "sounding_round_id",
+        "wall_time_ms",
+        "wall_time_hms",
+        "radio_time_label",
+        "dataset_id",
+        "file_id",
+        "domain_id",
+        "segment_id",
+        "flow_status",
+        "csv_structure_status",
+        "role_arm",
+        "alias_label",
+        "cell_key",
+        "crnti",
+        "slot_in_frame",
+        "row_id",
+        "line_no",
+        "seq",
+        "index",
+    }
+)
+
+# OPT-12 / Gate E: 未映射列双层隔离契约声明
+_UNMAPPED_COMUTATION_NOTICE: str = (
+    "字典未登记物理定义，仅作原始异动线索，严禁根据英文缩写臆测其物理含义"
+)
+
 
 def _prune_columns_via_parquet_metadata(
     con: duckdb.DuckDBPyConnection,
@@ -3594,6 +3699,7 @@ def _prune_columns_via_parquet_metadata(
     catalog: Any,
     *,
     exclude_cols_lower: set[str],
+    source_type: str = "l1_srs",
 ) -> tuple[list[str], dict[str, Any]]:
     """0ms Parquet RowGroup Metadata 预裁剪：零数据页 I/O 剪除全空列、零方差常数列及 4 层非物理列。"""
     t_m0 = time.perf_counter()
@@ -3656,7 +3762,11 @@ def _prune_columns_via_parquet_metadata(
 
     surviving: list[str] = []
     for cname, dtype in all_cols.items():
-        if cname.lower() in exclude_cols_lower:
+        clow = cname.lower()
+        if clow in exclude_cols_lower or clow in _SYSTEM_COORD_EXCLUDE_LOWER:
+            pruned_non_physical += 1
+            continue
+        if catalog is not None and catalog.is_non_physical_field(cname, source_type):
             pruned_non_physical += 1
             continue
         if not _is_numeric_duckdb_type(dtype):
@@ -3707,6 +3817,75 @@ def exec_scan_t0_switches_and_comutations(
     limitations: list[str] = []
     claims: dict[str, ClaimableMetric] = {}
 
+    if _is_degenerate_anchor(anchor):
+        diag_reason = (
+            "当前锚点无有效单变点分界（changepoint_ts_ms 为空或 W_ref 与 W_anom 完全重合，"
+            "属于周期性帧内/时隙内突变或全窗平稳无突变体制），已跳过 t0 开关翻转与伴随跳变审计，"
+            "避免在 W_ref==W_anom 上产出 delta=0.0 与伪 INV-PHY-3 开关零翻转证伪结论。"
+        )
+        limitations.append(diag_reason)
+        return rt.register_artifact(
+            tool_name="stat_tool",
+            op="scan_t0_switches_and_comutations",
+            evidence_type=EvidenceType.METRIC_COUPLING,
+            grain=DrillLevel.RESOURCE,
+            coverage_status="complete",
+            query_fingerprint=qfp,
+            semantic_fingerprint=compute_semantic_fingerprint(
+                tool_name="stat_tool",
+                op="scan_t0_switches_and_comutations",
+                dataset_ids=dataset_ids,
+                metrics=[anchor.trigger_metric or "t0_comutations"],
+                evidence_type=EvidenceType.METRIC_COUPLING,
+                drill_level=DrillLevel.RESOURCE,
+                scope=scope,
+            ),
+            row_count=0,
+            brief_highlights=diag_reason,
+            summary_dict={
+                "op": "scan_t0_switches_and_comutations",
+                "skipped_degenerate_anchor": True,
+                "reason": "NO_CHANGEPOINT_ANCHOR",
+                "anchor": anchor.model_dump(),
+                "queried_entity_whitelist": _build_probe_entity_whitelist(anchor),
+                "static_switches_audit": [],
+                "passive_flags_audit": [],
+                "active_switch_flips_total": None,
+                "changed_static_switches": [],
+                "changed_passive_flags": [],
+                "metadata_pruning_stats": {},
+                "top_comutations": [],
+                "verified_comutations": [],
+                "unmapped_raw_leads": [],
+                "key_invariants": [],
+                "front_end_diagnostic_comutations": [],
+                "peer_ue_audit": {},
+                "physics_audit": {
+                    "INV-PHY-1_partial_resource_split": {
+                        "triggered": False,
+                        "degraded_resource_ids": [],
+                        "intact_resource_ids": [],
+                        "ni_degraded": False,
+                        "refutes_external_environment": False,
+                    },
+                    "INV-PHY-3_static_switches_zero_flip": {
+                        "triggered": False,
+                        "active_switch_flips_total": None,
+                        "changed_static_switches": [],
+                        "changed_passive_flags": [],
+                        "refutes_switch_change": False,
+                    },
+                    "INV-PHY-4_peer_ue_cooccurrence": {},
+                    "front_end_diagnostic_comutations": [],
+                    "both_refuted": False,
+                    "recommended_verdict": None,
+                },
+            },
+            claimable_metrics={},
+            limitations=limitations,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
     # 收集底层 Parquet 路径供 0ms 元数据预裁剪使用
     l1_main_paths: list[str] = []
     l2_main_paths: list[str] = []
@@ -3732,14 +3911,28 @@ def exec_scan_t0_switches_and_comutations(
         audit_cnt = _check_audit_row_count(con, meta)
         cov_status: Literal["complete", "partial"] = "partial" if audit_cnt > 0 else "complete"
 
-        view = "v_l1_srs_valid" if (meta.get("has_l1") and _view_exists(con, "v_l1_srs_valid")) else "v_l2_537_valid"
+        req_view_scan = str(params.get("view") or "").strip().lower()
+        if req_view_scan and _view_exists(con, req_view_scan):
+            view = req_view_scan
+        elif req_view_scan in ("l2", "l2_537", "v_l2_537_valid", "v_l2_537_tti") and _view_exists(con, "v_l2_537_valid"):
+            view = "v_l2_537_valid"
+        elif req_view_scan in ("l1", "l1_srs", "v_l1_srs_valid", "v_l1_srs_resource") and _view_exists(con, "v_l1_srs_valid"):
+            view = "v_l1_srs_valid"
+        else:
+            view = "v_l1_srs_valid" if (meta.get("has_l1") and _view_exists(con, "v_l1_srs_valid")) else "v_l2_537_valid"
         if not _view_exists(con, view):
             raise ValueError(f"scan_t0_switches_and_comutations 无可用视图（available={meta.get('available_views')}）")
         st = "l2_537" if "l2" in view else "l1_srs"
         pq_paths = l2_main_paths if st == "l2_537" else l1_main_paths
 
         all_cols = _describe_view_cols(con, view)
-        clean_where = validate_where_fragment(where_raw, view=view) if where_raw else "TRUE"
+        clean_where = _resolve_compatible_where_for_view(
+            con,
+            where_raw=where_raw,
+            target_view=view,
+            target_cols=all_cols,
+            anchor=anchor,
+        )
         w_ref, w_anom = _resolve_anchor_window_filters(con, view, all_cols, anchor, clean_where)
         ts_col = "ts_epoch_ms" if "ts_epoch_ms" in all_cols else ("radio_slot" if "radio_slot" in all_cols else "file_row_id")
 
@@ -3747,7 +3940,7 @@ def exec_scan_t0_switches_and_comutations(
         static_switch_cols: list[str] = []
         passive_flag_cols: list[str] = []
         for cname in all_cols:
-            if cname.lower() in {"dataset_id", "file_id", "cell_key", "crnti", "role_arm", "alias_label", "flow_status", "csv_structure_status", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label"}:
+            if cname.lower() in _SYSTEM_COORD_EXCLUDE_LOWER or rt.catalog.is_non_physical_field(cname, st):
                 continue
             crole = rt.catalog.get_metric_causal_role(cname, st)
             if crole == "STATIC_CONFIG_SWITCH":
@@ -3833,6 +4026,7 @@ def exec_scan_t0_switches_and_comutations(
             all_cols,
             rt.catalog,
             exclude_cols_lower=already_audited_lower,
+            source_type=st,
         )
         # 优先保留关键物理/诊断列，再补入其余活跃列（保证 4,186 列宽表下只投影百余活跃列）
         priority_cols: list[str] = []
@@ -3927,6 +4121,31 @@ def exec_scan_t0_switches_and_comutations(
         )
         top_comutations = comutations[:top_k]
 
+        # OPT-12 & Gate E: 置信度双层隔离输出（严格互斥的 verified_comutations vs unmapped_raw_leads）
+        verified_comutations: list[dict[str, Any]] = []
+        unmapped_raw_leads: list[dict[str, Any]] = []
+        for item in comutations:
+            st_u = str(item.get("status") or "").strip().upper()
+            eff_sz = round(abs(float(item.get("cliffs_delta") or 0.0)), 4)
+            if st_u in {"VERIFIED", "CODE_VERIFIED"}:
+                if len(verified_comutations) < top_k:
+                    v_item = dict(item)
+                    v_item["effect_size"] = eff_sz
+                    verified_comutations.append(v_item)
+            else:
+                if len(unmapped_raw_leads) < top_k:
+                    unmapped_raw_leads.append(
+                        {
+                            "column": item["column"],
+                            "val_before": item["val_before"],
+                            "val_after": item["val_after"],
+                            "before_to_after": f"{item['val_before']} -> {item['val_after']}",
+                            "delta": item["delta"],
+                            "effect_size": eff_sz,
+                            "notice": _UNMAPPED_COMUTATION_NOTICE,
+                        }
+                    )
+
         # 关键恒定不变量保留前 12 项（优先核心物理列）
         invariants.sort(key=lambda x: (1 if x["status"] in ("VERIFIED", "CODE_VERIFIED") else 0, x["n_ref"] + x["n_anom"]), reverse=True)
         key_invariants = invariants[:12]
@@ -3949,7 +4168,7 @@ def exec_scan_t0_switches_and_comutations(
             is_dbm_p = _detect_is_dbm(rt, probe_metric_for_peer, view, None)
             cell_filter = ""
             if anchor.cell_keys and "cell_key" in all_cols:
-                in_cells = ", ".join(f"'{c}'" for c in anchor.cell_keys)
+                in_cells = ", ".join("'" + str(c).replace("'", "''") + "'" for c in anchor.cell_keys)
                 cell_filter = f" AND CAST(cell_key AS VARCHAR) IN ({in_cells})"
             ref_peers = con.execute(
                 f"SELECT TRY_CAST(crnti AS BIGINT), TRY_CAST({pq_m} AS DOUBLE) FROM {view} WHERE ({w_ref}) {cell_filter} AND crnti IS NOT NULL AND {pq_m} IS NOT NULL"
@@ -4025,9 +4244,10 @@ def exec_scan_t0_switches_and_comutations(
                     else:
                         partial_res_intact.append(rid)
 
-        for item in top_comutations:
+        for item in comutations:
             if item["column"].lower() == "srsuenidb" and item["verdict"] == "DEGRADED":
                 ni_degraded = True
+                break
 
         refutes_switch = bool(active_switch_flips_total == 0)
         refutes_external_env = bool(partial_res_degraded and partial_res_intact and not ni_degraded)
@@ -4057,13 +4277,14 @@ def exec_scan_t0_switches_and_comutations(
         # 注册 Top 伴随跳变（含前后实测值与差值）及多用户共现率进真值账本，减少 Verifier 3.0 返工
         for item in top_comutations[:10]:
             col = item["column"]
-            zh = item["zh_name"]
+            is_verified_col = str(item.get("status") or "").upper() in {"VERIFIED", "CODE_VERIFIED"}
+            zh = item["zh_name"] if is_verified_col else f"{col}（未入典原始异动线索）"
             n_tot_c = item["n_ref"] + item["n_anom"]
             claims[f"comut.{col}.delta"] = _make_claim(
                 path=f"comut.{col}.delta",
                 value=item["delta"],
-                unit=item["diff_unit"],
-                label=f"{zh} 变点前后差值 ({item['verdict']})",
+                unit=item["diff_unit"] if is_verified_col else "",
+                label=f"{zh} 变点前后差值 ({item['verdict']})" if is_verified_col else f"{zh} 变点前后差值",
                 digest=digest,
                 sample_size=n_tot_c,
                 coverage_status=cov_status,
@@ -4072,7 +4293,7 @@ def exec_scan_t0_switches_and_comutations(
                 claims[f"comut.{col}.val_before"] = _make_claim(
                     path=f"comut.{col}.val_before",
                     value=item["val_before"],
-                    unit=item["unit"],
+                    unit=item["unit"] if is_verified_col else "",
                     label=f"{zh} 正常窗实测值",
                     digest=digest,
                     sample_size=item["n_ref"],
@@ -4081,7 +4302,7 @@ def exec_scan_t0_switches_and_comutations(
                 claims[f"comut.{col}.val_after"] = _make_claim(
                     path=f"comut.{col}.val_after",
                     value=item["val_after"],
-                    unit=item["unit"],
+                    unit=item["unit"] if is_verified_col else "",
                     label=f"{zh} 异常窗实测值",
                     digest=digest,
                     sample_size=item["n_anom"],
@@ -4154,8 +4375,20 @@ def exec_scan_t0_switches_and_comutations(
         f"主动配置开关翻转={active_switch_flips_total}次"
         + (f"（变动={changed_static_switches}）" if changed_static_switches else "（零翻转）"),
         f"元数据预裁剪 {pruning_stats['total_columns']}→{pruning_stats['scanned_active_columns']} 活跃列（剪除全空/常数 {pruning_stats['pruned_empty_or_constant']} 列，耗时 {pruning_stats['metadata_prune_ms']}ms）",
-        f"检出真实伴随跳变 {len(top_comutations)} 项",
+        f"检出真实伴随跳变 {len(top_comutations)} 项（已核实物理列 verified_comutations={len(verified_comutations)} 项 / 未入典原始线索 unmapped_raw_leads={len(unmapped_raw_leads)} 项）",
     ]
+    if unmapped_raw_leads:
+        unmapped_preview = ", ".join(
+            f"{x['column']}({x['before_to_after']})" for x in unmapped_raw_leads[:5]
+        )
+        hl_parts.append(
+            f"【未映射列隔离边界】unmapped_raw_leads=[{unmapped_preview}]：{_UNMAPPED_COMUTATION_NOTICE}"
+        )
+        limitations.append(
+            f"检出 {len(unmapped_raw_leads)} 个未入典伴随跳变列（unmapped_raw_leads: "
+            f"{', '.join(x['column'] for x in unmapped_raw_leads[:8])}），{_UNMAPPED_COMUTATION_NOTICE}；"
+            "物理机理归因请严格限定在 verified_comutations 范围内。"
+        )
     if both_refuted:
         hl_parts.append(
             "[MANDATORY BOTH_REFUTED] 物理一致性已同时证伪两项候选假设（开关零翻转且同频局部资源完好+底噪平稳）；"
@@ -4196,6 +4429,8 @@ def exec_scan_t0_switches_and_comutations(
             "changed_passive_flags": changed_passive_flags,
             "metadata_pruning_stats": pruning_stats,
             "top_comutations": top_comutations,
+            "verified_comutations": verified_comutations,
+            "unmapped_raw_leads": unmapped_raw_leads,
             "key_invariants": key_invariants,
             "front_end_diagnostic_comutations": front_end_comutations[:8],
             "peer_ue_audit": peer_ue_audit,

@@ -11,6 +11,11 @@ from ..agent.graph import SRSOrchestrator
 from ..config import load_settings
 from ..data.etl_l2_537 import attach_l2_537_to_dataset
 from ..data.etl_srs import ingest_dataset
+from ..knowledge.gap_report import (
+    generate_catalog_gap_report,
+    render_gap_report_markdown,
+    render_yaml_skeleton,
+)
 from ..knowledge.validator import validate_knowledge_assets
 from ..schemas import ChartType, ComputeStatsOp, DrillLevel, SessionDatasetMount, safe_json_dumps
 from ..tools.compute_stats import run_compute_stats
@@ -97,6 +102,28 @@ def main(argv: Iterable[str] | None = None) -> None:
 
     sub.add_parser("validate", help="运行知识资产与 Playbook 静态契约门禁")
 
+    p_gap = sub.add_parser(
+        "catalog-gap-report",
+        help="流式扫描 CSV/Parquet 输出活跃 UNMAPPED_FIELD 缺口报告及可选 YAML 填空骨架 (OPT-11a)",
+    )
+    p_gap.add_argument("csv_paths", nargs="+", help="一个或多个 CSV / Parquet 文件或目录路径")
+    p_gap.add_argument(
+        "--source-type",
+        type=_norm_lower,
+        choices=["l1_srs", "l2_537"],
+        default=None,
+        help="可选：显式指定数据源类型（默认自动识别 l1_srs / l2_537）",
+    )
+    p_gap.add_argument(
+        "--emit-yaml-skeleton",
+        action="store_true",
+        help="输出 100%% 通过 validator.py 校验的 YAML 字段填空骨架（含附录 A.1 角色指引）",
+    )
+    p_gap.add_argument("--output-json", default=None, help="可选：保存结构化 JSON 缺口报告路径")
+    p_gap.add_argument("--output-yaml", default=None, help="可选：保存 YAML 填空骨架的目标路径")
+    p_gap.add_argument("--output-md", default=None, help="可选：保存 Markdown 缺口报告路径")
+    p_gap.add_argument("--top-k", type=int, default=50, help="最多输出的活跃缺口列数（默认 50）")
+
     p_mt = sub.add_parser("eval-multiturn", help="运行 v6.2 多轮轨迹与故障注入闭环评测套件 (MT01~MT07)")
     p_mt.add_argument("--golden", default=None, help="可选：自定义 multi_turn_golden.jsonl 路径")
     p_mt.add_argument("--details", action="store_true", help="输出逐场景详细断言明细")
@@ -116,6 +143,23 @@ def main(argv: Iterable[str] | None = None) -> None:
     p_ho.add_argument("--force-rebuild", action="store_true", help="强制重建合成 Holdout CSV 与入库工作区缓存")
     p_ho.add_argument("--cache-dir", default=None, help="可选：自定义 Holdout 合成数据缓存目录")
 
+    p_v71 = sub.add_parser("eval-v71", help="运行 v7.1 Gate 7 分段因果、双模边界与四维问法扰动评测 (CE-01~CE-08)")
+    p_v71.add_argument("--mode", choices=["mock", "live"], default="mock", help="运行模式：mock（离线全链路自检）/ live（真实 LLM）")
+    p_v71.add_argument("--scenarios", default=None, help="可选：逗号分隔场景 ID 或 ALL（如 CE-01,CE-04,CE-08）")
+    p_v71.add_argument("--variants", default=None, help="可选：逗号分隔问法变体或 ALL（V1_DIRECT,V2_COLLOQUIAL,V3_MULTITURN,V4_TRAP）")
+    p_v71.add_argument("--max-cost-rmb", type=float, default=5.0, help="live 模式人民币成本硬熔断上限（默认 5.0）")
+    p_v71.add_argument(
+        "--effort",
+        type=_norm_upper,
+        choices=["STANDARD", "DEEP_DIVE"],
+        default="STANDARD",
+        help="推理与审计档位（STANDARD / DEEP_DIVE）",
+    )
+    p_v71.add_argument("--output-json", default=None, help="可选：保存完整 JSON 评测报告路径")
+    p_v71.add_argument("--output-md", default=None, help="可选：保存 Markdown 汇总报告路径")
+    p_v71.add_argument("--force-rebuild", action="store_true", help="强制重建合成 CSV 与入库工作区缓存")
+    p_v71.add_argument("--cache-dir", default=None, help="可选：自定义 Gate 7 合成数据缓存目录")
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     overrides: dict[str, object] = {}
     if args.cmd == "diagnose" and getattr(args, "playbook_only", False):
@@ -130,6 +174,38 @@ def main(argv: Iterable[str] | None = None) -> None:
                 print("  -", e)
             sys.exit(1)
         print("知识资产契约校验 100% 通过。")
+        return
+
+    if args.cmd == "catalog-gap-report":
+        want_yaml = bool(args.emit_yaml_skeleton or args.output_yaml)
+        report = generate_catalog_gap_report(
+            args.csv_paths,
+            assets_root=settings.knowledge_dir,
+            source_type=args.source_type,
+            top_k=args.top_k,
+            emit_yaml_skeleton=want_yaml,
+            threads=settings.duckdb_threads,
+            memory_limit=settings.duckdb_memory_limit,
+        )
+        yaml_text = str(report.get("yaml_skeleton") or "") if want_yaml else ""
+        if args.output_json:
+            out_jp = Path(args.output_json).expanduser().resolve()
+            out_jp.parent.mkdir(parents=True, exist_ok=True)
+            out_jp.write_text(safe_json_dumps(report, indent=2), encoding="utf-8")
+        if args.output_yaml:
+            out_yp = Path(args.output_yaml).expanduser().resolve()
+            out_yp.parent.mkdir(parents=True, exist_ok=True)
+            out_yp.write_text(yaml_text or render_yaml_skeleton(report), encoding="utf-8")
+        if args.output_md:
+            out_mp = Path(args.output_md).expanduser().resolve()
+            out_mp.parent.mkdir(parents=True, exist_ok=True)
+            out_mp.write_text(render_gap_report_markdown(report), encoding="utf-8")
+
+        if args.emit_yaml_skeleton and not args.output_yaml:
+            print(yaml_text, end="")
+        else:
+            stdout_payload = {k: v for k, v in report.items() if k != "yaml_skeleton"}
+            print(safe_json_dumps(stdout_payload, indent=2))
         return
 
     if args.cmd == "eval-multiturn":
@@ -192,6 +268,50 @@ def main(argv: Iterable[str] | None = None) -> None:
             holdout_argv.append("--force-rebuild")
 
         rc = int(mod.main(holdout_argv) or 0)
+        if rc != 0:
+            sys.exit(rc)
+        return
+
+    if args.cmd == "eval-v71":
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parents[3]
+        v71_script = repo_root / "evals" / "run_v71_causal_eval.py"
+        if not v71_script.exists():
+            print(f"未找到 v7.1 Gate 7 评测脚本: {v71_script}", file=sys.stderr)
+            sys.exit(1)
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        spec = importlib.util.spec_from_file_location("srs_run_v71_causal_eval", v71_script)
+        if spec is None or spec.loader is None:
+            print(f"无法加载 v7.1 Gate 7 评测模块: {v71_script}", file=sys.stderr)
+            sys.exit(1)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        v71_argv: list[str] = [
+            "--mode",
+            str(args.mode),
+            "--max-cost-rmb",
+            str(args.max_cost_rmb),
+            "--effort",
+            str(args.effort),
+        ]
+        if args.scenarios:
+            v71_argv.extend(["--scenarios", str(args.scenarios)])
+        if args.variants:
+            v71_argv.extend(["--variants", str(args.variants)])
+        if args.output_json:
+            v71_argv.extend(["--output-json", str(args.output_json)])
+        if args.output_md:
+            v71_argv.extend(["--output-md", str(args.output_md)])
+        if args.cache_dir:
+            v71_argv.extend(["--cache-dir", str(args.cache_dir)])
+        if args.force_rebuild:
+            v71_argv.append("--force-rebuild")
+
+        rc = int(mod.main(v71_argv) or 0)
         if rc != 0:
             sys.exit(rc)
         return

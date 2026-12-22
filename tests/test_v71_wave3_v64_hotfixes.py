@@ -212,14 +212,26 @@ def test_v65_chronological_before_after_auto_orientation_and_unordered_pair_safe
     ok_true = verify_natural_report_dual_ledger(
         "101_1 小区在 01:31:20 前后 TA 中位数从 17 上升至 52（增幅 35）。",
         claims,
+        queried_entities={"cell_key": ["101_1"], "wall_time_hms": ["01:31:20"]},
         auto_derived_deltas=deltas,
         question="随时间变化是怎么样的",
     )
     assert ok_true["is_valid"], f"True chronological prose wrongly flagged: {ok_true['diagnostics']}"
 
+    # V-73: empty buckets must reject unqueried/fabricated cell_key and timestamp
+    bad_empty_bucket = verify_natural_report_dual_ledger(
+        "999_9 小区在 23:59:59 前后 TA 中位数从 17 上升至 52（增幅 35）。",
+        claims,
+        queried_entities={},
+        auto_derived_deltas=deltas,
+        question="随时间变化是怎么样的",
+    )
+    assert not bad_empty_bucket["is_valid"]
+
     bad_inv = verify_natural_report_dual_ledger(
         "101_1 小区在 01:31:20 前后 TA 中位数从 52 下降至 17。",
         claims,
+        queried_entities={"cell_key": ["101_1"], "wall_time_hms": ["01:31:20"]},
         auto_derived_deltas=deltas,
         question="随时间变化是怎么样的",
     )
@@ -309,12 +321,13 @@ def test_v65_pseudo_unit_raw_stripped_and_om01_bt01_and_verifier_boundary_tuning
     )
     assert "| raw |" not in fb.rendered_markdown
 
-    # 2) BT-01: pure average-power query omits unrequested bimodal -85.0 p50 when linear mean -73.0 exists
+    # 2) V-73: Legitimate bimodal P50 is preserved alongside linear mean, while arithmetic dBm AVG is suppressed
     c_lin = _vc("c_lin", "usrRsrp 线性功率均值", -73.0, "dBm", "$.sql_rows[0].rf_dbm_mean_rsrp")
     c_p50 = _vc("c_p50", "usrRsrp 中位数(P50)", -85.0, "dBm", "$.sql_rows[0].rsrp_p50")
-    _, p_bt01 = _build_v70_synth_prompts(
+    c_arith = _vc("c_arith", "usrRsrp 算术平均(arith_mean)", -85.5, "dBm", "$.sql_rows[0].arith_mean_rsrp")
+    _, p_dbm = _build_v70_synth_prompts(
         question="计算全网用户的平均接收功率 usrRsrp",
-        claims=[c_lin, c_p50],
+        claims=[c_lin, c_p50, c_arith],
         premise_verdicts=[],
         summary_points=["线性功率均值 -73.0 dBm"],
         conclusion_kind="DESCRIPTIVE_OBSERVATION",
@@ -322,48 +335,57 @@ def test_v65_pseudo_unit_raw_stripped_and_om01_bt01_and_verifier_boundary_tuning
         domain_facts=[],
         next_mining_leads=[],
     )
-    vals_bt01 = [r["value"] for r in p_bt01["claim_table"]]
-    assert -73.0 in vals_bt01
-    assert -85.0 not in vals_bt01
+    vals_dbm = [r["value"] for r in p_dbm["claim_table"]]
+    assert -73.0 in vals_dbm
+    assert -85.0 in vals_dbm
+    assert -85.5 not in vals_dbm
 
-    # 3) OM-01: sub-threshold crnti 10006 stripped from claims, queried_entities, and summary_points
+    # 3) OPT-01 / Gate A: SQL HAVING/LIMIT self-description replaces post-hoc synthesizer OM-01 scrubbing;
+    # valid queried small-N slices stay out of ForbiddenTaintedValues while Redline C blocks unqueried CRNTIs.
+    from srs_agent.tools.drilldown_and_sql import extract_sql_scope_from_ast
+
+    sql_top3 = (
+        "SELECT crnti, COUNT(*) AS n, AVG(bler_pct) AS bler_pct "
+        "FROM v_l2_537_valid GROUP BY crnti HAVING COUNT(*) >= 20 ORDER BY bler_pct DESC LIMIT 3"
+    )
+    scope_meta = extract_sql_scope_from_ast(sql_top3)
+    assert scope_meta["has_having"] is True
+    assert "20" in str(scope_meta.get("having_expr") or "")
+    assert scope_meta["limit_n"] == 3
+
     reg_om01 = {
         "c0": ClaimableMetric(metric_path="$.sql_rows[0].bler_pct", value=34.2, unit="%", label="[CRNTI=10001] BLER", sample_size=50),
         "c1": ClaimableMetric(metric_path="$.sql_rows[1].bler_pct", value=29.8, unit="%", label="[CRNTI=10002] BLER", sample_size=40),
         "c2": ClaimableMetric(metric_path="$.sql_rows[2].bler_pct", value=25.0, unit="%", label="[CRNTI=10003] BLER", sample_size=30),
-        "c3": ClaimableMetric(metric_path="$.sql_rows[3].bler_pct", value=100.0, unit="%", label="[CRNTI=10006] BLER", sample_size=2),
     }
-    captured_payload: dict[str, Any] = {}
+    v_fab = verify_natural_report_dual_ledger(
+        "高误码用户包含 CRNTI=10001（34.2%）以及未查出的 CRNTI=99999。",
+        [
+            _vc("c0", "[CRNTI=10001] BLER", 34.2, "%", "$.sql_rows[0].bler_pct", sample_size=50),
+        ],
+        queried_entities={"crnti": [10001, 10002, 10003]},
+        question="找出 L2 537 中 BLER 最高的前 3 个 crnti（至少 20 次调度）",
+    )
+    assert not v_fab["is_valid"]
+    assert any(d["error_kind"] == "FABRICATED_ENTITY_ID" for d in v_fab["diagnostics"])
 
-    class _CaptureLLM:
-        is_live = True
-
-        def chat_json(self, *, system_prompt: str, user_prompt: str, **kwargs: Any) -> dict[str, Any]:
-            import json
-            captured_payload.update(json.loads(user_prompt))
-            return {
-                "report_markdown": "### 高误码用户\n- Top 3 为 10001（34.2%）、10002（29.8%）、10003（25.0%）。",
-                "chat_summary": "- Top 3 高误码用户为 10001（34.2%）、10002（29.8%）、10003（25.0%）。",
-            }
-
-    synthesize_v70_report(
+    # Clean Top-3 draft grounded in HAVING/LIMIT query passes with 0-LLM direct finalize
+    rep_top3 = synthesize_v70_report(
         {
             "analysis_id": "ana_om01",
             "question": "找出 L2 537 中 BLER 最高的前 3 个 crnti（至少 20 次调度）",
-            "assembled_context": {"queried_entity_whitelist": {"crnti": [10001, 10002, 10003, 10006]}},
+            "assembled_context": {"queried_entity_whitelist": {"crnti": [10001, 10002, 10003]}},
         },
-        llm_client=_CaptureLLM(),
+        llm_client=None,
         claim_registry=reg_om01,
         conclusion_proposal={
             "conclusion_kind": "DESCRIPTIVE_OBSERVATION",
-            "summary_points": [
-                "Top 3 达标用户为 10001/10002/10003",
-                "已排除样本不足 20 次的 10006",
-            ],
+            "summary_points": ["Top 3 达标用户为 10001/10002/10003"],
+            "draft_report_markdown": "### 高误码用户\n- Top 3 为 CRNTI=10001（34.2%）、10002（29.8%）、10003（25.0%）。",
+            "draft_chat_summary": "- Top 3 高误码用户为 10001（34.2%）、10002（29.8%）、10003（25.0%）。",
         },
     )
-    assert 10006 not in (captured_payload.get("queried_entities") or {}).get("crnti", [])
-    assert all("10006" not in s for s in captured_payload.get("summary_points", []))
+    assert "10001" in rep_top3.direct_answer and "10002" in rep_top3.direct_answer and "10003" in rep_top3.direct_answer
 
     # 4) Verifier Pass 2a exempts N < 10 boundary comparator and Pass 3b accepts 0.19 -> 0.2 rounding
     v_res = verify_natural_report_dual_ledger(

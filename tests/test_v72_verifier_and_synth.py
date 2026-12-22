@@ -249,18 +249,42 @@ def test_v72_verifier3_pass3b_entity_bucket_targeted_formatting_hint() -> None:
 
 
 def test_v72_verifier3_safe_protocol_ci_pvalue_alpha_and_nr_constants() -> None:
-    claims = [_mk_claim("c1", 2.45, "dB", label="均值差")]
+    claims_with_p = [
+        _mk_claim("c1", 2.45, "dB", label="均值差"),
+        _mk_claim("c_p", 0.0002, "", label="Mann-Whitney P 值", metric_path="compare.mw_p"),
+    ]
     ok_text = (
         "均值差为 +2.45 dB（95% Bootstrap CI 显著，95% CI 不跨零，MW p < 0.001，p < 0.05，α=0.05）。"
         "按 3GPP 协议每帧 20 个时隙、10 ms 无线帧、0.5 ms 时隙及每时隙 14 个符号与 mod-1024 回绕口径对齐。"
     )
-    res_ok = verify_natural_report_dual_ledger(ok_text, claims, question="对比 A/B 增益")
+    res_ok = verify_natural_report_dual_ledger(ok_text, claims_with_p, question="对比 A/B 增益")
     assert res_ok["is_valid"], f"Unexpected violations: {res_ok['errors']}"
+
+    # V-73: p < 0.05 MUST FAIL when no p-value claim exists in ledger
+    claims_no_p = [_mk_claim("c1", 2.45, "dB", label="均值差")]
+    res_no_p = verify_natural_report_dual_ledger(
+        "均值差为 +2.45 dB（p < 0.05）。",
+        claims_no_p,
+        question="对比 A/B 增益",
+    )
+    assert not res_no_p["is_valid"]
+
+    # V-73: p < 0.05 MUST FAIL when ledger mw_p >= 0.05
+    claims_nonsig_p = [
+        _mk_claim("c1", 2.45, "dB", label="均值差"),
+        _mk_claim("c_p", 0.42, "", label="Mann-Whitney P 值", metric_path="compare.mw_p"),
+    ]
+    res_nonsig = verify_natural_report_dual_ledger(
+        "均值差为 +2.45 dB（MW p < 0.05）。",
+        claims_nonsig_p,
+        question="对比 A/B 增益",
+    )
+    assert not res_nonsig["is_valid"]
 
     # Bare "10 ms" latency without NR frame context must STILL fail when not in ledger
     res_bad_ms = verify_natural_report_dual_ledger(
         "均值差 2.45 dB，时延为 10 ms。",
-        claims,
+        claims_with_p,
         question="对比 A/B 增益",
     )
     assert not res_bad_ms["is_valid"]
@@ -409,7 +433,17 @@ def test_v72_bt10_no_pink_elephant_filtered_entities_and_forbidden_coord_guard()
     assert not v_leak["is_valid"]
     assert any(d["error_kind"] == "FORBIDDEN_COORDINATE_COL" for d in v_leak["diagnostics"])
 
-    # 3) Full synthesize_v70_report with co_moving_causal_scan repairs & sanitizes radio_slot
+    # 3) OPT-01 / Gate A: coordinate exclusion happens cleanly at operator entry via catalog.is_non_physical_field()
+    # (no post-synth regex coordinate scrubbing in synthesizer.py!)
+    from pathlib import Path
+    from srs_agent.knowledge.catalog import KnowledgeCatalog
+
+    cat = KnowledgeCatalog(Path(__file__).resolve().parents[1] / "knowledge_assets")
+    for coord_col in ("radio_slot", "record_id", "ts_epoch_ms", "sounding_round_id", "frmNum"):
+        assert cat.is_non_physical_field(coord_col), f"Coordinate column {coord_col!r} must be excluded at source"
+    for phys_col in ("taValue", "usrRsrp", "preSinr"):
+        assert not cat.is_non_physical_field(phys_col), f"Physical column {phys_col!r} must stay eligible"
+
     cm_art = _mk_artifact(
         "art_bt10",
         tool_name="run_stat_tool",
@@ -417,7 +451,7 @@ def test_v72_bt10_no_pink_elephant_filtered_entities_and_forbidden_coord_guard()
         level=DrillLevel.WINDOW,
         summary_dict={
             "op": "co_moving_causal_scan",
-            "excluded_coordinate_cols": ["radio_slot", "record_id", "frmNum", "crnti"],
+            "top_correlated": [{"column": "taValue", "r": -0.89}],
         },
         claimable_metrics={
             "comut.taValue.r": ClaimableMetric(
@@ -431,7 +465,7 @@ def test_v72_bt10_no_pink_elephant_filtered_entities_and_forbidden_coord_guard()
         },
     )
 
-    class _LeakyThenCleanLLM:
+    class _CleanPhysicalOnlyLLM:
         is_live = True
 
         def __init__(self) -> None:
@@ -439,17 +473,12 @@ def test_v72_bt10_no_pink_elephant_filtered_entities_and_forbidden_coord_guard()
 
         def chat_json(self, *, system_prompt: str, user_prompt: str, **kwargs: Any) -> dict[str, Any]:
             self.calls += 1
-            if self.calls == 1:
-                return {
-                    "report_markdown": "### 共变扫描结论\n- 已排除 radio_slot 与 record_id，核心驱动指标为 taValue（r=-0.89）。",
-                    "chat_summary": "- 排除 radio_slot 后，taValue 相关系数 -0.89。",
-                }
             return {
-                "report_markdown": "### 共变扫描结论\n- 已自动剔除非物理纯坐标索引列，核心驱动物理指标为 taValue（r=-0.89）。",
-                "chat_summary": "- 已剔除纯坐标索引列，核心物理驱动指标为 taValue（r=-0.89）。",
+                "report_markdown": "### 共变扫描结论\n- 核心驱动物理指标为 taValue（r=-0.89，样本量 120 条）。",
+                "chat_summary": "- 核心物理驱动指标为 taValue（r=-0.89）。",
             }
 
-    llm = _LeakyThenCleanLLM()
+    llm = _CleanPhysicalOnlyLLM()
     rep = synthesize_v70_report(
         {
             "analysis_id": "ana_bt10",
@@ -461,14 +490,13 @@ def test_v72_bt10_no_pink_elephant_filtered_entities_and_forbidden_coord_guard()
         artifacts=[cm_art],
         conclusion_proposal=ConclusionProposal(
             conclusion_kind=ConclusionKind.CAUSAL_ATTRIBUTION,
-            summary_points=["已剔除 radio_slot，taValue 相关性 -0.89。"],
+            summary_points=["taValue 相关性 -0.89。"],
         ),
     )
-    assert llm.calls == 2
+    assert llm.calls == 1
     assert "radio_slot" not in rep.direct_answer.lower()
-    assert "radio_slot" not in rep.chat_summary.lower()
-    assert "radio_slot" not in rep.rendered_markdown.lower()
     assert "record_id" not in rep.rendered_markdown.lower()
+    assert "-0.89" in rep.rendered_markdown
 
 
 def test_v72_zero_llm_chat_summary_repair_when_report_ok() -> None:
@@ -709,7 +737,7 @@ def test_v72_critic_gate_single_dataset_causal_attribution_no_false_inv3() -> No
     assert gate_probe["verdict"] == "PASS", f"Unexpected gate failure: {gate_probe}"
     assert "INV-3" not in gate_probe["triggered_rules"]
 
-    # 2) Single-dataset CAUSAL_ATTRIBUTION with grouped SQL (GROUP BY crnti) -> PASS
+    # 2) V-73: Single-dataset CAUSAL_ATTRIBUTION with arbitrary grouped SQL (GROUP BY crnti) MUST fire INV-3
     st_single_sql = {
         **st_single_probe,
         "artifacts": [
@@ -724,7 +752,8 @@ def test_v72_critic_gate_single_dataset_causal_attribution_no_false_inv3() -> No
             }
         ],
     }
-    assert _check_inv3_confounder_audit(st_single_sql, st_single_sql["artifacts"], st_single_sql["conclusion_proposal"]) is None
+    err_sql = _check_inv3_confounder_audit(st_single_sql, st_single_sql["artifacts"], st_single_sql["conclusion_proposal"])
+    assert err_sql is not None and "INV-3" in err_sql
 
     # 3) Dual-arm A/B CAUSAL_ATTRIBUTION without audit_confounders -> MUST STILL FIRE INV-3!
     st_dual_arm = {

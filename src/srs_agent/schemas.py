@@ -1225,12 +1225,40 @@ class InputInterpretationResult(BaseModel):
 
 
 class ConclusionProposal(BaseModel):
-    """investigator_agent 收口时提交给 Node 4 anti_bias_gate 的结构化提案。"""
+    """investigator_agent 收口时提交给 Node 4 anti_bias_gate 的结构化提案（v7.2 查-思-写一体单脑契约）。"""
 
     conclusion_kind: ConclusionKind = ConclusionKind.DESCRIPTIVE_OBSERVATION
     summary_points: list[str] = Field(default_factory=list)
     premise_verdicts: list[PremiseVerdict] = Field(default_factory=list)
     memory_facts_to_upsert: list[DomainFact] = Field(default_factory=list)
     next_mining_leads: list[dict[str, str]] = Field(default_factory=list)
+    # v7.2 OPT-04: 结构化四段因果诊断骨架 + 查思写一体草稿（默认空，100% 向下兼容）
+    phenomenon_and_scope: str = ""
+    causal_chain_steps: list[str] = Field(default_factory=list)
+    eliminated_hypotheses: list[str] = Field(default_factory=list)
+    companion_leads_and_boundary: str = ""
+    draft_report_markdown: str = ""
+    draft_chat_summary: str = ""
+
+
+class TurnMetrics(BaseModel):
+    """v7.2 单轮遥测指标契约（拆分 investigator_llm_calls 与 synthesizer_repair_llm_calls）。"""
+
+    total_steps: int = 0
+    reused_artifact_cnt: int = 0
+    cache_hits: int = 0
+    gate_loopbacks: int = 0
+    verifier_repairs: int = 0
+    llm_calls: int = 0
+    investigator_llm_calls: int = 0
+    synthesizer_repair_llm_calls: int = 0
+    synthesizer_direct_finalize: bool = False
+    surgical_degradation_applied: bool = False
+    llm_tokens_in: int = 0
+    llm_tokens_out: int = 0
+    prompt_cache_hit_tokens: int = 0
+    effort_tier: str = "STANDARD"
+    execution_track: str = "v70_codeagent"
+    latency_ms: float = 0.0
 
 

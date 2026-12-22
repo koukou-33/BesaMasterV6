@@ -493,7 +493,7 @@ def _detect_unmapped_auto_sentinels(
     catalog: Any | None,
     cancel_token: Any | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """对数值物理测量列（含 UNMAPPED_FIELD 与已标注但漏标某 16/32-bit 占位值的列）执行 >=16-bit 硬件边界极值补漏探测（绝不误杀 -1 或 255，且绝不重复报告 existing_sentinels）。"""
+    """对 UNMAPPED_FIELD 残余列（以及尚未声明哨兵的空 sentinels 物理列）执行 >=16-bit 硬件边界极值补漏探测（绝不触碰 CODE_VERIFIED 或已声明显式哨兵的列，绝不误杀 -1 或 255）。"""
     eff_catalog = catalog if catalog is not None else _get_default_catalog()
     cols_set = {c for c, _ in schema}
     fields_map: dict[str, Any] = {}
@@ -512,6 +512,10 @@ def _detect_unmapped_auto_sentinels(
         c_low = col.lower()
         if c_low in _AUTO_SENTINEL_SKIP_COLS_LOWER or c_low.endswith("_is_filled") or _TLV_LEN_RE.match(col):
             continue
+        ex_set: set[float] = set()
+        for sv in existing_sentinels.get(col) or []:
+            if isinstance(sv, (int, float)) and math.isfinite(float(sv)):
+                ex_set.add(float(sv))
         if eff_catalog is not None:
             meta_f = fields_map.get(col)
             if meta_f is None and "[" in col:
@@ -524,10 +528,14 @@ def _detect_unmapped_auto_sentinels(
                 notes = str(meta_f.get("notes") or "").upper()
                 if "[NON_PHYSICAL_METADATA" in notes or role in _AUTO_SENTINEL_SKIP_ROLES:
                     continue
-        ex_set: set[float] = set()
-        for sv in existing_sentinels.get(col) or []:
-            if isinstance(sv, (int, float)) and math.isfinite(float(sv)):
-                ex_set.add(float(sv))
+                status = str(meta_f.get("status") or "").strip().upper()
+                # CODE_VERIFIED 列已由源码核实哨兵边界，严禁启发式覆写；
+                # VERIFIED 且已显式声明 sentinels 的列亦跳过，仅保留 UNMAPPED_FIELD 与 sentinels 为空的残余补漏。
+                if status == "CODE_VERIFIED":
+                    continue
+                declared_s = meta_f.get("sentinels") or []
+                if status != "UNMAPPED_FIELD" and (bool(declared_s) or bool(ex_set)):
+                    continue
         unchecked = [s for s in _AUTO_SENTINEL_CANDIDATES if float(s) not in ex_set]
         if not unchecked:
             continue
@@ -809,6 +817,7 @@ def _build_l1_sounding_round_sql(
     merged_sentinels: dict[str, list[Any]],
     scale_offset_map: dict[str, tuple[float, float, str]],
     active_bf_cols: list[str],
+    default_scs_khz: int = 30,
 ) -> tuple[str, list[str]]:
     """构造 v_l1_ue_sounding_round 的窄列投影聚合 SQL（每轮发严格 1 行 + 同 (bwpId, freqUserRbNum) 跨 Resource 防稀释极差）。"""
     cols_set = set(cols)
@@ -835,6 +844,9 @@ def _build_l1_sounding_round_sql(
 
     has_sr_id = "sounding_round_id" in cols_set
     has_res_id = "resourceId" in cols_set
+    has_scs_col = "scs_khz" in cols_set
+    eff_default_scs = max(15, int(default_scs_khz or 30))
+    default_period_slots = 40 * max(1, eff_default_scs // 15)
     ord_col = "src.file_row_id" if "file_row_id" in cols_set else (
         "src.record_id" if "record_id" in cols_set else "ROW_NUMBER() OVER ()"
     )
@@ -849,23 +861,46 @@ def _build_l1_sounding_round_sql(
         sr_from = "__sr_base"
         sr_col_expr = "TRY_CAST(src.sounding_round_id AS BIGINT) AS sounding_round_id"
     else:
-        # 兼容 Wave 1 上线前未物化 sounding_round_id 的存量 Parquet（零 BinderException）
-        sr_col_expr = f"CAST(NULL AS BIGINT) AS __sr_placeholder, {slot_ord} AS __slot_ord, TRY_CAST({ord_col} AS BIGINT) AS __row_ord"
+        # 兼容 Wave 1 上线前未物化 sounding_round_id 的存量 Parquet（零 BinderException），按 scs_khz 动态缩放 srs_period_slots
+        scs_sel_part = (
+            f", COALESCE(TRY_CAST(src.scs_khz AS INTEGER), {eff_default_scs}) AS __scs_khz"
+            if has_scs_col
+            else ""
+        )
+        sr_col_expr = (
+            f"CAST(NULL AS BIGINT) AS __sr_placeholder, {slot_ord} AS __slot_ord, "
+            f"TRY_CAST({ord_col} AS BIGINT) AS __row_ord{scs_sel_part}"
+        )
+        period_thresh_sql = (
+            "(40 * GREATEST(1, CAST(FLOOR(__scs_khz / 15) AS BIGINT)))"
+            if has_scs_col
+            else str(default_period_slots)
+        )
+        excl_cols = (
+            "__sr_placeholder, __slot_ord, __row_ord, __scs_khz, __gap_flag"
+            if has_scs_col
+            else "__sr_placeholder, __slot_ord, __row_ord, __gap_flag"
+        )
+        excl_cols_no_res = (
+            "__sr_placeholder, __slot_ord, __row_ord, __scs_khz"
+            if has_scs_col
+            else "__sr_placeholder, __slot_ord, __row_ord"
+        )
         if has_res_id:
-            sr_fallback_cte = """,
+            sr_fallback_cte = f""",
     __sr_step AS (
         SELECT
             *,
             CASE
                 WHEN __slot_ord - LAG(__slot_ord) OVER (
                     PARTITION BY dataset_id, cell_key, crnti ORDER BY __slot_ord, __row_ord
-                ) > 80 THEN 1 ELSE 0
+                ) > {period_thresh_sql} THEN 1 ELSE 0
             END AS __gap_flag
         FROM __sr_base
     ),
     __sr_ready AS (
         SELECT
-            * EXCLUDE (__sr_placeholder, __slot_ord, __row_ord, __gap_flag),
+            * EXCLUDE ({excl_cols}),
             CAST(
                 SUM(__gap_flag) OVER (
                     PARTITION BY dataset_id, cell_key, crnti ORDER BY __slot_ord, __row_ord
@@ -878,10 +913,10 @@ def _build_l1_sounding_round_sql(
         FROM __sr_step
     )"""
         else:
-            sr_fallback_cte = """,
+            sr_fallback_cte = f""",
     __sr_ready AS (
         SELECT
-            * EXCLUDE (__sr_placeholder, __slot_ord, __row_ord),
+            * EXCLUDE ({excl_cols_no_res}),
             CAST(
                 DENSE_RANK() OVER (
                     PARTITION BY dataset_id, cell_key, crnti ORDER BY __slot_ord
@@ -1695,6 +1730,7 @@ def open_session_duckdb(
                 "where_sql": "src.flow_status != 'VALID_FLOW' OR src.csv_structure_status != 'COMPLETE'",
             }
 
+            sr_default_scs = resolve_session_scs_khz(db, None, dataset_ids, None)
             sr_sql, sr_cols = _build_l1_sounding_round_sql(
                 read_src_sql=read_src_sql,
                 cols=cols,
@@ -1704,6 +1740,7 @@ def open_session_duckdb(
                 merged_sentinels=merged_sentinels,
                 scale_offset_map=col_scales,
                 active_bf_cols=active_bf_cols,
+                default_scs_khz=sr_default_scs,
             )
             meta["_view_recipes"]["v_l1_ue_sounding_round"] = {
                 "read_src_sql": read_src_sql,
@@ -1934,7 +1971,14 @@ def open_session_duckdb(
                 "srsUeNiDb",
                 "preSinr",
                 "postSinrPerUe[0]",
+                "postSinrPerUe[1]",
+                "postSinrPerUe[2]",
+                "postSinrPerUe[3]",
                 "instBfSinrGain[0]",
+                "instBfSinrGain[1]",
+                "instBfSinrGain[2]",
+                "instBfSinrGain[3]",
+                "bfgain_stream_spread_db",
                 "codeUsrSpfFlag",
                 "taValue",
                 "ueLayerNum",
@@ -2093,7 +2137,34 @@ def resolve_session_scs_khz(
     dataset_ids: list[str] | tuple[str, ...] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> int:
-    """统一解析当前会话/数据集的子载波间隔 SCS (kHz)：优先读 DuckDB 视图 scs_khz，其次读 meta/MetadataDB，缺省 30。"""
+    """统一解析当前会话/数据集的子载波间隔 SCS (kHz)：
+    当传入具体 dataset_ids（例如混频 SCS A/B 中的单臂 [did]）时，优先按目标 dataset_id 从 MetadataDB / DuckDB 视图解析，
+    再回退全局 meta['scs_khz'] 与未过滤 DuckDB 视图，缺省 30。
+    """
+    ds_list = [str(d) for d in (dataset_ids or []) if d]
+    if ds_list:
+        if db is not None:
+            for did in ds_list:
+                try:
+                    ds_obj = db.get_dataset(did)
+                    if ds_obj is not None and getattr(ds_obj, "scs_khz", None):
+                        v = int(ds_obj.scs_khz)
+                        if v >= 15:
+                            return v
+                except Exception:
+                    continue
+        if con is not None:
+            in_lits = ", ".join("'" + did.replace("'", "''") + "'" for did in ds_list)
+            for view_name in ("v_l1_srs_valid", "v_l1_srs_raw", "v_l2_537_valid"):
+                try:
+                    row = con.execute(
+                        f"SELECT TRY_CAST(scs_khz AS INTEGER) FROM {view_name} "
+                        f"WHERE dataset_id IN ({in_lits}) AND scs_khz IS NOT NULL LIMIT 1"
+                    ).fetchone()
+                    if row and row[0] is not None and int(row[0]) >= 15:
+                        return int(row[0])
+                except Exception:
+                    continue
     if meta and meta.get("scs_khz"):
         try:
             v = int(meta["scs_khz"])
@@ -2109,16 +2180,6 @@ def resolve_session_scs_khz(
                 ).fetchone()
                 if row and row[0] is not None and int(row[0]) >= 15:
                     return int(row[0])
-            except Exception:
-                continue
-    if db is not None and dataset_ids:
-        for did in dataset_ids:
-            try:
-                ds_obj = db.get_dataset(str(did))
-                if ds_obj is not None and getattr(ds_obj, "scs_khz", None):
-                    v = int(ds_obj.scs_khz)
-                    if v >= 15:
-                        return v
             except Exception:
                 continue
     return 30

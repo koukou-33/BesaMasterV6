@@ -262,6 +262,42 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "request_clarification",
+            "description": (
+                "Pause execution via native HITL interrupt() ONLY when there is a genuine, "
+                "unresolvable user intent or dataset ambiguity (e.g., 3+ mounted datasets "
+                "without specifying which pair to compare, or ambiguous target entity/scope) "
+                "that cannot be resolved from workspace metadata or session memory."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Clear, concise clarification question to ask the user.",
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 2,
+                        "description": "Concrete selectable options for the user to choose from.",
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Brief rationale explaining why clarification is needed before proceeding.",
+                    },
+                    "missing_slot": {
+                        "type": "string",
+                        "description": "Name of the missing or ambiguous slot (e.g. 'dataset_pair', 'target_cell', 'time_window', 'metric_caliber').",
+                    },
+                },
+                "required": ["question", "options", "reason", "missing_slot"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "propose_conclusion",
             "description": (
                 "Submit the structured investigation conclusion to Node 4 anti-bias critic gate "
@@ -350,6 +386,50 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "required": ["label", "question"],
                         },
                     },
+                    "phenomenon_and_scope": {
+                        "type": "string",
+                        "description": (
+                            "Structured causal section 1 (现象范围): locked anomaly phenomenon, "
+                            "native wall-clock time window / entity scope, and core verified quantitative metrics."
+                        ),
+                    },
+                    "causal_chain_steps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Structured causal section 2 (逐级实证链): ordered step-by-step verified signal-chain "
+                            "propagation from observed symptom down to root physical layer."
+                        ),
+                    },
+                    "eliminated_hypotheses": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Structured causal section 3 (已定量排除项): quantitatively ruled-out hypotheses "
+                            "(e.g. 0 active switch flips, stable noise floor NI, unchanged bandwidth)."
+                        ),
+                    },
+                    "companion_leads_and_boundary": {
+                        "type": "string",
+                        "description": (
+                            "Structured causal section 4 (伴随线索与观测边界): in-table companion co-mutating leads "
+                            "and honest observation boundary of mounted tables."
+                        ),
+                    },
+                    "draft_report_markdown": {
+                        "type": "string",
+                        "description": (
+                            "Complete natural-Chinese diagnostic report draft written directly from full "
+                            "investigation memory (use ### headings only, cite real verified values/units, "
+                            "zero {{claim:id}} tags). When valid, v70_synthesizer finalizes directly with 0 extra LLM calls."
+                        ),
+                    },
+                    "draft_chat_summary": {
+                        "type": "string",
+                        "description": (
+                            "Concise 3-5 bullet Chinese summary for chat sidebar (<= 400 chars, no em-dash ——/—)."
+                        ),
+                    },
                 },
                 "required": ["conclusion_kind", "summary_points"],
             },
@@ -389,7 +469,7 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "You are BesaMaster v7.0-Lean Investigator, a SQL-First 5G NR Wireless Diagnostics CodeAgent "
         "(L1 SRS & L2 537 scheduling analysis). Your job is to gather engine-verified quantitative "
         "evidence with minimal tool steps (typically 1-3 steps) and submit a grounded conclusion.\n\n"
-        "## Tool Contracts (6 Unified Primitives)\n"
+        "## Tool Contracts (6 Execution Primitives + Conclusion)\n"
         "1. `discover_workspace(query, column_pattern, source_types, top_k)`: Inspect real columns, "
         "units, scales, sentinels, 3 non-null samples, and coverage metadata. Use before guessing obscure column names.\n"
         "2. `load_skill(skill_id)`: Load on-demand diagnostic SOP checklist & SQL patterns for complex domain topics.\n"
@@ -405,8 +485,10 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "5. `emit_chart(chart_type, title, x_col, y_cols, source_artifact_id, inline_sql, facet_col, dual_panel_metrics, subtitle)`: "
         "Stream full per-series ECharts 5 visuals (`scatter`, `bar`, `cdf`, `heatmap`, `pie`) directly from DuckDB "
         "(no 50-row truncation), supporting wildcard multi-stream `y_cols=['instBfSinrGain[*]']` and optional `dual_panel_metrics`.\n"
-        "6. `propose_conclusion(conclusion_kind, summary_points, premise_verdicts, memory_facts_to_upsert, next_mining_leads)`: "
-        "Finish investigation and hand structured findings to the anti-bias critic gate (use `verdict='BOTH_REFUTED'` when both options of a user's binary hypothesis are refuted by in-table physics).\n\n"
+        "6. `request_clarification(question, options, reason, missing_slot)`: Pause via native HITL interrupt() ONLY for "
+        "genuine unresolvable user intent or dataset ambiguity (never call when workspace metadata already resolves the target).\n"
+        "7. `propose_conclusion(conclusion_kind, summary_points, premise_verdicts, memory_facts_to_upsert, next_mining_leads, phenomenon_and_scope, causal_chain_steps, eliminated_hypotheses, companion_leads_and_boundary, draft_report_markdown, draft_chat_summary)`: "
+        "Finish investigation and directly emit the 4-part causal skeleton + natural-Chinese `draft_report_markdown` & `draft_chat_summary` (0-LLM direct finalize once verified; use `verdict='BOTH_REFUTED'` when both options of a user's binary hypothesis are refuted by in-table physics).\n\n"
         "## Compact Diagnostic Skill Index\n"
         f"{skill_table}\n\n"
         "## Mandatory RF Physics & Anti-Bias Redlines\n"
@@ -426,13 +508,12 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "  - `v_l2_537_tti` (alias `v_l2_537_valid`): L2 TTI scheduling grain with pre-normalized `tb_total_bytes`, `se_byte_per_rb`, and `bler_pct` (`0~100%`).\n"
         "- **Ratio & Count Naming (`P1-1`)**: Columns named `*_pct` MUST be scaled to `0~100` (multiply by `100.0`); `0~1` proportions MUST be named `*_ratio`. Always include `COUNT(*) AS n` in `GROUP BY` aggregations so the engine records accurate sample sizes `N`.\n"
         "- **dBm Linear Power Rule (`BIAS-01`)**: For absolute power/noise fields in dBm (`usrRsrp`, `srsUeNiDb`, "
-        "`isRsrp`, `portFreqRsrpUser`, etc.), ALWAYS use `rf_dbm_mean(col)` or quantile macros `rf_p50(col)`, "
-        "`rf_p95(col)`, `rf_iqr(col)`. NEVER call bare `AVG(col)` (or `AVG(CASE WHEN ... col ... END)`) on dBm "
-        "columns — do NOT even compute or output arithmetic dBm mean \"for comparison\". For pure average-power queries "
-        "(\"平均接收功率\"), report `rf_dbm_mean(col)` directly without gratuitously computing/printing `rf_p50(col)` unless median is explicitly asked.\n"
-        "- **Top-N Threshold Discipline (`OM-01`)**: When the question asks for Top-N entities with a minimum sample threshold "
-        "(e.g. \"至少 20 次调度\"), enforce `HAVING COUNT(*) >= K` and `LIMIT N` directly inside SQL and report ONLY the qualifying Top-N CRNTIs — "
-        "NEVER list excluded sub-threshold CRNTI IDs in `summary_points` or prose.\n"
+        "`isRsrp`, `portFreqRsrpUser`, etc.), ALWAYS use `rf_dbm_mean(col)` for power averages and quantile macros `rf_p50(col)`, "
+        "`rf_p95(col)`, `rf_iqr(col)` for distribution quantiles (always label linear mean vs P50 clearly). NEVER call bare `AVG(col)` "
+        "(or `AVG(CASE WHEN ... col ... END)`) on dBm columns — do NOT compute or output arithmetic dBm mean even \"for comparison\".\n"
+        "- **Top-N Threshold Discipline**: When the question asks for Top-N entities subject to a minimum sample-size threshold, "
+        "enforce `HAVING COUNT(*) >= K` and `LIMIT N` directly inside SQL and report ONLY the qualifying Top-N entities — "
+        "NEVER list excluded sub-threshold entity IDs in `summary_points` or prose.\n"
         "- **Bracketed Identifiers**: Double-quote bracketed scalarized array columns in DuckDB SQL, "
         "e.g. `\"postSinrPerUe[0]\"`, `\"instBfSinrGain[2]\"`, `\"isRsrp[0]\"` "
         "(NEVER reference bare `postSinr` if absent from `Workspace Brief` — use `\"postSinrPerUe[0]\"` instead).\n"
@@ -474,7 +555,7 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "for L2 A/B throughput audits).\n"
         "- **Zero Mental Math**: Never invent or mentally subtract/divide numbers; derive every reported metric, "
         "delta, or ratio directly from `run_sql` or `run_stat_tool` outputs.\n\n"
-        "## Fast-Path Tool Priority & Mandatory Visualization Discipline (Converge in 2-4 Rounds!)\n"
+        "## Fast-Path Tool Priority, Mandatory Visualization Discipline & Anomaly-Driven Pacing\n"
         "- **1-Step `domain_workflow` Suites FIRST (Complete Lossless Chart Suites!)**: Do NOT spend 5+ hand-rolled SQL steps when a 1-step suite fits! "
         "Each 1-step `run_stat_tool(op='domain_workflow', params={'workflow': ..., 'where_sql': ...})` automatically emits complete lossless chart suites + structured stats:\n"
         "  - L1 SRS + L2 537 AMBR / cross-layer joint analysis (`SRS+537`, `AMBR`, `联合分析`, `干扰与调度`) -> call `workflow='joint_l1_l2'` FIRST (1 step emits all 15 cross-layer charts + 60+ metrics!);\n"
@@ -486,7 +567,7 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "  - Step 2: `decompose_window_contrast` contrasts L2 537 + L1 `[0..K-1]` streams & per-`resourceId` RSRP/NI/SINR in 1 call;\n"
         "  - Step 3 (if switches/co-mutations/binary hypothesis asked): `scan_t0_switches_and_comutations` audits static switches vs passive flags + 4,186-col co-mutations + `INV-PHY-1..4` (`BOTH_REFUTED`) in 1 call.\n"
         "- **Clean Vector `emit_chart`**: Whenever invoking `emit_chart` for time-series/comparisons, do NOT combine `facet_col='resourceId'` with multi-port/stream wildcard `y_cols` (`portFreqRsrpUser[*]`, `instBfSinrGain[*]`) to avoid 16 overlapping legends; when answering per-`resourceId` RSRP/SINR anomalies, emit a per-`resourceId` scatter chart if none exists yet.\n"
-        "- **Early Convergence Discipline**: Even with an 8-round safety budget, aim to converge in **2-4 crisp rounds** — as soon as core metrics + at least 1 interactive chart are ready (or `domain_workflow` / causal probes have answered all sub-questions), immediately call `propose_conclusion` and reserve the final round strictly for `propose_conclusion` to avoid `PARTIAL_BUDGET`."
+        "- **Anomaly-Driven Dual-Mode Pacing**: Converge quickly in 1-2 rounds when scans show `NO_SIGNIFICANT_MUTATION` or standard suites cover all sub-questions; when anomalies expose unresolved sub-entity splits, local user/RB/parameter couplings, or residual OFF causes, freely use 3-7 rounds of `discover_workspace` / `run_sql` to close the causal loop, reserving the final round strictly for `propose_conclusion` to avoid `PARTIAL_BUDGET`."
     )
 
 
@@ -834,6 +915,133 @@ def _format_sol01_directive(state: dict[str, Any]) -> str:
     )
 
 
+_INV3_CARRY_METRIC_FAMILY_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("rsrp", re.compile(r"(?:usrrsrp|portfreqrsrp|isrsrp|rsrp|接收功率)", re.IGNORECASE)),
+    ("ni", re.compile(r"(?:srsueni|freqantni|(?<![a-z])ni(?![a-z])|底噪|干扰)", re.IGNORECASE)),
+    ("bfgain", re.compile(r"(?:instbfsinrgain|bfgain|赋形增益|波束增益)", re.IGNORECASE)),
+    ("sinr", re.compile(r"(?:presinr|postsinr|sinr|信噪比)", re.IGNORECASE)),
+    ("ta", re.compile(r"(?:tavalue|tacmd|(?<![a-z])ta(?![a-z])|时间提前)", re.IGNORECASE)),
+    ("mcs", re.compile(r"(?:schmcs|sumcs|mcs)", re.IGNORECASE)),
+    ("bler", re.compile(r"(?:bler|nack|误块|误码)", re.IGNORECASE)),
+    ("rank", re.compile(r"(?:schrank|surank|schedrank|rank|流数)", re.IGNORECASE)),
+    ("se", re.compile(r"(?:se_byte_per_rb|byte_per_rb|谱效|频谱效率)", re.IGNORECASE)),
+    ("tpt", re.compile(r"(?:tb_total_bytes|tb0tbbytelength|throughput|tpt|吞吐|速率)", re.IGNORECASE)),
+    ("spf", re.compile(r"(?:codeusrspfflag|srsspfswitch|\bspf\b|生效)", re.IGNORECASE)),
+    ("rho", re.compile(r"(?:chereliarho|可靠性)", re.IGNORECASE)),
+    ("delay", re.compile(r"(?:tmdelay|时延)", re.IGNORECASE)),
+)
+_INV3_SUBSET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "presinr_slice",
+        re.compile(
+            r"(?:preSinr\s*(?:[<>≤≥＜＞]=?|小于|低于|不超过|大于|高于)\s*-?\d+"
+            r"|(?<!强)弱场(?:子集|用户|场景|下|样本|对比|看|呢|条件|区间)"
+            r"|(?:只看|仅看|限定|筛选|过滤)\s*(?:弱场|强场))",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "crnti_slice",
+        re.compile(r"(?:\bcrnti\s*(?:=|==|in)\s*\d+|(?:用户|终端)\s*\d{4,7}\b)", re.IGNORECASE),
+    ),
+    (
+        "bwp_slice",
+        re.compile(r"(?:\bbwpId\s*(?:=|==)\s*\d+|\bBWP\s*[=:：#]?\s*\d+\b)", re.IGNORECASE),
+    ),
+    (
+        "sym_slice",
+        re.compile(r"(?:\b(?:symIdx|ueSymPos)\s*(?:=|==)\s*\d+|符号\s*[=:：#]?\s*\d+)", re.IGNORECASE),
+    ),
+    (
+        "ambr_slice",
+        re.compile(r"(?:\bambr\s*(?:=|==)\s*\d+\s*[KMG]?|\b\d{2,4}M\s*(?:用户|档位))", re.IGNORECASE),
+    ),
+    (
+        "cell_slice",
+        re.compile(r"(?:\bcell_key\s*=\s*['\"]?\d+_\d+|\b\d+_\d+\s*小区|\b\d{2,4}\s*号?小区)", re.IGNORECASE),
+    ),
+)
+
+
+def _extract_inv3_metric_families(text: str) -> set[str]:
+    s = str(text or "")
+    if not s:
+        return set()
+    return {fam for fam, pat in _INV3_CARRY_METRIC_FAMILY_RES if pat.search(s)}
+
+
+def _extract_inv3_subset_signatures(text: str) -> list[tuple[str, str]]:
+    s = str(text or "")
+    if not s:
+        return []
+    sigs: list[tuple[str, str]] = []
+    for kind, pat in _INV3_SUBSET_PATTERNS:
+        for m in pat.finditer(s):
+            norm = re.sub(r"\s+", "", m.group(0)).lower()
+            sigs.append((kind, norm))
+    return sigs
+
+
+def is_carried_confounder_audit_applicable(
+    audit_event: dict[str, Any],
+    question: str,
+) -> bool:
+    """校验前轮继承的 INV-3 混杂审计是否仍覆盖本轮追问的目标指标族与子集过滤条件。
+
+    以下任一情形均令跨轮继承失效，必须在本轮重新审计：
+    1. 本轮追问指向不同于前轮 `target_metric` 的指标族（如前轮审计 NI，本轮追问 BLER/SINR）；
+    2. 本轮追问引入了前轮审计 `where_sql`/`group_a_where`/`group_b_where` 未覆盖的新子集过滤
+       （如 `preSinr < 10` / 弱场、指定 `crnti`/`bwpId`/`symIdx`/`ambr`/`cell_key`）。
+    """
+    if not isinstance(audit_event, dict):
+        return False
+    q = str(question or "").strip()
+    if not q:
+        return True
+
+    # 1) 指标族一致性校验
+    ev_metric = str(audit_event.get("target_metric") or audit_event.get("metric_col") or "").strip()
+    if ev_metric:
+        ev_fams = _extract_inv3_metric_families(ev_metric)
+        q_fams = _extract_inv3_metric_families(q)
+        if ev_fams and q_fams and not (ev_fams & q_fams):
+            return False
+
+    # 2) 新子集过滤覆盖校验
+    q_subsets = _extract_inv3_subset_signatures(q)
+    if q_subsets:
+        prior_filter_blob = " ".join(
+            str(audit_event.get(k) or "")
+            for k in ("where_sql", "group_a_where", "group_b_where", "subset_filter", "question")
+        )
+        prior_low = re.sub(r"\s+", "", prior_filter_blob).lower()
+        for kind, sig_norm in q_subsets:
+            nums_in_sig = re.findall(r"\d+(?:_\d+)?", sig_norm)
+            if kind == "presinr_slice":
+                if "presinr" not in prior_low:
+                    return False
+                if nums_in_sig and not all(n in prior_low for n in nums_in_sig):
+                    return False
+            elif kind == "crnti_slice":
+                if "crnti" not in prior_low or (nums_in_sig and not all(n in prior_low for n in nums_in_sig)):
+                    return False
+            elif kind == "bwp_slice":
+                if "bwp" not in prior_low or (nums_in_sig and not all(n in prior_low for n in nums_in_sig)):
+                    return False
+            elif kind == "sym_slice":
+                if not any(k in prior_low for k in ("symidx", "uesympos", "符号")) or (
+                    nums_in_sig and not all(n in prior_low for n in nums_in_sig)
+                ):
+                    return False
+            elif kind == "ambr_slice":
+                if "ambr" not in prior_low or (nums_in_sig and not all(n in prior_low for n in nums_in_sig)):
+                    return False
+            elif kind == "cell_slice":
+                if nums_in_sig and not all(n in prior_low for n in nums_in_sig):
+                    return False
+    return True
+
+
 def _format_memory_and_plan(state: dict[str, Any]) -> str:
     wm = state.get("working_memory")
     assembled = state.get("assembled_context") or {}
@@ -963,10 +1171,13 @@ def _format_memory_and_plan(state: dict[str, Any]) -> str:
         if lp_lines:
             sections.append("Linked Archived Plans:\n" + "\n".join(lp_lines))
 
-    # V-72 (BT-08): 告知调查器本挂载组合的 INV-3 混杂因子审计已在前轮通过并跨轮继承，避免 T2/T3 切片追问重复跑 audit_confounders
+    # 告知调查器本挂载组合的 INV-3 混杂因子审计已在前轮通过并跨轮继承（仅在覆盖本轮指标族与子集时生效）
+    cur_q_for_inv3 = str(state.get("question") or state.get("user_query") or "").strip()
     carried_audits = [
         ev for ev in (state.get("audit_events") or [])
-        if isinstance(ev, dict) and bool(ev.get("carried_from_prior_turn"))
+        if isinstance(ev, dict)
+        and bool(ev.get("carried_from_prior_turn"))
+        and is_carried_confounder_audit_applicable(ev, cur_q_for_inv3)
     ]
     if carried_audits:
         carried_ops = sorted({str(ev.get("op") or "audit_confounders") for ev in carried_audits})
@@ -1290,6 +1501,39 @@ def _validate_and_normalize_proposal(raw_args: dict[str, Any]) -> dict[str, Any]
 
     payload["next_mining_leads"] = _sanitize_mining_leads(payload.get("next_mining_leads"))
 
+    # v7.2 OPT-04: preserve & normalize 4-part causal skeleton + single-brain draft fields
+    phenomenon_s = str(payload.get("phenomenon_and_scope") or "").strip()
+    payload["phenomenon_and_scope"] = phenomenon_s
+
+    raw_chain = payload.get("causal_chain_steps")
+    if isinstance(raw_chain, str) and raw_chain.strip():
+        payload["causal_chain_steps"] = [raw_chain.strip()]
+    elif isinstance(raw_chain, list):
+        payload["causal_chain_steps"] = [str(s).strip() for s in raw_chain if str(s).strip()]
+    else:
+        payload["causal_chain_steps"] = []
+
+    raw_elim = payload.get("eliminated_hypotheses")
+    if isinstance(raw_elim, str) and raw_elim.strip():
+        payload["eliminated_hypotheses"] = [raw_elim.strip()]
+    elif isinstance(raw_elim, list):
+        payload["eliminated_hypotheses"] = [str(s).strip() for s in raw_elim if str(s).strip()]
+    else:
+        payload["eliminated_hypotheses"] = []
+
+    payload["companion_leads_and_boundary"] = str(payload.get("companion_leads_and_boundary") or "").strip()
+    payload["draft_report_markdown"] = str(payload.get("draft_report_markdown") or "").strip()
+    payload["draft_chat_summary"] = str(payload.get("draft_chat_summary") or "").strip()
+
+    # Backfill summary_points from structured causal skeleton when omitted so legacy consumers never see empty points
+    if not payload["summary_points"]:
+        backfill: list[str] = []
+        if phenomenon_s:
+            backfill.append(phenomenon_s)
+        backfill.extend(payload["causal_chain_steps"][:3])
+        if backfill:
+            payload["summary_points"] = backfill
+
     validated = ConclusionProposal.model_validate(payload)
     return validated.model_dump(mode="json")
 
@@ -1464,6 +1708,12 @@ def run_investigator_step(
 
     steps_done = int(state.get("investigator_steps") or 0)
     llm_calls_done = int(state.get("llm_calls_count") or 0)
+    asm_ctx_in = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    inv_llm_calls_done = int(
+        asm_ctx_in.get("investigator_llm_calls")
+        if asm_ctx_in.get("investigator_llm_calls") is not None
+        else (state.get("investigator_llm_calls") or 0)
+    )
     tokens_in_total = int(state.get("llm_tokens_in") or 0)
     tokens_out_total = int(state.get("llm_tokens_out") or 0)
     cache_hits_total = int(state.get("prompt_cache_hit_tokens") or 0)
@@ -1483,6 +1733,7 @@ def run_investigator_step(
             "investigator_messages": msgs,
             "investigator_steps": steps_done,
             "llm_calls_count": llm_calls_done,
+            "investigator_llm_calls": inv_llm_calls_done,
             "llm_tokens_in": tokens_in_total,
             "llm_tokens_out": tokens_out_total,
             "prompt_cache_hit_tokens": cache_hits_total,
@@ -1502,6 +1753,7 @@ def run_investigator_step(
             "investigator_messages": msgs,
             "investigator_steps": steps_done,
             "llm_calls_count": llm_calls_done,
+            "investigator_llm_calls": inv_llm_calls_done,
             "llm_tokens_in": tokens_in_total,
             "llm_tokens_out": tokens_out_total,
             "prompt_cache_hit_tokens": cache_hits_total,
@@ -1528,6 +1780,7 @@ def run_investigator_step(
             "investigator_messages": msgs,
             "investigator_steps": steps_done + 1,
             "llm_calls_count": llm_calls_done + 1,
+            "investigator_llm_calls": inv_llm_calls_done + 1,
             "llm_tokens_in": tokens_in_total,
             "llm_tokens_out": tokens_out_total,
             "prompt_cache_hit_tokens": cache_hits_total,
@@ -1583,6 +1836,7 @@ def run_investigator_step(
 
     next_steps = steps_done + 1
     next_llm_calls = llm_calls_done + 1
+    next_inv_llm_calls = inv_llm_calls_done + 1
     next_tokens_in = tokens_in_total + max(0, t_in)
     next_tokens_out = tokens_out_total + max(0, t_out)
     next_cache_hits = cache_hits_total + max(0, t_cache)
@@ -1611,6 +1865,7 @@ def run_investigator_step(
             "investigator_messages": msgs,
             "investigator_steps": next_steps,
             "llm_calls_count": next_llm_calls,
+            "investigator_llm_calls": next_inv_llm_calls,
             "llm_tokens_in": next_tokens_in,
             "llm_tokens_out": next_tokens_out,
             "prompt_cache_hit_tokens": next_cache_hits,
@@ -1629,6 +1884,7 @@ def run_investigator_step(
             "investigator_messages": msgs,
             "investigator_steps": next_steps,
             "llm_calls_count": next_llm_calls,
+            "investigator_llm_calls": next_inv_llm_calls,
             "llm_tokens_in": next_tokens_in,
             "llm_tokens_out": next_tokens_out,
             "prompt_cache_hit_tokens": next_cache_hits,
@@ -1650,6 +1906,7 @@ def run_investigator_step(
         "investigator_messages": msgs,
         "investigator_steps": next_steps,
         "llm_calls_count": next_llm_calls,
+        "investigator_llm_calls": next_inv_llm_calls,
         "llm_tokens_in": next_tokens_in,
         "llm_tokens_out": next_tokens_out,
         "prompt_cache_hit_tokens": next_cache_hits,
@@ -1670,6 +1927,7 @@ __all__ = [
     "append_tool_result_message",
     "build_static_system_prompt",
     "build_turn_user_context",
+    "is_carried_confounder_audit_applicable",
     "record_sql_batch_round",
     "record_sql_error_state",
     "run_investigator_step",

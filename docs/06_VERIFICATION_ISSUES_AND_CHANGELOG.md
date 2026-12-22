@@ -1495,5 +1495,27 @@
   3. **六维防“伪重构”交付验收门禁（`Gate A ~ Gate F`）**：建立静态去特判与单文件 `<=2,500` 行瘦身审计（`Gate A`）、单脑 `synthesizer_repair_llm_calls==0` 遥测与因果四段骨架核验（`Gate B`）、双态深挖步数与 `v_focus_cohort`/4 类字段跨层泛化核验（`Gate C`）、`deepseek-reasoner` 原生 Tools 零 HTTP 400 与轮末零 `reasoning_content` 残留核验（`Gate D`）、手工 `VERIFIED` 零篡改与未映射列零臆测核验（`Gate E`）、以及存量全绿叠加测试团队独立黑盒盲测签收线（`Gate F`）。
 - **当前状态**：架构优化规格书与六道验收门禁已定稿入库，供研发与测试团队按 Phase 1~3 同步制定开发计划与盲测验收方案。
 
+---
+
+### V-73b：架构合规底盘加固、6th 原语 HITL、`waveform_suite`、Gate 7 评测套件、共享 `echarts_shared.js` 与前置模块化拆分（`v7.2` Phase 1 底座）
+
+- **核心交付块**：
+  1. **状态回写与底盘 Bug 清零**：修复 `v70_synthesizer_node` 返回 `"assembled_context"`、补齐 `request_clarification`（HITL）与 `INV-3_SOUNDING_ROUND_DEDUP`、`causal_probes` 停止劫持平稳标量 L1 指标并增加退化锚点/全量 `comutations`/跨层 `where_sql` 防护、`stat_tools` 隔离 `companion_l1_simpson` 与落地 `waveform_suite`、`resolve_session_scs_khz` 与 `srs_period_slots` 按 SCS 缩放。
+  2. **共享渲染引擎与前置模块化**：抽离前后端唯一真源 [`echarts_shared.js`](../src/srs_agent/app/static/echarts_shared.js)（修复 `export-html` 归一化柱图原值 Tooltip 与 15/60 kHz `FREQ_RB` 时间轴），并完成 `chart_custom.py`、`v62_legacy_nodes.py`、`synthesizer_post.py` 前置拆分及 `evals/run_v71_causal_eval.py`（Gate 7 `32/32 + 32/32`）。
+- **基线验证**：离线 `pytest` 458/458 PASS、`srs-agent validate` PASS、`run_eval` 30/30、`eval-multiturn` 7/7（0 B stderr）、`eval-holdout --mode mock` 30/30+30/30、`eval-v71 --mode mock` 32/32+32/32。
+
+---
+
+### V-74（`v7.2` Phase 1）：查思写单脑化、Verifier 靶向四红线与单句微修、去单题特判与 `VERIFIED` 写保护落地
+
+- **对齐规格**：完整落地 [`docs/13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md) Phase 1 全部优化项（`OPT-01`、`OPT-03`、`OPT-04`、`OPT-05`、`OPT-06`、`OPT-11a`、`OPT-12`、`OPT-14`）：
+  1. **去考题特判化 & 目标分组绑定（`OPT-01`、`OPT-03`、`OPT-14`）**：彻底删除 `_collect_om01_excluded_crntis`、`_filter_unrequested_bimodal_power_median`、`_extract_bt10_forbidden_coord_cols` 及末端坐标正则擦除；`ForbiddenTaintedValues` 严格回归硬件哨兵污染与裸算术 `AVG(dBm)`；算子入口统一调用 `catalog.is_non_physical_field()` 净源，SQL AST 新增 `extract_sql_scope_from_ast()` 自描述 `WHERE/HAVING/LIMIT`；小样本 `REFUTED` 通过 `resolve_target_small_n_claim` 精准绑定目标分组 `PremiseVerdict.verified_claim_id`。
+  2. **5 节点单脑直出与双态探索松绑（`OPT-04`、`OPT-06`）**：严守 LangGraph 5 节点环图拓扑零新增节点；升级 `propose_conclusion` 直出四段因果骨架与 `draft_report_markdown`/`draft_chat_summary`，`v70_synthesizer` 主路径退居 0-LLM 核验装订器（`TurnMetrics` 拆分记录 `investigator_llm_calls` / `synthesizer_repair_llm_calls`）；彻底删除 `inv_steps_now >= 2 and has_chart_now` 硬催收口，改为双态分级引导 `build_v72_pacing_footer`。
+  3. **Verifier 靶向四红线与单句手术刀降级（`OPT-05`）**：收束至 A/B/C/D 四类高危真值红线，释放无害段序号/中文枚举/3GPP NR 常数/合法墙钟跨度；输出句级 `offending_sentences` 并通过 `apply_surgical_sentence_degradation` 仅剔除/对齐违规单句、100% 保留其余有效因果段落（机械 5 列保底表仅用于 LLM 离线/空响应硬熔断）。
+  4. **双阶段字典硬锁与伴随扫描双层隔离（`OPT-11a`、`OPT-12`）**：`crystallizer.py` 为 `VERIFIED` 标量与 `array_families` 建立 `CODE_AGENT` 防覆盖硬锁与 `conflict_report`；交付 [`gap_report.py`](../src/srs_agent/knowledge/gap_report.py) 与 `srs-agent catalog-gap-report --emit-yaml-skeleton`；`scan_t0_switches_and_comutations` 显式拆分 `verified_comutations` 与 `unmapped_raw_leads` 杜绝缩写臆测。
+- **Phase 1 验收门禁结果（100% PASS）**：
+  - 新增 3 份 Gate 套件共 22 项：[`test_v72_gate_a_static_audit.py`](../tests/test_v72_gate_a_static_audit.py)（8/8）、[`test_v72_gate_b_single_brain.py`](../tests/test_v72_gate_b_single_brain.py)（9/9）、[`test_v72_gate_e_catalog_protection.py`](../tests/test_v72_gate_e_catalog_protection.py)（5/5）；
+  - 全量离线 `pytest`：**480/480 PASS**（45 文件，0 失败 / 0 跳过）；`srs-agent validate` PASS；`node --check` 三端全过；`run_eval` **30/30**、`eval-multiturn` **7/7（`0 B` stderr）**、`eval-holdout --mode mock` **30/30+30/30**、`eval-v71 --mode mock` **32/32+32/32**；`catalog-gap-report --help` 正常退出。
+
 
 

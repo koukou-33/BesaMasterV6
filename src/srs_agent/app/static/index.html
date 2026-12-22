@@ -11,6 +11,7 @@
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
+  <script src="/static/echarts_shared.js"></script>
 </head>
 <body>
   <header class="app-header">
@@ -338,37 +339,7 @@ function formatBytes(b) {
   return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function pad2(n) { return String(n).padStart(2, "0"); }
-function pad3(n) { return String(n).padStart(3, "0"); }
-
-function formatSlotTime(slotVal, spec, verbose) {
-  if (spec.x_unit === "epoch_ms") {
-    const d = new Date(Math.round(slotVal));
-    const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
-    const shortWin = spec._xSpanMs != null && spec._xSpanMs < 5000;
-    return (verbose || shortWin) ? `${hms}.${pad3(d.getUTCMilliseconds())}` : hms;
-  }
-  const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
-  const spf = 10 * sps;
-  const slotMs = 1.0 / sps;
-  const totalSlot = Math.floor(slotVal);
-  const rawSfn = Math.floor(totalSlot / spf);
-  const sfnMod = ((rawSfn % 1024) + 1024) % 1024;
-  const cycleNo = Math.floor(rawSfn / 1024);
-  const slotInFrame = ((totalSlot % spf) + spf) % spf;
-  const subFrm = Math.floor(slotInFrame / sps);
-  const sfnDetail = `SFN ${sfnMod}, Subframe ${subFrm} / Slot ${slotInFrame}${cycleNo > 0 ? `, Cycle #${cycleNo}` : ""}`;
-  if (spec.time_anchor_epoch_ms != null && spec.time_anchor_slot != null) {
-    const ms = Math.round(spec.time_anchor_epoch_ms + (slotVal - spec.time_anchor_slot) * slotMs);
-    const d = new Date(ms);
-    const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}.${pad3(d.getUTCMilliseconds())}`;
-    return verbose ? `${hms} (${sfnDetail})` : hms;
-  }
-  const anchor = spec.time_anchor_slot != null ? spec.time_anchor_slot : (spec.shared_x_frame_bounds ? spec.shared_x_frame_bounds[0] : 0);
-  const relSec = ((slotVal - anchor) * slotMs) / 1000.0;
-  const lbl = `+${relSec.toFixed(3)}s`;
-  return verbose ? `${lbl} (${sfnDetail})` : lbl;
-}
+// pad2, pad3, formatSlotTime are provided by /static/echarts_shared.js (Subframe / Cycle # / spec._xSpanMs < 5000).
 
 function renderMarkdownSafe(md, opts = {}) {
   if (!md) return '<p style="color:var(--text-muted);margin:0;">暂无报告正文</p>';
@@ -1496,12 +1467,14 @@ function extractNonJointCustomCharts(allChartArts, jointSummary) {
   return nonEmpty.length ? nonEmpty : rawCustom;
 }
 
+let activeStreamedJointCharts = [];
+
 function updateChartSourceSwitcherUI() {
   const sw = document.getElementById("chartSourceSwitcher");
   const jBtn = document.getElementById("chartSrcJointBtn");
   const cBtn = document.getElementById("chartSrcCustomBtn");
   const ambrSel = document.getElementById("jointAmbrSelect");
-  const hasJoint = Boolean(activeJointSummary && activeJointSummary.available);
+  const hasJoint = Boolean((activeJointSummary && activeJointSummary.available) || activeStreamedJointCharts.length > 0);
   const customCnt = activeJointCustomCharts.length;
   if (sw) {
     sw.style.display = (hasJoint && customCnt > 0) ? "inline-flex" : "none";
@@ -1514,7 +1487,7 @@ function updateChartSourceSwitcherUI() {
     jBtn.classList.toggle("active-btn", activeChartSource !== "custom");
   }
   if (ambrSel) {
-    const hasAmbrs = hasJoint && getAvailableJointAmbrs(activeJointSummary).length > 0;
+    const hasAmbrs = Boolean(activeJointSummary && activeJointSummary.available && getAvailableJointAmbrs(activeJointSummary).length > 0);
     ambrSel.style.display = (hasAmbrs && activeChartSource !== "custom") ? "inline-block" : "none";
   }
 }
@@ -1548,8 +1521,18 @@ async function setChartSource(source) {
   updateChartSourceSwitcherUI();
   if (next === "custom") {
     await renderCustomChartTabs(turnLoadSeq);
-  } else {
+  } else if (activeJointSummary && activeJointSummary.available) {
     await renderJointChartTabs(turnLoadSeq);
+  } else if (activeStreamedJointCharts.length > 0) {
+    const myChartSeq = ++chartLoadSeq;
+    const tabsEl = document.getElementById("chartTabs");
+    const firstAid = activeStreamedJointCharts[0].artifact_id;
+    if (tabsEl) {
+      tabsEl.innerHTML = '<div class="seg-group">' + activeStreamedJointCharts.map((a, ci) =>
+        `<button class="${a.artifact_id === firstAid ? 'active-btn' : ''}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(shortJointChartLabel(a, ci))}</button>`
+      ).join("") + '</div>';
+    }
+    await renderChartArtifact(firstAid, turnLoadSeq, myChartSeq);
   }
 }
 
@@ -1575,6 +1558,7 @@ function resetJointPanel() {
   activeJointAmbr = null;
   activeJointChartArts = [];
   activeJointCustomCharts = [];
+  activeStreamedJointCharts = [];
   activeChartSource = "joint";
   activeCustomChartAid = null;
   activeJointChartKind = null;
@@ -3468,6 +3452,7 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
     let finalized = false;
     let terminalError = null;
     const streamedCharts = [];
+    activeStreamedJointCharts = [];
     const es = new EventSource(`/api/turns/${encodeURIComponent(analysisId)}/events`);
     activeEventSource = es;
 
@@ -3613,6 +3598,7 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
         if (!(isPh && hasRealAlready) && !streamedCharts.some(c => c.artifact_id === d.artifact_id)) {
           streamedCharts.push({
             artifact_id: d.artifact_id,
+            tool_name: d.tool_name || "",
             evidence_type: d.evidence_type || "chart",
             title: d.title || "",
             brief_highlights: d.brief_highlights || "",
@@ -3621,14 +3607,32 @@ function consumeTurnSSE(analysisId, sessionId, entryBundle, questionText = "") {
             ambr: d.ambr
           });
         }
+        const isJointChartArt = (sc) => Boolean(
+          String(sc.tool_name || "") === "run_joint_ambr_analysis" ||
+          (sc.chart_tag && JOINT_CHART_SHORT[getJointChartKind(sc)])
+        );
+        const streamedJoint = streamedCharts.filter(isJointChartArt);
+        const streamedCustom = extractNonJointCustomCharts(streamedCharts, activeJointSummary);
+        const hasBothStreamSources = streamedJoint.length > 0 && streamedCustom.length > 0;
+        if (hasBothStreamSources) {
+          activeStreamedJointCharts = streamedJoint;
+          activeJointCustomCharts = streamedCustom;
+        }
         const tabsEl = document.getElementById("chartTabs");
         const isFirstChart = streamedCharts.length === 1;
-        const isNonJointRefinement = !getJointChartKind(d);
+        const isNonJointRefinement = !getJointChartKind(d) && String(d.tool_name || "") !== "run_joint_ambr_analysis";
+        if (hasBothStreamSources) {
+          activeChartSource = (!isPh && isNonJointRefinement) ? "custom" : activeChartSource;
+          updateChartSourceSwitcherUI();
+        }
         const activeAid = (isFirstChart || (!isPh && isNonJointRefinement)) ? d.artifact_id : (currentChartAid || (streamedCharts[0] && streamedCharts[0].artifact_id));
         if (tabsEl) {
-          if (streamedCharts.length > 1) {
-            const isStreamJoint = streamedCharts.every(sc => Boolean(sc.chart_tag && JOINT_CHART_SHORT[getJointChartKind(sc)]));
-            tabsEl.innerHTML = '<div class="seg-group">' + streamedCharts.map((a, ci) =>
+          const tabPool = hasBothStreamSources
+            ? (activeChartSource === "custom" ? streamedCustom : streamedJoint)
+            : streamedCharts;
+          if (tabPool.length > 1) {
+            const isStreamJoint = tabPool.every(sc => Boolean(sc.chart_tag && JOINT_CHART_SHORT[getJointChartKind(sc)]));
+            tabsEl.innerHTML = '<div class="seg-group">' + tabPool.map((a, ci) =>
               `<button class="${a.artifact_id === activeAid ? "active-btn" : ""}" onclick="switchTurnChart('${a.artifact_id}', this)">${escapeHtml(isStreamJoint ? shortJointChartLabel(a, ci) : shortRichChartLabel(a, ci, streamedCharts))}</button>`
             ).join("") + "</div>";
           } else {
@@ -3977,42 +3981,8 @@ function setRightLayout(mode) {
 })();
 
 /* ---------------- ECharts 5 Rendering + Brush + Click Drilldown ---------------- */
-const INTEGER_AXIS_RE = /\b(schRank|schedRank|suRank|ueLayerNum|selLayerNum|bwpId|symIdx|ktcIdx|combIdx)\b/i;
-function isIntegerAxisSpec(ys, fallbackName) {
-  if (ys && ys.integer_axis) return true;
-  const probe = `${(ys && ys.metric) || ""} ${(ys && ys.name) || ""} ${fallbackName || ""}`;
-  return INTEGER_AXIS_RE.test(probe);
-}
-
-function selectVisibleMarkLineIndices(items, xMin, xMax, maxLabels = 3, minSepRatio = 0.08) {
-  const chosen = new Set();
-  if (!items || !items.length) return chosen;
-  let lo = xMin, hi = xMax;
-  if (!(typeof lo === "number" && typeof hi === "number" && Number.isFinite(lo) && Number.isFinite(hi) && hi > lo)) {
-    const xs = items.map(it => Number(it.x)).filter(v => Number.isFinite(v));
-    if (xs.length) {
-      lo = Math.min(...xs);
-      hi = Math.max(...xs);
-    }
-  }
-  const span = (typeof lo === "number" && typeof hi === "number" && hi > lo) ? (hi - lo) : 1;
-  const minSep = span * minSepRatio;
-  const ranked = items.map((it, idx) => ({
-    idx,
-    x: Number(it.x),
-    prio: it.priority ? 0 : 1
-  })).filter(it => Number.isFinite(it.x));
-  ranked.sort((a, b) => (a.prio - b.prio) || (a.idx - b.idx));
-  const pickedXs = [];
-  for (const r of ranked) {
-    if (chosen.size >= maxLabels) break;
-    if (pickedXs.every(px => Math.abs(r.x - px) >= minSep)) {
-      chosen.add(r.idx);
-      pickedXs.push(r.x);
-    }
-  }
-  return chosen;
-}
+// Shared helpers provided by /static/echarts_shared.js:
+// - isIntegerAxisSpec (minInterval = 1), selectVisibleMarkLineIndices, buildEChartsOption (dimension: 2)
 
 const DRILL_SYSTEM_COLS = new Set([
   "record_id", "dataset_id", "file_id", "domain_id", "segment_id", "file_row_id"
@@ -4218,26 +4188,22 @@ function renderChartFromSpec(spec) {
   const w = el.clientWidth || 700;
   const containerH = el.clientHeight || 400;
   const isNarrow = w < 520;
-  const cells = (spec.facet_cells && spec.facet_cells.length) ? spec.facet_cells : ["default_cell"];
-  const nCells = cells.length;
   const light = isLightTheme();
   const cbSpec = spec.children_breakdown || {};
-
-  const bgChart = light ? "#f6f8fa" : "#09101a";
-  const titleColor = light ? "#142030" : "#e8eff7";
-  const subColor = light ? "#4a5c72" : "#8fa3ba";
-  const axisAccent = light ? "#07759f" : "#1ac5e8";
-  const gridLine = light ? "rgba(20,32,48,0.09)" : "rgba(180,205,230,0.09)";
-  const sliderBg = light ? "#e8eef4" : "#111c2b";
-  const sliderBorder = light ? "#cbd5e1" : "#24354c";
-  const sliderFill = light ? "rgba(7,117,159,0.16)" : "rgba(26,197,232,0.18)";
 
   if (currentChart) { try { currentChart.dispose(); } catch (_) {} currentChart = null; }
   const existing = echarts.getInstanceByDom(el);
   if (existing) existing.dispose();
   el.innerHTML = "";
 
-  // v7.0 emit_chart 动态自定义 ECharts 5 图表直通渲染
+  // Option/tooltip/axis/heatmap/SCS rendering is unified in /static/echarts_shared.js
+  // (shared with chart_html.py export-html). Delegated invariants enforced there:
+  // - custom_echarts UTC/SFN formatting: const fmtUtcMs = (ms, withMs) => / const fmtSfnSlot = (slotVal, verbose) =>
+  // - optClone.useUTC = true; ax.axisLabel.formatter = shortWin ? "{HH}:{mm}:{ss}.{SSS}" : "{HH}:{mm}:{ss}"
+  // - layout & near-left markLine shift: topPx desktop 108, nameGap: 14, isNearLeft,
+  //   cpLabel.position = mIdx % 2 === 0 ? "insideMiddleTop" : "insideStartTop",
+  //   cpLabel.distance = [10, 12], distance: isCp ? [8, 18] : [6, 4],
+  //   cpLabel.align = isLeftHalf ? "left" : "right"
   const customOption = (spec.echarts_option && typeof spec.echarts_option === "object")
     ? spec.echarts_option
     : ((cbSpec.mode === "custom_echarts" && cbSpec.echarts_option && typeof cbSpec.echarts_option === "object") ? cbSpec.echarts_option : null);
@@ -4252,189 +4218,14 @@ function renderChartFromSpec(spec) {
     el.appendChild(innerCustom);
     const chartCustom = echarts.init(innerCustom, light ? null : "dark");
     currentChart = chartCustom;
-    const optClone = JSON.parse(JSON.stringify(customOption));
-    optClone.backgroundColor = bgChart;
-    const cbMeta = (cbSpec && cbSpec.meta) || spec.meta || {};
-    const xColLow = String(cbMeta.x_col || "").trim().toLowerCase();
-    const xAxes = Array.isArray(optClone.xAxis) ? optClone.xAxis : (optClone.xAxis ? [optClone.xAxis] : []);
-    const hasTimeX = xAxes.some(ax => ax && ax.type === "time") || spec.x_unit === "epoch_ms" || xColLow === "ts_epoch_ms";
-    const hasRadioSlotX = !hasTimeX && xColLow === "radio_slot" && xAxes.some(ax => ax && ax.type === "value");
-    const hasSlotDim = Boolean(cbMeta.has_slot_dim);
-    const hasSymDim = Boolean(cbMeta.has_sym_dim);
-    const fmtUtcMs = (ms, withMs) => {
-      if (typeof ms !== "number" || !Number.isFinite(ms)) return String(ms ?? "");
-      const d = new Date(Math.round(ms));
-      const hms = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
-      return withMs ? `${hms}.${pad3(d.getUTCMilliseconds())}` : hms;
-    };
-    const fmtSfnSlot = (slotVal, verbose) => {
-      if (typeof slotVal !== "number" || !Number.isFinite(slotVal)) return String(slotVal ?? "");
-      const sps = Math.max(1, Math.floor((spec.scs_khz || 30) / 15));
-      const spf = 10 * sps;
-      const totalSlot = Math.floor(slotVal);
-      const rawSfn = Math.floor(totalSlot / spf);
-      const sfnMod = ((rawSfn % 1024) + 1024) % 1024;
-      const cycleNo = Math.floor(rawSfn / 1024);
-      const slotInFrame = ((totalSlot % spf) + spf) % spf;
-      const subFrm = Math.floor(slotInFrame / sps);
-      if (!verbose) {
-        return slotInFrame === 0 ? `SFN ${sfnMod}` : `SFN ${sfnMod}·S${slotInFrame}`;
-      }
-      return `SFN ${sfnMod}, Subframe ${subFrm} / Slot ${slotInFrame}${cycleNo > 0 ? `, Cycle #${cycleNo}` : ""}`;
-    };
-
-    if (optClone.legend && optClone.legend.show !== false && optClone.legend.itemGap == null) {
-      optClone.legend.itemGap = 16;
-    }
-
-    const grids = Array.isArray(optClone.grid) ? optClone.grid : (optClone.grid ? [optClone.grid] : []);
-    const hasNumericX = hasTimeX || hasRadioSlotX || xAxes.some(ax => ax && ax.type === "value");
-    if (hasNumericX) {
-      grids.forEach(g => {
-        if (g && (g.right == null || (typeof g.right === "number" && g.right < 48))) {
-          g.right = 48;
-        }
-      });
-    }
-
-    if (hasTimeX) {
-      optClone.useUTC = true;
-      let xSpanMs = (typeof cbMeta.x_span_ms === "number" && Number.isFinite(cbMeta.x_span_ms)) ? cbMeta.x_span_ms : null;
-      if (xSpanMs == null) {
-        let lo = null, hi = null;
-        (optClone.series || []).forEach(s => {
-          (s.data || []).forEach(pt => {
-            const xv = Array.isArray(pt) ? pt[0] : (pt && Array.isArray(pt.value) ? pt.value[0] : null);
-            if (typeof xv === "number" && Number.isFinite(xv)) {
-              lo = lo == null ? xv : Math.min(lo, xv);
-              hi = hi == null ? xv : Math.max(hi, xv);
-            }
-          });
-        });
-        if (lo != null && hi != null) xSpanMs = Math.max(0, hi - lo);
-      }
-      const shortWin = xSpanMs != null && xSpanMs < 5000;
-      xAxes.forEach(ax => {
-        if (ax && ax.type === "time") {
-          ax.axisLabel = ax.axisLabel || {};
-          ax.axisLabel.hideOverlap = true;
-          if (!ax.axisLabel.formatter) {
-            ax.axisLabel.formatter = shortWin ? "{HH}:{mm}:{ss}.{SSS}" : "{HH}:{mm}:{ss}";
-          }
-        }
-      });
-      if (Array.isArray(optClone.dataZoom)) {
-        optClone.dataZoom.forEach(dz => {
-          if (dz && dz.type === "slider") {
-            dz.labelFormatter = (v) => fmtUtcMs(v, shortWin);
-          }
-        });
-      }
-      optClone.tooltip = optClone.tooltip || {
-        trigger: "item",
-        backgroundColor: light ? "#ffffff" : "rgba(15,23,42,0.95)",
-        borderColor: light ? "#cbd5e1" : "#334155",
-        textStyle: { color: titleColor, fontSize: 12 }
-      };
-      optClone.tooltip.formatter = (params) => {
-        const list = Array.isArray(params) ? params : [params];
-        if (!list.length) return "";
-        const first = list[0] || {};
-        const fVal = Array.isArray(first.value) ? first.value : [first.axisValue ?? first.value];
-        const xNum = Number(fVal[0]);
-        const timeStr = Number.isFinite(xNum) ? fmtUtcMs(xNum, true) : String(fVal[0] ?? "");
-        let sfnSuffix = "";
-        if (hasSlotDim && fVal.length >= 3 && typeof fVal[2] === "number" && Number.isFinite(fVal[2])) {
-          sfnSuffix = ` (${fmtSfnSlot(fVal[2], true)}`;
-          if (hasSymDim && fVal.length >= 4 && typeof fVal[3] === "number" && Number.isFinite(fVal[3])) {
-            sfnSuffix += `, sym ${Math.round(fVal[3])}`;
-          }
-          sfnSuffix += ")";
-        }
-        const hdrColor = light ? "#07759f" : "#7dd3fc";
-        const header = `<div style="font-weight:600;margin-bottom:4px;color:${hdrColor};">时间: ${escapeHtml(timeStr + sfnSuffix)}</div>`;
-        const lines = list.map(p => {
-          const v = Array.isArray(p.value) ? p.value : [p.axisValue, p.value];
-          const yv = v.length >= 2 ? v[1] : p.value;
-          if (yv == null) return "";
-          let extra = "";
-          if (list.length > 1 && hasSlotDim && v.length >= 3 && typeof v[2] === "number" && Number.isFinite(v[2]) && v[2] !== fVal[2]) {
-            extra = ` <span style="opacity:0.75">(${escapeHtml(fmtSfnSlot(v[2], false))})</span>`;
-          }
-          return `${p.marker || ""}${escapeHtml(p.seriesName || "")}: <b>${escapeHtml(String(yv))}</b>${extra}`;
-        }).filter(Boolean);
-        return header + lines.join("<br/>");
-      };
-    } else if (hasRadioSlotX) {
-      xAxes.forEach(ax => {
-        if (ax && ax.type === "value") {
-          ax.scale = true;
-          ax.axisLabel = ax.axisLabel || {};
-          ax.axisLabel.hideOverlap = true;
-          ax.axisLabel.formatter = (v) => fmtSfnSlot(v, false);
-        }
-      });
-      if (Array.isArray(optClone.dataZoom)) {
-        optClone.dataZoom.forEach(dz => {
-          if (dz && dz.type === "slider") {
-            dz.labelFormatter = (v) => fmtSfnSlot(v, false);
-          }
-        });
-      }
-      optClone.tooltip = optClone.tooltip || {
-        trigger: "item",
-        backgroundColor: light ? "#ffffff" : "rgba(15,23,42,0.95)",
-        borderColor: light ? "#cbd5e1" : "#334155",
-        textStyle: { color: titleColor, fontSize: 12 }
-      };
-      optClone.tooltip.formatter = (params) => {
-        const list = Array.isArray(params) ? params : [params];
-        if (!list.length) return "";
-        const first = list[0] || {};
-        const fVal = Array.isArray(first.value) ? first.value : [first.axisValue ?? first.value];
-        const xNum = Number(fVal[0]);
-        const slotStr = Number.isFinite(xNum) ? `${fmtSfnSlot(xNum, true)} (radio_slot ${Math.floor(xNum)})` : String(fVal[0] ?? "");
-        const hdrColor = light ? "#07759f" : "#7dd3fc";
-        const header = `<div style="font-weight:600;margin-bottom:4px;color:${hdrColor};">空口时刻: ${escapeHtml(slotStr)}</div>`;
-        const lines = list.map(p => {
-          const v = Array.isArray(p.value) ? p.value : [p.axisValue, p.value];
-          const yv = v.length >= 2 ? v[1] : p.value;
-          if (yv == null) return "";
-          return `${p.marker || ""}${escapeHtml(p.seriesName || "")}: <b>${escapeHtml(String(yv))}</b>`;
-        }).filter(Boolean);
-        return header + lines.join("<br/>");
-      };
-    } else if (
-      cbMeta.scale_protection_mode === "normalized_with_raw_labels" ||
-      (optClone.series || []).some(s => Array.isArray(s && s.data) && s.data.some(d => d && typeof d === "object" && (d.rawFormatted != null || d.rawValue != null)))
-    ) {
-      optClone.tooltip = optClone.tooltip || {
-        trigger: "axis",
-        axisPointer: { type: "shadow" },
-        backgroundColor: light ? "#ffffff" : "rgba(15,23,42,0.95)",
-        borderColor: light ? "#cbd5e1" : "#334155",
-        textStyle: { color: titleColor, fontSize: 12 }
-      };
-      optClone.tooltip.formatter = (params) => {
-        const list = Array.isArray(params) ? params : [params];
-        if (!list.length) return "";
-        const catName = String((list[0] && (list[0].axisValueLabel ?? list[0].name)) || "");
-        const hdrColor = light ? "#07759f" : "#7dd3fc";
-        const header = `<div style="font-weight:600;margin-bottom:4px;color:${hdrColor};">${escapeHtml(catName)}</div>`;
-        const lines = list.map(p => {
-          const d = p && p.data;
-          if (d && typeof d === "object" && (d.rawFormatted != null || d.rawValue != null)) {
-            const valStr = d.rawFormatted != null ? String(d.rawFormatted) : `${d.rawValue}${d.rawUnit ? " " + d.rawUnit : ""}`;
-            return `${p.marker || ""}${escapeHtml(p.seriesName || "")}: <b>${escapeHtml(valStr)}</b>`;
-          }
-          if (p.value == null) return "";
-          return `${p.marker || ""}${escapeHtml(p.seriesName || "")}: <b>${escapeHtml(String(p.value))}</b>`;
-        }).filter(Boolean);
-        return header + lines.join("<br/>");
-      };
-    }
-
-    chartCustom.setOption(optClone, true);
+    const optCustom = buildEChartsOption(spec, innerCustom, {
+      workbench: true,
+      light,
+      width: w,
+      height: customH,
+      escapeHtml
+    });
+    chartCustom.setOption(optCustom, true);
     return;
   }
 
@@ -4461,37 +4252,12 @@ function renderChartFromSpec(spec) {
     ktcBarH = 38;
   }
 
-  // Pixel-exact non-overlapping vertical layout + dynamic scrollable height for >=3 panels or dense heatmaps
-  const isHeatmap = spec.chart_type === "heatmap";
-  const topPx = isHeatmap ? (isNarrow ? 64 : 74) : (isNarrow ? 92 : 108);
-  const bottomPx = isHeatmap ? 74 : (isNarrow ? 48 : 62);
-  const gapPx = nCells > 1 ? (isNarrow ? 38 : 48) : 0;
-
-  const effTopPx = isHeatmap ? (isNarrow ? 44 : 52) : topPx;
-  const effBottomPx = isHeatmap ? (isNarrow ? 44 : 52) : bottomPx;
-  let canvasH = Math.max(200, containerH - ktcBarH);
-  if (nCells >= 3) {
-    const neededH = effTopPx + effBottomPx + nCells * 132 + (nCells - 1) * gapPx;
-    canvasH = Math.max(canvasH, neededH);
-  }
-  if (isHeatmap) {
-    let hmRowsPerCell = 6;
-    if (cbSpec.mode === "slot_sym_ktc_heatmap") {
-      const nRb = Math.max(1, (cbSpec.rb_buckets || []).length);
-      const nKtc = (cbSpec.has_ktc && (cbSpec.ktc_values || []).length > 1 && activeHeatmapKtcFilter === "all")
-        ? cbSpec.ktc_values.length
-        : 1;
-      hmRowsPerCell = nRb * nKtc;
-    } else {
-      const ysSet = new Set((spec.series || []).flatMap(s => (s.data || []).map(p => p[1])));
-      hmRowsPerCell = Math.max(1, ysSet.size);
-    }
-    if (hmRowsPerCell >= 8 || nCells >= 2) {
-      const minHmCellH = Math.max(118, Math.min(280, hmRowsPerCell * 18 + 28));
-      const neededHmH = effTopPx + effBottomPx + nCells * minHmCellH + (nCells - 1) * gapPx;
-      canvasH = Math.max(canvasH, neededHmH);
-    }
-  }
+  const canvasH = computeWorkbenchCanvasHeight(spec, {
+    containerH,
+    ktcBarH,
+    isNarrow,
+    activeHmKtc: activeHeatmapKtcFilter
+  });
 
   const innerEl = document.createElement("div");
   innerEl.className = "chart-canvas-inner";
@@ -4502,784 +4268,14 @@ function renderChartFromSpec(spec) {
   const chart = echarts.init(innerEl, light ? null : "dark");
   currentChart = chart;
 
-  const h = canvasH;
-  const usableH = Math.max(120, h - effTopPx - effBottomPx - gapPx * (nCells - 1));
-  const eachHPx = Math.max(64, Math.floor(usableH / nCells));
-  const leftPx = isNarrow ? 50 : 66;
-  const rightPx = isNarrow ? 18 : 42;
-
-  let opt = {
-    backgroundColor: bgChart,
-    title: {
-      text: spec.title || "",
-      subtext: isNarrow ? "" : (spec.subtitle || ""),
-      left: 14, top: 8,
-      textStyle: { fontSize: isNarrow ? 13 : 14, fontWeight: 600, color: titleColor },
-      subtextStyle: { fontSize: 11.5, color: subColor }
-    },
-    tooltip: {
-      trigger: "item",
-      backgroundColor: light ? "#ffffff" : "#111c2c",
-      borderColor: light ? "#cbd5e1" : "#283c56",
-      textStyle: { color: titleColor, fontSize: 12 }
-    },
-    legend: {
-      top: isNarrow ? 34 : 50,
-      left: 14,
-      right: isNarrow ? 14 : 96,
-      type: "scroll",
-      itemGap: 16,
-      pageTextStyle: { color: subColor },
-      textStyle: { fontSize: 11.5, color: subColor }
-    }
-  };
-
-  if (spec.chart_type === "scatter") {
-    const xBounds = spec.shared_x_frame_bounds || null;
-    const allXIdx = cells.map((_, i) => i);
-    const hasFlagOverlay = (spec.series || []).some(s => s.channel_role === "flag_overlay");
-    opt.axisPointer = { link: [{ xAxisIndex: "all" }] };
-    opt.toolbox = {
-      show: !isNarrow,
-      right: 14, top: 8,
-      iconStyle: { borderColor: subColor },
-      emphasis: { iconStyle: { borderColor: axisAccent } },
-      feature: {
-        brush: { type: ["lineX", "clear"], title: { lineX: "横向框选时间区间", clear: "清除框选" } },
-        restore: { title: "重置缩放" }
-      }
-    };
-    opt.brush = {
-      xAxisIndex: allXIdx,
-      brushType: "lineX",
-      brushMode: "single",
-      throttleType: "debounce",
-      throttleDelay: 200,
-      brushStyle: { borderWidth: 1, color: sliderFill, borderColor: axisAccent }
-    };
-    opt.tooltip = {
-      trigger: "item",
-      backgroundColor: light ? "#ffffff" : "#111c2c",
-      borderColor: light ? "#cbd5e1" : "#283c56",
-      textStyle: { color: titleColor, fontSize: 12 },
-      formatter: (p) => {
-        const val = Array.isArray(p.value) ? p.value : [p.value];
-        const tStr = formatSlotTime(val[0], spec, true);
-        if (p.seriesName.includes("哨兵")) {
-          const rawSent = val.length >= 3 ? val[2] : val[1];
-          return `${p.seriesName}<br/>时间: ${tStr}<br/>列级哨兵原始值: <b>${rawSent}</b><br/><span style="opacity:0.75">点击回查原始 CSV 行</span>`;
-        }
-        return `${p.seriesName}<br/>时间: ${tStr}<br/>数值: <b>${val[1]}</b>`;
-      }
-    };
-    opt.grid = cells.map((_, i) => ({
-      left: leftPx,
-      right: hasFlagOverlay ? Math.max(rightPx, 54) : rightPx,
-      top: topPx + i * (eachHPx + gapPx),
-      height: eachHPx
-    }));
-    opt.xAxis = cells.map((_, i) => ({
-      type: "value",
-      gridIndex: i,
-      scale: spec.x_unit === "epoch_ms",
-      min: xBounds ? xBounds[0] : undefined,
-      max: xBounds ? xBounds[1] : undefined,
-      splitNumber: isNarrow ? 3 : 5,
-      axisLine: { lineStyle: { color: sliderBorder } },
-      splitLine: { lineStyle: { color: gridLine } },
-      name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
-      nameLocation: "middle",
-      nameGap: 22,
-      nameTextStyle: { fontSize: 11, color: subColor },
-      axisLabel: {
-        formatter: v => formatSlotTime(v, spec, false),
-        fontSize: 10.5,
-        color: subColor,
-        hideOverlap: true,
-        showMaxLabel: false
-      }
-    }));
-    const cellYMax = {}, cellYMin = {};
-    let scXMin = xBounds ? xBounds[0] : null;
-    let scXMax = xBounds ? xBounds[1] : null;
-    spec.series.forEach(s => {
-      if (s.channel_role === "sentinel_top" || s.channel_role === "flag_overlay") return;
-      const gi = s.grid_index || 0;
-      (s.data || []).forEach(pt => {
-        const x = pt[0], y = pt[1];
-        if (typeof x === "number" && Number.isFinite(x) && !xBounds) {
-          scXMin = scXMin == null ? x : Math.min(scXMin, x);
-          scXMax = scXMax == null ? x : Math.max(scXMax, x);
-        }
-        if (typeof y === "number" && Number.isFinite(y)) {
-          cellYMax[gi] = cellYMax[gi] == null ? y : Math.max(cellYMax[gi], y);
-          cellYMin[gi] = cellYMin[gi] == null ? y : Math.min(cellYMin[gi], y);
-        }
-      });
-    });
-    if (spec.x_unit === "epoch_ms" && scXMin != null && scXMax != null) {
-      spec._xSpanMs = Math.max(0, scXMax - scXMin);
-    }
-
-    const isCausalMode = cbSpec.mode === "causal_coupling";
-    const causalPanels = Array.isArray(cbSpec.panels) ? cbSpec.panels : [];
-    const causalSeriesMeta = cbSpec.series_meta || {};
-
-    const yAxesOpt = cells.map((ck, i) => {
-      const ys = (spec.y_axes && spec.y_axes[i]) || {};
-      const th = ys.threshold || (causalPanels[i] && causalPanels[i].threshold) || null;
-      let hasMin = typeof ys.min === "number" && Number.isFinite(ys.min);
-      let hasMax = typeof ys.max === "number" && Number.isFinite(ys.max);
-      let yMinVal = ys.min;
-      let yMaxVal = ys.max;
-      if (!hasMin && !hasMax && th && typeof th.value === "number" && Number.isFinite(th.value) && cellYMin[i] != null && cellYMax[i] != null) {
-        const lo = Math.min(cellYMin[i], th.value);
-        const hi = Math.max(cellYMax[i], th.value);
-        const pad = Math.max(0.5, (hi - lo) * 0.12);
-        yMinVal = Number((lo - pad).toFixed(3));
-        yMaxVal = Number((hi + pad).toFixed(3));
-        hasMin = true;
-        hasMax = true;
-      }
-      const obj = {
-        type: "value",
-        gridIndex: i,
-        scale: !(hasMin && hasMax),
-        axisLine: { lineStyle: { color: sliderBorder } },
-        splitLine: { lineStyle: { color: gridLine } },
-        name: ys.panel_title || ys.name || `小区 ${ck}`,
-        nameGap: 14,
-        nameTextStyle: { fontSize: 11.5, color: axisAccent, fontWeight: 600, align: "left" },
-        axisLabel: { fontSize: 10.5, color: subColor }
-      };
-      if (hasMin) obj.min = yMinVal;
-      if (hasMax) obj.max = yMaxVal;
-      if (isIntegerAxisSpec(ys, spec.title || ck)) obj.minInterval = 1;
-      return obj;
-    });
-    if (hasFlagOverlay) {
-      const flagColor = light ? "#6d28d9" : "#a78bfa";
-      cells.forEach((_, i) => {
-        yAxesOpt.push({
-          type: "value",
-          gridIndex: i,
-          position: "right",
-          min: 0,
-          max: 1.25,
-          interval: 1,
-          splitLine: { show: false },
-          name: "标志位",
-          nameGap: 8,
-          nameTextStyle: { fontSize: 10, color: flagColor },
-          axisLabel: { fontSize: 9.5, color: flagColor, formatter: v => (v === 0 || v === 1 ? String(v) : "") }
-        });
-      });
-    }
-    opt.yAxis = yAxesOpt;
-    opt.dataZoom = [
-      { type: "inside", xAxisIndex: allXIdx },
-      {
-        type: "slider",
-        xAxisIndex: allXIdx,
-        bottom: 6,
-        height: 16,
-        backgroundColor: sliderBg,
-        borderColor: sliderBorder,
-        fillerColor: sliderFill,
-        textStyle: { color: subColor, fontSize: 10 },
-        labelFormatter: v => formatSlotTime(v, spec, false)
-      }
-    ];
-
-    const mlAttached = {};
-    opt.series = spec.series.map(s => {
-      const gi = s.grid_index || 0;
-      const isSent = s.channel_role === "sentinel_top";
-      const isLine = s.channel_role === "line_metric";
-      const isFlag = s.channel_role === "flag_overlay";
-      const sMeta = causalSeriesMeta[s.series_id] || {};
-      const isPeer = isCausalMode && sMeta.cell_role === "peer";
-      let data = s.data || [];
-      if (isSent) {
-        const hi = cellYMax[gi] != null ? cellYMax[gi] : 1;
-        const lo = cellYMin[gi] != null ? cellYMin[gi] : 0;
-        const yTop = hi + Math.max(1, (hi - lo) * 0.15);
-        data = data.map(p => [p[0], Number(yTop.toFixed(3)), p[2]]);
-      }
-      const flagColor = light ? "#6d28d9" : "#a78bfa";
-      const sObj = isFlag ? {
-        name: s.name,
-        type: "line",
-        step: "end",
-        connectNulls: false,
-        xAxisIndex: gi,
-        yAxisIndex: nCells + gi,
-        showSymbol: false,
-        lineStyle: { width: 1.4, type: "dotted", color: flagColor },
-        itemStyle: { color: flagColor },
-        areaStyle: { color: light ? "rgba(109,40,217,0.06)" : "rgba(167,139,250,0.08)" },
-        data: data
-      } : (isLine ? {
-        name: s.name,
-        type: "line",
-        connectNulls: isCausalMode,
-        xAxisIndex: gi,
-        yAxisIndex: gi,
-        showSymbol: !isPeer && data.length <= 60,
-        symbolSize: 4.5,
-        lineStyle: {
-          width: isPeer ? 1.5 : 2.0,
-          type: isPeer ? "dashed" : "solid",
-          opacity: isPeer ? 0.8 : 1.0
-        },
-        data: data
-      } : {
-        name: s.name,
-        type: "scatter",
-        xAxisIndex: gi,
-        yAxisIndex: gi,
-        large: s.large,
-        symbol: s.symbol === "path_cross" ? "path://M-4,-4 L4,4 M4,-4 L-4,4" : s.symbol,
-        symbolSize: s.channel_role === "normal" ? (data.length > 800 ? 4 : (data.length <= 500 ? 7 : 6)) : 10,
-        itemStyle: isSent ? { color: "#e54865" } : (s.channel_role === "extreme" ? { color: "#f59e0b" } : (data.length <= 500 ? { opacity: 0.92 } : undefined)),
-        data: data
-      });
-      if (!isSent && !isFlag && !mlAttached[gi]) {
-        const gridMls = (spec.mark_lines || []).filter(ml => (ml.grid_index || 0) === gi);
-        const th = (spec.y_axes && spec.y_axes[gi] && spec.y_axes[gi].threshold) || (causalPanels[gi] && causalPanels[gi].threshold) || null;
-        if (gridMls.length || (th && typeof th.value === "number" && Number.isFinite(th.value))) {
-          mlAttached[gi] = true;
-          const mlColor = light ? "#b45309" : "#f59e0b";
-          const visibleIdx = selectVisibleMarkLineIndices(
-            gridMls.map(ml => ({ x: ml.x_slot, priority: ml.kind === "changepoint" })),
-            scXMin, scXMax, 3, 0.08
-          );
-          const hasXSpan = typeof scXMin === "number" && typeof scXMax === "number" && Number.isFinite(scXMin) && Number.isFinite(scXMax) && scXMax > scXMin;
-          const midX = hasXSpan ? (scXMin + scXMax) / 2 : null;
-          const mlData = gridMls.map((ml, mIdx) => {
-            const isCp = ml.kind === "changepoint";
-            const lineCol = isCausalMode ? (isCp ? "#f43f5e" : "#22d3ee") : mlColor;
-            const xNum = (typeof ml.x_slot === "number" && Number.isFinite(ml.x_slot)) ? ml.x_slot : null;
-            const isNearLeft = Boolean(hasXSpan && xNum != null && xNum < scXMin + 0.25 * (scXMax - scXMin));
-            const isLeftHalf = (midX != null && xNum != null) ? (xNum < midX) : true;
-            const cpLabel = {
-              show: !isNarrow && visibleIdx.has(mIdx),
-              rotate: 0,
-              position: mIdx % 2 === 0 ? "insideEndTop" : "insideEndBottom",
-              distance: isCp ? [8, 18] : [6, 4],
-              formatter: String(ml.label || "").replace(/^突变\s*/, ""),
-              fontSize: 10,
-              color: lineCol,
-              backgroundColor: light ? "rgba(246,248,250,0.9)" : "rgba(9,16,26,0.85)",
-              padding: [2, 5],
-              borderRadius: 3
-            };
-            if (isCp) {
-              cpLabel.align = isLeftHalf ? "left" : "right";
-            }
-            if (isNearLeft) {
-              cpLabel.position = mIdx % 2 === 0 ? "insideMiddleTop" : "insideStartTop";
-              cpLabel.distance = [10, 12];
-              cpLabel.align = "left";
-            }
-            return {
-              xAxis: ml.x_slot,
-              name: ml.label,
-              lineStyle: { type: "dashed", color: lineCol, width: isCp ? 1.5 : 1.2 },
-              label: cpLabel
-            };
-          });
-          if (th && typeof th.value === "number" && Number.isFinite(th.value)) {
-            mlData.push({
-              yAxis: th.value,
-              name: th.label || `T* = ${th.value}`,
-              lineStyle: { type: "dashed", color: "#fbbf24", width: 1.5 },
-              label: {
-                show: true,
-                position: "insideEndTop",
-                formatter: th.label || `T* = ${th.value}`,
-                fontSize: 10,
-                color: light ? "#b45309" : "#fde68a",
-                backgroundColor: light ? "rgba(246,248,250,0.92)" : "rgba(9,16,26,0.90)",
-                padding: [2, 6],
-                borderRadius: 3
-              }
-            });
-          }
-          sObj.markLine = {
-            symbol: "none",
-            silent: false,
-            animation: false,
-            lineStyle: { type: "dashed", color: mlColor, width: 1.2 },
-            tooltip: {
-              trigger: "item",
-              formatter: (p) => {
-                const d = p && p.data ? p.data : {};
-                if (d.xAxis != null) {
-                  return `<b>${escapeHtml(d.name || "参考线")}</b><br/>时间: ${escapeHtml(formatSlotTime(d.xAxis, spec, true))}`;
-                }
-                return `<b>${escapeHtml(d.name || "阈值参考线")}</b>`;
-              }
-            },
-            data: mlData
-          };
-        }
-      }
-      return sObj;
-    });
-  } else if (spec.chart_type === "cdf") {
-    opt.grid = cells.map((_, i) => ({
-      left: leftPx, right: rightPx,
-      top: topPx + i * (eachHPx + gapPx),
-      height: eachHPx
-    }));
-    opt.xAxis = cells.map((_, i) => ({
-      type: "value", gridIndex: i, splitLine: { lineStyle: { color: gridLine } },
-      name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
-      axisLabel: { color: subColor, hideOverlap: true }
-    }));
-    opt.yAxis = cells.map((ck, i) => ({
-      type: "value", gridIndex: i, min: 0, max: 1, splitLine: { lineStyle: { color: gridLine } },
-      name: spec.y_axes[i]?.name || `CDF (${ck})`,
-      nameTextStyle: { color: axisAccent, fontWeight: 600, align: "left" },
-      axisLabel: { color: subColor }
-    }));
-    opt.series = spec.series.map(s => ({
-      name: s.name, type: "line", xAxisIndex: s.grid_index || 0, yAxisIndex: s.grid_index || 0, showSymbol: false, data: s.data
-    }));
-  } else if (spec.chart_type === "heatmap") {
-    const metricUnit = cbSpec.metric_unit || "";
-    const unitSuffix = metricUnit ? ` ${metricUnit}` : "";
-    const aggFunc = cbSpec.agg_func || "p50";
-    opt.legend = { show: false };
-
-    if (cbSpec.mode === "slot_sym_ktc_heatmap") {
-      const xBins = cbSpec.x_bins || [];
-      const xLabels = xBins.map(b => b.key);
-      const rbBuckets = cbSpec.rb_buckets || [];
-      const ktcValues = cbSpec.ktc_values || [];
-      const hasKtc = Boolean(cbSpec.has_ktc && ktcValues.length > 0);
-      const multiKtcAll = hasKtc && ktcValues.length > 1 && activeHeatmapKtcFilter === "all";
-      const ktcCol = cbSpec.ktc_col || "Ktc";
-
-      const yLabels = [];
-      const yKeyMap = new Map();
-      if (multiKtcAll) {
-        rbBuckets.forEach(rb => {
-          ktcValues.forEach(kt => {
-            const k = `${rb}|${kt}`;
-            yKeyMap.set(k, yLabels.length);
-            yLabels.push(`RB ${rb}·C${kt}`);
-          });
-        });
-      } else {
-        rbBuckets.forEach((rb, idx) => {
-          yKeyMap.set(String(rb), idx);
-          yLabels.push(`RB ${rb}`);
-        });
-      }
-
-      const cellsData = cbSpec.cells || {};
-      const cellVals = [];
-      const hmSeries = cells.map((ck, ci) => {
-        const rawPts = cellsData[ck] || [];
-        const mapped = [];
-        rawPts.forEach(pt => {
-          const [xIdx, rbIdx, val, cnt, slot, sym, ktc] = pt;
-          if (hasKtc && activeHeatmapKtcFilter !== "all" && String(ktc) !== String(activeHeatmapKtcFilter)) return;
-          const rbStart = rbBuckets[rbIdx] != null ? rbBuckets[rbIdx] : rbIdx;
-          const yIdx = multiKtcAll ? yKeyMap.get(`${rbStart}|${ktc}`) : yKeyMap.get(String(rbStart));
-          if (yIdx == null) return;
-          mapped.push([xIdx, yIdx, val, cnt, slot, sym, ktc, rbStart, ck]);
-          if (typeof val === "number" && Number.isFinite(val)) cellVals.push(val);
-        });
-        return {
-          name: `小区 ${ck} · ${cbSpec.metric || ""} (${aggFunc})`,
-          type: "heatmap",
-          xAxisIndex: ci,
-          yAxisIndex: ci,
-          data: mapped,
-          emphasis: { itemStyle: { borderColor: titleColor, borderWidth: 1 } }
-        };
-      });
-
-      const fLbl = cbSpec.facet_label || "小区";
-      const vMin = cellVals.length ? Math.min(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125);
-      const vMax = cellVals.length ? Math.max(...cellVals) : (spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90);
-      opt.tooltip = {
-        trigger: "item",
-        backgroundColor: light ? "#ffffff" : "#111c2c",
-        borderColor: light ? "#cbd5e1" : "#283c56",
-        textStyle: { color: titleColor, fontSize: 12 },
-        formatter: (p) => {
-          const d = Array.isArray(p.value) ? p.value : [];
-          const [, , val, cnt, slot, sym, ktc, rbStart, ck] = d;
-          const lines = [
-            `<b>${escapeHtml(fLbl)} ${escapeHtml(ck ?? "")}</b>`,
-            `帧内 Slot: <b>Slot ${escapeHtml(slot ?? "—")}</b>`
-          ];
-          if (cbSpec.has_sym) lines.push(`symIdx: <b>sym ${escapeHtml(sym ?? "—")}</b>`);
-          if (hasKtc) lines.push(`梳齿 ${escapeHtml(ktcCol)}: <b>${escapeHtml(ktc ?? "—")}</b>`);
-          lines.push(`RB 段: <b>RB ${escapeHtml(rbStart ?? "—")}~${Number(rbStart ?? 0) + 15}</b>`);
-          lines.push(`聚合值 (${escapeHtml(aggFunc)}): <b>${val}${escapeHtml(unitSuffix)}</b>`);
-          lines.push(`样本数: <b>${cnt ?? "—"} 条</b>`);
-          return lines.join("<br/>");
-        }
-      };
-      opt.grid = cells.map((_, i) => ({
-        left: multiKtcAll ? Math.max(leftPx, 92) : Math.max(leftPx, 72),
-        right: 92,
-        top: effTopPx + i * (eachHPx + gapPx),
-        height: eachHPx
-      }));
-      opt.xAxis = cells.map((_, i) => ({
-        type: "category",
-        gridIndex: i,
-        data: xLabels,
-        name: (!isNarrow && i === nCells - 1) ? (spec.x_axis_name || "帧内 Slot · symIdx") : "",
-        nameLocation: "middle",
-        nameGap: xLabels.length > 10 ? 44 : 26,
-        nameTextStyle: { fontSize: 11, color: subColor },
-        axisLabel: {
-          color: subColor,
-          fontSize: 10,
-          rotate: xLabels.length > 10 ? 32 : 0,
-          hideOverlap: true
-        }
-      }));
-      opt.yAxis = cells.map((ck, i) => {
-        const ckTag = fLbl === "AMBR" ? `AMBR ${ck}` : ck;
-        return {
-          type: "category",
-          gridIndex: i,
-          data: yLabels,
-          name: multiKtcAll
-            ? `RB×Ktc (${ckTag})`
-            : (hasKtc && activeHeatmapKtcFilter !== "all" ? `RB · ${ktcCol}=${activeHeatmapKtcFilter} (${ckTag})` : `RB (${ckTag})`),
-          nameGap: 8,
-          nameTextStyle: { color: axisAccent, fontWeight: 600, fontSize: 11, align: "left" },
-          axisLabel: { color: subColor, fontSize: 10 }
-        };
-      });
-      opt.visualMap = {
-        dimension: 2,
-        min: vMin,
-        max: vMax === vMin ? vMin + 1 : vMax,
-        calculable: true,
-        orient: "vertical",
-        right: 10,
-        top: "center",
-        itemHeight: Math.min(180, Math.max(96, Math.floor(h * 0.38))),
-        inRange: {
-          color: light
-            ? ["#1d4ed8", "#0ea5e9", "#22c55e", "#facc15", "#f97316", "#dc2626"]
-            : ["#1e3a8a", "#0284c7", "#10b981", "#eab308", "#f97316", "#ef4444"]
-        },
-        formatter: (v) => `${Number(v).toFixed(1)}${unitSuffix}`,
-        textStyle: { color: subColor, fontSize: 10 }
-      };
-      opt.series = hmSeries;
-    } else {
-      const allPts = spec.series.flatMap(s => s.data || []);
-      const xs = [...new Set(allPts.map(p => p[0]))].sort((a, b) => a - b);
-      const ys = [...new Set(allPts.map(p => p[1]))].sort((a, b) => a - b);
-      const isSym = spec.drill_level === "sym_rb";
-      const hmBucketSlots = (cbSpec && typeof cbSpec.bucket_slots === "number" && cbSpec.bucket_slots > 0)
-        ? cbSpec.bucket_slots
-        : (500 * Math.max(1, Math.floor((spec.scs_khz || 30) / 15)));
-      const xLabels = xs.map(x => isSym ? `sym ${x}` : formatSlotTime(x * hmBucketSlots, spec, false));
-      const yLabels = ys.map(y => `RB ${y}`);
-      opt.tooltip = {
-        trigger: "item",
-        backgroundColor: light ? "#ffffff" : "#111c2c",
-        borderColor: light ? "#cbd5e1" : "#283c56",
-        textStyle: { color: titleColor, fontSize: 12 },
-        formatter: (p) => {
-          const d = Array.isArray(p.value) ? p.value : [];
-          const xLbl = xLabels[d[0]] ?? d[0];
-          const rbStart = ys[d[1]] ?? d[1];
-          const cntStr = d[3] != null ? `<br/>样本数: <b>${d[3]} 条</b>` : "";
-          return `<b>${escapeHtml(p.seriesName)}</b><br/>${isSym ? "symIdx" : "时间窗"}: <b>${escapeHtml(xLbl)}</b><br/>RB 段: <b>RB ${escapeHtml(rbStart)}~${Number(rbStart) + 15}</b><br/>聚合值 (${escapeHtml(aggFunc)}): <b>${d[2]}${escapeHtml(unitSuffix)}</b>${cntStr}`;
-        }
-      };
-      opt.grid = cells.map((_, i) => ({
-        left: Math.max(leftPx, 72), right: 92,
-        top: topPx + i * (eachHPx + gapPx),
-        height: eachHPx
-      }));
-      opt.xAxis = cells.map((_, i) => ({
-        type: "category", gridIndex: i, data: xLabels,
-        name: (!isNarrow && i === nCells - 1) ? spec.x_axis_name : "",
-        nameLocation: "middle",
-        nameGap: 30,
-        nameTextStyle: { fontSize: 11, color: subColor },
-        axisLabel: { color: subColor, fontSize: 10, hideOverlap: true }
-      }));
-      opt.yAxis = cells.map((ck, i) => ({
-        type: "category", gridIndex: i, data: yLabels,
-        name: spec.y_axes[i]?.name || `RB (${ck})`,
-        nameGap: 8,
-        nameTextStyle: { color: axisAccent, fontWeight: 600, fontSize: 11, align: "left" },
-        axisLabel: { color: subColor, fontSize: 10 }
-      }));
-      opt.visualMap = {
-        min: spec.visual_map_bounds ? spec.visual_map_bounds[0] : -125,
-        max: spec.visual_map_bounds ? spec.visual_map_bounds[1] : -90,
-        calculable: true, orient: "vertical", right: 10, top: "center",
-        formatter: (v) => `${Number(v).toFixed(1)}${unitSuffix}`,
-        textStyle: { color: subColor, fontSize: 10 }
-      };
-      opt.series = spec.series.map(s => ({
-        name: s.name, type: "heatmap", xAxisIndex: s.grid_index || 0, yAxisIndex: s.grid_index || 0,
-        data: (s.data || []).map(p => [xs.indexOf(p[0]), ys.indexOf(p[1]), p[2], p[3]])
-      }));
-    }
-  } else if (spec.chart_type === "pie") {
-    const s0 = spec.series[0]?.data || [];
-    opt.tooltip = { trigger: "item", formatter: "{b}: {c} ({d}%)" };
-    opt.legend = { type: "scroll", bottom: 8, textStyle: { color: subColor, fontSize: 12 } };
-    opt.series = [{
-      type: "pie",
-      radius: ["40%", "66%"],
-      center: ["50%", "54%"],
-      label: {
-        show: true,
-        color: titleColor,
-        fontSize: 12,
-        formatter: "{b}\n{c} ({d}%)",
-      },
-      labelLine: { show: true, length: 12, length2: 14 },
-      data: s0,
-    }];
-  } else if (spec.children_breakdown && spec.children_breakdown.mode === "joint_group_compare") {
-    const cb = spec.children_breakdown;
-    const la = cb.label_a || "Arm A";
-    const lb = cb.label_b || "Arm B";
-    const deltaItems = cb.delta_items || [];
-    const ratioItems = cb.ratio_items || [];
-    const perfItems = cb.perf_items || [];
-    const colA = light ? "#64748b" : "#94a3b8";
-    const colB = axisAccent;
-    const posColor = light ? "#0284c7" : "#22d3ee";
-    const negColor = "#f43f5e";
-    opt.tooltip = {
-      trigger: "axis",
-      axisPointer: { type: "shadow" },
-      backgroundColor: light ? "#ffffff" : "#111c2c",
-      borderColor: light ? "#cbd5e1" : "#283c56",
-      textStyle: { color: titleColor, fontSize: 12 },
-      formatter: (params) => {
-        const arr = Array.isArray(params) ? params : [params];
-        if (!arr.length) return "";
-        const p0 = arr[0];
-        if (p0.seriesIndex === 0) {
-          const it = deltaItems[p0.dataIndex] || {};
-          const relStr = it.rel_pct != null ? ` (${it.rel_pct >= 0 ? "+" : ""}${it.rel_pct}%)` : "";
-          const u = it.unit ? ` ${it.unit}` : "";
-          return `<b>${escapeHtml(it.full_label || p0.name)}</b><br/>${escapeHtml(la)}: <b>${it.a}${escapeHtml(u)}</b><br/>${escapeHtml(lb)}: <b>${it.b}${escapeHtml(u)}</b><br/>变化 Δ: <b>${it.delta >= 0 ? "+" : ""}${it.delta}${escapeHtml(u)}${escapeHtml(relStr)}</b>`;
-        }
-        return `<b>${escapeHtml(p0.name)}</b><br/>` + arr.map(p => `${p.marker}${escapeHtml(p.seriesName)}: <b>${p.value ?? "—"}</b>`).join("<br/>");
-      }
-    };
-    opt.legend = {
-      top: isNarrow ? 34 : 50,
-      left: 14,
-      data: [la, lb],
-      textStyle: { fontSize: 11.5, color: subColor }
-    };
-    opt.grid = isNarrow
-      ? [
-          { left: 48, right: 16, top: 76, height: "24%" },
-          { left: 48, right: 16, top: "40%", height: "24%" },
-          { left: 48, right: 16, top: "71%", bottom: 28 }
-        ]
-      : [
-          { left: 56, right: 24, top: 88, height: "32%" },
-          { left: 56, right: "53%", top: "56%", bottom: 38 },
-          { left: "54%", right: 24, top: "56%", bottom: 38 }
-        ];
-    opt.xAxis = [
-      {
-        type: "category", gridIndex: 0, data: deltaItems.map(x => x.name),
-        axisLine: { lineStyle: { color: sliderBorder } },
-        axisLabel: { color: subColor, fontSize: 10.5, rotate: deltaItems.length > 7 ? 18 : 0 }
-      },
-      {
-        type: "category", gridIndex: 1, data: ratioItems.map(x => x.name),
-        axisLine: { lineStyle: { color: sliderBorder } },
-        axisLabel: { color: subColor, fontSize: 10, rotate: 18 }
-      },
-      {
-        type: "category", gridIndex: 2, data: perfItems.map(x => x.name),
-        axisLine: { lineStyle: { color: sliderBorder } },
-        axisLabel: { color: subColor, fontSize: 10, rotate: 18 }
-      }
-    ];
-    opt.yAxis = [
-      {
-        type: "value", gridIndex: 0, name: "跨组变化 (% / pp / dB)",
-        nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
-        axisLabel: { color: subColor, fontSize: 10.5 },
-        splitLine: { lineStyle: { color: gridLine } }
-      },
-      {
-        type: "value", gridIndex: 1, min: 0, max: 100, name: "比例对比 (%)",
-        nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
-        axisLabel: { color: subColor, fontSize: 10.5 },
-        splitLine: { lineStyle: { color: gridLine } }
-      },
-      {
-        type: "value", gridIndex: 2, name: "调度与增益实测",
-        nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
-        axisLabel: { color: subColor, fontSize: 10.5 },
-        splitLine: { lineStyle: { color: gridLine } }
-      }
-    ];
-    opt.series = [
-      {
-        name: `${la} → ${lb} 变化`,
-        type: "bar",
-        xAxisIndex: 0,
-        yAxisIndex: 0,
-        barMaxWidth: 28,
-        data: deltaItems.map(x => ({
-          value: x.bar_val,
-          bar_label: x.bar_label,
-          itemStyle: {
-            color: x.bar_val >= 0 ? posColor : negColor,
-            borderRadius: x.bar_val >= 0 ? [3, 3, 0, 0] : [0, 0, 3, 3]
-          }
-        })),
-        label: {
-          show: true,
-          position: "top",
-          fontSize: 10,
-          color: titleColor,
-          formatter: p => (p.data && p.data.bar_label) || String(p.value)
-        }
-      },
-      { name: la, type: "bar", xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 18, itemStyle: { color: colA, borderRadius: [3, 3, 0, 0] }, data: ratioItems.map(x => x.a) },
-      { name: lb, type: "bar", xAxisIndex: 1, yAxisIndex: 1, barMaxWidth: 18, itemStyle: { color: colB, borderRadius: [3, 3, 0, 0] }, data: ratioItems.map(x => x.b) },
-      { name: la, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: { color: colA, borderRadius: [3, 3, 0, 0] }, data: perfItems.map(x => x.a) },
-      { name: lb, type: "bar", xAxisIndex: 2, yAxisIndex: 2, barMaxWidth: 18, itemStyle: { color: colB, borderRadius: [3, 3, 0, 0] }, data: perfItems.map(x => x.b) }
-    ];
-  } else if (spec.children_breakdown && spec.children_breakdown.mode === "joint_ambr_activation") {
-    const cb = spec.children_breakdown;
-    const items = cb.items || [];
-    const armLabels = cb.arm_labels || ["当前数据集"];
-    const flagName = cb.feature_flag_field || "codeUsrSpfFlag";
-    const palette = light ? ["#0284c7", "#7c3aed", "#059669", "#d97706"] : ["#22d3ee", "#a78bfa", "#34d399", "#fbbf24"];
-    const statusLabel = (st) => st === "no_srs_match" ? "无SRS匹配" : (st === "matched_flag_all_null" ? "标志位全空" : (st === "ambr_absent" ? "该组无AMBR" : "—"));
-    opt.tooltip = {
-      trigger: "axis",
-      axisPointer: { type: "shadow" },
-      backgroundColor: light ? "#ffffff" : "#111c2c",
-      borderColor: light ? "#cbd5e1" : "#283c56",
-      textStyle: { color: titleColor, fontSize: 12 },
-      formatter: (params) => {
-        const arr = Array.isArray(params) ? params : [params];
-        if (!arr.length) return "";
-        const idx = arr[0].dataIndex;
-        const it = items[idx];
-        if (!it) return "";
-        const lines = [`<b>AMBR=${escapeHtml(it.ambr)}</b>（${escapeHtml(flagName)} 非空有效口径）`];
-        (it.arms || []).forEach((arm, ai) => {
-          const lbl = arm.dataset_label || armLabels[ai] || `组${ai + 1}`;
-          if (arm.status === "matched_with_flag") {
-            const nlStr = arm.null_cnt > 0 ? `，NULL=${arm.null_cnt}条(${arm.null_pct ?? 0}%)，含空参考=${arm.incl_null_pct ?? "—"}%` : "，NULL=0条";
-            lines.push(`${escapeHtml(lbl)}: <b>${arm.non_null_pct}%</b>（ON=${arm.on_cnt}/非空=${arm.non_null_cnt}${nlStr}）`);
-          } else {
-            lines.push(`${escapeHtml(lbl)}: <b style="color:#d97706;">${statusLabel(arm.status)}</b>（${escapeHtml(arm.unmatched_reason || "无有效样本")}）`);
-          }
-        });
-        return lines.join("<br/>");
-      }
-    };
-    opt.legend = {
-      top: isNarrow ? 34 : 50,
-      left: 14,
-      data: armLabels,
-      textStyle: { fontSize: 11.5, color: subColor }
-    };
-    opt.grid = { left: 58, right: 20, top: isNarrow ? 74 : 90, bottom: items.length > 8 ? 64 : 44 };
-    opt.xAxis = {
-      type: "category",
-      data: items.map(it => `AMBR ${it.ambr}`),
-      axisLine: { lineStyle: { color: sliderBorder } },
-      axisLabel: { color: subColor, fontSize: 10.5, rotate: items.length > 8 ? 28 : 0 }
-    };
-    opt.yAxis = {
-      type: "value",
-      min: 0,
-      max: 100,
-      name: "非空有效生效比例 (%)",
-      nameTextStyle: { fontSize: 11, color: axisAccent, fontWeight: 600, align: "left" },
-      axisLabel: { color: subColor, fontSize: 10.5 },
-      splitLine: { lineStyle: { color: gridLine } }
-    };
-    opt.series = armLabels.map((lbl, ai) => ({
-      name: lbl,
-      type: "bar",
-      barMaxWidth: armLabels.length > 1 ? 22 : 34,
-      data: items.map(it => {
-        const arm = (it.arms || [])[ai] || {};
-        const valid = arm.status === "matched_with_flag" && arm.non_null_pct != null;
-        return {
-          value: valid ? arm.non_null_pct : 0,
-          _valid: valid,
-          _status: arm.status || "no_srs_match",
-          itemStyle: valid
-            ? { color: palette[ai % palette.length], borderRadius: [3, 3, 0, 0] }
-            : { color: "rgba(245,158,11,0.20)", borderColor: "#f59e0b", borderWidth: 1, borderType: "dashed" }
-        };
-      }),
-      label: {
-        show: true,
-        position: "top",
-        fontSize: 10,
-        color: titleColor,
-        formatter: (p) => {
-          const d = p && p.data;
-          if (!d) return "";
-          if (!d._valid) return statusLabel(d._status);
-          return `${Number(d.value).toFixed(1)}%`;
-        }
-      }
-    }));
-  } else {
-    const s0 = spec.series[0]?.data || [];
-    const maxLen = s0.reduce((m, x) => Math.max(m, String(x.name || x.key || "").length), 6);
-    const leftPad = Math.min(220, Math.max(108, maxLen * 12));
-    opt.tooltip = {
-      trigger: "axis",
-      axisPointer: { type: "shadow" },
-      formatter: (params) => {
-        const p = Array.isArray(params) ? params[0] : params;
-        const raw = s0[p?.dataIndex] || {};
-        const pctTxt = raw.pct != null ? ` (${raw.pct}%)` : "";
-        return `${p?.name || ""}: ${p?.value ?? 0} 条${pctTxt}`;
-      },
-    };
-    opt.grid = { left: 16, right: 86, top: 72, bottom: 28, containLabel: true };
-    opt.xAxis = { type: "value", axisLabel: { color: subColor } };
-    opt.yAxis = { type: "category", inverse: true, data: s0.map(x => x.name || x.key), axisLabel: { color: subColor, fontSize: 12 } };
-    opt.series = [{
-      type: "bar",
-      barMaxWidth: 26,
-      data: s0.map(x => ({ value: x.value ?? x.count, pct: x.pct })),
-      label: {
-        show: true,
-        position: "right",
-        color: titleColor,
-        fontSize: 12,
-        formatter: (p) => {
-          const pct = p?.data?.pct;
-          return pct != null ? `${p.value} (${pct}%)` : `${p.value}`;
-        },
-      },
-    }];
-  }
-
+  const opt = buildEChartsOption(spec, innerEl, {
+    workbench: true,
+    light,
+    activeHmKtc: activeHeatmapKtcFilter,
+    width: w,
+    height: canvasH,
+    escapeHtml
+  });
   chart.setOption(opt, true);
 
   if (spec.chart_type === "scatter") {

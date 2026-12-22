@@ -729,6 +729,8 @@ def ingest_single_srs_file(
             )
             _check_cancel()
 
+            slots_per_subframe = max(1, int(scs_khz) // 15)
+            srs_period_slots_eff = 40 * slots_per_subframe
             sounding_round_ids = compute_sounding_round_ids(
                 row_ids=[c[0] for c in coords_rows_base],
                 flow_statuses=[str(r[1]) for r in meta_rows],
@@ -737,7 +739,7 @@ def ingest_single_srs_file(
                 r_slots=[c[3] for c in coords_rows_base],
                 crntis=[r[9] for r in meta_rows],
                 resource_ids=resource_ids_col,
-                srs_period_slots=80,
+                srs_period_slots=srs_period_slots_eff,
             )
             coords_rows = [(*c, sr_id) for c, sr_id in zip(coords_rows_base, sounding_round_ids)]
             _check_cancel()
@@ -766,7 +768,6 @@ def ingest_single_srs_file(
             )
             _check_cancel()
 
-            slots_per_subframe = max(1, scs_khz // 15)
             slot_expr = (
                 f"CASE WHEN f.subFrmNum IS NOT NULL AND f.slotId IS NOT NULL "
                 f"THEN f.subFrmNum * {slots_per_subframe} + f.slotId ELSE NULL END"

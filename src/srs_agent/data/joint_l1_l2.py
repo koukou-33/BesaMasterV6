@@ -356,13 +356,56 @@ def compute_l1_l2_overlap_window(
     }
 
 
-def _stride_downsample(points: list[list[Any]], max_points: int) -> list[list[Any]]:
-    if len(points) <= max_points or max_points <= 0:
+def _extrema_preserving_downsample(points: list[list[Any]], max_points: int) -> list[list[Any]]:
+    """4-tuple (first, min, max, last) extrema-preserving decimation per bucket (docs/11:232-235)."""
+    n = len(points)
+    if n <= max_points or max_points <= 0:
         return points
-    step = len(points) / float(max_points)
-    out = [points[int(i * step)] for i in range(max_points - 1)]
-    out.append(points[-1])
+    if max_points < 4:
+        step = (n - 1) / float(max(1, max_points - 1))
+        return [points[int(round(i * step))] for i in range(max_points)]
+    num_buckets = max(1, max_points // 4)
+    out: list[list[Any]] = []
+    for b in range(num_buckets):
+        start = int(b * n / num_buckets)
+        end = int((b + 1) * n / num_buckets)
+        if b == num_buckets - 1:
+            end = n
+        if start >= end:
+            continue
+        bucket = points[start:end]
+        b_len = len(bucket)
+        if b_len <= 4:
+            out.extend(bucket)
+            continue
+        min_idx = 0
+        max_idx = 0
+        min_v: float | None = None
+        max_v: float | None = None
+        for idx_i, pt in enumerate(bucket):
+            yv = pt[1] if len(pt) > 1 else None
+            if yv is None or isinstance(yv, bool):
+                continue
+            try:
+                fy = float(yv)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fy):
+                continue
+            if min_v is None or fy < min_v:
+                min_v = fy
+                min_idx = idx_i
+            if max_v is None or fy > max_v:
+                max_v = fy
+                max_idx = idx_i
+        pick_idxs = sorted({0, min_idx, max_idx, b_len - 1})
+        for pi in pick_idxs:
+            out.append(bucket[pi])
     return out
+
+
+def _stride_downsample(points: list[list[Any]], max_points: int) -> list[list[Any]]:
+    return _extrema_preserving_downsample(points, max_points)
 
 
 def extract_ambr_crnti_mapping(
@@ -824,6 +867,8 @@ def extract_l2_537_user_series(
     tti_c = _ci_col(l2_cols, "tti", "uwTtiCnt1", "radio_slot")
     date_c = _ci_col(l2_cols, "uwDate", "date")
     time_c = _ci_col(l2_cols, "uwTime", "time", "timestamp")
+    ts_ms_c = _ci_col(l2_cols, "ts_epoch_ms")
+    wall_hms_c = _ci_col(l2_cols, "wall_time_hms")
     cell_c = _ci_col(l2_cols, "logicCellId", "cell_key", "cellId")
     sur_c = _ci_col(l2_cols, "suRank")
     shr_c = _ci_col(l2_cols, "schRank", "schedRank")
@@ -839,6 +884,8 @@ def extract_l2_537_user_series(
     tti_expr = f"TRY_CAST({sql_ident(tti_c)} AS BIGINT)" if tti_c else "file_row_id"
     date_expr = f"CAST({sql_ident(date_c)} AS VARCHAR)" if date_c else "NULL"
     time_expr = f"CAST({sql_ident(time_c)} AS VARCHAR)" if time_c else "NULL"
+    ts_ms_expr = f"TRY_CAST({sql_ident(ts_ms_c)} AS DOUBLE)" if ts_ms_c else "NULL"
+    wall_hms_expr = f"CAST({sql_ident(wall_hms_c)} AS VARCHAR)" if wall_hms_c else "NULL"
     cell_expr = f"COALESCE(NULLIF(TRIM(CAST({sql_ident(cell_c)} AS VARCHAR)), ''), 'default_cell')" if cell_c else "'default_cell'"
     sur_expr = f"TRY_CAST({sql_ident(sur_c)} AS DOUBLE)" if sur_c else "NULL"
     shr_expr = f"TRY_CAST({sql_ident(shr_c)} AS DOUBLE)" if shr_c else "NULL"
@@ -855,7 +902,9 @@ def extract_l2_537_user_series(
             {shr_expr} AS sch_rank,
             {sum_expr} AS cw0_su_mcs,
             {shm_expr} AS tb0_sch_mcs,
-            {cell_expr} AS cell_k
+            {cell_expr} AS cell_k,
+            {ts_ms_expr} AS ts_ms,
+            {wall_hms_expr} AS wall_hms
         FROM v_l2_537_valid
         WHERE dataset_id = '{ds_lit}'
           AND TRIM(CAST({aq} AS VARCHAR)) = '{ambr_lit}'
@@ -867,7 +916,13 @@ def extract_l2_537_user_series(
 
     parsed_rows: list[tuple[int, str, str, int, Any]] = []
     for idx_r, r in enumerate(rows):
-        x_ms, hms = _parse_time_to_epoch_ms(r[1], r[2], fallback_tti=r[0], scs_khz=scs_khz)
+        ts_raw = r[8]
+        if ts_raw is not None and not isinstance(ts_raw, bool) and math.isfinite(float(ts_raw)):
+            x_ms = int(round(float(ts_raw)))
+            wh = str(r[9]).strip() if r[9] is not None else ""
+            hms = wh if wh else _ms_to_hms(x_ms)
+        else:
+            x_ms, hms = _parse_time_to_epoch_ms(r[1], r[2], fallback_tti=r[0], scs_khz=scs_khz)
         cell_k = str(r[7] or "default_cell").strip() or "default_cell"
         tti_val = int(r[0]) if r[0] is not None else idx_r
         parsed_rows.append((x_ms, hms, cell_k, tti_val, r))
@@ -1067,6 +1122,8 @@ def compute_l1_srs_user_summary_and_series(
     logic_cell_c = _ci_col(l1_cols, "logicCellId")
     date_c = _ci_col(l1_cols, "uwDate", "date")
     time_c = _ci_col(l1_cols, "uwTime", "time", "timestamp")
+    ts_ms_c = _ci_col(l1_cols, "ts_epoch_ms")
+    wall_hms_c = _ci_col(l1_cols, "wall_time_hms")
     rsrp_c = _ci_col(l1_cols, "usrRsrp")
     sinr_c = _ci_col(l1_cols, "preSinr")
     ni_c = _ci_col(l1_cols, "srsUeNiDb")
@@ -1121,7 +1178,9 @@ def compute_l1_srs_user_summary_and_series(
             {_num(rho_cs[2])} AS rho2,
             {_num(rho_cs[3])} AS rho3,
             {_num(bf_cs[2])} AS bf2,
-            {_num(bf_cs[3])} AS bf3
+            {_num(bf_cs[3])} AS bf3,
+            {_num(ts_ms_c)} AS ts_ms,
+            {_str(wall_hms_c)} AS wall_hms
         FROM v_l1_srs_valid
         WHERE dataset_id = '{ds_lit}'
           AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})
@@ -1145,25 +1204,32 @@ def compute_l1_srs_user_summary_and_series(
 
     ov_win_list = [overlap_bounds_ms] if overlap_bounds_ms is not None else []
 
-    # 先解析墙钟 x_ms 并按 (x_ms, radio_slot, file_row_id) 严格时间升序排列，彻底根除多文件/多小区 radio_slot 复位导致的横轴倒跳
+    # 先解析墙钟门禁坐标，绘图/排序优先使用高精 ts_epoch_ms 避免同秒叠点
     raw_crnti_srs_rows = len(rows)
     time_window_filtered_rows = 0
     parsed_l1: list[tuple[int, str, str, int, Any]] = []
     for r in rows:
         ck = str(r[0])
-        x_ms, hms, x_scale = _parse_time_with_kind(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
+        wall_ms, wall_hms_parsed, x_scale = _parse_time_with_kind(r[2], r[3], fallback_tti=r[1], scs_khz=scs_khz)
         # 严格全局 L1∩L2 交集窗裁剪（若存在墙钟交集）
         if ov_win_list and x_scale in ("wall", "tod"):
-            if not _matches_crnti_windows(x_ms, x_scale, ov_win_list, tol_ms=0, is_shared=True):
+            if not _matches_crnti_windows(wall_ms, x_scale, ov_win_list, tol_ms=0, is_shared=True):
                 time_window_filtered_rows += 1
                 continue
         if ck in crnti_windows:
             eff_tol = tol_ms if x_scale in ("wall", "tod") else max(tol_ms, 2000)
             if not _matches_crnti_windows(
-                x_ms, x_scale, crnti_windows[ck], tol_ms=eff_tol, is_shared=(ck in shared_set)
+                wall_ms, x_scale, crnti_windows[ck], tol_ms=eff_tol, is_shared=(ck in shared_set)
             ):
                 time_window_filtered_rows += 1
                 continue
+        ts_raw = r[25]
+        if ts_raw is not None and not isinstance(ts_raw, bool) and math.isfinite(float(ts_raw)):
+            x_ms = int(round(float(ts_raw)))
+            wh = str(r[26]).strip() if r[26] is not None else ""
+            hms = wh if wh else (wall_hms_parsed or _ms_to_hms(x_ms))
+        else:
+            x_ms, hms = wall_ms, wall_hms_parsed
         cell_k = str(r[19] or "default_cell").strip() or "default_cell"
         rslot_i = int(r[1]) if r[1] is not None else 0
         parsed_l1.append((x_ms, hms, cell_k, rslot_i, r))
@@ -1627,6 +1693,17 @@ def compare_joint_ambr_ab(
             out_k: {"label": lbl, **_diff(_pick_power(sa, pri_k, fb_k), _pick_power(sb, pri_k, fb_k))}
             for out_k, lbl, pri_k, fb_k in l1_metric_specs
         }
+        # 4 流及以上数据时补充 [2..3] 流对比项（不破坏 2 流场景原有键集合）
+        for opt_k, opt_lbl in (
+            ("mean_cheReliaRho_2_norm", "均值 cheReliaRho[2] (归一化)"),
+            ("mean_cheReliaRho_3_norm", "均值 cheReliaRho[3] (归一化)"),
+            ("mean_instBfSinrGain_2", "均值 instBfSinrGain[2] (dB)"),
+            ("mean_instBfSinrGain_3", "均值 instBfSinrGain[3] (dB)"),
+        ):
+            va_opt = sa.get(opt_k)
+            vb_opt = sb.get(opt_k)
+            if va_opt is not None or vb_opt is not None:
+                l1_diffs[opt_k] = {"label": opt_lbl, **_diff(va_opt, vb_opt)}
 
         # 环境拉齐核查（基于线性功率均值 linear_mean_usrRsrp / linear_mean_srsUeNiDb 与 preSinr）
         env_warnings: list[str] = []

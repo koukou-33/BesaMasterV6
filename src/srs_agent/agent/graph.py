@@ -94,6 +94,7 @@ _ALLOWED_MSGPACK_MODULES: list[tuple[str, str]] = [
         "ConclusionProposal",
         "ClaimableMetric",
         "VerifiedClaim",
+        "TurnMetrics",
     )
 ]
 
@@ -375,6 +376,7 @@ def build_srs_state_graph(
         {
             "v70_investigator": "v70_investigator",
             "v70_synthesizer": "v70_synthesizer",
+            "__end__": END,
         },
     )
     builder.add_conditional_edges(
@@ -628,12 +630,46 @@ class SRSOrchestrator:
                     intr_list = final_state["__interrupt__"]
                     intr_val = getattr(intr_list[0], "value", intr_list[0]) if intr_list else {}
                     cp_dict = intr_val if isinstance(intr_val, dict) else {}
+                    hitl_out: dict[str, Any] = {
+                        "status": "WAITING_HITL",
+                        "analysis_id": eff_analysis_id,
+                        "intent": cp_dict.get("intent") or final_state.get("parsed_intent") or {},
+                        "hitl_prompt": cp_dict.get("hitl_prompt") or "请确认待分析的目标数据集与分析口径。",
+                        "options": cp_dict.get("options") or [],
+                    }
+                    if cp_dict.get("reason"):
+                        hitl_out["reason"] = str(cp_dict["reason"])
+                    if cp_dict.get("missing_slot"):
+                        hitl_out["missing_slot"] = str(cp_dict["missing_slot"])
+                    if cp_dict.get("source_tool") == "request_clarification":
+                        hitl_out["clarification"] = {
+                            "question": hitl_out["hitl_prompt"],
+                            "options": list(cp_dict.get("raw_options") or []),
+                            "reason": str(cp_dict.get("reason") or ""),
+                            "missing_slot": str(cp_dict.get("missing_slot") or ""),
+                        }
+                    return hitl_out
+
+                if str(final_state.get("turn_status") or "") == "WAITING_HITL":
+                    asm_h = final_state.get("assembled_context") if isinstance(final_state.get("assembled_context"), dict) else {}
+                    pdec_h = final_state.get("planner_decision") if isinstance(final_state.get("planner_decision"), dict) else {}
+                    cp_dict = asm_h.get("hitl_clarification") or pdec_h.get("clarification") or {}
+                    if not isinstance(cp_dict, dict):
+                        cp_dict = {}
                     return {
                         "status": "WAITING_HITL",
                         "analysis_id": eff_analysis_id,
                         "intent": cp_dict.get("intent") or final_state.get("parsed_intent") or {},
                         "hitl_prompt": cp_dict.get("hitl_prompt") or "请确认待分析的目标数据集与分析口径。",
                         "options": cp_dict.get("options") or [],
+                        "reason": str(cp_dict.get("reason") or ""),
+                        "missing_slot": str(cp_dict.get("missing_slot") or ""),
+                        "clarification": {
+                            "question": str(cp_dict.get("hitl_prompt") or ""),
+                            "options": list(cp_dict.get("raw_options") or []),
+                            "reason": str(cp_dict.get("reason") or ""),
+                            "missing_slot": str(cp_dict.get("missing_slot") or ""),
+                        },
                     }
 
                 return self._finalize_and_persist_turn(final_state, t0=t0)
@@ -1008,6 +1044,21 @@ class SRSOrchestrator:
             turn_status=turn_status,
         )
 
+        synth_repair_llm_calls = int(
+            assembled_ctx.get("synthesizer_repair_llm_calls") or 0
+        ) if isinstance(assembled_ctx, dict) else 0
+        inv_llm_calls = int(
+            assembled_ctx.get("investigator_llm_calls") or 0
+        ) if isinstance(assembled_ctx, dict) else 0
+        if inv_llm_calls == 0 and exec_track == "v70_codeagent" and eff_llm_calls > synth_repair_llm_calls:
+            inv_llm_calls = max(0, eff_llm_calls - synth_repair_llm_calls)
+        synth_direct_finalize = bool(
+            assembled_ctx.get("synthesizer_direct_finalize")
+        ) if isinstance(assembled_ctx, dict) else False
+        surgical_degradation_applied = bool(
+            assembled_ctx.get("surgical_degradation_applied")
+        ) if isinstance(assembled_ctx, dict) else False
+
         metrics_payload = {
             "total_steps": steps_taken,
             "reused_artifact_cnt": len(reused_ids),
@@ -1015,6 +1066,10 @@ class SRSOrchestrator:
             "gate_loopbacks": gate_loopbacks,
             "verifier_repairs": verifier_repairs,
             "llm_calls": eff_llm_calls,
+            "investigator_llm_calls": inv_llm_calls,
+            "synthesizer_repair_llm_calls": synth_repair_llm_calls,
+            "synthesizer_direct_finalize": synth_direct_finalize,
+            "surgical_degradation_applied": surgical_degradation_applied,
             "llm_tokens_in": eff_tokens_in,
             "llm_tokens_out": eff_tokens_out,
             "prompt_cache_hit_tokens": prompt_cache_hit_tokens,
@@ -1055,6 +1110,10 @@ class SRSOrchestrator:
             "gate_loopbacks": gate_loopbacks,
             "verifier_repairs": verifier_repairs,
             "llm_calls": eff_llm_calls,
+            "investigator_llm_calls": inv_llm_calls,
+            "synthesizer_repair_llm_calls": synth_repair_llm_calls,
+            "synthesizer_direct_finalize": synth_direct_finalize,
+            "surgical_degradation_applied": surgical_degradation_applied,
             "prompt_cache_hit_tokens": prompt_cache_hit_tokens,
             "latency_ms": round(latency_ms, 2),
         }
@@ -1066,7 +1125,12 @@ class SRSOrchestrator:
                 trace_payload["llm_synthesis_used"] = bool(causal_ctx["llm_synthesis_used"])
         self.rt.logger.emit("agent_trace", "turn_completed", trace_payload)
 
-        turn_meta: dict[str, Any] = {}
+        turn_meta: dict[str, Any] = {
+            "investigator_llm_calls": inv_llm_calls,
+            "synthesizer_repair_llm_calls": synth_repair_llm_calls,
+            "synthesizer_direct_finalize": synth_direct_finalize,
+            "surgical_degradation_applied": surgical_degradation_applied,
+        }
         if causal_ctx:
             turn_meta["hypothesis_rounds"] = int(causal_ctx.get("hypothesis_rounds") or 1)
             if causal_ctx.get("causal_graph_id"):

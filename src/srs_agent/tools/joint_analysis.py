@@ -8,6 +8,7 @@ from typing import Any
 
 from ..data.duckdb_session import open_session_duckdb, resolve_session_scs_khz
 from ..data.joint_l1_l2 import (
+    _natural_ambr_sort_key,
     compare_joint_ambr_ab,
     compute_l1_l2_overlap_window,
     compute_l1_srs_user_summary_and_series,
@@ -108,15 +109,31 @@ def _extract_joint_entity_whitelist(
 
 
 def _sort_ambr_keys(keys: list[str] | set[str]) -> list[str]:
-    """按数值升序排列 AMBR 键（非纯数字时回退字典序），避免 '1000' 排在 '200' 之前。"""
-    def _key(val: Any) -> tuple[int, float, str]:
-        s = str(val).strip()
-        try:
-            return (0, float(s), s)
-        except ValueError:
-            return (1, 0.0, s)
+    """统一复用 _natural_ambr_sort_key 自然排序 AMBR 键（200 < 500 < 1000；200M < 500M < 1000M < 1G）。"""
+    return sorted((str(k).strip() for k in keys), key=_natural_ambr_sort_key)
 
-    return sorted((str(k).strip() for k in keys), key=_key)
+
+def _ab_diff_unit(metric_key: str, sub_key: str) -> str:
+    """为 A/B 对比指标的 a/b/delta/rel_pct 分配显式物理单位。"""
+    if sub_key == "rel_pct":
+        return "%"
+    mk = str(metric_key or "")
+    mk_low = mk.lower()
+    if mk in ("spectral_efficiency", "all_drb_spectral_efficiency"):
+        return "Byte/RB"
+    if mk_low.endswith("_pct"):
+        return "pp" if sub_key == "delta" else "%"
+    if "rsrp" in mk_low or "nidb" in mk_low:
+        return "dB" if sub_key == "delta" else "dBm"
+    if "sinr" in mk_low or "bfgain" in mk_low:
+        return "dB"
+    if "rank" in mk_low:
+        return "流"
+    if "mcs" in mk_low:
+        return "MCS"
+    if "rho" in mk_low:
+        return "ratio"
+    return ""
 
 
 def run_joint_ambr_analysis(
@@ -211,6 +228,11 @@ def run_joint_ambr_analysis(
             limitations.append("当前数据集未挂载 L1 SRS 跟踪数据，将仅输出 L2 537 步骤 1~3 指标与图表，跳过步骤 4 L1 SRS 统计。")
 
         session_scs_khz = resolve_session_scs_khz(rt.db, con, dataset_ids, meta)
+        try:
+            session_audit_cnt = int(con.execute("SELECT COUNT(*) FROM v_audit_rows").fetchone()[0] or 0)
+        except Exception:
+            session_audit_cnt = 0
+        any_l1_partial = False
         dual_caliber_notes: list[str] = []
         multi_ue_conflation_warnings: list[dict[str, Any]] = []
         env_confounder_warnings: list[str] = []
@@ -270,7 +292,8 @@ def run_joint_ambr_analysis(
             l1_no_srs_match: list[str] = []
             unmatched_reasons: dict[str, str] = {}
 
-            l2_only_outside_ambrs: list[str] = []
+            l2_only_unmatched_ambrs: list[str] = []
+            cropped_ambr_keys = set((kpis.get("per_ambr") or {}).keys())
             for ak in sel_ambrs:
                 matched_l1_cnt = 0
                 if has_l1:
@@ -286,6 +309,8 @@ def run_joint_ambr_analysis(
                         scs_khz=ds_scs_khz,
                     )
                     sa_cur = l1_per_ambr[ak].get("summary") or {}
+                    if str(sa_cur.get("coverage_status") or "") == "partial":
+                        any_l1_partial = True
                     matched_l1_cnt = int(sa_cur.get("matched_srs_rows") or 0)
                     row_count += matched_l1_cnt
                     st = str(sa_cur.get("l1_match_status") or "no_srs_match")
@@ -303,10 +328,11 @@ def run_joint_ambr_analysis(
                     l1_no_srs_match.append(ak)
                     unmatched_reasons[ak] = "当前数据集未挂载 L1 SRS 跟踪数据"
 
-                # Decision 2: 具备 L1∩L2 跨层匹配的 AMBR 严格按交集窗裁切；无 L1 匹配的纯 L2 AMBR 保留单层全量 L2 序列与指标
+                # Decision 2: 具备 L1∩L2 跨层匹配的 AMBR 严格按交集窗裁切；无 L1 匹配的纯 L2 AMBR
+                # 无论是完全在交集窗外还是跨越交集窗边界，其 L2 KPI 与 L2 序列统一保留单层全量（消除 KPI 与序列口径分裂）
                 ak_l2_ov = overlap_bounds if (has_l1 and matched_l1_cnt > 0) else None
-                if matched_l1_cnt == 0 and overlap_bounds is not None and ak not in (kpis.get("per_ambr") or {}):
-                    l2_only_outside_ambrs.append(ak)
+                if matched_l1_cnt == 0 and overlap_bounds is not None:
+                    l2_only_unmatched_ambrs.append(ak)
                 if eff_focus != "feature_activation":
                     l2_series_per_ambr[ak] = extract_l2_537_user_series(
                         con,
@@ -318,7 +344,7 @@ def run_joint_ambr_analysis(
                     )
                     row_count += int(l2_series_per_ambr[ak].get("sample_count") or 0)
 
-            if l2_only_outside_ambrs:
+            if l2_only_unmatched_ambrs:
                 full_kpis = compute_l2_537_user_kpis(
                     con,
                     did,
@@ -326,10 +352,20 @@ def run_joint_ambr_analysis(
                     overlap_bounds_ms=None,
                     scs_khz=ds_scs_khz,
                 )
-                for ak_out in l2_only_outside_ambrs:
-                    fk = (full_kpis.get("per_ambr") or {}).get(ak_out)
+                full_per_ambr = full_kpis.get("per_ambr") or {}
+                full_per_crnti = full_kpis.get("per_crnti") or {}
+                for ak_out in l2_only_unmatched_ambrs:
+                    fk = full_per_ambr.get(ak_out)
                     if fk:
-                        kpis.setdefault("per_ambr", {})[ak_out] = {**fk, "outside_l1_overlap": True}
+                        kpis.setdefault("per_ambr", {})[ak_out] = {
+                            **fk,
+                            "outside_l1_overlap": ak_out not in cropped_ambr_keys,
+                            "l2_only_full_window": True,
+                        }
+                        # 同步更新 per_crnti，保持与全量 L2 KPI 严格一致
+                        for c_k, c_v in full_per_crnti.items():
+                            if str(c_k).startswith(f"{ak_out}:"):
+                                kpis.setdefault("per_crnti", {})[c_k] = c_v
 
             l1_cov_audit = {
                 "total_ambr_count": len(sel_ambrs),
@@ -662,6 +698,12 @@ def run_joint_ambr_analysis(
                         }
                     )
 
+        session_cov_status: str = "partial" if (session_audit_cnt > 0 or any_l1_partial) else "complete"
+        if session_audit_cnt > 0:
+            limitations.append(
+                f"检测到 v_audit_rows 存在 {session_audit_cnt} 条流控截断或结构异常行，联合分析产物已标记 coverage_status='partial'。"
+            )
+
         # 步骤 5：双数据集时按相同 AMBR 拉齐 A/B 两组细化对比
         ab_comparison: dict[str, Any] | None = None
         is_ab_mode = len(dataset_ids) >= 2
@@ -691,13 +733,14 @@ def run_joint_ambr_analysis(
                     for mk, dv in src_map.items():
                         for sub_k in ("a", "b", "delta", "rel_pct"):
                             if dv.get(sub_k) is not None:
-                                unit = "%" if sub_k == "rel_pct" else ("pp" if (mk in ("feature_activation_ratio_pct", "bler_pct", "harq_nack_ratio_pct", "sch_err_ratio_pct") and sub_k == "delta") else "")
+                                unit = _ab_diff_unit(mk, sub_k)
                                 cm_obj = ClaimableMetric(
                                     metric_path=f"$.ab_comparison.per_ambr.{ak}.{group_k}.{mk}.{sub_k}",
                                     value=dv[sub_k],
                                     unit=unit,
                                     label=f"AMBR={ak} {dv['label']} ({sub_k})",
                                     is_exact_ratio=False,
+                                    coverage_status=session_cov_status,
                                 )
                                 if mk == "feature_activation_ratio_pct":
                                     ab_act_claims[cm_obj.metric_path] = cm_obj
@@ -709,6 +752,7 @@ def run_joint_ambr_analysis(
                 unit="个",
                 label="A/B 共有拉齐 AMBR 数",
                 is_exact_ratio=False,
+                coverage_status=session_cov_status,
             )
             ab_claims[common_cnt_cm.metric_path] = common_cnt_cm
             ab_act_claims[common_cnt_cm.metric_path] = common_cnt_cm
@@ -730,8 +774,9 @@ def run_joint_ambr_analysis(
         title: str,
         subtitle: str,
         facets: list[dict[str, Any]],
-        coverage_status: str = "complete",
+        coverage_status: str | None = None,
     ) -> ToolArtifact | None:
+        eff_cov = coverage_status or session_cov_status
         if not any(any(s.get("data") for s in (fc.get("series") or [])) for fc in facets):
             return None
         spec = build_joint_timeseries_chart_spec(
@@ -741,7 +786,7 @@ def run_joint_ambr_analysis(
             facets=facets,
             dataset_labels=labels,
             drill_level=DrillLevel.SEGMENT,
-            coverage_status=coverage_status,
+            coverage_status=eff_cov,
         )
         spec.scs_khz = session_scs_khz
         pts_cnt = sum(len(s.data) for s in spec.series)
@@ -753,7 +798,7 @@ def run_joint_ambr_analysis(
             op=f"chart_{chart_tag}",
             evidence_type=EvidenceType.SCATTER_CHART,
             grain=DrillLevel.SEGMENT,
-            coverage_status=coverage_status,
+            coverage_status=eff_cov,
             query_fingerprint=c_qfp,
             semantic_fingerprint=compute_semantic_fingerprint(
                 tool_name="joint_analysis",
@@ -1002,7 +1047,7 @@ def run_joint_ambr_analysis(
                 l1_diffs=cmp_ambr.get("l1_diffs") or {},
                 dataset_labels=labels,
                 drill_level=DrillLevel.SEGMENT,
-                coverage_status="complete",
+                coverage_status=session_cov_status,
             )
             g_spec.scs_khz = session_scs_khz
             delta_cnt = len((g_spec.children_breakdown or {}).get("delta_items") or [])
@@ -1016,7 +1061,7 @@ def run_joint_ambr_analysis(
                     op=f"chart_{g_tag}",
                     evidence_type=EvidenceType.BAR_CHART,
                     grain=DrillLevel.SEGMENT,
-                    coverage_status="complete",
+                    coverage_status=session_cov_status,
                     query_fingerprint=g_qfp,
                     semantic_fingerprint=compute_semantic_fingerprint(
                         tool_name="joint_analysis",
@@ -1133,7 +1178,7 @@ def run_joint_ambr_analysis(
                 items=act_items,
                 dataset_labels=labels,
                 drill_level=DrillLevel.SEGMENT,
-                coverage_status="complete",
+                coverage_status=session_cov_status,
             )
             a_spec.scs_khz = session_scs_khz
             a_tag = "ambr_feature_activation"
@@ -1145,7 +1190,7 @@ def run_joint_ambr_analysis(
                 op=f"chart_{a_tag}",
                 evidence_type=EvidenceType.BAR_CHART,
                 grain=DrillLevel.SEGMENT,
-                coverage_status="complete",
+                coverage_status=session_cov_status,
                 query_fingerprint=a_qfp,
                 semantic_fingerprint=compute_semantic_fingerprint(
                     tool_name="joint_analysis",
@@ -1263,7 +1308,7 @@ def run_joint_ambr_analysis(
         op=op_name,
         evidence_type=EvidenceType.JOINT_L1_L2_ANALYSIS,
         grain=DrillLevel.SEGMENT,
-        coverage_status="complete",
+        coverage_status=session_cov_status,
         query_fingerprint=qfp,
         semantic_fingerprint=compute_semantic_fingerprint(
             tool_name="joint_analysis",

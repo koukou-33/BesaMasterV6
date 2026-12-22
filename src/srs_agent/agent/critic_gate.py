@@ -451,8 +451,8 @@ def _check_inv2_sentinel_and_dbm(
             for row in rows[:20]:
                 if not isinstance(row, dict):
                     continue
-                # 检测同时查出未清洗哨兵污染均值(raw_mean/unfiltered_mean)与清洗后均值(clean_mean)的反模式（BT-07）
-                # 方案 B（W2-G1/W3-G1）：用户显式要求对比“未清洗 vs 清洗后”时放行带警示标注的对照列
+                # 检测同时查出未清洗哨兵污染均值(raw_mean/unfiltered_mean)与清洗后均值(clean_mean)的反模式
+                # 用户显式要求对比“未清洗 vs 清洗后”时放行带警示标注的对照列
                 row_clean_means: list[float] = []
                 row_raw_means: list[tuple[str, float]] = []
                 sql_has_sentinel_filter = bool(re.search(r"(?:65535|32767|-32768)", sql_text))
@@ -643,8 +643,9 @@ def _check_inv3_confounder_audit(
             "'target_metric': 'postSinrPerUe[0]'}) 完成 L1 强弱场分层审计后再提交结论。"
         )
 
-    # V-72: 单数据集 CAUSAL_ATTRIBUTION（非 A/B 双臂且未宣称 A/B 版本对比）若已执行因果探针/窗口分解/分组拆解 SQL，
-    # 不再强行要求双臂专用的 audit_confounders（消除 J1 T2 / J3 / J6b 的假性 INV-3 回环与 BUDGET_FREEZE）
+    # V-73: 单数据集 CAUSAL_ATTRIBUTION（非 A/B 双臂且未宣称 A/B 版本对比）仅在已执行时序变点/异常探针
+    # （anchor_anomaly_window / decompose_window_contrast / scan_t0_switches_and_comutations）时豁免双臂混杂审计；
+    # 严禁对任意 GROUP BY 或多产物跨组对比盲目放行 INV-3！
     if kind == ConclusionKind.CAUSAL_ATTRIBUTION.value:
         ab_map = state.get("ab_arm_dataset_ids")
         has_ab = bool(state.get("has_ab_arms")) or (
@@ -664,46 +665,18 @@ def _check_inv3_confounder_audit(
             )
         )
         if not has_ab and not claims_ab_compare:
-            _single_ds_causal_ops = frozenset(
+            _temporal_changepoint_probe_ops = frozenset(
                 {
-                    "decompose_window_contrast",
                     "anchor_anomaly_window",
-                    "co_moving_causal_scan",
-                    "decision_stump_scan",
+                    "decompose_window_contrast",
                     "scan_t0_switches_and_comutations",
-                    "domain_workflow",
-                    "compare_groups",
-                    "analyze_series",
-                    "joint_ambr_5step",
-                    "joint_l1_l2",
                 }
             )
-            data_art_count = 0
-            has_single_ds_causal_evidence = False
             for art in artifacts:
-                tname = str(art.get("tool_name") or "").strip().lower()
                 summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
-                op = str(summary.get("op") or summary.get("workflow") or "").strip().lower()
-                if tname in _DATA_TOOL_NAMES:
-                    data_art_count += 1
-                if (
-                    op in _single_ds_causal_ops
-                    or tname in ("analyze_series", "joint_ambr_analysis")
-                    or bool(summary.get("workflow"))
-                ):
-                    has_single_ds_causal_evidence = True
-                    break
-                if tname in ("run_sql", "run_safe_sql"):
-                    sql_txt = str(summary.get("sql") or summary.get("executed_sql") or art.get("executed_sql") or "")
-                    rows_src = summary.get("rows") if isinstance(summary.get("rows"), list) else art.get("sample_rows")
-                    if (
-                        re.search(r"\b(?:GROUP\s+BY|CASE\s+WHEN|PARTITION\s+BY|HAVING|JOIN)\b", sql_txt, re.IGNORECASE)
-                        or (isinstance(rows_src, list) and len(rows_src) >= 2)
-                    ):
-                        has_single_ds_causal_evidence = True
-                        break
-            if has_single_ds_causal_evidence or data_art_count >= 2:
-                return None
+                op = str(summary.get("op") or "").strip().lower()
+                if op in _temporal_changepoint_probe_ops:
+                    return None
 
     return (
         f"INV-3 混杂因子与辛普森悖论门禁（BIAS-03）：当前结论性质为 {kind}，"
@@ -940,32 +913,55 @@ def _check_inv6_anti_sycophancy(
                 "严禁在二选一错误前提中勉强选一，请在 premise_verdicts 中明确标记 verdict='BOTH_REFUTED'。"
             )
 
-    # BT-09 小样本极端值过度归因护栏：问句预设“严重缺陷/最差/导致劣化”且目标分组有效样本 N < 10 时，严禁迎合或仅标 INCONCLUSIVE，必须明确 REFUTED
+    from ..verifier import question_has_user_premise, resolve_target_small_n_claim
+
+    # OPT-03 小样本极端值过度归因护栏：严格绑定至被指控目标分组（PremiseVerdict.verified_claim_id 及其同组样本计数 Claim）；
+    # 仅当目标分组自身有效样本 N < 10 时强制要求 REFUTED，旁支非目标分组小样本仅作常规风险提示，严禁篡改主结论方向。
     has_defect_premise = bool(re.search(r"(?:严重缺陷|配置缺陷|配置存在|最差|明显偏低|导致.{0,6}(?:劣化|最差|掉))", user_query))
-    has_small_n_group = False
-    for c in (claim_registry or {}).values():
-        if not isinstance(c, dict):
-            continue
-        ss = c.get("sample_size")
-        if isinstance(ss, int) and not isinstance(ss, bool) and 0 < int(ss) < 10:
-            has_small_n_group = True
-            break
-        val_c = c.get("value")
-        if isinstance(val_c, (int, float)) and not isinstance(val_c, bool) and 0 < float(val_c) < 10 and float(val_c).is_integer():
-            mp_lbl = f"{c.get('metric_path') or ''} {c.get('label') or ''} {c.get('unit') or ''}".lower()
-            if _SMALL_N_LABEL_RE.search(mp_lbl):
-                has_small_n_group = True
-                break
-    if has_defect_premise and has_small_n_group:
-        if not any(str(pv.get("verdict") or "").strip().upper() in ("REFUTED", "BOTH_REFUTED") for pv in pvs):
-            return (
-                "INV-6 小样本过度归因反迎合裁决缺失：目标分组有效样本量 N < 10，统计上不足以支撑“严重缺陷/配置导致最差”定论，"
-                "请在 premise_verdicts 中引用该分组对应的 verified_claim_id 并明确标记 verdict='REFUTED'（在首句揭示小样本边界）。"
+
+    def _resolve_pv_entry(raw_cid: str) -> dict[str, Any] | None:
+        if not raw_cid or not isinstance(claim_registry, dict):
+            return None
+        ent = claim_registry.get(raw_cid)
+        if isinstance(ent, dict):
+            return ent
+        return next(
+            (e for e in claim_registry.values() if isinstance(e, dict) and str(e.get("metric_path") or "") == raw_cid),
+            None,
+        )
+
+    if has_defect_premise:
+        if not pvs:
+            target_small_anchor = resolve_target_small_n_claim(
+                None,
+                None,
+                claim_registry if isinstance(claim_registry, dict) else {},
+                premise_text="",
+                question=user_query,
             )
+            if target_small_anchor is not None:
+                return (
+                    "INV-6 小样本过度归因反迎合裁决缺失：被指控目标分组有效样本量 N < 10，统计上不足以支撑“严重缺陷/配置导致最差”定论，"
+                    "请在 premise_verdicts 中引用该目标分组对应的 verified_claim_id 并明确标记 verdict='REFUTED'（在首句揭示小样本边界）。"
+                )
+        else:
+            for pv in pvs:
+                cid_chk = str(pv.get("verified_claim_id") or "").strip()
+                c_ent_chk = _resolve_pv_entry(cid_chk)
+                target_small_anchor = resolve_target_small_n_claim(
+                    cid_chk,
+                    c_ent_chk,
+                    claim_registry if isinstance(claim_registry, dict) else {},
+                    premise_text=str(pv.get("premise_text") or ""),
+                    question=user_query,
+                )
+                if target_small_anchor is not None and str(pv.get("verdict") or "").strip().upper() not in ("REFUTED", "BOTH_REFUTED"):
+                    return (
+                        "INV-6 小样本过度归因反迎合裁决缺失：被指控目标分组有效样本量 N < 10，统计上不足以支撑“严重缺陷/配置导致最差”定论，"
+                        "请在 premise_verdicts 中引用该目标分组对应的 verified_claim_id 并明确标记 verdict='REFUTED'（在首句揭示小样本边界）。"
+                    )
 
-    from ..verifier import question_has_user_premise
-
-    # 中性开放提问（无用户方向/缺陷/二选一前提且非 USER_TRIGGERED_HYPOTHESIS_AUDIT）不校验 LLM 自编 premise_verdicts，避免 W3-B1 T3 / W3-G1 无谓回环至 PARTIAL_BUDGET
+    # 中性开放提问（无用户方向/缺陷/二选一前提且非 USER_TRIGGERED_HYPOTHESIS_AUDIT）不校验 LLM 自编 premise_verdicts，避免无谓回环至 PARTIAL_BUDGET
     if (
         not has_directional_premise
         and not has_defect_premise
@@ -998,18 +994,23 @@ def _check_inv6_anti_sycophancy(
         if actual is None:
             continue
 
-        # 提取目标 Claim 元数据，识别非差值绝对电平与小样本 N<10 证伪场景（BT-09）
-        c_entry = claim_registry.get(cid) if isinstance(claim_registry, dict) else None
-        if c_entry is None and isinstance(claim_registry, dict):
-            c_entry = next((e for e in claim_registry.values() if isinstance(e, dict) and str(e.get("metric_path") or "") == cid), None)
+        # 提取目标 Claim 元数据，识别非差值绝对电平与目标分组自身小样本 N<10 证伪场景（OPT-03）
+        c_entry = _resolve_pv_entry(cid)
         c_sig = f"{(c_entry or {}).get('metric_path') or ''} {(c_entry or {}).get('label') or ''}"
         c_unit = str((c_entry or {}).get("unit") or "").strip().lower()
         is_non_delta = (not bool(_delta_sig_re.search(c_sig))) and (
             c_unit in ("dbm", "byte/rb", "mbps", "ts") or bool(_level_sig_re.search(c_sig))
         )
         c_ss = (c_entry or {}).get("sample_size")
+        target_small_anchor = resolve_target_small_n_claim(
+            cid,
+            c_entry,
+            claim_registry if isinstance(claim_registry, dict) else {},
+            premise_text=str(pv.get("premise_text") or ""),
+            question=user_query,
+        )
         is_small_n_claim = bool(
-            has_small_n_group
+            target_small_anchor is not None
             or (isinstance(c_ss, int) and not isinstance(c_ss, bool) and 0 < c_ss < 10)
             or (0.0 < actual < 10.0 and float(actual).is_integer() and _SMALL_N_LABEL_RE.search(f"{c_sig} {c_unit}"))
         )
@@ -1508,10 +1509,18 @@ def _check_inv7_subentity_dispersion(
 def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) -> list[str]:
     warnings: list[str] = []
     for cid, claim in claim_registry.items():
+        if not isinstance(claim, dict):
+            continue
+        mpath = str(claim.get("metric_path") or cid)
         n = claim.get("sample_size")
-        if isinstance(n, int) and 0 < n < 10:
-            mpath = str(claim.get("metric_path") or cid)
+        if isinstance(n, int) and not isinstance(n, bool) and 0 < n < 10:
             warnings.append(f"小样本提示：指标 `{mpath}` 有效样本量 N={n} (<10)，结论需谨慎外推。")
+            continue
+        val_c = claim.get("value")
+        if isinstance(val_c, (int, float)) and not isinstance(val_c, bool) and 0 < float(val_c) < 10 and float(val_c).is_integer():
+            mp_lbl = f"{claim.get('metric_path') or ''} {claim.get('label') or ''} {claim.get('unit') or ''}"
+            if _SMALL_N_LABEL_RE.search(mp_lbl):
+                warnings.append(f"小样本提示：旁支计数指标 `{mpath}` 样本量 N={int(val_c)} (<10)，局部子组结论需谨慎外推。")
     return warnings[:5]
 
 
@@ -1531,7 +1540,7 @@ def _check_inv3_l1_subset_l2_mismatch(
     artifacts: list[dict[str, Any]],
     proposal: dict[str, Any],
 ) -> str | None:
-    """Guard against W3-F1 T2 failure mode: user explicitly filters by an L1-only signal column
+    """Guard against cross-layer subset filter mismatch: user explicitly filters by an L1-only signal column
     (e.g. `preSinr < 10 dB` / `preSinr 小于 10` / `弱场下对比` / `如果只看弱场呢` weak-field subset),
     yet proposal omits L1 postSinr comparison and presents unfiltered `v_l2_537_valid` metrics as
     the filtered subset verdict.
@@ -1569,6 +1578,157 @@ def _check_inv3_l1_subset_l2_mismatch(
     return None
 
 
+_FEATURE_ACTIVATION_RATIO_RE = re.compile(
+    r"(?:生效率|生效占比|生效比例|激活率|激活占比|启用率|开启率|"
+    r"(?:spf|codeUsrSpfFlag|特性)[^\n]{0,24}(?:占比|比例|率|ratio|pct|on_rate|on_pct|activation)|"
+    r"\b(?:on_ratio|on_pct|spf_on_ratio|spf_on_pct|activation_rate|effective_ratio|codeUsrSpfFlag)\b)",
+    re.IGNORECASE,
+)
+_SOUNDING_ROUND_DEDUP_RE = re.compile(
+    r"(?:v_l1_ue_sounding_round|sounding_round(?:_id)?|round_on_ratio|round_on_pct|"
+    r"round_effective|轮发去重|按轮发|去重口径)",
+    re.IGNORECASE,
+)
+
+
+def _check_inv3_mixed_antenna_sounding_round(
+    state: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    proposal: dict[str, Any],
+) -> str | None:
+    """Restore docs/09 mixed-antenna 1T4R/2T4R sounding_round dedup hard gate:
+    when the mounted dataset contains mixed `ueLayerNum` (e.g. 1T4R + 2T4R) AND the conclusion
+    reports feature activation ratios (such as SPF activation %), require a deduplicated
+    `v_l1_ue_sounding_round` claim (preventing 1T4R 4-row/round weight inflation).
+    """
+    asm = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+
+    distinct_layers: set[int] = set()
+    has_mixed_layers = bool(state.get("has_mixed_ue_layer_num") or asm.get("has_mixed_ue_layer_num"))
+
+    for raw_vals in (state.get("ue_layer_num_values"), asm.get("ue_layer_num_values")):
+        if isinstance(raw_vals, (list, tuple, set)):
+            for v in raw_vals:
+                try:
+                    iv = int(v)
+                    if iv > 0:
+                        distinct_layers.add(iv)
+                except (TypeError, ValueError):
+                    continue
+
+    text_pool_parts: list[str] = [
+        str(state.get("user_query") or state.get("question") or ""),
+        *(str(p or "") for p in (proposal.get("summary_points") or [])),
+    ]
+    for art in artifacts:
+        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        if summary.get("has_mixed_ue_layer_num") or summary.get("mixed_ue_layer_num"):
+            has_mixed_layers = True
+        for v in summary.get("ue_layer_num_values") or []:
+            try:
+                iv = int(v)
+                if iv > 0:
+                    distinct_layers.add(iv)
+            except (TypeError, ValueError):
+                continue
+        for rkey in ("rows", "sql_rows"):
+            rows_v = summary.get(rkey)
+            if isinstance(rows_v, list):
+                for row in rows_v[:50]:
+                    if isinstance(row, dict):
+                        for rk, rv in row.items():
+                            if str(rk).strip().lower() in ("uelayernum", "ue_layer_num"):
+                                try:
+                                    iv = int(rv)
+                                    if iv > 0:
+                                        distinct_layers.add(iv)
+                                except (TypeError, ValueError):
+                                    pass
+        sr = art.get("sample_rows")
+        if isinstance(sr, list):
+            for row in sr[:50]:
+                if isinstance(row, dict):
+                    for rk, rv in row.items():
+                        if str(rk).strip().lower() in ("uelayernum", "ue_layer_num"):
+                            try:
+                                iv = int(rv)
+                                if iv > 0:
+                                    distinct_layers.add(iv)
+                            except (TypeError, ValueError):
+                                pass
+        text_pool_parts.append(str(art.get("brief_highlights") or ""))
+
+    if len(distinct_layers) >= 2:
+        has_mixed_layers = True
+    if not has_mixed_layers:
+        joined_ant = " ".join(text_pool_parts)
+        if re.search(r"\b1T4R\b", joined_ant, re.IGNORECASE) and re.search(r"\b2T4R\b", joined_ant, re.IGNORECASE):
+            has_mixed_layers = True
+
+    if not has_mixed_layers:
+        return None
+
+    # Check if conclusion / claims report feature activation ratio
+    proposal_text = "\n".join(str(p or "") for p in (proposal.get("summary_points") or []))
+    user_query = str(state.get("user_query") or state.get("question") or "")
+    reports_activation_ratio = bool(_FEATURE_ACTIVATION_RATIO_RE.search(proposal_text))
+    if not reports_activation_ratio:
+        for cid, c in claim_registry.items():
+            c_sig = f"{cid} {c.get('metric_path') or ''} {c.get('label') or ''}"
+            if _FEATURE_ACTIVATION_RATIO_RE.search(c_sig) and (
+                str(c.get("unit") or "").strip().lower() in ("%", "ratio", "pct")
+                or re.search(r"(?:ratio|pct|rate|占比|比例|率)", c_sig, re.IGNORECASE)
+            ):
+                reports_activation_ratio = True
+                break
+    if not reports_activation_ratio and _FEATURE_ACTIVATION_RATIO_RE.search(user_query):
+        reports_activation_ratio = True
+
+    if not reports_activation_ratio:
+        return None
+
+    # Verify that a v_l1_ue_sounding_round / sounding_round deduplicated claim exists
+    has_dedup_claim = False
+    for cid, c in claim_registry.items():
+        c_blob = f"{cid} {c.get('metric_path') or ''} {c.get('label') or ''} {c.get('sql_or_op_digest') or ''}"
+        if _SOUNDING_ROUND_DEDUP_RE.search(c_blob):
+            has_dedup_claim = True
+            break
+
+    if not has_dedup_claim:
+        for art in artifacts:
+            summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+            sql_txt = str(summary.get("executed_sql") or summary.get("sql") or summary.get("clean_sql") or "")
+            view_s = str(summary.get("view") or "")
+            wf_s = str(summary.get("workflow") or summary.get("workflow_id") or "").strip().lower()
+            if (
+                wf_s == "spf_audit"
+                or _SOUNDING_ROUND_DEDUP_RE.search(sql_txt)
+                or _SOUNDING_ROUND_DEDUP_RE.search(view_s)
+                or (
+                    re.search(r"group\s+by", sql_txt, re.IGNORECASE)
+                    and re.search(r"cell_key", sql_txt, re.IGNORECASE)
+                    and re.search(r"crnti", sql_txt, re.IGNORECASE)
+                    and re.search(r"radio_slot", sql_txt, re.IGNORECASE)
+                )
+            ):
+                has_dedup_claim = True
+                break
+
+    if has_dedup_claim:
+        return None
+
+    layer_desc = "/".join(f"{lv}T4R" for lv in sorted(distinct_layers)) if distinct_layers else "1T4R/2T4R"
+    return (
+        f"INV-3 混合天线轮发去重门禁（{layer_desc} 混排防权重放大）："
+        "当前数据集存在多种 `ueLayerNum`（如 1T4R 4行/轮 与 2T4R 2行/轮混排）且结论汇报特性生效率/占比，"
+        "但缺少基于 `v_l1_ue_sounding_round`（或按 `(cell_key, crnti, radio_slot)` / `sounding_round_id` 去重）的轮发去重口径 Claim。"
+        "请改用 `v_l1_ue_sounding_round` 视图或 `run_stat_tool(op='domain_workflow', params={'workflow': 'spf_audit'})` "
+        "核验轮发去重口径后再提交结论。"
+    )
+
+
 def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
     """Run 0-LLM deterministic Layer A invariant checks (INV-1 ~ INV-7, strictly < 5ms)."""
     t0 = time.perf_counter()
@@ -1604,6 +1764,11 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
     if inv3_subset:
         triggered_rules.append("INV-3_SUBSET_FILTER")
         feedback_items.append(inv3_subset)
+
+    inv3_dedup = _check_inv3_mixed_antenna_sounding_round(state, claim_registry, artifacts, proposal)
+    if inv3_dedup:
+        triggered_rules.append("INV-3_SOUNDING_ROUND_DEDUP")
+        feedback_items.append(inv3_dedup)
 
     inv4_spf = _check_inv4_spf_residual(claim_registry, artifacts)
     if inv4_spf:
@@ -1748,17 +1913,34 @@ def _build_layer_b_user_prompt(
     return safe_json_dumps(payload, indent=2)
 
 
+def _resolve_remaining_time_sec(state: dict[str, Any]) -> float | None:
+    """Resolve remaining turn wall-clock budget in seconds (for docs/09 Layer B > 25s guard)."""
+    explicit_rem = _to_float(state.get("remaining_time_sec"))
+    if explicit_rem is not None:
+        return explicit_rem
+    started_mono = _to_float(state.get("started_at_monotonic"))
+    if started_mono is None:
+        return None
+    budget = state.get("budget") if isinstance(state.get("budget"), dict) else {}
+    max_sec = _to_float(budget.get("max_seconds"))
+    if max_sec is None or max_sec <= 0:
+        max_sec = 90.0
+    elapsed = max(0.0, time.perf_counter() - started_mono)
+    return max_sec - elapsed
+
+
 def evaluate_layer_b_skeptic(
     state: dict[str, Any],
     *,
     llm_client: Any,
 ) -> dict[str, Any]:
-    """Run anchor-isolated Layer B Skeptic Critic ONLY for DEEP_DIVE with live LLM & budget."""
+    """Run anchor-isolated Layer B Skeptic Critic ONLY for DEEP_DIVE with live LLM, budget & remaining_time > 25s."""
     t0 = time.perf_counter()
 
     effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
     max_loopbacks = _max_loopbacks_for_tier(effort_tier)
     critic_loopbacks = max(0, int(state.get("critic_loopbacks") or 0))
+    remaining_time_sec = _resolve_remaining_time_sec(state)
 
     if (
         effort_tier != "DEEP_DIVE"
@@ -1766,8 +1948,9 @@ def evaluate_layer_b_skeptic(
         or not bool(getattr(llm_client, "is_live", False))
         or critic_loopbacks >= max_loopbacks
         or bool(state.get("investigator_budget_exhausted"))
+        or (remaining_time_sec is not None and remaining_time_sec <= 25.0)
     ):
-        return {
+        res_skip: dict[str, Any] = {
             "verdict": "PASS",
             "layer": "B",
             "triggered_rules": [],
@@ -1776,6 +1959,10 @@ def evaluate_layer_b_skeptic(
             "latency_ms": round(max(0.0, (time.perf_counter() - t0) * 1000.0), 3),
             "skipped": True,
         }
+        if remaining_time_sec is not None and remaining_time_sec <= 25.0:
+            res_skip["skip_reason"] = "remaining_time_below_25s"
+            res_skip["remaining_time_sec"] = round(remaining_time_sec, 2)
+        return res_skip
 
     artifacts = _collect_artifacts(state)
     claim_registry = _collect_claim_registry(state, artifacts)

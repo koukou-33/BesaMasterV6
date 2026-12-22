@@ -91,6 +91,7 @@ def test_v67_verifier_postfix_entity_ids_zero_repairs_and_anti_hallucination() -
         "sfn": [151],
         "symIdx": [10, 13],
         "bwpId": [3],
+        "wall_time_hms": ["09:20:16"],
     }
 
     ok_text = (
@@ -176,15 +177,53 @@ def test_v67_bt09_small_n_refuted_lock_across_registry() -> None:
 
 
 def test_v67_om01_full_chain_subthreshold_crnti_purge_and_exact_verifier_block() -> None:
-    """V-67 Issue 2 (OM-01): Full-chain '10006' purge from claims/registry/entities/summary/leads/fallback & exact Verifier block."""
+    """OPT-01 / Gate A: SQL HAVING/LIMIT self-description handles threshold filtering at source;
+    small-N slices are NOT pushed into ForbiddenTaintedValues, while Redline C blocks unqueried/fabricated CRNTIs."""
+    from srs_agent.tools.drilldown_and_sql import extract_sql_scope_from_ast
+    from srs_agent.verifier import verify_natural_report_dual_ledger
+
     question = "找出调度次数至少 20 次的 BLER 最高前 3 个 CRNTI。"
+    sql_filtered = (
+        "SELECT crnti, COUNT(*) AS sched_cnt, AVG(bler_pct) AS bler_pct "
+        "FROM v_l2_537_valid GROUP BY crnti HAVING COUNT(*) >= 20 ORDER BY bler_pct DESC LIMIT 3"
+    )
+    sql_scope = extract_sql_scope_from_ast(sql_filtered)
+    assert sql_scope["has_having"] is True
+    assert sql_scope["limit_n"] == 3
 
     c1 = _make_claim("c1", "$.rows[0].bler_pct", 34.2, "%", "CRNTI=10001 BLER", sample_size=45)
     c2 = _make_claim("c2", "$.rows[1].bler_pct", 29.8, "%", "CRNTI=10002 BLER", sample_size=38)
     c3 = _make_claim("c3", "$.rows[2].bler_pct", 25.0, "%", "CRNTI=10003 BLER", sample_size=30)
-    c_bad = _make_claim("c4", "$.rows[3].bler_pct", 80.0, "%", "CRNTI=10006 BLER", sample_size=5)
+    c_sub = _make_claim("c4", "$.rows[3].bler_pct", 80.0, "%", "CRNTI=10006 BLER", sample_size=5)
 
-    art_sql = ToolArtifact(
+    # 1) Direct fallback table display still respects Top-3 / min-N display cap without touching ForbiddenTaintedValues
+    direct_fb = build_universal_deterministic_fallback_report(
+        analysis_id="ana_om01_direct",
+        question=question,
+        claims=[c1, c2, c3, c_sub],
+    )
+    assert "10001" in direct_fb.rendered_markdown and "10002" in direct_fb.rendered_markdown and "10003" in direct_fb.rendered_markdown
+    assert all("10006" not in f"{c.claim_text} {c.metric_path}" for c in direct_fb.verified_claims)
+
+    # 2) Valid small-N CRNTI slice returned in SQL is NOT placed into ForbiddenTaintedValues
+    #    (so legitimate risk-noted disclosure passes Verifier when 10006 is in queried_entity_whitelist),
+    #    while an unqueried CRNTI (10006 absent from HAVING-filtered whitelist) IS blocked by Redline C!
+    v_small_n_allowed = verify_natural_report_dual_ledger(
+        "达标 Top 3 为 CRNTI=10001（34.2%）、10002（29.8%）、10003（25.0%）；另有小样本边缘切片 CRNTI=10006（80.0%，N=5）。",
+        [c1, c2, c3, c_sub],
+        queried_entities={"crnti": ["10001", "10002", "10003", "10006"]},
+        question=question,
+    )
+    assert v_small_n_allowed["is_valid"], v_small_n_allowed["diagnostics"]
+
+    # 3) Live Verifier Redline C: when SQL HAVING filtered to Top-3 whitelist [10001, 10002, 10003],
+    #    citing unqueried CRNTI=10006 is rejected on attempt 1 and repaired cleanly on attempt 2!
+    filtered_registry = {
+        "c1": {"metric_path": "$.crnti[10001].bler_pct", "value": 34.2, "unit": "%", "label": "CRNTI=10001 BLER", "sample_size": 45, "provenance_kind": "sandbox_sql"},
+        "c2": {"metric_path": "$.crnti[10002].bler_pct", "value": 29.8, "unit": "%", "label": "CRNTI=10002 BLER", "sample_size": 38, "provenance_kind": "sandbox_sql"},
+        "c3": {"metric_path": "$.crnti[10003].bler_pct", "value": 25.0, "unit": "%", "label": "CRNTI=10003 BLER", "sample_size": 30, "provenance_kind": "sandbox_sql"},
+    }
+    art_filtered = ToolArtifact(
         artifact_id="art_om01_sql",
         tool_name="run_sql",
         evidence_type=EvidenceType.SUBGROUP_RANK,
@@ -194,70 +233,21 @@ def test_v67_om01_full_chain_subthreshold_crnti_purge_and_exact_verifier_block()
         semantic_fingerprint="sfp_om01",
         summary_json_path="/tmp/om01_sql.json",
         sha256="0" * 64,
-        row_count=4,
-        brief_highlights="OM01 BLER ranking",
+        row_count=3,
+        brief_highlights="OM01 BLER Top-3 (HAVING COUNT(*) >= 20 LIMIT 3)",
         summary_dict={
+            "sql": sql_filtered,
+            "sql_scope": sql_scope,
             "rows": [
                 {"crnti": 10001, "sched_cnt": 45, "bler_pct": 34.2},
                 {"crnti": 10002, "sched_cnt": 38, "bler_pct": 29.8},
                 {"crnti": 10003, "sched_cnt": 30, "bler_pct": 25.0},
-                {"crnti": 10006, "sched_cnt": 5, "bler_pct": 80.0},
             ],
-            "queried_entity_whitelist": {"crnti": ["10001", "10002", "10003", "10006"]},
+            "queried_entity_whitelist": {"crnti": ["10001", "10002", "10003"]},
         },
-        sample_rows=[{"crnti": 10006, "sched_cnt": 5, "bler_pct": 80.0}],
     )
-    registry = {
-        "c1": {"metric_path": "$.crnti[10001].bler_pct", "value": 34.2, "unit": "%", "label": "CRNTI=10001 BLER", "sample_size": 45, "provenance_kind": "sandbox_sql"},
-        "c2": {"metric_path": "$.crnti[10002].bler_pct", "value": 29.8, "unit": "%", "label": "CRNTI=10002 BLER", "sample_size": 38, "provenance_kind": "sandbox_sql"},
-        "c3": {"metric_path": "$.crnti[10003].bler_pct", "value": 25.0, "unit": "%", "label": "CRNTI=10003 BLER", "sample_size": 30, "provenance_kind": "sandbox_sql"},
-        "c4": {"metric_path": "$.crnti[10006].bler_pct", "value": 80.0, "unit": "%", "label": "CRNTI=10006 BLER", "sample_size": 5, "provenance_kind": "sandbox_sql"},
-        "$.crnti[10006].bler_pct": {"metric_path": "$.crnti[10006].bler_pct", "value": 80.0, "unit": "%", "label": "CRNTI=10006 BLER", "sample_size": 5},
-    }
-    proposal = {
-        "conclusion_kind": "DESCRIPTIVE_OBSERVATION",
-        "summary_points": [
-            "满足调度次数 >= 20 的 Top 3 高误码用户为 CRNTI=10001 (34.2%)、10002 (29.8%)、10003 (25.0%)。",
-            "CRNTI=10006 仅有 5 次调度，BLER 高达 80.0%，已排除。",
-        ],
-        "next_mining_leads": [
-            {"label": "排查 CRNTI=10001 高误码", "question": "检查 CRNTI=10001 的 MCS 与 SINR"},
-            {"label": "检查 CRNTI=10006 短时调度", "question": "为什么 CRNTI=10006 只有 5 次调度"},
-        ],
-    }
 
-    # 1) Offline fallback path via synthesize_v70_report: '10006' must vanish completely everywhere
-    fb_report = synthesize_v70_report(
-        {
-            "analysis_id": "ana_om01_fb",
-            "user_query": question,
-            "queried_entity_whitelist": {"crnti": ["10001", "10002", "10003", "10006"]},
-        },
-        claim_registry=registry,
-        artifacts=[art_sql],
-        conclusion_proposal=proposal,
-        llm_client=None,
-    )
-    assert "10006" not in fb_report.rendered_markdown
-    assert "10006" not in fb_report.chat_summary
-    assert all("10006" not in f"{c.claim_text} {c.metric_path}" for c in fb_report.verified_claims)
-    assert all("10006" not in str(ld) for ld in fb_report.next_mining_leads)
-    assert "10001" in fb_report.rendered_markdown and "10002" in fb_report.rendered_markdown and "10003" in fb_report.rendered_markdown
-
-    # 2) Direct build_universal_deterministic_fallback_report guard with raw ToolArtifact
-    direct_fb = build_universal_deterministic_fallback_report(
-        analysis_id="ana_om01_direct",
-        question=question,
-        claims=[c1, c2, c3, c_bad],
-        artifacts=[art_sql],
-        next_mining_leads=proposal["next_mining_leads"],
-    )
-    assert "10006" not in direct_fb.rendered_markdown
-    assert all("10006" not in f"{c.claim_text} {c.metric_path}" for c in direct_fb.verified_claims)
-    assert all("10006" not in str(ld) for ld in direct_fb.next_mining_leads)
-
-    # 3) Live Verifier 3.0 exact CRNTI blacklist check: '10006' is blocked while nearby '10001'/'10002'/'10003' pass cleanly
-    class _MockOm01Llm:
+    class _MockRedlineCLlm:
         is_live = True
 
         def __init__(self) -> None:
@@ -267,7 +257,7 @@ def test_v67_om01_full_chain_subthreshold_crnti_purge_and_exact_verifier_block()
             self.calls.append(user_prompt)
             if len(self.calls) == 1:
                 return {
-                    "report_markdown": "达标用户为 CRNTI=10001 (34.2%)、10002 (29.8%)、10003 (25.0%)；噪声用户 CRNTI=10006 被排除。",
+                    "report_markdown": "达标用户为 CRNTI=10001 (34.2%)、10002 (29.8%)、10003 (25.0%)；噪声用户 CRNTI=10006 未入围。",
                     "chat_summary": "Top 3 为 CRNTI 10001 (34.2%)、10002 (29.8%)、10003 (25.0%)，排除 10006。",
                 }
             return {
@@ -275,16 +265,19 @@ def test_v67_om01_full_chain_subthreshold_crnti_purge_and_exact_verifier_block()
                 "chat_summary": "达标 Top 3 为 CRNTI 10001 (34.2%)、10002 (29.8%)、10003 (25.0%)。",
             }
 
-    mock_llm = _MockOm01Llm()
+    mock_llm = _MockRedlineCLlm()
     live_report = synthesize_v70_report(
         {
             "analysis_id": "ana_om01_live",
             "user_query": question,
-            "queried_entity_whitelist": {"crnti": ["10001", "10002", "10003", "10006"]},
+            "assembled_context": {"queried_entity_whitelist": {"crnti": ["10001", "10002", "10003"]}},
         },
-        claim_registry=registry,
-        artifacts=[art_sql],
-        conclusion_proposal=proposal,
+        claim_registry=filtered_registry,
+        artifacts=[art_filtered],
+        conclusion_proposal={
+            "conclusion_kind": "DESCRIPTIVE_OBSERVATION",
+            "summary_points": ["满足调度次数 >= 20 的 Top 3 高误码用户为 CRNTI=10001 (34.2%)、10002 (29.8%)、10003 (25.0%)。"],
+        },
         llm_client=mock_llm,
     )
     assert len(mock_llm.calls) == 2

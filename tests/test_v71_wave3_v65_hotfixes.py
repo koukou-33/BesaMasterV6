@@ -16,7 +16,7 @@ from typing import Any
 
 from srs_agent.agent.critic_gate import evaluate_layer_a_gate
 from srs_agent.agent.synthesizer import (
-    _filter_unrequested_bimodal_power_median,
+    _filter_arithmetic_dbm_mean_claims,
     _format_claim_value_for_display,
     build_universal_deterministic_fallback_report,
     sanitize_next_mining_leads,
@@ -138,45 +138,59 @@ def test_v66_w3g1_inv2_honors_plan_b_raw_vs_clean_comparison() -> None:
 
 
 def test_v66_bt01_full_chain_strips_unrequested_bimodal_median_from_final_report() -> None:
-    """BT-01: unrequested bimodal p50 (-85.0) is stripped from FinalReport.verified_claims and summary_points."""
+    """V-73: legitimate bimodal P50 (-85.0) is preserved alongside linear mean (-72.0),
+    while arithmetic dBm AVG (-85.5) is stripped from FinalReport.verified_claims and summary_points."""
     sql_digest = "SELECT rf_dbm_mean(usrRsrp) AS avg_rsrp, rf_p50(usrRsrp) AS p50_rsrp FROM v_l1_srs_valid"
-    c_lin = _make_claim("c1", "$.rows[0].avg_rsrp", -72.0, "dBm", "用户接收功率 均值", digest=sql_digest)
+    bad_digest = "SELECT AVG(usrRsrp) AS arith_mean_rsrp FROM v_l1_srs_valid"
+    c_lin = _make_claim("c1", "$.rows[0].avg_rsrp", -72.0, "dBm", "用户接收功率 线性均值", digest=sql_digest)
     c_med = _make_claim("c2", "$.rows[0].p50_rsrp", -85.0, "dBm", "用户接收功率 中位数", digest=sql_digest)
+    c_arith = _make_claim("c3", "$.rows[0].arith_mean_rsrp", -85.5, "dBm", "用户接收功率 算术平均", digest=bad_digest)
 
-    filtered, suppressed = _filter_unrequested_bimodal_power_median(
-        [c_lin, c_med], "这份数据的平均接收功率是多少？"
+    filtered, suppressed = _filter_arithmetic_dbm_mean_claims(
+        [c_lin, c_med, c_arith], "这份数据的平均接收功率是多少？"
     )
-    assert [c.claim_id for c in filtered] == ["c1"]
-    assert suppressed == [("c2", -85.0)]
+    assert [c.claim_id for c in filtered] == ["c1", "c2"]
+    assert suppressed == [("c3", -85.5)]
 
-    kept_both, sup_empty = _filter_unrequested_bimodal_power_median(
+    kept_both, sup_empty = _filter_arithmetic_dbm_mean_claims(
         [c_lin, c_med], "这份数据的平均接收功率和中位数分别是多少？"
     )
     assert [c.claim_id for c in kept_both] == ["c1", "c2"]
     assert sup_empty == []
 
+    # Verify valid bimodal P50 (-85.0) is preserved and NOT pushed into forbidden_tainted_values,
+    # while bare arithmetic AVG(dBm) (-85.5) is blocked cleanly.
+    v_p50_ok = verify_natural_report_dual_ledger(
+        "用户线性平均接收功率为 -72 dBm，中位数(P50)为 -85 dBm。",
+        [c_lin, c_med],
+        question="这份数据的平均接收功率是多少？",
+    )
+    assert v_p50_ok["is_valid"], v_p50_ok["diagnostics"]
+
     report = synthesize_v70_report(
         {
-            "analysis_id": "ana_bt01",
+            "analysis_id": "ana_dbm_guard",
             "user_query": "这份数据的平均接收功率是多少？",
         },
         claim_registry={
             "c1": c_lin.model_dump(mode="json"),
             "c2": c_med.model_dump(mode="json"),
+            "c3": c_arith.model_dump(mode="json"),
         },
         conclusion_proposal={
             "conclusion_kind": "DESCRIPTIVE_OBSERVATION",
             "summary_points": [
-                "用户线性平均接收功率为 -72 dBm。",
-                "用户接收功率中位数为 -85 dBm。",
+                "用户线性平均接收功率为 -72 dBm，中位数为 -85 dBm。",
+                "用户接收功率算术平均为 -85.5 dBm。",
             ],
         },
         llm_client=None,
     )
     claim_vals = [c.value for c in report.verified_claims]
     assert -72.0 in claim_vals
-    assert -85.0 not in claim_vals
-    assert "-85" not in report.rendered_markdown
+    assert -85.0 in claim_vals
+    assert -85.5 not in claim_vals
+    assert "-85.5" not in report.rendered_markdown
 
 
 def test_v66_om07_verifier_safe_protocol_cardinals_and_anti_hallucination() -> None:

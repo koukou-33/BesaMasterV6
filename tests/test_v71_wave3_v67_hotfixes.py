@@ -564,12 +564,12 @@ def test_v68_bt08_session_audit_events_carry_forward_on_same_mount_hash(tmp_path
     mem = SessionWorkingMemory(session_id=sess.session_id, active_plan=plan)
     rt.db.save_session_working_memory(mem)
 
-    # Turn 2 with unchanged mounts -> audit_events carried forward & simpson_reversal neutralized
+    # Turn 2 with unchanged mounts & same metric family/scope -> audit_events carried forward & simpson_reversal neutralized
     intake_out = v70_intake_node(
         {
             "session_id": sess.session_id,
             "analysis_id": "ana_bt08_t2",
-            "question": "那在 symIdx=10 上两组 srsUeNiDb 差多少？",
+            "question": "再看下两组整体 postSinr 收益对比",
         },
         rt,
     )
@@ -580,8 +580,8 @@ def test_v68_bt08_session_audit_events_carry_forward_on_same_mount_hash(tmp_path
     assert ev0.get("carried_from_prior_turn") is True
     assert ev0.get("simpson_reversal") is False
     assert ev0.get("prior_turn_simpson_reversal") is True
-    # Carried event satisfies INV-3 L1 confounder guard on Turn 2!
-    prop_t2 = ConclusionProposal(conclusion_kind=ConclusionKind.AB_EVALUATION, summary_points=["symIdx=10 差值"])
+    # Carried event satisfies INV-3 L1 confounder guard on same-scope Turn 2!
+    prop_t2 = ConclusionProposal(conclusion_kind=ConclusionKind.AB_EVALUATION, summary_points=["postSinr 收益差值"])
     assert (
         _check_inv3_confounder_audit(
             {"mounted_sources": ["l1_srs", "l2_537"], "audit_events": carried},
@@ -591,13 +591,24 @@ def test_v68_bt08_session_audit_events_carry_forward_on_same_mount_hash(tmp_path
         is None
     )
 
+    # V-73: Turn 2b targeting a DIFFERENT metric family (srsUeNiDb vs postSinr) and new subset (symIdx=10) -> MUST invalidate carry-forward!
+    intake_cross_scope = v70_intake_node(
+        {
+            "session_id": sess.session_id,
+            "analysis_id": "ana_bt08_t2b",
+            "question": "那在 symIdx=10 上两组 srsUeNiDb 差多少？",
+        },
+        rt,
+    )
+    assert intake_cross_scope.get("audit_events") == []
+
     # Now mutate mounts (disable Arm B) -> mount_config_hash changes -> audit_events MUST NOT carry forward
     rt.db.mount_dataset(mounts_sess[1].model_copy(update={"enabled": False}))
     intake_changed = v70_intake_node(
         {
             "session_id": sess.session_id,
             "analysis_id": "ana_bt08_t3",
-            "question": "再看 symIdx=13",
+            "question": "再看整体 postSinr 对比",
         },
         rt,
     )
@@ -828,7 +839,7 @@ def test_v68_w3_c1_c2_multi_series_charts_dedup_t0_and_index_html(tmp_path: Path
                 "usrRsrp": -108.0 if res_bad else -86.0,
                 "srsUeNiDb": -104.0,
                 "preSinr": 12.0 if res_bad else 18.0,
-                "taValue": 25,  # constant invariant with raw unit in catalog
+                "taValue": 25 + (i % 2),  # steady invariant with raw unit in catalog (symmetric jitter avoids Parquet constant pruning)
                 "instBfSinrGain[0]": 6.0,
                 "instBfSinrGain[1]": 5.8,
                 "instBfSinrGain[2]": -3.5 if is_anom else 5.5,
