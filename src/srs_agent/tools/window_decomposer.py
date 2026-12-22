@@ -556,14 +556,17 @@ def exec_decompose_window_contrast(
                         f"SELECT {', '.join(sel_cols)} FROM v_l1_srs_valid WHERE ({w_l1}) AND ({w_ts}) AND {res_q} IS NOT NULL"
                     ).fetchall()
                     out_m: dict[int, dict[str, list[float]]] = collections.defaultdict(
-                        lambda: {"rsrp": [], "ni": [], "sinr": [], "dtx": []}
+                        lambda: {"rsrp": [], "rsrp_non_dtx": [], "ni": [], "sinr": [], "dtx": []}
                     )
                     for rid, r_rsrp, r_ni, r_sinr, r_dtx in qrows:
                         if rid is None:
                             continue
                         bucket = out_m[int(rid)]
+                        is_dtx_row = r_dtx is not None and math.isfinite(float(r_dtx)) and float(r_dtx) > 0.0
                         if r_rsrp is not None and math.isfinite(float(r_rsrp)) and LINEAR_POWER_MIN_DBM <= float(r_rsrp) <= LINEAR_POWER_MAX_DBM:
                             bucket["rsrp"].append(float(r_rsrp))
+                            if not is_dtx_row:
+                                bucket["rsrp_non_dtx"].append(float(r_rsrp))
                         if r_ni is not None and math.isfinite(float(r_ni)) and LINEAR_POWER_MIN_DBM <= float(r_ni) <= LINEAR_POWER_MAX_DBM:
                             bucket["ni"].append(float(r_ni))
                         if r_sinr is not None and math.isfinite(float(r_sinr)):
@@ -575,10 +578,11 @@ def exec_decompose_window_contrast(
                 rmap_ref = _fetch_res_map(w_ref)
                 rmap_anom = _fetch_res_map(w_anom)
                 for rid in sorted(set(rmap_ref.keys()) | set(rmap_anom.keys())):
-                    b_ref = rmap_ref.get(rid, {"rsrp": [], "ni": [], "sinr": [], "dtx": []})
-                    b_anom = rmap_anom.get(rid, {"rsrp": [], "ni": [], "sinr": [], "dtx": []})
+                    b_ref = rmap_ref.get(rid, {"rsrp": [], "rsrp_non_dtx": [], "ni": [], "sinr": [], "dtx": []})
+                    b_anom = rmap_anom.get(rid, {"rsrp": [], "rsrp_non_dtx": [], "ni": [], "sinr": [], "dtx": []})
                     rsrp_ref_lin = rf_linear_power_mean(b_ref["rsrp"]) if b_ref["rsrp"] else None
                     rsrp_anom_lin = rf_linear_power_mean(b_anom["rsrp"]) if b_anom["rsrp"] else None
+                    rsrp_anom_non_dtx_lin = rf_linear_power_mean(b_anom["rsrp_non_dtx"]) if b_anom["rsrp_non_dtx"] else None
                     rsrp_ref_p50 = quantile_linear(sorted(b_ref["rsrp"]), 0.5) if b_ref["rsrp"] else None
                     rsrp_anom_p50 = quantile_linear(sorted(b_anom["rsrp"]), 0.5) if b_anom["rsrp"] else None
                     rsrp_delta = round(rsrp_anom_lin - rsrp_ref_lin, 4) if (rsrp_ref_lin is not None and rsrp_anom_lin is not None) else None
@@ -600,6 +604,14 @@ def exec_decompose_window_contrast(
                     sinr_anom_p50 = quantile_linear(sorted(b_anom["sinr"]), 0.5) if b_anom["sinr"] else None
                     dtx_ref = round((sum(1 for x in b_ref["dtx"] if x > 0) / len(b_ref["dtx"])) * 100.0, 2) if b_ref["dtx"] else None
                     dtx_anom = round((sum(1 for x in b_anom["dtx"] if x > 0) / len(b_anom["dtx"])) * 100.0, 2) if b_anom["dtx"] else None
+                    dtx_driven_low = bool(
+                        dtx_anom is not None
+                        and dtx_anom >= 20.0
+                        and (
+                            rsrp_anom_non_dtx_lin is None
+                            or (rsrp_anom_lin is not None and (rsrp_anom_non_dtx_lin - rsrp_anom_lin) >= 3.0)
+                        )
+                    )
 
                     resource_contrasts.append(
                         {
@@ -608,6 +620,7 @@ def exec_decompose_window_contrast(
                             "n_anom": max(len(b_anom["rsrp"]), len(b_anom["ni"]), len(b_anom["sinr"])),
                             "usrRsrp_ref_mean_dbm": _round_opt(rsrp_ref_lin, 4),
                             "usrRsrp_anom_mean_dbm": _round_opt(rsrp_anom_lin, 4),
+                            "usrRsrp_anom_non_dtx_mean_dbm": _round_opt(rsrp_anom_non_dtx_lin, 4),
                             "usrRsrp_ref_p50_dbm": _round_opt(rsrp_ref_p50, 4),
                             "usrRsrp_anom_p50_dbm": _round_opt(rsrp_anom_p50, 4),
                             "usrRsrp_delta_db": rsrp_delta,
@@ -619,6 +632,7 @@ def exec_decompose_window_contrast(
                             "preSinr_anom_p50_db": _round_opt(sinr_anom_p50, 4),
                             "resourceDtxStatus_ref_pct": dtx_ref,
                             "resourceDtxStatus_anom_pct": dtx_anom,
+                            "dtx_driven_low_rsrp": dtx_driven_low,
                         }
                     )
                     if rsrp_ref_lin is not None and rsrp_anom_lin is not None and len(claims) + 3 <= _MAX_PROBE_CLAIMS:

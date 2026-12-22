@@ -60,10 +60,11 @@ _SYSTEM_META_COLS_LOWER: frozenset[str] = frozenset(
 
 # 附录 A.1 典型高频字段角色建议（仅作注释引导，不擅自写入未核实的 VERIFIED 状态）
 _APPENDIX_A1_GUIDANCE: dict[str, str] = {
-    "srsperiod": "附录 A.1 强提示：轮发周期配置值请填 physical_role: FREQ_RESOURCE, data_level: ue（切勿填 TIME_COORD，否则会被伴随扫描剔除！）",
+    "srsperiod": "附录 A.1 强提示：轮发周期配置值请填 physical_role: FREQ_RESOURCE, data_level: resource（切勿填 TIME_COORD，否则会被伴随扫描剔除！）",
     "periodicflg": "附录 A.1 强提示：周期/非周期模式开关若为 RRC/OAM 半静态配置请填 physical_role: FEATURE_SWITCH；若为 L1 自适应输出标志填 FEATURE_FLAG",
     "ueantswitch": "附录 A.1 强提示：终端天线轮发开关/能力请填 physical_role: FEATURE_SWITCH 或 TERMINAL_CAPABILITY, data_level: ue",
     "longperiodflag": "附录 A.1 强提示：长周期模式标志若为半静态配置请填 FEATURE_SWITCH，若为 L1 运行态自适应输出请填 FEATURE_FLAG",
+    "portdtx0": "OPT-17 强提示：Port/资源级 DTX 或有效/无效门控状态请填 physical_role: VALIDITY_STATE, data_level: resource, cell_continuity_fill: false",
 }
 
 _TLV_NUM_RE = re.compile(r"^tlv(\d+)$", re.IGNORECASE)
@@ -208,17 +209,17 @@ def render_yaml_skeleton(report: dict[str, Any]) -> str:
         "# 3. 合并进 knowledge_assets/field_catalog/{source_type}/v1.yaml 后务必运行:",
         "#    srs-agent validate",
         "#",
-        "# 【附录 A.1 避坑红线（16 类合法 physical_role）】",
-        "# - 轮发周期配置值（如 srsPeriod）-> physical_role: FREQ_RESOURCE, data_level: ue",
+        "# 【附录 A.1 / OPT-17 避坑红线（17 类合法 physical_role · 三级×四类）】",
+        "# - 轮发周期配置值（如 srsPeriod）-> physical_role: FREQ_RESOURCE, data_level: resource",
         "#   切勿填为 TIME_COORD（TIME_COORD 会被 catalog.is_non_physical_field() 从伴随扫描剔除！）",
-        "# - 周期/轮发开关（如 periodicFlg / ueAntSwitch / longPeriodFlag）:",
-        "#   RRC/OAM 半静态配置填 FEATURE_SWITCH（终端能力填 TERMINAL_CAPABILITY）；",
-        "#   L1 运行态自适应输出标志填 FEATURE_FLAG；",
+        "# - 三态二分：RRC/OAM 半静态控制开关填 FEATURE_SWITCH；L1 特性生效输出填 FEATURE_FLAG；",
+        "#   小区有效态与资源/Port 级 DTX 门控状态（如 resourceDtxStatus）填 VALIDITY_STATE；",
+        "# - 滤波 vs 瞬时：用户级凑齐端口重算滤波列填 data_level: ue（空间流填 stream），资源级实时瞬时列填 resource；",
         "# - ETL 派生探测轮次键（如 sounding_round_id）-> physical_role: IDENTITY",
-        "# - 16 类合法 physical_role: IDENTITY | TIME_COORD | FREQ_RESOURCE | LAYER_COUNT |",
+        "# - 17 类合法 physical_role: IDENTITY | TIME_COORD | FREQ_RESOURCE | LAYER_COUNT |",
         "#   TERMINAL_CAPABILITY | SERVING_STATE | SIGNAL_POWER | INTERFERENCE_NOISE | SINR |",
         "#   PROPAGATION_DELAY | CHANNEL_DISPERSION | BF_GAIN | FEATURE_SWITCH | FEATURE_FLAG |",
-        "#   THRESHOLD | DIAGNOSTIC_ARRAY",
+        "#   VALIDITY_STATE | THRESHOLD | DIAGNOSTIC_ARRAY",
         "# - 合法 data_level: cell | ue | resource | stream | antenna | beam | rb | pdp | record",
         "# =============================================================================",
         "schema_version: field_catalog.v3_1",

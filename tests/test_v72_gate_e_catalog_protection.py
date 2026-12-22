@@ -785,3 +785,46 @@ def test_opt01_operator_source_hygiene_and_sql_scope_self_description(tmp_path: 
     assert cte_scope["has_where"] is True and "taValue > 50" in str(cte_scope["where_expr"])
     assert cte_scope["has_having"] is True and "COUNT(*) >= 5" in str(cte_scope["having_expr"])
     assert cte_scope["limit_n"] == 3
+
+
+# ---------------------------------------------------------------------------
+# 5. Gate E (OPT-17): 17-Role VALIDITY_STATE + 1T4R bfgain Recalc Row + DTX Gate
+# ---------------------------------------------------------------------------
+
+
+def test_gate_e_opt17_recalc_row_anchoring_and_validity_state_dtx_gating(tmp_path: Path) -> None:
+    """Gate E OPT-17 acceptance:
+    - 17-role taxonomy (including VALIDITY_STATE) passes validate_knowledge_assets;
+    - 1T4R v_l1_ue_sounding_round anchors UE filtered preSinr/SPF flag on instBfSinrGain[0] IS NOT NULL row (zero lag);
+    - resourceDtxStatus=1 (-122 dBm measured low value) is pre-gated out of non-DTX spread & counted in dtx_resource_cnt.
+    """
+    import pytest
+    from srs_agent.data.duckdb_session import open_session_duckdb
+
+    assert validate_knowledge_assets(KNOWLEDGE_DIR) == []
+
+    header = [
+        "uwDate", "uwTime", "frmNum", "subFrmNum", "slotId", "ueSymPos", "symIdx",
+        "logicCellId", "crnti", "resourceId", "bwpId", "freqUserRbNum",
+        "usrRsrp", "srsUeNiDb", "preSinr", "instBfSinrGain[0]", "codeUsrSpfFlag", "resourceDtxStatus",
+    ]
+    rows = [
+        ["2026-12-22", "10:00:00.000", 10, 0, 7, 12, 12, 101, 60001, 0, 0, 64, -84.0, -112.0, 6.0, "", 0, 0],
+        ["2026-12-22", "10:00:00.100", 10, 1, 7, 12, 12, 101, 60001, 1, 0, 64, -84.0, -112.0, 6.0, "", 0, 0],
+        ["2026-12-22", "10:00:00.200", 10, 2, 7, 12, 12, 101, 60001, 2, 0, 64, -84.0, -112.0, 6.0, "", 0, 0],
+        ["2026-12-22", "10:00:00.300", 10, 3, 7, 12, 12, 101, 60001, 3, 0, 64, -122.0, -112.0, 15.5, 7.2, 1, 1],
+    ]
+    rt, ds_id = _ingest_l1_csv(tmp_path, "gate_e_opt17", header, rows)
+    with open_session_duckdb(rt.db, dataset_ids=[ds_id], catalog=rt.catalog) as (con, _meta):
+        row = con.execute(
+            "SELECT usrRsrp_round_dbm, usrRsrp_res_spread_db, dtx_resource_cnt, preSinr_round_p50, codeUsrSpfFlag, recalc_row_present "
+            "FROM v_l1_ue_sounding_round"
+        ).fetchone()
+    assert row is not None
+    assert row[0] == pytest.approx(-84.0, abs=0.1)
+    assert row[1] == pytest.approx(0.0, abs=0.1)
+    assert row[2] == 1
+    assert row[3] == pytest.approx(15.5, abs=1e-4)
+    assert row[4] == 1
+    assert row[5] == 1
+

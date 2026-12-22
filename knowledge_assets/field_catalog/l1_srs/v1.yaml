@@ -1013,15 +1013,15 @@ fields:
     tlv_segment: tlv1
     dtype: float32
     physical_role: SINR
-    data_level: ue
-    zh_name: 用户瞬时 preSinr
+    data_level: resource
+    zh_name: 资源级瞬时 preSinr
     unit: dB
     scale: 1.0
     code_ref: null
     sentinels: []
     feature_tags:
     - SPF
-    notes: 无需缩放；用于 SPF 生效判决（<= spfPreSinrThd）及 3D/4D 模型切换判决（与 spfPreSinr3D4DThd 比较）。
+    notes: "[INSTANTANEOUS] 单 SRS 资源实时瞬时 preSinr，无需缩放；受 VALIDITY_STATE（resourceDtxStatus=0）门控，用于 SPF 生效判决（<= spfPreSinrThd）及 3D/4D 模型切换判决（与 spfPreSinr3D4DThd 比较）。"
   rifGain:
     status: UNMAPPED_FIELD
     tlv_segment: tlv1
@@ -1048,14 +1048,15 @@ fields:
     status: VERIFIED
     tlv_segment: tlv1
     dtype: int8
-    physical_role: FEATURE_FLAG
+    physical_role: VALIDITY_STATE
     data_level: resource
     never_drop: false
+    cell_continuity_fill: false
     zh_name: 当前 SRS 资源 DTX 状态
     unit: flag
     code_ref: null
     sentinels: []
-    notes: "【语义】0=正常非DTX（终端有效发射并完成探测），1=DTX（终端静默未发射）；严禁将非空值 0 误判为触发 DTX，统计 DTX 必须过滤 resourceDtxStatus = 1！"
+    notes: "【VALIDITY_STATE 门控语义】0=正常非DTX（终端有效发射并完成探测），1=DTX（终端静默未发射，同行资源级瞬时测量如 usrRsrp/preSinrUeCurr 填实测底噪低值而非固定哨兵，须在轮发聚合与跨资源极差计算中前置隔离）；严禁将非空值 0 误判为触发 DTX，统计 DTX 必须过滤 resourceDtxStatus = 1！"
   portDtx0:
     status: UNMAPPED_FIELD
     tlv_segment: tlv1
@@ -1232,8 +1233,8 @@ fields:
     tlv_segment: tlv1
     dtype: float32
     physical_role: SINR
-    data_level: resource
-    zh_name: 预估 SINR（主列）
+    data_level: ue
+    zh_name: 用户级滤波 preSinr（主列）
     unit: dB
     aliases:
     - SINR
@@ -1243,7 +1244,7 @@ fields:
     scale: 1.0
     feature_tags:
     - SPF
-    notes: 历史频分 preSinr，无需缩放；SPF 必要条件之一（preSinr <= spfPreSinrThd）。
+    notes: "[FILTERED] 用户级滤波/历史频分 preSinr，无需缩放；仅在凑齐全部端口触发重算行（instBfSinrGain[0] IS NOT NULL）更新最新有效值，SPF 必要条件之一（preSinr <= spfPreSinrThd）。"
   usrRsrp:
     status: VERIFIED
     tlv_segment: tlv1
@@ -5920,17 +5921,18 @@ array_families:
     dtype: float32
     notes: 表头固定按最大 256 通道展开，实际数据按基站形态仅前 rxAntNum 列有值（如 64T64R 仅 [0..63] 有值，[64..255] 为空 NULL）。
   postSinrPerUe:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
     length: 24
     storage: arrays_list
-    physical_role: DIAGNOSTIC_ARRAY
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
-    scale: null
+    physical_role: SINR
+    data_level: stream
+    zh_name: 用户空间流后验 SINR（流 0..3）
+    unit: dB
+    scale: 1.0
     code_ref: null
-    dtype: unknown
+    dtype: float32
+    notes: "[FILTERED] 隶属用户级的空间流后验 SINR（联合与赋形分析关注活跃流 [0..K-1]）；仅在凑齐全部端口触发重算行（instBfSinrGain[0] IS NOT NULL）更新有效值，未重算行无效值过滤置 NULL。"
   cheReliaRho:
     status: VERIFIED
     tlv_segment: tlv1

@@ -475,6 +475,7 @@ _AUTO_SENTINEL_SKIP_ROLES: frozenset[str] = frozenset(
         "TIME_COORD",
         "FEATURE_SWITCH",
         "FEATURE_FLAG",
+        "VALIDITY_STATE",
         "FREQ_RESOURCE",
         "LAYER_COUNT",
         "COUNT_ENUM",
@@ -957,6 +958,24 @@ def _build_l1_sounding_round_sql(
         c for c in ("kFactor", "srsMaxTmDelay", "userDopplerLevel") if c in cols_set
     ]
 
+    has_presinr_curr = "preSinrUeCurr" in cols_set
+    bf_anchor_col = (
+        "instBfSinrGain[0]"
+        if "instBfSinrGain[0]" in cols_set
+        else (active_bf_cols[0] if active_bf_cols and active_bf_cols[0] in cols_set else None)
+    )
+    bf_recalc_expr = (
+        f"CASE WHEN TRY_CAST({_clean(bf_anchor_col, 'CAST(NULL AS DOUBLE)')} AS DOUBLE) IS NOT NULL THEN 1 ELSE 0 END"
+        if bf_anchor_col
+        else "0"
+    )
+    dtx_col = "resourceDtxStatus" if "resourceDtxStatus" in cols_set else None
+    is_dtx_expr = (
+        f"CASE WHEN COALESCE(TRY_CAST({_clean(dtx_col, 'CAST(NULL AS BIGINT)')} AS BIGINT), 0) = 1 THEN 1 ELSE 0 END"
+        if dtx_col
+        else "0"
+    )
+
     base_selects: list[str] = [
         "src.dataset_id" if "dataset_id" in cols_set else "'default' AS dataset_id",
         "src.cell_key" if "cell_key" in cols_set else "'0_0' AS cell_key",
@@ -973,6 +992,8 @@ def _build_l1_sounding_round_sql(
         f"TRY_CAST({_clean('usrRsrp', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS usrRsrp",
         f"TRY_CAST({_clean('srsUeNiDb', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS srsUeNiDb",
         f"TRY_CAST({_clean('preSinr', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS preSinr",
+        f"{bf_recalc_expr} AS __bf_recalc_flag",
+        f"{is_dtx_expr} AS __is_dtx_row",
         f"{bf_spread_expr} AS bfgain_stream_spread_db",
         f"{bf_min_expr} AS bfgain_min_stream_val",
         "__sr_tq.ts_epoch_ms",
@@ -981,6 +1002,8 @@ def _build_l1_sounding_round_sql(
         "__sr_tq.radio_time_label",
         uwtime_src_expr,
     ]
+    if has_presinr_curr:
+        base_selects.append(f"TRY_CAST({_clean('preSinrUeCurr', 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS preSinrUeCurr")
     for col_n, default_t in always_time_state_specs:
         base_selects.append(f"{_clean(col_n, default_t)} AS {sql_ident(col_n)}")
     for col_n, default_t in present_optional_state_specs:
@@ -990,13 +1013,23 @@ def _build_l1_sounding_round_sql(
 
     first_time_cols = ("domain_id", "radio_slot", "frmNum", "slotId", "uwTime", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label")
     state_nonnull_cols = ["role_arm", "alias_label", *present_optional_state_names, "ambr"]
+    ue_recalc_state_cols = {"codeUsrSpfFlag", "codeUsrSpfSw", "isAiranActInd", "ueLayerNum"}
+    recalc_ord_expr = "CASE WHEN __bf_recalc_flag = 1 THEN 1e18 + COALESCE(ts_epoch_ms, 0.0) ELSE COALESCE(ts_epoch_ms, 0.0) END"
 
     agg_state_selects: list[str] = []
     for c in state_nonnull_cols:
         q = sql_ident(c)
-        agg_state_selects.append(
-            f"ARG_MIN({q}, CASE WHEN {q} IS NULL THEN 1e30 ELSE COALESCE(ts_epoch_ms, 0.0) END) AS {q}"
-        )
+        if c in ue_recalc_state_cols:
+            agg_state_selects.append(f"ARG_MAX({q}, {recalc_ord_expr}) FILTER (WHERE {q} IS NOT NULL) AS {q}")
+        elif c == "taValue":
+            agg_state_selects.append(
+                f"COALESCE(ARG_MIN({q}, COALESCE(ts_epoch_ms, 0.0)) FILTER (WHERE __is_dtx_row = 0 AND {q} IS NOT NULL), "
+                f"ARG_MIN({q}, COALESCE(ts_epoch_ms, 0.0)) FILTER (WHERE {q} IS NOT NULL)) AS {q}"
+            )
+        else:
+            agg_state_selects.append(
+                f"ARG_MIN({q}, CASE WHEN {q} IS NULL THEN 1e30 ELSE COALESCE(ts_epoch_ms, 0.0) END) AS {q}"
+            )
     for col_e in optional_env_p50_cols:
         q = sql_ident(col_e)
         agg_state_selects.append(f"rf_p50({q}) AS {q}")
@@ -1005,6 +1038,17 @@ def _build_l1_sounding_round_sql(
         agg_state_selects.append(f"ARG_MIN({q}, COALESCE(ts_epoch_ms, 0.0)) AS {q}")
 
     active_res_expr = "COUNT(DISTINCT resourceId)" if has_res_id else "COUNT(*)"
+    presinr_min_expr = (
+        "COALESCE(MIN(CASE WHEN __is_dtx_row = 0 THEN preSinrUeCurr ELSE NULL END), "
+        "MIN(CASE WHEN __is_dtx_row = 0 THEN preSinr ELSE NULL END), MIN(preSinr))"
+        if has_presinr_curr
+        else "COALESCE(MIN(CASE WHEN __is_dtx_row = 0 THEN preSinr ELSE NULL END), MIN(preSinr))"
+    )
+    presinr_curr_agg = (
+        "COALESCE(rf_p50(CASE WHEN __is_dtx_row = 0 THEN preSinrUeCurr ELSE NULL END), rf_p50(preSinrUeCurr)) AS preSinrUeCurr_round_p50, "
+        if has_presinr_curr
+        else ""
+    )
 
     final_select_exprs: list[str] = [
         "a.dataset_id",
@@ -1018,10 +1062,15 @@ def _build_l1_sounding_round_sql(
         "s.usrRsrp_res_min_dbm",
         "s.usrRsrp_res_spread_db",
         "a.active_resource_cnt",
+        "a.dtx_resource_cnt",
+        "a.dtx_ratio",
+        "a.all_dtx_round",
+        "a.recalc_row_present",
         "a.srsUeNiDb_round_dbm",
         "s.srsUeNiDb_res_spread_db",
         "a.preSinr_round_p50",
         "a.preSinr_res_min",
+        *(["a.preSinrUeCurr_round_p50"] if has_presinr_curr else []),
         "a.bfgain_stream_spread_db",
         "a.bfgain_min_stream_val",
     ]
@@ -1057,10 +1106,16 @@ def _build_l1_sounding_round_sql(
     __bw_spread AS (
         SELECT
             dataset_id, cell_key, crnti, sounding_round_id,
-            MAX(usrRsrp) AS __sub_rsrp_max,
-            MIN(usrRsrp) AS __sub_rsrp_min,
-            MAX(usrRsrp) - MIN(usrRsrp) AS __sub_rsrp_spread,
-            MAX(srsUeNiDb) - MIN(srsUeNiDb) AS __sub_ni_spread
+            COALESCE(MAX(CASE WHEN __is_dtx_row = 0 THEN usrRsrp ELSE NULL END), MAX(usrRsrp)) AS __sub_rsrp_max,
+            COALESCE(MIN(CASE WHEN __is_dtx_row = 0 THEN usrRsrp ELSE NULL END), MIN(usrRsrp)) AS __sub_rsrp_min,
+            COALESCE(
+                MAX(CASE WHEN __is_dtx_row = 0 THEN usrRsrp ELSE NULL END) - MIN(CASE WHEN __is_dtx_row = 0 THEN usrRsrp ELSE NULL END),
+                MAX(usrRsrp) - MIN(usrRsrp)
+            ) AS __sub_rsrp_spread,
+            COALESCE(
+                MAX(CASE WHEN __is_dtx_row = 0 THEN srsUeNiDb ELSE NULL END) - MIN(CASE WHEN __is_dtx_row = 0 THEN srsUeNiDb ELSE NULL END),
+                MAX(srsUeNiDb) - MIN(srsUeNiDb)
+            ) AS __sub_ni_spread
         FROM {sr_from}
         GROUP BY dataset_id, cell_key, crnti, sounding_round_id, __grp_bwp_id, __grp_rb_num
     ),
@@ -1077,13 +1132,17 @@ def _build_l1_sounding_round_sql(
     __round_agg AS (
         SELECT
             dataset_id, cell_key, crnti, sounding_round_id,
-            rf_dbm_mean(usrRsrp) AS usrRsrp_round_dbm,
+            COALESCE(rf_dbm_mean(CASE WHEN __is_dtx_row = 0 THEN usrRsrp ELSE NULL END), rf_dbm_mean(usrRsrp)) AS usrRsrp_round_dbm,
             {active_res_expr} AS active_resource_cnt,
-            rf_dbm_mean(srsUeNiDb) AS srsUeNiDb_round_dbm,
-            rf_p50(preSinr) AS preSinr_round_p50,
-            MIN(preSinr) AS preSinr_res_min,
-            MAX(bfgain_stream_spread_db) AS bfgain_stream_spread_db,
-            MIN(bfgain_min_stream_val) AS bfgain_min_stream_val,
+            CAST(SUM(__is_dtx_row) AS BIGINT) AS dtx_resource_cnt,
+            ROUND(AVG(CAST(__is_dtx_row AS DOUBLE)), 4) AS dtx_ratio,
+            CASE WHEN COUNT(*) > 0 AND SUM(__is_dtx_row) = COUNT(*) THEN 1 ELSE 0 END AS all_dtx_round,
+            CAST(MAX(__bf_recalc_flag) AS BIGINT) AS recalc_row_present,
+            COALESCE(rf_dbm_mean(CASE WHEN __is_dtx_row = 0 THEN srsUeNiDb ELSE NULL END), rf_dbm_mean(srsUeNiDb)) AS srsUeNiDb_round_dbm,
+            ARG_MAX(preSinr, {recalc_ord_expr}) FILTER (WHERE preSinr IS NOT NULL) AS preSinr_round_p50,
+            {presinr_min_expr} AS preSinr_res_min,
+            {presinr_curr_agg}ARG_MAX(bfgain_stream_spread_db, {recalc_ord_expr}) FILTER (WHERE bfgain_stream_spread_db IS NOT NULL) AS bfgain_stream_spread_db,
+            ARG_MAX(bfgain_min_stream_val, {recalc_ord_expr}) FILTER (WHERE bfgain_min_stream_val IS NOT NULL) AS bfgain_min_stream_val,
             {", ".join(agg_state_selects)}
         FROM {sr_from}
         GROUP BY dataset_id, cell_key, crnti, sounding_round_id
@@ -1110,10 +1169,15 @@ def _build_l1_sounding_round_sql(
         "usrRsrp_res_min_dbm",
         "usrRsrp_res_spread_db",
         "active_resource_cnt",
+        "dtx_resource_cnt",
+        "dtx_ratio",
+        "all_dtx_round",
+        "recalc_row_present",
         "srsUeNiDb_round_dbm",
         "srsUeNiDb_res_spread_db",
         "preSinr_round_p50",
         "preSinr_res_min",
+        *(["preSinrUeCurr_round_p50"] if has_presinr_curr else []),
         "bfgain_stream_spread_db",
         "bfgain_min_stream_val",
         *present_optional_state_names,

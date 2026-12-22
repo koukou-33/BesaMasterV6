@@ -129,6 +129,8 @@ def validate_knowledge_assets(assets_root: Path) -> list[str]:
 
     concepts = yaml.safe_load(concepts_path.read_text(encoding="utf-8")) or {}
     valid_roles = set((concepts.get("physical_roles") or {}).keys())
+    if "VALIDITY_STATE" not in valid_roles:
+        errors.append(f"{concepts_path}: physical_roles 缺失必需角色 'VALIDITY_STATE'（OPT-17 17类角色体系）")
     valid_data_levels = {d.value for d in DataLevel}
     valid_drill_levels = {d.value for d in DrillLevel}
 

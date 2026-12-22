@@ -372,6 +372,7 @@ class KnowledgeCatalog:
             "THRESHOLD",
             "FEATURE_FLAG",
             "FEATURE_SWITCH",
+            "VALIDITY_STATE",
             "LAYER_COUNT",
             "TERMINAL_CAPABILITY",
         }
@@ -783,15 +784,26 @@ class KnowledgeCatalog:
             meta = self.get_field_meta(field_name, "l2_537")
         meta = meta or {}
         zh = _clean_zh_name(meta.get("zh_name"))
+        role_str = str(meta.get("physical_role") or "UNKNOWN")
         return {
             "field": field_name,
             "zh_name": zh or field_name,
-            "physical_role": str(meta.get("physical_role") or "UNKNOWN"),
+            "physical_role": role_str,
             "causal_role": self.get_metric_causal_role(field_name, source_type),
             "data_level": str(meta.get("data_level") or "unknown"),
             "unit": str(meta.get("unit") or ""),
             "status": str(meta.get("status") or "UNMAPPED_FIELD"),
             "code_ref": str(meta.get("code_ref") or ""),
+            "is_validity_state": role_str.upper() == "VALIDITY_STATE",
             "notes": str(meta.get("notes") or "")[:240],
         }
+
+    def get_validity_state_fields(self, source_type: str = "l1_srs") -> list[str]:
+        """返回字段字典中 physical_role == VALIDITY_STATE 的前置有效性/DTX 门控列名列表（OPT-17）。"""
+        fields = self.fields_by_source.get(source_type.lower()) or {}
+        out: list[str] = []
+        for fname, meta in fields.items():
+            if isinstance(meta, dict) and str(meta.get("physical_role") or "").strip().upper() == "VALIDITY_STATE":
+                out.append(str(fname))
+        return out
 

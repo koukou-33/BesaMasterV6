@@ -350,7 +350,7 @@ def exec_scan_t0_switches_and_comutations(
         static_switch_cols: list[str] = []
         passive_flag_cols: list[str] = []
         for cname in all_cols:
-            if cname.lower() in _SYSTEM_COORD_EXCLUDE_LOWER or rt.catalog.is_non_physical_field(cname, st):
+            if cname.lower() in _SYSTEM_COORD_EXCLUDE_LOWER or cname.lower() == "resourceid" or rt.catalog.is_non_physical_field(cname, st):
                 continue
             crole = rt.catalog.get_metric_causal_role(cname, st)
             if crole == "STATIC_CONFIG_SWITCH":
@@ -624,34 +624,58 @@ def exec_scan_t0_switches_and_comutations(
                         "cell_wide_common_cause": bool(deg_tot >= 2 and rate >= 0.5),
                     }
 
-        # 检查 INV-PHY-1（部分 resourceId 掉底而同刻同频其余 resourceId 完好且 NI 平稳）
+        # 检查 INV-PHY-1（部分 resourceId 掉底而同刻同频其余 resourceId 完好且 NI 平稳；OPT-17 强制先验 VALIDITY_STATE / DTX）
         partial_res_degraded: list[int] = []
         partial_res_intact: list[int] = []
+        dtx_driven_resource_ids: list[int] = []
+        dtx_anom_pct_by_resource: dict[str, float] = {}
         ni_degraded = False
+        validity_cols = [
+            c for c in (rt.catalog.get_validity_state_fields(st) if hasattr(rt.catalog, "get_validity_state_fields") else ["resourceDtxStatus"])
+            if c in all_cols
+        ]
+        dtx_col_name = "resourceDtxStatus" if "resourceDtxStatus" in all_cols else (validity_cols[0] if validity_cols else None)
         if "resourceId" in all_cols and "usrRsrp" in all_cols:
             rq = sql_ident("resourceId")
             pq = sql_ident("usrRsrp")
+            dq_sel = f"TRY_CAST({sql_ident(dtx_col_name)} AS DOUBLE)" if dtx_col_name else "NULL"
             r_ref_rows = con.execute(
-                f"SELECT CAST({rq} AS INTEGER), TRY_CAST({pq} AS DOUBLE) FROM {view} WHERE ({clean_where}) AND ({w_ref}) AND {rq} IS NOT NULL AND {pq} IS NOT NULL"
+                f"SELECT CAST({rq} AS INTEGER), TRY_CAST({pq} AS DOUBLE), {dq_sel} FROM {view} WHERE ({clean_where}) AND ({w_ref}) AND {rq} IS NOT NULL AND {pq} IS NOT NULL"
             ).fetchall()
             r_anom_rows = con.execute(
-                f"SELECT CAST({rq} AS INTEGER), TRY_CAST({pq} AS DOUBLE) FROM {view} WHERE ({clean_where}) AND ({w_anom}) AND {rq} IS NOT NULL AND {pq} IS NOT NULL"
+                f"SELECT CAST({rq} AS INTEGER), TRY_CAST({pq} AS DOUBLE), {dq_sel} FROM {view} WHERE ({clean_where}) AND ({w_anom}) AND {rq} IS NOT NULL AND {pq} IS NOT NULL"
             ).fetchall()
             rr_map: dict[int, list[float]] = collections.defaultdict(list)
             ra_map: dict[int, list[float]] = collections.defaultdict(list)
-            for rid, val in r_ref_rows:
+            ra_non_dtx: dict[int, list[float]] = collections.defaultdict(list)
+            ra_dtx_flags: dict[int, list[int]] = collections.defaultdict(list)
+            for rid, val, dtx_v in r_ref_rows:
                 if rid is not None and val is not None and LINEAR_POWER_MIN_DBM <= float(val) <= LINEAR_POWER_MAX_DBM:
-                    rr_map[int(rid)].append(float(val))
-            for rid, val in r_anom_rows:
+                    if dtx_v is None or float(dtx_v) <= 0.0:
+                        rr_map[int(rid)].append(float(val))
+            for rid, val, dtx_v in r_anom_rows:
                 if rid is not None and val is not None and LINEAR_POWER_MIN_DBM <= float(val) <= LINEAR_POWER_MAX_DBM:
-                    ra_map[int(rid)].append(float(val))
+                    irid = int(rid)
+                    ra_map[irid].append(float(val))
+                    is_dtx = 1 if (dtx_v is not None and float(dtx_v) > 0.0) else 0
+                    if dtx_v is not None:
+                        ra_dtx_flags[irid].append(is_dtx)
+                    if is_dtx == 0:
+                        ra_non_dtx[irid].append(float(val))
             for rid in sorted(set(rr_map.keys()) & set(ra_map.keys())):
                 vb_r = rf_linear_power_mean(rr_map[rid])
                 va_r = rf_linear_power_mean(ra_map[rid])
+                dtx_fl = ra_dtx_flags.get(rid) or []
+                dtx_pct = round((sum(dtx_fl) / len(dtx_fl)) * 100.0, 2) if dtx_fl else 0.0
+                if dtx_fl:
+                    dtx_anom_pct_by_resource[str(rid)] = dtx_pct
                 if vb_r is not None and va_r is not None:
                     ev_r = rt.catalog.evaluate_metric_shift("usrRsrp", vb_r, va_r, source_type=st, mode="changepoint")
                     if ev_r["verdict"] == "DEGRADED":
                         partial_res_degraded.append(rid)
+                        va_nd = rf_linear_power_mean(ra_non_dtx[rid]) if ra_non_dtx.get(rid) else None
+                        if dtx_pct >= 20.0 and (va_nd is None or (va_nd - va_r) >= 3.0):
+                            dtx_driven_resource_ids.append(rid)
                     else:
                         partial_res_intact.append(rid)
 
@@ -669,6 +693,9 @@ def exec_scan_t0_switches_and_comutations(
                 "triggered": refutes_external_env,
                 "degraded_resource_ids": partial_res_degraded,
                 "intact_resource_ids": partial_res_intact,
+                "dtx_driven_resource_ids": dtx_driven_resource_ids,
+                "dtx_anom_pct_by_resource": dtx_anom_pct_by_resource,
+                "validity_state_checked": bool(dtx_col_name),
                 "ni_degraded": ni_degraded,
                 "refutes_external_environment": refutes_external_env,
             },
