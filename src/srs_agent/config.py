@@ -3,8 +3,24 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from pydantic import BaseModel, Field
+
+_REASONING_MODEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"reasoner", re.IGNORECASE),
+    re.compile(r"(?:^|[/:\-_])deepseek[\-_]?r1(?:$|[/:\-_.\d])", re.IGNORECASE),
+    re.compile(r"(?:^|[/:\-_])(?:o1|o3|o4)(?:$|[/:\-_])", re.IGNORECASE),
+    re.compile(r"(?:^|[/:\-_])qwq(?:$|[/:\-_.\d])", re.IGNORECASE),
+)
+
+
+def is_reasoning_model(model_name: str) -> bool:
+    """Return True if `model_name` identifies a reasoning/thinking model (e.g. deepseek-reasoner, deepseek-r1, o1/o3/o4-mini, qwq)."""
+    name = (model_name or "").strip()
+    if not name:
+        return False
+    return any(pat.search(name) for pat in _REASONING_MODEL_PATTERNS)
 
 
 def _default_repo_root() -> Path:
@@ -43,6 +59,19 @@ def _env_int(*names: str, default: int) -> int:
     return default
 
 
+def _env_float(*names: str, default: float) -> float:
+    for name in names:
+        raw = os.getenv(name)
+        if raw is not None and raw.strip() != "":
+            try:
+                val = float(raw.strip())
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return default
+
+
 def _default_effort_tier() -> str:
     raw = (
         os.getenv("SRS_AGENT_DEFAULT_EFFORT_TIER")
@@ -56,7 +85,11 @@ class AppSettings(BaseModel):
     llm_base_url: str = Field(default_factory=lambda: os.getenv("SRS_LLM_BASE_URL", ""))
     llm_api_key: str = Field(default_factory=lambda: os.getenv("SRS_LLM_API_KEY", ""))
     llm_model: str = Field(default_factory=lambda: os.getenv("SRS_LLM_MODEL", "offline-deterministic"))
-    llm_timeout_s: float = Field(default_factory=lambda: float(os.getenv("SRS_LLM_TIMEOUT_S", "60")))
+    llm_timeout_s: float = Field(default_factory=lambda: _env_float("SRS_LLM_TIMEOUT_S", default=60.0))
+    llm_reasoning_model: str = Field(default_factory=lambda: os.getenv("SRS_LLM_REASONING_MODEL", "").strip())
+    llm_reasoning_timeout_s: float = Field(
+        default_factory=lambda: _env_float("SRS_LLM_REASONING_TIMEOUT_S", default=120.0)
+    )
 
     workspace_dir: Path = Field(
         default_factory=lambda: Path(os.getenv("SRS_WORKSPACE_DIR", str(_default_repo_root() / "workspace_storage")))
@@ -124,6 +157,19 @@ class AppSettings(BaseModel):
     @property
     def checkpoint_sqlite_path(self) -> Path:
         return self.sqlite_path.with_name("langgraph_checkpoints.sqlite")
+
+    @property
+    def effective_reasoning_model(self) -> str:
+        """Return configured DEEP_DIVE reasoning model, falling back to `llm_model` when empty."""
+        return self.llm_reasoning_model.strip() or self.llm_model
+
+    def resolve_model_for_effort(self, effort_tier: str) -> tuple[str, float, bool]:
+        """Resolve `(model, timeout_s, is_reasoning_route)` for the given `effort_tier`."""
+        tier = (effort_tier or "STANDARD").strip().upper()
+        configured_reasoning = self.llm_reasoning_model.strip()
+        if tier == "DEEP_DIVE" and configured_reasoning:
+            return configured_reasoning, float(self.llm_reasoning_timeout_s), True
+        return self.llm_model, float(self.llm_timeout_s), is_reasoning_model(self.llm_model)
 
     def ensure_dirs(self) -> None:
         for d in (self.workspace_dir, self.parquet_dir, self.artifacts_dir, self.logs_dir, self.tmp_dir):

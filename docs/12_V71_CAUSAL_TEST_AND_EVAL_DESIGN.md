@@ -1,23 +1,23 @@
 # 12. BesaMaster v7.1 测试策略、八大问题回归验收、分段因果轨迹与双模边界评测设计
 
-版本基线：**v7.1 测试与评测详设定稿（已同步对齐至 `V-73` 实现，配套架构详设 [`docs/11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md`](./11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md)）**  
+版本基线：**v7.1 测试与评测详设定稿（已同步对齐至 `V-74 / V-75` `v7.2` Phase 1 & Phase 2 实现，配套架构详设 [`docs/11`](./11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md) 与演进规格 [`docs/13`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md)）**  
 联合评审对象：**研发架构 × 测试团队（QA Sign-off 验收基准）**  
-核心签收原则：**既有基线零退化（458 项离线单测 + 30 单轮 + 7 多轮 + 30 Holdout + 32 单元 Gate 7 因果盲测）** + **实网暴露 8 大痛点 100% 对症闭环** + **“可见数据挖透、默认不越界、设问才双证伪”双模边界 100% 达标**
+核心签收原则：**既有基线零退化（527 项离线单测［含 `v7.2` Gate A~E + OPT-07 共 69 项］+ 30 单轮 + 7 多轮 + 30 Holdout + 32 单元 Gate 7 因果盲测）** + **实网暴露 8 大痛点 100% 对症闭环** + **“可见数据挖透、默认不越界、设问才双证伪”双模边界 100% 达标**
 
 ---
 
 ## 第 1 章 `v7.1` 七道强制质量签收门禁（QA Sign-off Gates）
 
-在继承 `v7.0` 安全沙箱与真值门禁的基础上，针对实网暴露的**图表截断、多粒度稀释、时间/哨兵报错、`{{claim}}` 100% 返工删真值、以及越界盲猜/二选一迎合**，升级为七道量化准出门禁：
+在继承 `v7.0` 安全沙箱与真值门禁的基础上，针对实网暴露的**图表截断、多粒度稀释、时间/哨兵报错、`{{claim}}` 100% 返工删真值、以及越界盲猜/二选一迎合**，升级为七道量化准出门禁（`v7.2` 叠加 `Gate A ~ Gate E` 自动化重构守卫，详见第 6 章）：
 
 ```mermaid
 flowchart TB
     G7["Gate 7: 可运行分段因果、双模边界与【固定数据×可变问法】评测 (eval-v71)\n• CE-01~CE-08 × V1~V4 = 32 单元 (mock 32/32+32/32 负例 + live 实网)\n• Verify-Repair 返工率 < 10% (目标 < 5%), 单段 P50 <= 9s, 0 英文摘要退化"]
-    G6["Gate 6: Verifier 3.0 双账本零幻觉与零误删红队门禁\n• 真实查出 crnti / 时间戳 / 小分组自动差值一次通过率 100% (0 误删)\n• 捏造统计值 / 借帧号掩护计数词幻觉 / 空桶绕过 / 伪 p<alpha / SUPERSEDED 脏值拦截率 100%"]
+    G6["Gate 6: Verifier 3.0 靶向四红线双账本零幻觉与单句手术刀微修门禁\n• 真实查出 crnti / 时间戳 / 小分组自动差值一次通过率 100% (0 误删)\n• 捏造统计值 / 借帧号掩护计数词幻觉 / 空桶绕过 / 伪 p<alpha / SUPERSEDED 脏值拦截率 100%"]
     G5["Gate 5: 数图双通道、共享 echarts_shared.js 与领域套图无损回归门禁\n• 双小区/多流时序 0 截断(四元组保极值), waveform_suite 4-8 流, 15/30/60/120 kHz SCS\n• SPF / 时频干扰(2D热力图) / SRS+537(AMBR联合图+第6张A/B柱图) / export-html 一致性 100%"]
     G4["Gate 4: 多物理粒度防稀释、标准时间四元组与哨兵作废门禁\n• 整秒/ueSymPos亚时隙 0 报错, 1T4R/2T4R 轮发去重(INV-3_SOUNDING_ROUND_DEDUP), -1/255 零误杀"]
     G3["Gate 3: SQL-First 沙箱、4000 列元数据预裁剪零 OOM 与 dBm 量纲护栏 (继承 v7.0 68+ 用例全绿)"]
-    G2["Gate 2: 全量离线回归 (pytest 458 项全绿 + run_eval 30/30 + eval-multiturn 7/7 STRICT_MSGPACK + eval-holdout 30/30)"]
+    G2["Gate 2: 全量离线回归 (pytest 527 项全绿［含 Gate A~E + OPT-07 69 项］+ run_eval 30/30 + eval-multiturn 7/7 STRICT_MSGPACK + eval-holdout 30/30)"]
     G1["Gate 1: 知识资产、CODE_VERIFIED 强校验与信号链本体静态契约门禁 (srs-agent validate 100% PASS)"]
 
     G1 --> G2 --> G3 --> G4 --> G5 --> G6 --> G7
@@ -154,7 +154,35 @@ flowchart TB
 1. **设计评审冻结**：研发与测试已对齐 [`docs/11`](./11_V71_CAUSAL_ARCHITECTURE_AND_DETAILED_DESIGN.md) 与本文档第 1~4 章全部架构防线与验收红线。
 2. **Wave 1 交付签收（离线 + 实网 Gate 4 & Gate 5）**：跑通 `CAT-01~05`、`REG-P1-01~04`、`REG-P2-01~05`、`REG-P3-01/03`、`REG-P4-01`，并在真实 `deepseek-chat` 下对双小区 UDT 与四大看家领域数据集实测验证“0 时间报错、0 二次缩放、0 稀释漏检与正常天线差 0 误报、0 图表截断、15 张套图满配秒出”。
 3. **Wave 2 交付签收（离线 + 实网 Gate 6）**：跑通 `V3-POS-01~03` / `V3-NEG-01~07`、`REG-P3-02`、`REG-P7-01`，在真实 `deepseek-chat` 下复测 30 题 Holdout 验证 `Verify-Repair` 返工率从 `100%` 压降至 `< 10%`，真实 `crnti`/时间戳与自然差值 0 误删，计数词幻觉 100% 拦截，英文摘要彻底清零。
-4. **Wave 3 及 `V-64 ~ V-73` 持续加固与当前测试基线**：
-   - **离线单元测试基线（`pytest -m "not live_deepseek"`）：总计 458 项**（存量+v6.2 `121` + v7.0 `138` + v7.1 `123` + **V-72 `39`**［`test_v72_charts_and_ui.py` 11 / `test_v72_l1l2_and_scs.py` 6 / `test_v72_probes_and_sql_direction.py` 8 / `test_v72_verifier_and_synth.py` 14］+ **V-73 `37`**［`test_v73_redlines_and_hitl.py` 13 / `test_v73_data_probes_and_waveform.py` 9 / `test_v73_export_and_shared_charts.py` 10 / `test_v73_v71_causal_eval_gate7.py` 5］）；
-   - **全套门禁矩阵**：Gate 1 `srs-agent validate` 100% PASS + `src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；Gate 4 `evals/run_eval.py` 30/30；Gate 5 `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` 7/7（0 B stderr）；Gate 6 `srs-agent eval-holdout --mode mock` 30/30 + 30/30；**Gate 7 `srs-agent eval-v71 --mode mock` 32/32 + 32/32 Sabotaged CAUGHT**（并支持 `--mode live` 实网回归）。
+4. **Wave 3 及 `V-64 ~ V-75` 持续加固与当前离线测试基线**：
+   - **离线单元测试基线（`pytest -m "not live_deepseek"`）：总计 527 项（48 个测试文件）**：
+     - 存量 + v6.2：`121` 项（13 文件）；
+     - v7.0：`138` 项（7 文件）；
+     - v7.1：`123` 项（14 文件）；
+     - V-72：`39` 项（4 文件：`test_v72_charts_and_ui.py` 11 / `test_v72_l1l2_and_scs.py` 6 / `test_v72_probes_and_sql_direction.py` 8 / `test_v72_verifier_and_synth.py` 14）；
+     - V-73b：`37` 项（4 文件：`test_v73_redlines_and_hitl.py` 13 / `test_v73_data_probes_and_waveform.py` 9 / `test_v73_export_and_shared_charts.py` 10 / `test_v73_v71_causal_eval_gate7.py` 5）；
+     - **`v7.2`（`V-74` Phase 1 + `V-75` Phase 2）Gate A ~ Gate E & OPT-07：`69` 项（6 文件，详见第 6 章）**。
+   - **全套门禁矩阵**：Gate 1 `srs-agent validate` 100% PASS + `src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入；Gate 4 `evals/run_eval.py` **30/30**；Gate 5 `LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn` **7/7（`0 B` stderr）**；Gate 6 `srs-agent eval-holdout --mode mock` **30/30 + 30/30**；**Gate 7 `srs-agent eval-v71 --mode mock` 32/32 + 32/32 Sabotaged CAUGHT**（并支持 `--mode live` 实网回归）；叠加下方 **`v7.2` Gate A ~ Gate E** 6 份自动化防“伪重构”离线套件。
+
+---
+
+## 第 6 章 `v7.2` 脚手架松绑与深挖门禁自动化套件（`Gate A ~ Gate E` & `OPT-07`）
+
+对应 [`docs/13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md) 第四章防“伪重构”门禁规范，`V-74`（Phase 1）与 `V-75`（Phase 2）已全部沉淀为可离线秒级运行的 6 份 `pytest` 自动化套件（共计 **69** 项），与 Gate 7（`eval-v71`）共同构成 `v7.2` 生产准出基线：
+
+| 门禁套件 | 测试文件 | 用例数 | 覆盖优化项 | 核心断言红线 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Gate A：静态去特判、目标小样本与模块瘦身审计** | [`tests/test_v72_gate_a_static_audit.py`](../tests/test_v72_gate_a_static_audit.py) | **9** | `OPT-01`、`OPT-02`、`OPT-03`、`OPT-05`、`OPT-13`、`OPT-14` | 1. AST 审计 `src/srs_agent/` 零 `evals`/`scipy`/`numpy` 导入与零 Holdout 题号硬编码；<br>2. 确认 `_collect_om01_excluded_crntis`、`_filter_unrequested_bimodal_power_median`、`_extract_bt10_forbidden_coord_cols`、`_WEAK_FIELD_SUBSET_QUERY_RE` 及 `inv_steps_now >= 2 and has_chart_now` 硬催分支 **0 命中**；<br>3. 全仓 `src/srs_agent/**/*.py` 单文件行数 **`<= 2,500L`**（`test_v72_gate_a_all_python_modules_under_2500_lines`）；<br>4. 目标分组绑定小样本 `REFUTED`（大样本主组不被旁支小样本翻案）及靶向四红线 + 句级 `offending_sentences` 精准隔离 |
+| **Gate B：5 节点单脑直出、遥测拆分与双态节奏** | [`tests/test_v72_gate_b_single_brain.py`](../tests/test_v72_gate_b_single_brain.py) | **9** | `OPT-01`、`OPT-04`、`OPT-05`、`OPT-06` | 1. 编译图拓扑严格等于 5 节点（0 新增子报告/二次整合节点）；<br>2. `ForbiddenTaintedValues` 不收录合法 `P50` 与小样本切片；<br>3. `propose_conclusion` 四段因果骨架 + `draft_report_markdown` 直出时末端 `synthesizer_repair_llm_calls == 0` 且通过 `STRICT_MSGPACK`；<br>4. `apply_surgical_sentence_degradation` 单句微修/摘除保留其余有效因果段落（5 列保底表仅离线/空响应兜底）及 `build_v72_pacing_footer` 快收口 / 深挖 / 软着陆三态切换 |
+| **Gate C：动态焦点子集、假设账本与四列跨层泛化** | [`tests/test_v72_gate_c_cohort_and_cross_layer.py`](../tests/test_v72_gate_c_cohort_and_cross_layer.py) | **8** | `OPT-02`、`OPT-09`、`OPT-10`、`Gate D` | 1. 3 轮渐进收窄 `v_focus_cohort` / `v_focus_segment_window` 行数 `N` 100% 一致；<br>2. `validate_cohort_where_sql` 拦截注入并验证正交话题归档与无损回切重激活；<br>3. `HypothesisLedger`（`confirmed_chain`/`ruled_out_branches`/`open_questions`）跨轮持久化与下轮防重查注入；<br>4. `preSinr < 5` / `usrRsrp < -105` / `taValue > 50` / `srsUeNiDb > -100` 四类物理列 **4/4 通用跨层一致性**及 `_trim_v70_checkpoint_messages` 零 `reasoning_content` 残留 |
+| **Gate D：`DEEP_DIVE` 推理模型协议与 Prompt 瘦身** | [`tests/test_v72_gate_d_reasoner_protocol.py`](../tests/test_v72_gate_d_reasoner_protocol.py) | **31** | `OPT-08` | 1. `SRS_LLM_REASONING_MODEL` / `SRS_LLM_REASONING_TIMEOUT_S` 环境变量加载、缺省回退与 `is_reasoning_model()` 22 组模型分类校验；<br>2. `_sanitize_messages_native` 仅在最后一条 `role == "user"` 之后保活 `assistant(tool_calls)` `reasoning_content`、自动剥离历史子轮并省略不支持采样参数；<br>3. HTTP 400 `Missing reasoning_content` 绝不误降级 `native_tools -> json_codeact`；6 步含 Critic Gate 回环全协议验证、`STANDARD` 档隔离、静态 Prompt 瘦身（`8,113` 字符 / `-43.6%`）字节锁与 `0 B` 剥离 |
+| **Gate E：`VERIFIED` 权威写保护与未映射伴随隔离** | [`tests/test_v72_gate_e_catalog_protection.py`](../tests/test_v72_gate_e_catalog_protection.py) | **5** | `OPT-01`、`OPT-11a`、`OPT-12` | 1. `CODE_AGENT` 补丁对人工 `status: VERIFIED` 标量与 `array_families` 0 篡改并生成 `conflict_report`；<br>2. `srs-agent catalog-gap-report --emit-yaml-skeleton` 覆盖 CSV/Parquet 扫描与规范 YAML 骨架导出；<br>3. `scan_t0_switches_and_comutations` 严格拆分 `verified_comutations` 与 `unmapped_raw_leads`、剔除非物理坐标列及 `extract_sql_scope_from_ast()` 自描述 |
+| **OPT-07 雷达线索与 OPT-13 拆分无环回归** | [`tests/test_v72_opt07_drilldown_and_splits.py`](../tests/test_v72_opt07_drilldown_and_splits.py) | **7** | `OPT-07`、`OPT-13` | 1. `anchor_detector` / `window_decomposer` / `t0_comutation_scanner` / `stat_tools` / `stat_workflows`（`spf_audit`）在局部异常时输出结构化 `drilldown_candidates`，平稳阴性场景保持为空；<br>2. `causal_probes` 与 `stat_tools` 拆分后 7 模块行数 `<= 2,500L`、双向独立导入零循环及 100% re-export 符号等价 |
+
+- **一键运行 `v7.2` 全部离线重构门禁与 Gate 7**：
+  ```bash
+  pytest -q tests/test_v72_gate_*.py tests/test_v72_opt07_drilldown_and_splits.py
+  srs-agent eval-v71 --mode mock
+  ```
+
 

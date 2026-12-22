@@ -127,6 +127,8 @@ def extract_claims_and_boundaries(
                     sql_or_op_digest=cm.sql_or_op_digest,
                     sample_size=cm.sample_size,
                     status=cm.status,
+                    population_scope=getattr(cm, "population_scope", "FULL_MOUNT") or "FULL_MOUNT",
+                    scope_source_layer=getattr(cm, "scope_source_layer", "") or "",
                 )
             )
             claim_index[(a.artifact_id, mp)] = cid
@@ -789,6 +791,8 @@ def _collect_v70_claims_and_registry(
             if norm_mp and scoped_key in seen_scoped_paths:
                 continue
             vc = claimable_metric_to_verified_claim(cid, cm, artifact_id=resolved_aid)
+            vc.population_scope = str(getattr(cm, "population_scope", "FULL_MOUNT") or "FULL_MOUNT")
+            vc.scope_source_layer = str(getattr(cm, "scope_source_layer", "") or "")
             claims.append(vc)
             seen_claim_ids.add(cid)
             if norm_mp:
@@ -799,6 +803,8 @@ def _collect_v70_claims_and_registry(
 
     for vc in art_claims:
         norm_vc = clone_or_normalize_verified_claim(vc)
+        norm_vc.population_scope = str(getattr(vc, "population_scope", "FULL_MOUNT") or "FULL_MOUNT")
+        norm_vc.scope_source_layer = str(getattr(vc, "scope_source_layer", "") or "")
         if str(getattr(norm_vc, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
             if not allow_raw_ref_compare:
                 continue
@@ -829,6 +835,8 @@ def _collect_v70_claims_and_registry(
             provenance_kind=norm_vc.provenance_kind,
             sql_or_op_digest=norm_vc.sql_or_op_digest,
             sample_size=norm_vc.sample_size,
+            population_scope=norm_vc.population_scope,
+            scope_source_layer=norm_vc.scope_source_layer,
         )
         registry.setdefault(norm_vc.claim_id, cm_equiv)
         if norm_vc.metric_path:

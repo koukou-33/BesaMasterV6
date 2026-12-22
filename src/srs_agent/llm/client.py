@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ..cancel import OperationCancelledError, get_active_cancel_token
-from ..config import AppSettings
+from ..config import AppSettings, is_reasoning_model
 from ..logging_ctx import record_llm_call_usage
 
 
@@ -60,6 +60,19 @@ _UNSUPPORTED_TOOLS_KEYWORDS = (
 
 _TEMPERATURE_ONLY_KEYWORDS = (
     "temperature",
+)
+
+_REASONING_UNSUPPORTED_SAMPLING_PARAMS: tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "presence_penalty",
+    "frequency_penalty",
+)
+
+_REASONING_PROTOCOL_ERROR_KEYWORDS: tuple[str, ...] = (
+    "reasoning_content",
+    "reasoning content",
+    "missing reasoning",
 )
 
 
@@ -171,7 +184,13 @@ def _sleep_with_cancel(seconds: float) -> None:
 
 
 def _is_reasoner_model(model_name: str) -> bool:
-    return "reasoner" in (model_name or "").strip().lower()
+    return is_reasoning_model(model_name)
+
+
+def _strip_reasoning_unsupported_params(payload: dict[str, Any]) -> None:
+    """Remove sampling parameters rejected by reasoning models (temperature, top_p, penalties)."""
+    for key in _REASONING_UNSUPPORTED_SAMPLING_PARAMS:
+        payload.pop(key, None)
 
 
 def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
@@ -193,6 +212,12 @@ def _is_temperature_only_error(err_text: str) -> bool:
     return not any(k in low for k in ("tool", "function_call", "function calling"))
 
 
+def _is_reasoning_protocol_error(err_text: str) -> bool:
+    """Return True if an HTTP 400/422 error is caused by reasoning_content protocol rules rather than unsupported tools."""
+    low = (err_text or "").lower()
+    return any(k in low for k in _REASONING_PROTOCOL_ERROR_KEYWORDS)
+
+
 def _is_unsupported_tools_http_error(
     exc: urllib.error.HTTPError,
     err_body: str,
@@ -202,6 +227,10 @@ def _is_unsupported_tools_http_error(
     if not has_tools:
         return False
     combined = f"{getattr(exc, 'reason', '')} {err_body}".lower()
+    # OPT-08 / Gate D: NEVER misclassify reasoning_content protocol errors (e.g. HTTP 400
+    # "Missing reasoning_content field in the assistant message") as unsupported native tools!
+    if _is_reasoning_protocol_error(combined):
+        return False
     if exc.code in (400, 422):
         if _is_temperature_only_error(combined):
             return False
@@ -221,14 +250,18 @@ def _is_unsupported_tools_gateway_body(body: Any, *, has_tools: bool) -> bool:
     if err is None:
         return False
     if isinstance(err, dict):
+        text = json.dumps(err, ensure_ascii=False).lower()
+        if _is_reasoning_protocol_error(text):
+            return False
         code = err.get("code")
         if code in (400, 422, 501, "400", "422", "501"):
             msg = str(err.get("message", ""))
             if not _is_temperature_only_error(msg):
                 return True
-        text = json.dumps(err, ensure_ascii=False).lower()
     else:
         text = str(err).lower()
+        if _is_reasoning_protocol_error(text):
+            return False
     return any(k in text for k in ("tool", "function_call", "function calling", "function-calling")) and any(
         k in text for k in ("unsupported", "not supported", "does not support", "invalid", "unknown", "unrecognized")
     )
@@ -289,23 +322,62 @@ def _normalize_tool_call_for_outbound(tc: Any, idx: int) -> dict[str, Any]:
     return out
 
 
-def _sanitize_messages_native(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """为 native_tools 模式深拷贝并清洗消息：剥离所有 reasoning_content，绝不修改调用方输入。"""
+def strip_reasoning_content_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return a copy of `messages` with `reasoning_content` stripped from every message (0 B checkpoint residual)."""
     cleaned: list[dict[str, Any]] = []
-    for msg in messages:
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        cleaned.append({k: copy.deepcopy(v) for k, v in msg.items() if k != "reasoning_content"})
+    return cleaned
+
+
+def _sanitize_messages_native(
+    messages: list[dict[str, Any]],
+    *,
+    preserve_intra_turn_reasoning: bool = False,
+) -> list[dict[str, Any]]:
+    """为 native_tools 模式深拷贝并清洗消息，绝不修改调用方输入。
+
+    - `preserve_intra_turn_reasoning=False`：剥离全部 `reasoning_content`（非推理模型保持零额外字段）。
+    - `preserve_intra_turn_reasoning=True`（OPT-08 / Gate D）：
+      以消息列表中最后一条 `role == "user"` 消息为分界线（含首轮提问或 Critic Gate 回环整改消息）：
+      * 分界线之后带有 `tool_calls` 的 `assistant` 消息原样保留非空字符串 `reasoning_content`；
+      * 分界线之前（及分界线本身）的所有历史消息剥离 `reasoning_content`。
+    """
+    last_user_idx = -1
+    if preserve_intra_turn_reasoning:
+        for idx, msg in enumerate(messages):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                last_user_idx = idx
+
+    cleaned: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
         if not isinstance(msg, dict):
             continue
         item = {k: copy.deepcopy(v) for k, v in msg.items() if k != "reasoning_content"}
+        normalized_tcs: list[dict[str, Any]] = []
         if "tool_calls" in item and isinstance(item["tool_calls"], list):
             normalized_tcs = [
                 norm
-                for idx, tc in enumerate(item["tool_calls"])
-                if (norm := _normalize_tool_call_for_outbound(tc, idx))
+                for tc_idx, tc in enumerate(item["tool_calls"])
+                if (norm := _normalize_tool_call_for_outbound(tc, tc_idx))
             ]
             if normalized_tcs:
                 item["tool_calls"] = normalized_tcs
             else:
                 item.pop("tool_calls", None)
+
+        if (
+            preserve_intra_turn_reasoning
+            and idx > last_user_idx
+            and msg.get("role") == "assistant"
+            and bool(normalized_tcs)
+        ):
+            raw_rc = msg.get("reasoning_content")
+            if isinstance(raw_rc, str) and raw_rc != "":
+                item["reasoning_content"] = raw_rc
+
         cleaned.append(item)
     return cleaned
 
@@ -554,16 +626,48 @@ class InternalLLMClient:
         }
         return url, headers
 
-    def _post_json(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+    def _post_json(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
         _check_cancelled()
+        eff_timeout = float(timeout_s) if (timeout_s is not None and timeout_s > 0) else float(self.settings.llm_timeout_s)
         req = urllib.request.Request(
             url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.settings.llm_timeout_s) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def _invoke_post_json(
+        self,
+        url: str,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Invoke `self._post_json`, passing `timeout_s` only if supported (keeps 3-arg test stubs compatible)."""
+        if timeout_s is None:
+            return self._post_json(url, headers, payload)
+        accepts_timeout = False
+        try:
+            sig = inspect.signature(self._post_json)
+            params = sig.parameters
+            accepts_timeout = "timeout_s" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_timeout = False
+        if accepts_timeout:
+            return self._post_json(url, headers, payload, timeout_s=timeout_s)
+        return self._post_json(url, headers, payload)
 
     def chat_json(
         self,
@@ -572,28 +676,39 @@ class InternalLLMClient:
         user_prompt: str,
         temperature: float = 0.0,
         max_retries: int = 2,
+        model: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any] | None:
         """调用内网 OpenAI 兼容 `/chat/completions` 接口并强制解析 JSON，支持自动重试与降级。"""
         if not self.is_live:
             return None
 
         url, headers = self._endpoint_and_headers()
+        eff_model = (model or "").strip() or self.settings.llm_model
+        is_reasoner = is_reasoning_model(eff_model)
+        eff_timeout = (
+            float(timeout_s)
+            if (timeout_s is not None and timeout_s > 0)
+            else (float(self.settings.llm_reasoning_timeout_s) if is_reasoner else None)
+        )
         payload: dict[str, Any] = {
-            "model": self.settings.llm_model,
+            "model": eff_model,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
-        if not _is_reasoner_model(self.settings.llm_model):
+        if not is_reasoner:
             payload["temperature"] = temperature
+        else:
+            _strip_reasoning_unsupported_params(payload)
 
         last_err: Exception | None = None
         for attempt in range(max_retries + 1):
             _check_cancelled()
             try:
-                body = self._post_json(url, headers, payload)
+                body = self._invoke_post_json(url, headers, payload, timeout_s=eff_timeout)
                 tokens_in, tokens_out, cache_hit = _extract_usage_details(body)
                 _record_usage_safe(tokens_in, tokens_out, cache_hit)
                 content = body["choices"][0]["message"]["content"]
@@ -616,16 +731,31 @@ class InternalLLMClient:
         *,
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.0,
+        top_p: float | None = None,
+        presence_penalty: float | None = None,
+        frequency_penalty: float | None = None,
         max_tokens: int | None = None,
         protocol: Literal["auto", "native_tools", "json_codeact"] = "auto",
         max_retries: int = 2,
+        model: str | None = None,
+        timeout_s: float | None = None,
+        preserve_intra_turn_reasoning: bool | None = None,
     ) -> LLMMessageResponse | None:
-        """多轮消息与双协议工具调用接口：支持 native_tools -> json_codeact 粘性降级、reasoner 隔离与 KV Cache 遥测。"""
+        """多轮消息与双协议工具调用接口：支持 native_tools -> json_codeact 粘性降级、reasoner 轮内 CoT 保活与 KV Cache 遥测。"""
         if not self.is_live:
             return None
 
         if protocol not in ("auto", "native_tools", "json_codeact"):
             raise ValueError(f"Unsupported protocol: {protocol!r}")
+
+        eff_model = (model or "").strip() or self.settings.llm_model
+        is_reasoner = is_reasoning_model(eff_model)
+        eff_timeout = (
+            float(timeout_s)
+            if (timeout_s is not None and timeout_s > 0)
+            else (float(self.settings.llm_reasoning_timeout_s) if is_reasoner else None)
+        )
+        eff_preserve = is_reasoner if preserve_intra_turn_reasoning is None else bool(preserve_intra_turn_reasoning)
 
         preferred = getattr(self, "_preferred_protocol", "native_tools")
         if protocol == "auto":
@@ -641,9 +771,15 @@ class InternalLLMClient:
                     messages,
                     tools=tools,
                     temperature=temperature,
+                    top_p=top_p,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
                     max_tokens=max_tokens,
                     allow_downgrade=(protocol == "auto"),
                     max_retries=max_retries,
+                    model=eff_model,
+                    timeout_s=eff_timeout,
+                    preserve_intra_turn_reasoning=eff_preserve,
                 )
             except _UnsupportedToolsProtocolError:
                 self._preferred_protocol = "json_codeact"
@@ -652,16 +788,26 @@ class InternalLLMClient:
                     messages,
                     tools=tools,
                     temperature=temperature,
+                    top_p=top_p,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
                     max_tokens=max_tokens,
                     max_retries=max_retries,
+                    model=eff_model,
+                    timeout_s=eff_timeout,
                 )
 
         return self._call_messages_json_codeact(
             messages,
             tools=tools,
             temperature=temperature,
+            top_p=top_p,
+            presence_penalty=presence_penalty,
+            frequency_penalty=frequency_penalty,
             max_tokens=max_tokens,
             max_retries=max_retries,
+            model=eff_model,
+            timeout_s=eff_timeout,
         )
 
     def _call_messages_native(
@@ -673,16 +819,35 @@ class InternalLLMClient:
         max_tokens: int | None,
         allow_downgrade: bool,
         max_retries: int,
+        model: str | None = None,
+        timeout_s: float | None = None,
+        preserve_intra_turn_reasoning: bool = False,
+        top_p: float | None = None,
+        presence_penalty: float | None = None,
+        frequency_penalty: float | None = None,
     ) -> LLMMessageResponse:
         url, headers = self._endpoint_and_headers()
         has_tools = bool(tools)
-        outbound_messages = _sanitize_messages_native(messages)
+        eff_model = (model or "").strip() or self.settings.llm_model
+        is_reasoner = is_reasoning_model(eff_model)
+        outbound_messages = _sanitize_messages_native(
+            messages,
+            preserve_intra_turn_reasoning=preserve_intra_turn_reasoning,
+        )
         payload: dict[str, Any] = {
-            "model": self.settings.llm_model,
+            "model": eff_model,
             "messages": outbound_messages,
         }
-        if not _is_reasoner_model(self.settings.llm_model):
+        if not is_reasoner:
             payload["temperature"] = temperature
+            if top_p is not None:
+                payload["top_p"] = top_p
+            if presence_penalty is not None:
+                payload["presence_penalty"] = presence_penalty
+            if frequency_penalty is not None:
+                payload["frequency_penalty"] = frequency_penalty
+        else:
+            _strip_reasoning_unsupported_params(payload)
         if max_tokens is not None:
             payload["max_tokens"] = int(max_tokens)
         if has_tools:
@@ -693,7 +858,7 @@ class InternalLLMClient:
         for attempt in range(max_retries + 1):
             _check_cancelled()
             try:
-                body = self._post_json(url, headers, payload)
+                body = self._invoke_post_json(url, headers, payload, timeout_s=timeout_s)
                 if allow_downgrade and _is_unsupported_tools_gateway_body(body, has_tools=has_tools):
                     raise _UnsupportedToolsProtocolError(f"Gateway returned tools unsupported payload: {body.get('error')}")
                 if not isinstance(body, dict) or not body.get("choices"):
@@ -729,7 +894,7 @@ class InternalLLMClient:
                 if allow_downgrade and _is_unsupported_tools_http_error(exc, err_body, has_tools=has_tools):
                     raise _UnsupportedToolsProtocolError(f"HTTP {exc.code}: {err_body or exc.reason}") from exc
                 if exc.code in (400, 422) and "temperature" in payload and _is_temperature_only_error(err_body):
-                    payload.pop("temperature", None)
+                    _strip_reasoning_unsupported_params(payload)
                 last_err = exc
                 if attempt < max_retries:
                     _sleep_with_cancel(min(2.0, 0.4 * (attempt + 1)))
@@ -748,20 +913,34 @@ class InternalLLMClient:
         temperature: float,
         max_tokens: int | None,
         max_retries: int,
+        model: str | None = None,
+        timeout_s: float | None = None,
+        top_p: float | None = None,
+        presence_penalty: float | None = None,
+        frequency_penalty: float | None = None,
     ) -> LLMMessageResponse:
         url, headers = self._endpoint_and_headers()
-        is_reasoner = _is_reasoner_model(self.settings.llm_model)
+        eff_model = (model or "").strip() or self.settings.llm_model
+        is_reasoner = is_reasoning_model(eff_model)
         outbound_messages = _sanitize_messages_json_codeact(
             messages,
             tools=tools,
             merge_consecutive_user=is_reasoner,
         )
         payload: dict[str, Any] = {
-            "model": self.settings.llm_model,
+            "model": eff_model,
             "messages": outbound_messages,
         }
         if not is_reasoner:
             payload["temperature"] = temperature
+            if top_p is not None:
+                payload["top_p"] = top_p
+            if presence_penalty is not None:
+                payload["presence_penalty"] = presence_penalty
+            if frequency_penalty is not None:
+                payload["frequency_penalty"] = frequency_penalty
+        else:
+            _strip_reasoning_unsupported_params(payload)
         if max_tokens is not None:
             payload["max_tokens"] = int(max_tokens)
 
@@ -769,7 +948,7 @@ class InternalLLMClient:
         for attempt in range(max_retries + 1):
             _check_cancelled()
             try:
-                body = self._post_json(url, headers, payload)
+                body = self._invoke_post_json(url, headers, payload, timeout_s=timeout_s)
                 if not isinstance(body, dict) or not body.get("choices"):
                     raise ValueError(f"Invalid LLM response body: missing choices ({body!r})")
 
@@ -806,7 +985,7 @@ class InternalLLMClient:
             except urllib.error.HTTPError as exc:
                 err_body = _read_http_error_body(exc)
                 if exc.code in (400, 422) and "temperature" in payload and _is_temperature_only_error(err_body):
-                    payload.pop("temperature", None)
+                    _strip_reasoning_unsupported_params(payload)
                 last_err = exc
                 if attempt < max_retries:
                     _sleep_with_cancel(min(2.0, 0.4 * (attempt + 1)))

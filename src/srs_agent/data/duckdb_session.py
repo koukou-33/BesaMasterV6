@@ -1479,6 +1479,165 @@ def _build_arrays_view_sql(
     return sql, scaled_arrays_meta
 
 
+def _mount_focus_cohort_views(
+    con: duckdb.DuckDBPyConnection,
+    meta: dict[str, Any],
+    *,
+    active_cohort_recipe: dict[str, Any] | Any | None,
+    has_l1: bool,
+    has_l2: bool,
+    defer_views: bool,
+) -> None:
+    """OPT-09: 在 `:memory:` DuckDB 中零拷贝挂载 `v_focus_cohort` 与跨层对齐视图 `v_focus_segment_window`。"""
+    if active_cohort_recipe is None:
+        return
+    if hasattr(active_cohort_recipe, "model_dump"):
+        recipe_dict = dict(active_cohort_recipe.model_dump(mode="json"))
+    elif isinstance(active_cohort_recipe, dict):
+        recipe_dict = dict(active_cohort_recipe)
+    else:
+        return
+
+    base_view = str(recipe_dict.get("base_view") or "v_l1_srs_valid").strip().lower()
+    raw_where = str(recipe_dict.get("where_sql") or "TRUE").strip()
+    if not base_view or not raw_where:
+        return
+
+    from ..agent.focus_cohort import validate_cohort_where_sql
+    from ..safe_sql import analyze_and_validate_readonly_sql
+
+    clean_where = validate_cohort_where_sql(raw_where, base_view=base_view)
+
+    avail_views = list(meta.get("available_views") or [])
+    if base_view not in avail_views:
+        meta["focus_cohort_warning"] = f"base_view {base_view!r} not mounted in current session"
+        return
+
+    recipes = meta.get("_view_recipes") or {}
+    base_rec = recipes.get(base_view)
+    base_cols: list[str] = list((base_rec or {}).get("columns") or [])
+    if not base_cols and not defer_views:
+        try:
+            base_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {base_view}").fetchall()]
+        except Exception:
+            base_cols = []
+    base_cols_low = {c.lower() for c in base_cols}
+
+    eff_where = f"({clean_where})"
+    anchor_win = recipe_dict.get("anchor_window")
+    if isinstance(anchor_win, (list, tuple)) and len(anchor_win) == 2 and "ts_epoch_ms" in base_cols_low:
+        try:
+            t0_w, t1_w = float(anchor_win[0]), float(anchor_win[1])
+            lo_w, hi_w = (t0_w, t1_w) if t0_w <= t1_w else (t1_w, t0_w)
+            eff_where = (
+                f"({eff_where}) AND (TRY_CAST(ts_epoch_ms AS DOUBLE) >= {lo_w!r} "
+                f"AND TRY_CAST(ts_epoch_ms AS DOUBLE) <= {hi_w!r})"
+            )
+        except (TypeError, ValueError):
+            pass
+
+    key_grain = str(recipe_dict.get("key_grain") or "record").strip().lower()
+    if defer_views:
+        # 轻量模式（如 Workspace Brief 快照）：用窄列配方计数并登记可用视图，避免 4,000 列全表绑定
+        row_cnt: int | None = None
+        if isinstance(base_rec, dict):
+            try:
+                ref_plan = analyze_and_validate_readonly_sql(
+                    f"SELECT 1 FROM {base_view} WHERE {eff_where}",
+                    enforce_dbm_guard=False,
+                )
+                base_ci = {c.lower(): c for c in base_cols}
+                needed = [base_ci[c.lower()] for c in sorted(ref_plan.referenced_columns) if c.lower() in base_ci]
+                if not needed and base_cols:
+                    needed = [base_cols[0]]
+                narrow_sql = build_narrow_recipe_select_sql(base_rec, needed)
+                cnt_row = con.execute(f"SELECT COUNT(*) FROM ({narrow_sql}) AS __fc WHERE {eff_where}").fetchone()
+                row_cnt = int(cnt_row[0] or 0) if cnt_row else 0
+            except Exception:
+                row_cnt = None
+        if "v_focus_cohort" not in avail_views:
+            avail_views.append("v_focus_cohort")
+        if has_l1 and has_l2 and "v_focus_segment_window" not in avail_views:
+            avail_views.append("v_focus_segment_window")
+        meta["available_views"] = avail_views
+        meta["focus_cohort_rows"] = row_cnt
+        meta["focus_cohort_recipe"] = {
+            **recipe_dict,
+            "base_view": base_view,
+            "where_sql": clean_where,
+            "row_count": row_cnt,
+        }
+        if base_cols:
+            meta["focus_cohort_columns"] = list(base_cols)
+        return
+
+    # 完整视图模式：挂载零拷贝 TEMP VIEW `v_focus_cohort` 与（双层挂载时）`v_focus_segment_window`
+    con.execute(f"CREATE OR REPLACE TEMP VIEW v_focus_cohort AS SELECT * FROM {base_view} WHERE {eff_where};")
+    fc_cnt_row = con.execute("SELECT COUNT(*) FROM v_focus_cohort").fetchone()
+    fc_rows = int(fc_cnt_row[0] or 0) if fc_cnt_row else 0
+    fc_cols = [str(r[0]) for r in con.execute("DESCRIBE v_focus_cohort").fetchall()]
+    fc_cols_low = {c.lower() for c in fc_cols}
+
+    if "v_focus_cohort" not in avail_views:
+        avail_views.append("v_focus_cohort")
+    meta["focus_cohort_rows"] = fc_rows
+    meta["focus_cohort_columns"] = fc_cols
+    meta["focus_cohort_recipe"] = {
+        **recipe_dict,
+        "base_view": base_view,
+        "where_sql": clean_where,
+        "row_count": fc_rows,
+    }
+
+    if has_l1 and has_l2 and "v_segment_window" in avail_views:
+        sw_cols = [str(r[0]) for r in con.execute("DESCRIBE v_segment_window").fetchall()]
+        sw_cols_low = {c.lower() for c in sw_cols}
+        direct_sw = base_view == "v_segment_window"
+        if not direct_sw:
+            try:
+                ref_plan = analyze_and_validate_readonly_sql(
+                    f"SELECT 1 FROM {base_view} WHERE {eff_where}",
+                    enforce_dbm_guard=False,
+                )
+                ref_cols = set(ref_plan.referenced_columns)
+                direct_sw = bool(ref_cols) and all(c.lower() in sw_cols_low for c in ref_cols)
+            except Exception:
+                direct_sw = False
+
+        if direct_sw:
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW v_focus_segment_window AS "
+                f"SELECT * FROM v_segment_window WHERE {eff_where};"
+            )
+        else:
+            join_preds: list[str] = []
+            if "dataset_id" in fc_cols_low and "dataset_id" in sw_cols_low:
+                join_preds.append("sw.dataset_id = fc.dataset_id")
+            if "cell_key" in fc_cols_low and "cell_key" in sw_cols_low:
+                join_preds.append("sw.cell_key = fc.cell_key")
+            if "crnti" in fc_cols_low and "crnti" in sw_cols_low:
+                join_preds.append("TRIM(CAST(sw.crnti AS VARCHAR)) = TRIM(CAST(fc.crnti AS VARCHAR))")
+            if key_grain not in ("ue", "crnti"):
+                if base_view.startswith("v_l1") and "ts_epoch_ms" in fc_cols_low and "l1_ts_epoch_ms" in sw_cols_low:
+                    join_preds.append("(sw.l1_ts_epoch_ms IS NOT NULL AND sw.l1_ts_epoch_ms = fc.ts_epoch_ms)")
+                elif base_view.startswith("v_l2") and "ts_epoch_ms" in fc_cols_low and "ts_epoch_ms" in sw_cols_low:
+                    join_preds.append("(sw.ts_epoch_ms IS NOT NULL AND sw.ts_epoch_ms = fc.ts_epoch_ms)")
+            where_join = " AND ".join(join_preds) if join_preds else "TRUE"
+            con.execute(
+                f"CREATE OR REPLACE TEMP VIEW v_focus_segment_window AS "
+                f"SELECT sw.* FROM v_segment_window sw "
+                f"WHERE EXISTS (SELECT 1 FROM v_focus_cohort fc WHERE {where_join});"
+            )
+
+        sw_cnt_row = con.execute("SELECT COUNT(*) FROM v_focus_segment_window").fetchone()
+        meta["focus_segment_window_rows"] = int(sw_cnt_row[0] or 0) if sw_cnt_row else 0
+        meta["focus_segment_window_columns"] = sw_cols
+        if "v_focus_segment_window" not in avail_views:
+            avail_views.append("v_focus_segment_window")
+
+    meta["available_views"] = avail_views
+
+
 @contextmanager
 def open_session_duckdb(
     db: MetadataDB,
@@ -1492,8 +1651,9 @@ def open_session_duckdb(
     threads: int = 2,
     memory_limit: str = "2GB",
     defer_views: bool = False,
+    active_cohort_recipe: dict[str, Any] | Any | None = None,
 ) -> Iterator[tuple[duckdb.DuckDBPyConnection, dict[str, Any]]]:
-    """构建独立 `:memory:` DuckDB 实例并动态挂载多物理粒度安全视图家族（含时间四元组、哨兵+缩放与防稀释视图）。"""
+    """构建独立 `:memory:` DuckDB 实例并动态挂载多物理粒度安全视图家族（含时间四元组、哨兵+缩放、防稀释视图与 OPT-09 焦点子集视图）。"""
     l1_main_paths: list[str] = []
     l1_arr_paths: list[str] = []
     l2_main_paths: list[str] = []
@@ -2114,6 +2274,16 @@ def open_session_duckdb(
                  AND l2.__crnti_key = l1.__crnti_key
                  AND l2.__join_ts >= l1.__join_ts;
                 """
+            )
+
+        if active_cohort_recipe is not None:
+            _mount_focus_cohort_views(
+                con,
+                meta,
+                active_cohort_recipe=active_cohort_recipe,
+                has_l1=bool(l1_main_paths),
+                has_l2=bool(l2_main_paths),
+                defer_views=defer_views,
             )
 
         if cancel_token is not None:

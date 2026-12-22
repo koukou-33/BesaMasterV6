@@ -3,7 +3,7 @@
 主轨架构（BesaMaster v7.0-Lean / v7.1+ 统一单环 CodeAgent）：
 - Node 1 (`v70_intake_node`)：0-LLM 前置门禁、物理工作区元数据快照与历史产物索引
 - Node 2 (`v70_investigator_node`)：统一调查员 Agent（SQL-First / 统计 / 制图 / 知识技能）
-- Node 3 (`v70_tool_executor_node`)：确定性工具执行、污点声明作废与紧凑载荷回灌
+- Node 3 (`v70_tool_executor_node`)：已拆分至 `v70_executor_node.py` 并在底部显式重导出
 - Node 4 (`v70_critic_gate_node`)：双层防迎合/防漏查批判门禁
 - Node 5 (`v70_synthesizer_node`)：双账本验证合成与会话上下文写回
 
@@ -13,11 +13,9 @@ v6.2 确定性/Playbook 五节点旧轨已拆分至 `v62_legacy_nodes.py`，并�
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import datetime as dt
 import hashlib
-import inspect
 import re
 import time
 from collections.abc import Callable
@@ -26,13 +24,13 @@ from typing import Any, Literal
 
 import duckdb
 from langgraph.config import get_stream_writer
-from langgraph.types import interrupt
+from langgraph.types import interrupt  # noqa: F401  (monkeypatch hook for v70_executor_node)
 
-from ..cancel import OperationCancelledError, get_active_cancel_token
+from ..cancel import get_active_cancel_token
 from ..data.duckdb_session import _SCHEMA_CACHE
 from ..data.header_norm import sql_ident
 from ..knowledge.playbook import PlaybookLibrary
-from ..knowledge.skills import SKILL_IDS, SkillRegistry, run_load_skill
+from ..knowledge.skills import SkillRegistry, run_load_skill  # noqa: F401
 from ..llm.client import InternalLLMClient
 from ..logging_ctx import (
     bind_log_context,
@@ -41,7 +39,6 @@ from ..logging_ctx import (
 )
 from ..reporting.renderer import render_final_report_markdown
 from ..reporting.templates_by_intent import sanitize_chat_summary_text
-from ..safe_sql import UnsafeSqlError
 from ..schemas import (
     ArtifactRef,
     ClaimableMetric,
@@ -62,44 +59,39 @@ from ..schemas import (
     SessionWorkingMemory,
     ToolArtifact,
     compute_mount_config_hash,
-    compute_scope_hash,
-    safe_json_dumps,
     sanitize_json_value,
 )
-from ..tools.discover_workspace import run_discover_workspace
+from ..tools.discover_workspace import run_discover_workspace  # noqa: F401
 from ..tools.drilldown_and_sql import (
-    _UWTIME_GUARD_GUIDANCE,
-    SqlColumnNotFoundError,
     _open_session_duckdb_compat,
-    build_small_group_auto_deltas,
-    extract_queried_entity_whitelist,
-    is_uwtime_guard_error,
-    run_explain_result,
-    run_safe_sql_tool,
+    run_explain_result,  # noqa: F401
+    run_safe_sql_tool,  # noqa: F401
 )
-from ..tools.joint_analysis import run_joint_ambr_analysis
+from ..tools.joint_analysis import run_joint_ambr_analysis  # noqa: F401
 from ..tools.registry import ToolRuntime
-from ..tools.render_chart import run_emit_chart
-from ..tools.stat_tools import run_stat_tool
+from ..tools.render_chart import run_emit_chart  # noqa: F401
+from ..tools.stat_tools import run_stat_tool  # noqa: F401
 from .critic_gate import (
     classify_boundary_mode,
     evaluate_critic_gate,
     evaluate_dispersion_signal_flags,
-    is_query_in_dispersion_scope,
+)
+from .focus_cohort import (
+    extract_hypothesis_ledger_update,
+    format_focus_cohort_brief,
+    format_hypothesis_ledger_brief,
+    inject_cohort_and_ledger_into_turn_context,
+    merge_hypothesis_ledger,
 )
 from .investigator import (
-    _resolve_budgets,
-    append_tool_result_message,
+    build_static_system_prompt,
+    build_turn_user_context,
     is_carried_confounder_audit_applicable,
-    record_sql_batch_round,
     run_investigator_step,
 )
 from .memory import (
-    _upsert_known_event,
-    artifact_to_index_entry,
     normalize_incoming_fact,
     parse_fact_from_raw_text,
-    record_causal_probe_into_focus_state_25,
     sync_focus_state_25_on_turn,
     sync_legacy_subject_assertion_into_memory,
 )
@@ -238,13 +230,6 @@ def get_cached_dataset_physical_meta(
 # BesaMaster v7.0-Lean: Unified Single-Loop CodeAgent Nodes (Nodes 1 ~ 5)
 # ============================================================================
 
-_V70_ROLE_ARM_EQ_RE = re.compile(r"\brole_arm\s*=\s*['\"]([AB])['\"]", re.IGNORECASE)
-_V70_ROLE_ARM_IN_RE = re.compile(
-    r"\brole_arm\s+IN\s*\(\s*([^)]+)\)",
-    re.IGNORECASE,
-)
-
-
 def is_v70_codeagent_enabled(llm_client: Any, settings: Any | None = None) -> bool:
     """判定是否启用 BesaMaster v7.0-Lean 统一单环 CodeAgent 主轨。
 
@@ -260,435 +245,6 @@ def is_v70_codeagent_enabled(llm_client: Any, settings: Any | None = None) -> bo
         and bool(getattr(llm_client, "is_live", False))
         and callable(getattr(llm_client, "chat_messages", None))
     )
-
-
-def _infer_covered_dataset_ids_for_query(
-    *,
-    call_ds_ids: list[str],
-    has_ab_arms: bool,
-    ab_arm_dataset_ids: dict[str, str],
-    sql_or_where_texts: list[str],
-    rows: list[dict[str, Any]] | None = None,
-) -> list[str]:
-    """推断单次 SQL / stat_tool 执行实际覆盖的 dataset_id 集合（供 SOL-01 INV-5 精确审计）。"""
-    base_ids = [str(d) for d in call_ds_ids if d]
-    if not has_ab_arms or len(ab_arm_dataset_ids) < 2:
-        return base_ids
-
-    arm_a_id = str(ab_arm_dataset_ids.get("A") or "")
-    arm_b_id = str(ab_arm_dataset_ids.get("B") or "")
-    combined_sql = "\n".join(t for t in sql_or_where_texts if t)
-
-    if combined_sql:
-        mentioned_arms: set[str] = set()
-        for m in _V70_ROLE_ARM_EQ_RE.finditer(combined_sql):
-            mentioned_arms.add(m.group(1).upper())
-        for m_in in _V70_ROLE_ARM_IN_RE.finditer(combined_sql):
-            inner = m_in.group(1)
-            for arm_lit in re.findall(r"['\"]([AB])['\"]", inner, re.IGNORECASE):
-                mentioned_arms.add(arm_lit.upper())
-        if arm_a_id and arm_a_id in combined_sql:
-            mentioned_arms.add("A")
-        if arm_b_id and arm_b_id in combined_sql:
-            mentioned_arms.add("B")
-        if mentioned_arms == {"A"} and arm_a_id:
-            return [arm_a_id]
-        if mentioned_arms == {"B"} and arm_b_id:
-            return [arm_b_id]
-
-    if isinstance(rows, list) and rows:
-        row_ds: list[str] = []
-        has_arm_or_ds_col = False
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            if "role_arm" in row or "dataset_id" in row:
-                has_arm_or_ds_col = True
-            raw_arm = str(row.get("role_arm") or "").strip().upper()
-            if raw_arm in ab_arm_dataset_ids:
-                did = str(ab_arm_dataset_ids[raw_arm])
-                if did and did not in row_ds:
-                    row_ds.append(did)
-            raw_did = str(row.get("dataset_id") or "").strip()
-            if raw_did and raw_did not in row_ds:
-                row_ds.append(raw_did)
-        if has_arm_or_ds_col and row_ds:
-            return row_ds
-
-    return base_ids
-
-
-def _canonical_metric_token(col_or_mp: str) -> str:
-    """提取指标规范特征根用于识别同一指标的新旧净值替换（如 raw_mean_srsMaxTmDelay vs clean_mean_srsMaxTmDelay）。"""
-    s = str(col_or_mp or "").strip()
-    if "::" in s:
-        s = s.split("::", 1)[1]
-    if "." in s:
-        s = s.rsplit(".", 1)[-1]
-    s = re.sub(
-        r"^(?:raw|clean|valid|unfiltered|filtered|avg|mean|p50|median|max|min|std|rf_dbm_mean)_+",
-        "",
-        s,
-        flags=re.IGNORECASE,
-    )
-    s = re.sub(
-        r"_+(?:raw|clean|valid|unfiltered|filtered|avg|mean|p50|median|max|min|std|dbm|db|pct|ratio)$",
-        "",
-        s,
-        flags=re.IGNORECASE,
-    )
-    return s.lower()
-
-
-def supersede_tainted_claims(
-    claim_registry: dict[str, Any],
-    forbidden_tainted_values: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    """Verifier 3.0 证据池 SUPERSEDED_TAINTED 作废协议：
-    当同一指标存在先前未过滤/raw 脏统计值（suspect_sentinel_unfiltered=True 或 >=10x 且 >=1000 的污染均值），
-    且后续出现基于已清洗视图/过滤后的同源净值时，自动将旧条目状态置为 SUPERSEDED_TAINTED 并写入黑名单。
-    同时兼容 dict 条目与 ClaimableMetric 模型实例；若传入 forbidden_tainted_values 列表则同步原位追加。
-    """
-    blacklist: list[dict[str, Any]] = forbidden_tainted_values if forbidden_tainted_values is not None else []
-    seen_vals: set[float] = set()
-    for item in blacklist:
-        if isinstance(item, dict) and isinstance(item.get("value"), (int, float)):
-            seen_vals.add(round(float(item["value"]), 4))
-        elif isinstance(item, (int, float)):
-            seen_vals.add(round(float(item), 4))
-
-    def _get(obj: Any, attr: str, default: Any = None) -> Any:
-        if isinstance(obj, dict):
-            return obj.get(attr, default)
-        return getattr(obj, attr, default)
-
-    def _set_status(obj: Any, st: str) -> None:
-        if isinstance(obj, dict):
-            obj["status"] = st
-        elif hasattr(obj, "status"):
-            setattr(obj, "status", st)
-
-    # 收集所有干净的活跃数值指标（按规范指标根索引）
-    clean_by_root: dict[str, list[float]] = {}
-    for _cid, entry in claim_registry.items():
-        if not isinstance(entry, dict) and not hasattr(entry, "value"):
-            continue
-        if str(_get(entry, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
-            val = _get(entry, "value")
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                rv = round(float(val), 4)
-                if rv not in seen_vals:
-                    seen_vals.add(rv)
-                    blacklist.append(
-                        {
-                            "value": rv,
-                            "unit": str(_get(entry, "unit", "") or ""),
-                            "metric": str(_get(entry, "source_column") or _get(entry, "metric_path") or ""),
-                            "reason": "SUPERSEDED_TAINTED 历史污染均值",
-                        }
-                    )
-            continue
-        if bool(_get(entry, "suspect_sentinel_unfiltered", False)):
-            continue
-        val = _get(entry, "value")
-        if not isinstance(val, (int, float)) or isinstance(val, bool):
-            continue
-        root = _canonical_metric_token(str(_get(entry, "source_column") or _get(entry, "metric_path") or ""))
-        if root:
-            clean_by_root.setdefault(root, []).append(float(val))
-
-    if not clean_by_root:
-        return blacklist
-
-    for _cid, entry in claim_registry.items():
-        if not isinstance(entry, dict) and not hasattr(entry, "value"):
-            continue
-        if str(_get(entry, "status", "ACTIVE") or "ACTIVE").upper() == "SUPERSEDED_TAINTED":
-            continue
-        val = _get(entry, "value")
-        if not isinstance(val, (int, float)) or isinstance(val, bool):
-            continue
-        fval = float(val)
-        root = _canonical_metric_token(str(_get(entry, "source_column") or _get(entry, "metric_path") or ""))
-        clean_vals = clean_by_root.get(root) or []
-        if not clean_vals:
-            # 允许基于同一列关键字子串匹配（如 ext_delay vs avg_ext_delay）
-            for c_root, c_vals in clean_by_root.items():
-                if root and c_root and len(root) >= 4 and len(c_root) >= 4 and (root in c_root or c_root in root):
-                    clean_vals = c_vals
-                    break
-        if not clean_vals:
-            continue
-
-        is_tainted = False
-        if bool(_get(entry, "suspect_sentinel_unfiltered", False)):
-            # 若存在同源净值且二者显著不同，直接作废旧 raw 脏值
-            if any(abs(fval - cv) > max(1.0, 0.2 * abs(cv)) for cv in clean_vals):
-                is_tainted = True
-        elif abs(fval) >= 1000.0:
-            # V-68 (W3-E1): 启发式断崖哨兵作废严格限定于 L1 哨兵易感列（严禁误杀干净 L2 537 指标
-            # 如 tb_total_bytes / tb0TbByteLength / allocRbNum / bytes / v_l2_537 或显式 suspect_sentinel_unfiltered=False 产物）
-            digest_s = str(_get(entry, "sql_or_op_digest", "") or "").lower()
-            sig_s = " ".join(
-                str(_get(entry, k, "") or "")
-                for k in ("source_column", "metric_path", "label")
-            ).lower()
-            unit_low = str(_get(entry, "unit", "") or "").strip().lower()
-            explicit_clean_flag = (
-                ("suspect_sentinel_unfiltered" in entry and entry.get("suspect_sentinel_unfiltered") is False)
-                if isinstance(entry, dict)
-                else (
-                    hasattr(entry, "suspect_sentinel_unfiltered")
-                    and getattr(entry, "suspect_sentinel_unfiltered") is False
-                )
-            )
-            is_raw_l1_digest = (
-                ("v_l1_srs_raw" in digest_s)
-                and ("v_l2_537" not in digest_s)
-                and ("v_l1_srs_valid" not in digest_s)
-            )
-            is_l2_or_non_sentinel = bool(
-                "v_l2_537" in digest_s
-                or "v_l1_srs_valid" in digest_s
-                or "v_l1_srs_resource" in digest_s
-                or "v_l1_ue_sounding_round" in digest_s
-                or unit_low
-                in (
-                    "条",
-                    "个",
-                    "行",
-                    "次",
-                    "byte",
-                    "bytes",
-                    "b",
-                    "kb",
-                    "mb",
-                    "rb",
-                    "prb",
-                    "byte/rb",
-                    "b/rb",
-                    "mbps",
-                    "kbps",
-                    "bps",
-                )
-                or re.search(
-                    r"(?:tb_total_bytes|tb0tbbytelength|tb1tbbytelength|tb_bytes|allocRbNum|alloc_rb|"
-                    r"se_byte_per_rb|byte_per_rb|bytes?\b|bler|schmcs|sumcs|surank|schedrank|schrank|"
-                    r"acknack|harq|ambr|v_l2_537|throughput|tpt|"
-                    r"(?:^|_)(?:cnt|count|rows|total|records|num_records|record_num|samples|sample_num|row_num|users|ue_cnt)(?:$|_))",
-                    sig_s,
-                    re.IGNORECASE,
-                )
-            )
-            is_l1_sentinel_prone = bool(
-                is_raw_l1_digest
-                or re.search(
-                    r"(?:usrrsrp|srsuenidb|presinr|postsinr|instbfsinrgain|bfgain|chereliarho|"
-                    r"tavalue|ta_value|portfreqrsrp|freqantni|sinr|rsrp|nidb|delay|phase)",
-                    sig_s,
-                    re.IGNORECASE,
-                )
-            )
-            if (
-                not is_l2_or_non_sentinel
-                and is_l1_sentinel_prone
-                and (not explicit_clean_flag or is_raw_l1_digest)
-            ):
-                min_clean = min(abs(cv) for cv in clean_vals)
-                if abs(fval) >= max(1000.0, 10.0 * max(min_clean, 1.0)):
-                    is_tainted = True
-
-        if is_tainted:
-            _set_status(entry, "SUPERSEDED_TAINTED")
-            rv = round(fval, 4)
-            if rv not in seen_vals:
-                seen_vals.add(rv)
-                blacklist.append(
-                    {
-                        "value": rv,
-                        "unit": str(_get(entry, "unit", "") or ""),
-                        "metric": str(_get(entry, "source_column") or _get(entry, "metric_path") or ""),
-                        "reason": "SUPERSEDED_TAINTED 含哨兵未过滤脏统计值（已被同源净值替代）",
-                    }
-                )
-    return blacklist
-
-
-def merge_queried_entity_whitelists(
-    base: dict[str, list[Any]] | None,
-    incoming: dict[str, list[Any]] | None,
-    *,
-    max_per_bucket: int = 500,
-) -> dict[str, list[Any]]:
-    """按实体类型分桶合并 QueriedEntityWhitelist（严禁压成无类型整数池）。"""
-    out: dict[str, list[Any]] = {}
-    for src in (base or {}, incoming or {}):
-        if not isinstance(src, dict):
-            continue
-        for bucket, vals in src.items():
-            if not isinstance(vals, list):
-                continue
-            cur = out.setdefault(str(bucket), [])
-            seen = {str(x) for x in cur}
-            for v in vals:
-                sv = str(v).strip()
-                if sv and sv not in seen and len(cur) < max_per_bucket:
-                    seen.add(sv)
-                    cur.append(v)
-    return out
-
-
-_HARNESS_PSEUDO_DISPLAY_UNITS_LOWER: frozenset[str] = frozenset(
-    {"raw", "id", "index", "idx", "flag", "enum", "code", "bitmap", "bool", "boolean", "unknown", "tbd", "none", "null"}
-)
-
-
-def _merge_artifact_claims_into_registry(
-    claim_registry: dict[str, dict[str, Any]],
-    artifact: ToolArtifact,
-) -> tuple[dict[str, dict[str, Any]], int]:
-    """将工具产物中的 ClaimableMetric 合入纯 JSON claim_registry，强制按 artifact_id 隔离去重键严防跨 SQL 覆写（P0-3）。"""
-    mp_to_cid: dict[str, str] = {}
-    for cid, entry in claim_registry.items():
-        if isinstance(entry, dict) and entry.get("metric_path"):
-            raw_existing_mp = str(entry["metric_path"])
-            existing_aid = str(entry.get("artifact_id") or "").strip()
-            if "::" in raw_existing_mp:
-                mp_to_cid[raw_existing_mp] = str(cid)
-            elif existing_aid:
-                mp_to_cid[f"{existing_aid}::{raw_existing_mp}"] = str(cid)
-            else:
-                mp_to_cid[raw_existing_mp] = str(cid)
-
-    next_idx = len(claim_registry) + 1
-    new_briefs: dict[str, dict[str, Any]] = {}
-    added_cnt = 0
-    art_id = str(artifact.artifact_id or "art")
-
-    for raw_mp, raw_cm in (artifact.claimable_metrics or {}).items():
-        cm = (
-            raw_cm
-            if isinstance(raw_cm, ClaimableMetric)
-            else ClaimableMetric.model_validate(raw_cm)
-        )
-        base_mp = str(cm.metric_path or raw_mp)
-        scoped_mp = base_mp if "::" in base_mp else f"{art_id}::{base_mp}"
-        if scoped_mp in mp_to_cid:
-            cid = mp_to_cid[scoped_mp]
-        else:
-            while f"c{next_idx}" in claim_registry:
-                next_idx += 1
-            cid = f"c{next_idx}"
-            next_idx += 1
-            mp_to_cid[scoped_mp] = cid
-            added_cnt += 1
-
-        raw_unit = str(cm.unit or "").strip()
-        clean_unit = "" if raw_unit.lower() in _HARNESS_PSEUDO_DISPLAY_UNITS_LOWER else raw_unit
-        dumped = cm.model_dump(mode="json")
-        dumped["metric_path"] = scoped_mp
-        dumped["artifact_id"] = art_id
-        dumped["unit"] = clean_unit
-        claim_registry[cid] = dumped
-        brief_item: dict[str, Any] = {
-            "metric_path": base_mp,
-            "label": cm.label,
-            "value": cm.value,
-            "unit": clean_unit,
-            "sample_size": cm.sample_size,
-            "coverage_status": cm.coverage_status,
-        }
-        if str(cm.status or "ACTIVE").upper() != "ACTIVE":
-            brief_item["status"] = cm.status
-        new_briefs[cid] = brief_item
-    return new_briefs, added_cnt
-
-
-def _build_compact_v70_tool_payload(
-    *,
-    tool_name: str,
-    op_label: str,
-    artifact: ToolArtifact,
-    registered_claims: dict[str, dict[str, Any]],
-    child_chart_refs: list[dict[str, Any]] | None = None,
-    anti_dilution_warning: str | None = None,
-) -> dict[str, Any]:
-    """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 1800 chars，削减冗余字段控制单轮 Token）。"""
-    sd = artifact.summary_dict if isinstance(artifact.summary_dict, dict) else {}
-    payload: dict[str, Any] = {
-        "artifact_id": artifact.artifact_id,
-        "tool_name": tool_name,
-        "op": op_label,
-        "row_count": artifact.row_count,
-        "coverage_status": artifact.coverage_status,
-        "brief_highlights": str(artifact.brief_highlights or "")[:240],
-    }
-    if anti_dilution_warning:
-        payload["anti_dilution_warning"] = anti_dilution_warning
-    if registered_claims:
-        payload["registered_claims"] = registered_claims
-    if artifact.limitations:
-        payload["limitations"] = list(artifact.limitations[:3])
-
-    if tool_name == "discover_workspace":
-        for k in (
-            "views_available",
-            "matched_columns",
-            "matched_count",
-            "total_columns_indexed",
-        ):
-            if k in sd:
-                payload[k] = sd[k]
-    elif tool_name == "load_skill":
-        # P0-4: 仅回传紧凑 sop_text 与缺列提醒，剔除与 sop_text 高度重复的原始大列表
-        for k in ("skill_id", "title", "missing_columns_in_dataset", "sop_text"):
-            if k in sd:
-                payload[k] = sd[k]
-    elif tool_name == "run_sql":
-        rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
-        if isinstance(rows, list):
-            payload["rows"] = rows[:10]
-            payload["total_rows"] = len(rows)
-        if sd.get("truncation_hint"):
-            payload["truncation_hint"] = sd["truncation_hint"]
-        aud_n = sd.get("audit_row_count")
-        if aud_n is None:
-            aud_n = sd.get("audit_row_cnt")
-        if aud_n is not None:
-            payload["audit_row_count"] = int(aud_n or 0)
-    elif tool_name == "run_stat_tool":
-        compact_sd = {
-            k: v
-            for k, v in sd.items()
-            if k not in ("raw_samples", "sample_values", "bootstrap_samples", "child_chart_refs", "excluded_coordinate_cols")
-        }
-        refs = child_chart_refs if child_chart_refs is not None else (
-            sd.get("child_chart_refs") if isinstance(sd.get("child_chart_refs"), list) else []
-        )
-        if refs:
-            compact_sd["child_chart_count"] = len(refs)
-            compact_sd["child_chart_titles"] = [
-                str(r.get("brief_highlights") or r.get("artifact_id") or "")[:64]
-                for r in refs[:15]
-                if isinstance(r, dict)
-            ]
-        payload["stat_summary"] = compact_sd
-    elif tool_name == "emit_chart":
-        chart_info: dict[str, Any] = {
-            "chart_type": sd.get("chart_type") or op_label,
-            "title": sd.get("title"),
-            "row_count": artifact.row_count,
-            "empty": bool(sd.get("empty")),
-            "downsampled": bool(sd.get("downsampled")),
-            "has_chart_spec": bool(artifact.chart_spec_path),
-        }
-        if sd.get("regime_digest"):
-            chart_info["regime_digest"] = sd["regime_digest"]
-        payload["chart"] = chart_info
-    else:
-        if sd:
-            payload["summary"] = sd
-    return sanitize_json_value(payload)
 
 
 def _compute_subentity_dispersion_signal(
@@ -952,9 +508,10 @@ def _snapshot_workspace_metadata(
     mounts: list[SessionDatasetMount],
     scope: ScopeFilter | None,
     compute_dispersion: bool = True,
+    active_cohort_recipe: dict[str, Any] | Any | None = None,
 ) -> dict[str, Any]:
-    """Wave 1 极速只读工作区元数据快照（defer_views=True，<15ms）：
-    采集全部语义视图列名、活跃向量维数 [0..K-1]、自动检出哨兵、scale 双口径列及轻量防稀释撕裂信号。
+    """Wave 1 + v7.2 极速只读工作区元数据快照：
+    采集全部语义视图列名、活跃向量维数 [0..K-1]、自动检出哨兵、scale 双口径列、轻量防稀释撕裂信号与 OPT-09 焦点子集行数。
     """
     empty: dict[str, Any] = {
         "active_view_columns": {},
@@ -963,11 +520,15 @@ def _snapshot_workspace_metadata(
         "auto_detected_sentinels": {},
         "scaled_columns": {},
         "subentity_dispersion_signal": {},
+        "focus_cohort_recipe": None,
+        "focus_cohort_rows": None,
+        "focus_segment_window_rows": None,
     }
     if not dataset_ids:
         return empty
     try:
         sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
+        has_cohort = active_cohort_recipe is not None
         with _open_session_duckdb_compat(
             rt.db,
             catalog=rt.catalog,
@@ -977,7 +538,8 @@ def _snapshot_workspace_metadata(
             catalog_sentinels=sentinels_map,
             threads=1,
             memory_limit="256MB",
-            defer_views=True,
+            defer_views=not has_cohort,
+            active_cohort_recipe=active_cohort_recipe,
         ) as (con, meta):
             view_cols: dict[str, list[str]] = {}
             recipes: dict[str, dict[str, Any]] = meta.get("_view_recipes") or {}
@@ -1002,6 +564,10 @@ def _snapshot_workspace_metadata(
                 view_cols["v_l1_srs_valid"] = [str(c) for c in meta["l1_columns"]]
             if not view_cols.get("v_l2_537_valid") and meta.get("l2_columns"):
                 view_cols["v_l2_537_valid"] = [str(c) for c in meta["l2_columns"]]
+            if meta.get("focus_cohort_columns"):
+                view_cols["v_focus_cohort"] = [str(c) for c in meta["focus_cohort_columns"]]
+            if meta.get("focus_segment_window_columns"):
+                view_cols["v_focus_segment_window"] = [str(c) for c in meta["focus_segment_window_columns"]]
 
             available_views: list[str] = []
             raw_av = meta.get("available_views")
@@ -1107,6 +673,9 @@ def _snapshot_workspace_metadata(
                     "subentity_dispersion_signal": dispersion_sig,
                     "ue_layer_num_values": ue_layer_num_values,
                     "has_mixed_ue_layer_num": len(ue_layer_num_values) >= 2,
+                    "focus_cohort_recipe": meta.get("focus_cohort_recipe"),
+                    "focus_cohort_rows": meta.get("focus_cohort_rows"),
+                    "focus_segment_window_rows": meta.get("focus_segment_window_rows"),
                 }
             )
     except Exception:
@@ -1139,14 +708,24 @@ _V70_SUPPLEMENT_INTERROGATIVE_RE = re.compile(
 )
 
 
+def _strip_reasoning_content_recursive(obj: Any) -> Any:
+    """Gate D: 递归剥离任意层级字典中的 `reasoning_content` 键，确保检查点零字节残留。"""
+    if isinstance(obj, dict):
+        return {k: _strip_reasoning_content_recursive(v) for k, v in obj.items() if k != "reasoning_content"}
+    if isinstance(obj, list):
+        return [_strip_reasoning_content_recursive(item) for item in obj]
+    return obj
+
+
 def _trim_v70_checkpoint_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """在终态落盘前压缩过长的历史 tool 消息内容以控制 20 轮检查点体积 < 1MB，
-    同时 100% 字节级保留 messages[0]（静态系统前缀）与 messages[1]（动态轮次上下文）。
+    同时 100% 字节级保留 messages[0]（静态系统前缀）与 messages[1]（动态轮次上下文）正文，
+    并 100% 彻底剥离所有消息（含嵌套字段）中的 `reasoning_content`（Gate D）。
     """
     out: list[dict[str, Any]] = []
     for idx, msg in enumerate(messages or []):
-        cp = dict(msg)
-        if idx >= 2 and cp.get("role") == "tool":
+        cp = _strip_reasoning_content_recursive(dict(msg)) if isinstance(msg, dict) else msg
+        if isinstance(cp, dict) and idx >= 2 and cp.get("role") == "tool":
             content = str(cp.get("content") or "")
             if len(content) > 1000:
                 cp["content"] = content[:600] + "... [checkpoint_trimmed]"
@@ -1381,31 +960,7 @@ def v70_intake_node(
                 summary_points=summary_pts,
             ).model_dump(mode="json")
 
-    # P0-1 & Wave 1: 仅需走 SQL/调查器时采集当前会话各语义视图列名、活跃向量维数、自动哨兵、scale 双口径与防稀释信号（<15ms）
-    ws_meta: dict[str, Any] = {
-        "active_view_columns": {},
-        "available_views": [],
-        "active_vector_dims": {},
-        "auto_detected_sentinels": {},
-        "scaled_columns": {},
-        "subentity_dispersion_signal": {},
-    }
-    if intake_route == "INVESTIGATOR" and target_ds_ids:
-        ws_meta = _snapshot_workspace_metadata(
-            rt,
-            dataset_ids=target_ds_ids,
-            mounts=mounts,
-            scope=eff_scope,
-            compute_dispersion=True,
-        )
-    active_view_columns: dict[str, list[str]] = dict(ws_meta.get("active_view_columns") or {})
-    available_views: list[str] = list(ws_meta.get("available_views") or [])
-    active_vector_dims: dict[str, int] = dict(ws_meta.get("active_vector_dims") or {})
-    auto_detected_sentinels: dict[str, Any] = dict(ws_meta.get("auto_detected_sentinels") or {})
-    scaled_columns: dict[str, Any] = dict(ws_meta.get("scaled_columns") or {})
-    subentity_dispersion_signal: dict[str, Any] = dict(ws_meta.get("subentity_dispersion_signal") or {})
-
-    # 更新 M2 active_plan 元数据（0-LLM，持久化 SOL-01 双臂上下文）
+    # 更新 M2 active_plan 元数据（0-LLM，持久化 SOL-01 双臂上下文与 FocusState 2.5 动态焦点子集）
     if intake_route not in ("FAST_TERMINAL", "TIER0_META"):
         if memory.active_plan is None:
             focus_intent = (
@@ -1446,9 +1001,10 @@ def v70_intake_node(
                 memory.active_plan.focus.wall_time_range = None
                 memory.active_plan.focus.slot_range = None
                 memory.active_plan.focus.rb_range = None
+                memory.active_plan.active_cohort_recipe = None
             memory.active_plan.updated_at_turn_id = analysis_id
 
-        # Wave 3: FocusState 2.5 跨轮正交切换归档、历史锚点无损回切与双臂硬锁同步
+        # Wave 3 + v7.2 OPT-09: FocusState 2.5 跨轮正交切换归档、历史锚点/焦点子集无损回切与双臂硬锁同步
         fs25_sync = sync_focus_state_25_on_turn(
             memory,
             question,
@@ -1461,11 +1017,62 @@ def v70_intake_node(
     else:
         fs25_sync = {"action": "SKIPPED_TERMINAL"}
 
+    active_cohort_for_turn = (
+        memory.active_plan.active_cohort_recipe
+        if (memory.active_plan is not None and memory.active_plan.active_cohort_recipe is not None)
+        else None
+    )
+
+    # P0-1 & Wave 1 & OPT-09: 仅需走 SQL/调查器时采集各语义视图列名、活跃向量维数、自动哨兵、scale 双口径、防稀释信号与焦点子集行数
+    ws_meta: dict[str, Any] = {
+        "active_view_columns": {},
+        "available_views": [],
+        "active_vector_dims": {},
+        "auto_detected_sentinels": {},
+        "scaled_columns": {},
+        "subentity_dispersion_signal": {},
+        "focus_cohort_recipe": None,
+        "focus_cohort_rows": None,
+        "focus_segment_window_rows": None,
+    }
+    if intake_route == "INVESTIGATOR" and target_ds_ids:
+        ws_meta = _snapshot_workspace_metadata(
+            rt,
+            dataset_ids=target_ds_ids,
+            mounts=mounts,
+            scope=eff_scope,
+            compute_dispersion=True,
+            active_cohort_recipe=active_cohort_for_turn,
+        )
+    active_view_columns: dict[str, list[str]] = dict(ws_meta.get("active_view_columns") or {})
+    available_views: list[str] = list(ws_meta.get("available_views") or [])
+    active_vector_dims: dict[str, int] = dict(ws_meta.get("active_vector_dims") or {})
+    auto_detected_sentinels: dict[str, Any] = dict(ws_meta.get("auto_detected_sentinels") or {})
+    scaled_columns: dict[str, Any] = dict(ws_meta.get("scaled_columns") or {})
+    subentity_dispersion_signal: dict[str, Any] = dict(ws_meta.get("subentity_dispersion_signal") or {})
+    if (
+        active_cohort_for_turn is not None
+        and memory.active_plan is not None
+        and memory.active_plan.active_cohort_recipe is not None
+        and ws_meta.get("focus_cohort_rows") is not None
+    ):
+        memory.active_plan.active_cohort_recipe.row_count = int(ws_meta["focus_cohort_rows"])
+
     mounted_sources_set: set[str] = set()
     for ds_item in datasets:
         for st_item in getattr(ds_item, "source_types", None) or []:
             mounted_sources_set.add(str(st_item).strip().lower())
     boundary_mode = classify_boundary_mode(question, mounted_sources_set, catalog=rt.catalog)
+
+    focus_cohort_brief = format_focus_cohort_brief(
+        memory.active_plan.active_cohort_recipe if memory.active_plan else None,
+        focus_cohort_rows=ws_meta.get("focus_cohort_rows"),
+        focus_segment_window_rows=ws_meta.get("focus_segment_window_rows"),
+        has_l1_and_l2=("l1_srs" in mounted_sources_set and "l2_537" in mounted_sources_set),
+    )
+    hypothesis_ledger_brief = format_hypothesis_ledger_brief(
+        memory.active_plan.structured_hypothesis_ledger if memory.active_plan else None
+    )
 
     # 构造向后兼容的 IntentParseResult（供 graph._finalize_and_persist_turn 与 metadata_db 消费）
     if fast_reason == "SESSION_CONTROL":
@@ -1560,6 +1167,15 @@ def v70_intake_node(
         "boundary_mode": boundary_mode,
         "mounted_sources": sorted(mounted_sources_set),
         "focus_state_25_sync": fs25_sync,
+        "active_cohort_recipe": (
+            memory.active_plan.active_cohort_recipe.model_dump(mode="json")
+            if (memory.active_plan and memory.active_plan.active_cohort_recipe)
+            else None
+        ),
+        "focus_cohort_rows": ws_meta.get("focus_cohort_rows"),
+        "focus_segment_window_rows": ws_meta.get("focus_segment_window_rows"),
+        "focus_cohort_brief": focus_cohort_brief,
+        "hypothesis_ledger_brief": hypothesis_ledger_brief,
         "active_view_columns": active_view_columns,
         "available_views": available_views,
         "active_vector_dims": active_vector_dims,
@@ -1750,8 +1366,24 @@ def v70_investigator_node(
     bind_log_context(node_name="v70_investigator", step_no=inv_steps + 1)
 
     registry = skill_registry or SkillRegistry(rt.settings.knowledge_dir)
+    inv_state = dict(state)
+    if not inv_state.get("investigator_messages"):
+        skill_index = (
+            registry.list_skill_index()
+            if registry is not None and callable(getattr(registry, "list_skill_index", None))
+            else None
+        )
+        static_prefix = build_static_system_prompt(skill_index)
+        turn_ctx = inject_cohort_and_ledger_into_turn_context(
+            build_turn_user_context(inv_state),
+            inv_state,
+        )
+        inv_state["investigator_messages"] = [
+            {"role": "system", "content": static_prefix},
+            {"role": "user", "content": turn_ctx},
+        ]
     step_out = run_investigator_step(
-        dict(state),
+        inv_state,
         llm_client=llm_client,
         skill_registry=registry,
         settings=rt.settings,
@@ -1951,1051 +1583,7 @@ def route_after_v70_investigator(
     return "v70_critic_gate"
 
 
-# ---------------- v7.0 Node 3: Deterministic Tool Executor ----------------
-
-
-def build_v72_pacing_footer(
-    remaining_inv_rounds: int,
-    has_chart_now: bool,
-    *,
-    artifacts: list[Any] | None = None,
-    assembled_context: dict[str, Any] | None = None,
-    question: str = "",
-) -> str:
-    """v7.2 OPT-06 异常驱动双态探索节奏引导（彻底移除第 2 步有图即强催收口紧箍咒）：
-    - 仅当 `remaining_inv_rounds <= 1` 时注入软着陆收口提醒；
-    - 深挖通道（3~7 步）：当探针/SQL 暴露子实体分裂（per_crnti / spread）、局部用户或 RB 异常、
-      残余未解释 OFF 比例、或伴随跳变列需交叉验证时，注入正向追查引导；
-    - 快速通道（1~2 步）：当 `NO_SIGNIFICANT_MUTATION`、单维全局盘点或标准看家套图已完整覆答时，引导快速收口。
-    """
-    _ = question
-    rem = max(0, int(remaining_inv_rounds))
-    if rem <= 1:
-        return (
-            "[FINAL_STEP_CONVERGE_WARNING | 剩余调查轮次: 最后 1 轮；"
-            "严禁继续调用 run_sql 或 discover_workspace，否则将立即耗尽预算触发 PARTIAL_BUDGET！"
-            "请立即基于已登记的 ClaimableMetric 调用 propose_conclusion（附四段因果骨架与报告草稿）正常收口。]"
-        )
-    if rem == 2 and not has_chart_now:
-        return (
-            "[剩余调查轮次: 2 轮；当前尚未产出任何交互图表！"
-            "若问句涉及趋势/对比/分布，请务必在本轮完成最后取数并并行调用 emit_chart（或 domain_workflow）出图，"
-            "将最后 1 轮专留给 propose_conclusion 正常收口，避免耗尽预算。]"
-        )
-
-    deep_reasons: list[str] = []
-    has_no_sig_mutation = False
-    has_complete_suite = False
-
-    asm = assembled_context if isinstance(assembled_context, dict) else {}
-    disp_sig = asm.get("subentity_dispersion_signal")
-    if isinstance(disp_sig, dict) and disp_sig:
-        res_t, stream_t = evaluate_dispersion_signal_flags(disp_sig)
-        if res_t or stream_t:
-            deep_reasons.append("子实体/高阶流显著分裂")
-
-    for art in artifacts or []:
-        sd = (
-            art.summary_dict
-            if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
-            else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
-        )
-        if not sd:
-            continue
-        regime_s = str(sd.get("mutation_regime") or sd.get("regime") or sd.get("status") or "").strip().upper()
-        if regime_s == "NO_SIGNIFICANT_MUTATION" or sd.get("is_no_significant_mutation") is True:
-            has_no_sig_mutation = True
-        if regime_s in ("PERIODIC_INTRA_FRAME_MUTATION", "STEP_CHANGE", "SINGLE_CHANGEPOINT", "MULTI_CHANGEPOINT"):
-            deep_reasons.append("检测到显著突变/帧内周期分裂")
-        if sd.get("changepoint_detected") is True or sd.get("co_splitting_dims"):
-            deep_reasons.append("存在待交叉验证的突变/分裂维度")
-        if sd.get("per_crnti") or sd.get("crnti_splits") or sd.get("per_resource") or sd.get("drilldown_candidates"):
-            deep_reasons.append("子实体/局部用户异常切片")
-        if sd.get("rb_anomalies") or sd.get("local_anomaly") or sd.get("top_anomalies"):
-            deep_reasons.append("局部 RB/用户异常")
-        # 检查跨资源/流间 spread 指标
-        for sp_k in ("usrRsrp_res_spread_db", "bfgain_stream_spread_db", "stream_spread_db", "res_spread_db"):
-            sp_v = sd.get(sp_k)
-            if isinstance(sp_v, (int, float)) and not isinstance(sp_v, bool) and abs(float(sp_v)) >= 3.0:
-                deep_reasons.append("跨资源/流间显著撕裂")
-                break
-        # 检查 SPF 残余未解释 OFF 比例
-        res_off = sd.get("residual_off_ratio")
-        res_off_pct = sd.get("residual_off_pct")
-        if (
-            (isinstance(res_off, (int, float)) and not isinstance(res_off, bool) and float(res_off) > 0.05)
-            or (isinstance(res_off_pct, (int, float)) and not isinstance(res_off_pct, bool) and float(res_off_pct) > 5.0)
-        ):
-            deep_reasons.append("残余未解释 OFF 比例 > 5%")
-        # 检查伴随跳变列
-        for cm_k in ("verified_comutations", "unmapped_raw_leads", "top_comutations", "comutations"):
-            cm_v = sd.get(cm_k)
-            if isinstance(cm_v, list) and len(cm_v) > 0:
-                deep_reasons.append("伴随跳变列待交叉核验")
-                break
-        # 检查是否标准看家套图已运行完备
-        wf_name = str(sd.get("workflow") or "").strip().lower()
-        op_name = str(sd.get("op") or "").strip().lower()
-        if wf_name in ("joint_l1_l2", "tdd_cli", "ta_causal", "changepoint", "spf_audit") or op_name == "domain_workflow":
-            has_complete_suite = True
-
-    unique_deep = list(dict.fromkeys(deep_reasons))
-    if unique_deep:
-        reason_str = "、".join(unique_deep[:3])
-        return (
-            f"[深挖通道 | 检测到未尽异常线索（{reason_str}）；"
-            f"若当前异常尚有未验证的细分子维（如特定用户/RB段/参数耦合），"
-            f"可继续调用 `discover_workspace` / `run_sql` 定向追查（剩余可用轮次: {rem}）；"
-            "确认因果闭环后调用 `propose_conclusion` 输出结构化因果骨架与报告草稿。]"
-        )
-
-    if has_no_sig_mutation or has_complete_suite:
-        return (
-            f"[快速通道 | 剩余可用轮次: {rem}；"
-            "当前平稳无突变扫描或标准看家套图已覆盖核心子问，可直接调用 `propose_conclusion`"
-            "（附四段因果骨架与报告草稿）快速收口。]"
-        )
-
-    return (
-        f"[剩余可用轮次: {rem}；"
-        "若当前异常尚有未验证的细分子维（如特定用户/RB段/参数耦合），"
-        f"可继续调用 `discover_workspace` / `run_sql` 定向追查（剩余可用轮次: {rem}）；"
-        "若单维盘点或全部子问已实证闭环，请直接调用 `propose_conclusion`（附结构化因果骨架与报告草稿）收口。]"
-    )
-
-
-def v70_tool_executor_node(
-    state: AgentGraphState,
-    rt: ToolRuntime,
-    skill_registry: SkillRegistry | None = None,
-) -> dict[str, Any]:
-    """v7.0-Lean Node 3：执行 5 大确定性安全原语与快捷工作流，统一采集 Provenance 2.0 Claim 与 SSE 事件。"""
-    tok = get_active_cancel_token()
-    if tok is not None:
-        tok.check()
-
-    dec = state.get("planner_decision") or {}
-    action = str(dec.get("action") or "EXECUTE_TOOLS")
-    pending_calls = list(dec.get("pending_tool_calls") or [])
-
-    mounts = [SessionDatasetMount.model_validate(m) for m in (state.get("mounts") or [])]
-    eff_scope = ScopeFilter.model_validate(state.get("scope") or {})
-    memory = SessionWorkingMemory.model_validate(state["working_memory"])
-    mount_hash = str(state.get("mount_config_hash") or compute_mount_config_hash(mounts))
-
-    assembled_ctx = dict(state.get("assembled_context") or {})
-    claim_registry: dict[str, dict[str, Any]] = dict(assembled_ctx.get("claim_registry") or {})
-    audit_row_count = int(assembled_ctx.get("audit_row_count") or 0)
-
-    has_ab_arms = bool(state.get("has_ab_arms"))
-    ab_arm_dataset_ids: dict[str, str] = {
-        str(k): str(v) for k, v in (state.get("ab_arm_dataset_ids") or {}).items() if v
-    }
-    enabled_ids = [m.dataset_id for m in mounts if m.enabled]
-    target_ds_ids = list(assembled_ctx.get("target_dataset_ids") or enabled_ids)
-
-    steps_taken = int(state.get("steps_taken") or 0)
-    investigator_messages = list(state.get("investigator_messages") or [])
-    consecutive_sql_errors = dict(state.get("consecutive_sql_errors") or {})
-    audit_events = list(state.get("audit_events") or [])
-    queried_dataset_ids = list(state.get("queried_dataset_ids") or [])
-    new_refs: list[ArtifactRef] = []
-
-    registry = skill_registry or SkillRegistry(rt.settings.knowledge_dir)
-
-    # 预收集前序 ToolArtifact 供 emit_chart(source_artifact_id=...) 使用
-    prior_loaded_arts: list[ToolArtifact] = []
-    seen_prior_aids: set[str] = set()
-    for raw_ref in state.get("turn_artifacts") or []:
-        aid = raw_ref.artifact_id if isinstance(raw_ref, ArtifactRef) else str(raw_ref.get("artifact_id") or "")
-        if aid and aid not in seen_prior_aids:
-            loaded = rt.load_artifact(aid)
-            if loaded is not None:
-                seen_prior_aids.add(aid)
-                prior_loaded_arts.append(loaded)
-
-    is_shortcut_run = action in ("SHORTCUT_JOINT_5STEP", "SHORTCUT_RL1_MICRO")
-
-    # P0-1: 汇总当前活跃视图真实列名供 load_skill 标注缺失列
-    active_view_cols_map = assembled_ctx.get("active_view_columns")
-    flat_active_cols: set[str] = set()
-    if isinstance(active_view_cols_map, dict):
-        for col_list in active_view_cols_map.values():
-            if isinstance(col_list, list):
-                flat_active_cols.update(str(c) for c in col_list if str(c).strip())
-
-    # P0-2: 按“整批全败的 LLM 推理轮次”累计 SQL 错误，而非按单批次内并行条数直接掐死
-    batch_sql_ok = 0
-    batch_sql_errs: list[str] = []
-
-    # OPT-06: 计算剩余调查轮次并按异常驱动双态节奏生成回执尾注
-    inv_steps_now = int(state.get("investigator_steps") or 0)
-    eff_tier_now = str(state.get("effort_tier") or "STANDARD").strip().upper()
-    eff_max_steps_now, _ = _resolve_budgets(
-        eff_tier_now,
-        rt.settings,
-        critic_loopbacks=int(state.get("critic_loopbacks") or 0),
-    )
-    remaining_inv_rounds = max(0, eff_max_steps_now - inv_steps_now)
-
-    def _build_round_budget_footer(has_chart_now: bool) -> str:
-        return build_v72_pacing_footer(
-            remaining_inv_rounds,
-            has_chart_now,
-            artifacts=prior_loaded_arts,
-            assembled_context=assembled_ctx,
-            question=str(state.get("question") or ""),
-        )
-
-    last_tc_idx = len(pending_calls) - 1
-
-    for idx_tc, tc in enumerate(pending_calls):
-        tok = get_active_cancel_token()
-        if tok is not None:
-            tok.check()
-
-        call_id = str(tc.get("call_id") or f"v70_call_{steps_taken + idx_tc + 1}")
-        tool_name = str(tc.get("name") or "").strip()
-        args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
-
-        steps_taken += 1
-        bind_log_context(node_name="v70_tool_executor", step_no=steps_taken)
-
-        # 确定展示标签与参数预览
-        if tool_name == "run_sql":
-            op_label = "sql"
-            preview = str(args.get("sql") or "").strip()[:240]
-            ui_label = f"执行只读 SQL ({str(args.get('purpose') or '数据查询')[:24]})"
-        elif tool_name == "run_stat_tool":
-            op_label = str(args.get("op") or "").strip()
-            preview = safe_json_dumps(args.get("params") or {})[:240]
-            ui_label = f"执行统计原语 ({op_label or 'stat'})"
-        elif tool_name == "discover_workspace":
-            op_label = "discover"
-            preview = str(args.get("query") or args.get("column_pattern") or "workspace")[:200]
-            ui_label = "侦察工作区列与覆盖度"
-        elif tool_name == "load_skill":
-            op_label = str(args.get("skill_id") or "").strip()
-            preview = f"skill_id={op_label}"
-            ui_label = f"加载诊断技能 ({op_label})"
-        elif tool_name == "emit_chart":
-            op_label = str(args.get("chart_type") or "bar").strip()
-            preview = str(args.get("title") or args.get("inline_sql") or "")[:200]
-            ui_label = f"渲染图表 ({op_label})"
-        elif tool_name == "joint_ambr_analysis":
-            op_label = str(args.get("focus_mode") or "full")
-            preview = "explicit_shortcut=joint_5step"
-            ui_label = "执行 5 步跨层联合分析"
-        elif tool_name == "explain_result":
-            op_label = "explain_result"
-            preview = f"record_id={args.get('record_id')}"
-            ui_label = "执行原始行微观回查"
-        elif tool_name == "request_clarification":
-            op_label = str(args.get("missing_slot") or "clarification").strip()
-            preview = str(args.get("question") or "")[:200]
-            ui_label = "等待用户澄清分析范围"
-        else:
-            op_label = ""
-            preview = safe_json_dumps(args)[:200]
-            ui_label = f"执行 {tool_name}"
-
-        emit_turn_event(
-            "sql_or_tool_step",
-            state,
-            node="v70_tool_executor",
-            step_no=steps_taken,
-            payload={
-                "step_no": steps_taken,
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "op": op_label,
-                "phase": "started",
-                "sql_or_params_preview": preview,
-                "ui_step_label": ui_label,
-            },
-        )
-        emit_turn_event(
-            "tool_started",
-            state,
-            node="v70_tool_executor",
-            step_no=steps_taken,
-            payload={
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "op": op_label,
-                "dataset_ids": list(target_ds_ids),
-                "ui_step_label": ui_label,
-            },
-        )
-
-        # 允许工具入参显式覆盖 dataset_ids 子集（受 enabled_ids 限制）
-        raw_call_ds = args.get("dataset_ids")
-        if isinstance(raw_call_ds, list) and raw_call_ds:
-            enabled_set = set(enabled_ids)
-            call_ds_ids = [str(d) for d in raw_call_ds if str(d) in enabled_set] or list(target_ds_ids)
-        else:
-            call_ds_ids = list(target_ds_ids)
-
-        t_call = time.perf_counter()
-        produced_arts: list[ToolArtifact] = []
-        error_payload: dict[str, Any] | None = None
-
-        try:
-            if tool_name == "discover_workspace":
-                raw_st = args.get("source_types")
-                st_arg = tuple(str(x) for x in raw_st) if isinstance(raw_st, (list, tuple)) and raw_st else ("l1_srs", "l2_537")
-                art = run_discover_workspace(
-                    rt,
-                    dataset_ids=call_ds_ids,
-                    query=str(args.get("query") or ""),
-                    column_pattern=str(args.get("column_pattern") or ""),
-                    source_types=st_arg,
-                    top_k=int(args.get("top_k") or 15),
-                    mounts=mounts,
-                    scope=eff_scope,
-                )
-                produced_arts = [art]
-
-            elif tool_name == "load_skill":
-                art = run_load_skill(
-                    rt,
-                    skill_id=str(args.get("skill_id") or "").strip(),
-                    registry=registry,
-                    active_columns=flat_active_cols or None,
-                )
-                produced_arts = [art]
-
-            elif tool_name == "run_sql":
-                sql_str = str(args.get("sql") or "").strip()
-                purpose_str = str(args.get("purpose") or "").strip()
-                art = run_safe_sql_tool(
-                    rt,
-                    dataset_ids=call_ds_ids,
-                    sql=sql_str,
-                    purpose=purpose_str,
-                    mounts=mounts,
-                    scope=eff_scope,
-                )
-                sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
-                if sd.get("counts_toward_sql_breaker") is False or sd.get("uwTime_guard"):
-                    # Wave 1: uwTime 时间解析护栏不计入 SQL 连续报错熔断次数！
-                    error_payload = {
-                        "error": str(sd.get("error") or "SafeSqlUwTimeError"),
-                        "message": str(sd.get("message") or art.brief_highlights or _UWTIME_GUARD_GUIDANCE),
-                        "fix_guidance": str(sd.get("fix_guidance") or _UWTIME_GUARD_GUIDANCE),
-                        "counts_toward_sql_breaker": False,
-                        "uwTime_guard": True,
-                    }
-                else:
-                    produced_arts = [art]
-                    batch_sql_ok += 1
-                    sql_rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
-                    covered = _infer_covered_dataset_ids_for_query(
-                        call_ds_ids=call_ds_ids,
-                        has_ab_arms=has_ab_arms,
-                        ab_arm_dataset_ids=ab_arm_dataset_ids,
-                        sql_or_where_texts=[sql_str],
-                        rows=sql_rows if isinstance(sql_rows, list) else None,
-                    )
-                    for did in covered:
-                        if did not in queried_dataset_ids:
-                            queried_dataset_ids.append(did)
-                    aud_val = sd.get("audit_row_count")
-                    if aud_val is None:
-                        aud_val = sd.get("audit_row_cnt")
-                    audit_row_count = max(audit_row_count, int(aud_val or 0))
-
-            elif tool_name == "run_stat_tool":
-                stat_op = str(args.get("op") or "").strip()
-                raw_params = args.get("params")
-                stat_params = dict(raw_params) if isinstance(raw_params, dict) else {}
-                if not stat_params:
-                    stat_params = {
-                        k: v for k, v in args.items() if k not in ("op", "params", "dataset_ids")
-                    }
-                # Wave 3: FocusState 2.5 自动继承 active_contrast_anchor（CE-01 T2/T3 & CE-08 T4），严禁继承退化锚点
-                if (
-                    stat_op in ("decompose_window_contrast", "scan_t0_switches_and_comutations")
-                    and not stat_params.get("anchor")
-                    and not stat_params.get("ref_ts_ms")
-                    and memory.active_plan is not None
-                    and memory.active_plan.active_contrast_anchor is not None
-                ):
-                    _anc_cur = memory.active_plan.active_contrast_anchor
-                    if _anc_cur.changepoint_ts_ms is not None and tuple(_anc_cur.ref_ts_ms) != tuple(_anc_cur.anom_ts_ms):
-                        stat_params["anchor"] = _anc_cur.model_dump(mode="json")
-
-                art = run_stat_tool(
-                    rt,
-                    op=stat_op,
-                    dataset_ids=call_ds_ids,
-                    params=stat_params,
-                    mounts=mounts,
-                    scope=eff_scope,
-                )
-                produced_arts = [art]
-                sd = art.summary_dict if isinstance(art.summary_dict, dict) else {}
-                if stat_op in ("anchor_anomaly_window", "decompose_window_contrast", "scan_t0_switches_and_comutations"):
-                    record_causal_probe_into_focus_state_25(
-                        memory,
-                        op=stat_op,
-                        summary_dict=sd,
-                        brief_highlights=art.brief_highlights,
-                        turn_id=str(state.get("analysis_id") or ""),
-                    )
-                    _raw_anc = sd.get("anchor")
-                    if isinstance(_raw_anc, dict) and _raw_anc.get("changepoint_ts_ms") is not None:
-                        _r_ts = _raw_anc.get("ref_ts_ms")
-                        _a_ts = _raw_anc.get("anom_ts_ms")
-                        if (
-                            isinstance(_r_ts, (list, tuple))
-                            and isinstance(_a_ts, (list, tuple))
-                            and len(_r_ts) == 2
-                            and len(_a_ts) == 2
-                            and tuple(_r_ts) != tuple(_a_ts)
-                        ):
-                            assembled_ctx["active_contrast_anchor"] = sanitize_json_value(_raw_anc)
-                if stat_op == "audit_confounders" and isinstance(sd.get("audit_event"), dict):
-                    audit_events.append(sanitize_json_value(sd["audit_event"]))
-                where_texts = [
-                    str(stat_params.get(k) or "")
-                    for k in ("where_sql", "group_a_where", "group_b_where", "target_condition_sql")
-                    if stat_params.get(k)
-                ]
-                covered = _infer_covered_dataset_ids_for_query(
-                    call_ds_ids=call_ds_ids,
-                    has_ab_arms=has_ab_arms,
-                    ab_arm_dataset_ids=ab_arm_dataset_ids,
-                    sql_or_where_texts=where_texts,
-                    rows=None,
-                )
-                for did in covered:
-                    if did not in queried_dataset_ids:
-                        queried_dataset_ids.append(did)
-                aud_val = sd.get("audit_row_count")
-                if aud_val is None:
-                    aud_val = sd.get("audit_row_cnt")
-                audit_row_count = max(audit_row_count, int(aud_val or 0))
-
-            elif tool_name == "emit_chart":
-                raw_y = args.get("y_cols")
-                y_cols = (
-                    [str(c) for c in raw_y if str(c).strip()]
-                    if isinstance(raw_y, list)
-                    else ([str(raw_y)] if raw_y else [])
-                )
-                emit_kwargs: dict[str, Any] = {
-                    "dataset_ids": call_ds_ids,
-                    "chart_type": str(args.get("chart_type") or "bar"),
-                    "title": str(args.get("title") or "Chart"),
-                    "x_col": str(args.get("x_col") or ""),
-                    "y_cols": y_cols,
-                    "source_artifact_id": args.get("source_artifact_id"),
-                    "inline_sql": args.get("inline_sql"),
-                    "facet_col": args.get("facet_col"),
-                    "subtitle": str(args.get("subtitle") or ""),
-                    "mounts": mounts,
-                    "scope": eff_scope,
-                    "prior_artifacts": prior_loaded_arts,
-                }
-                if args.get("dual_panel_metrics") is not None:
-                    try:
-                        emit_sig = inspect.signature(run_emit_chart)
-                        if "dual_panel_metrics" in emit_sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in emit_sig.parameters.values()
-                        ):
-                            emit_kwargs["dual_panel_metrics"] = args.get("dual_panel_metrics")
-                    except (TypeError, ValueError):
-                        pass
-                art = run_emit_chart(rt, **emit_kwargs)
-                produced_arts = [art]
-
-            elif tool_name == "joint_ambr_analysis":
-                focus_mode = str(args.get("focus_mode") or "full")
-                art, extras = run_joint_ambr_analysis(
-                    rt,
-                    dataset_ids=call_ds_ids,
-                    mounts=mounts,
-                    scope=eff_scope,
-                    focus_mode=focus_mode,
-                )
-                produced_arts = [art, *extras]
-                for did in call_ds_ids:
-                    if did not in queried_dataset_ids:
-                        queried_dataset_ids.append(did)
-                audit_events.append({"op": "joint_ambr_5step", "dataset_ids": list(call_ds_ids)})
-
-            elif tool_name == "explain_result":
-                art = run_explain_result(
-                    rt,
-                    dataset_ids=call_ds_ids,
-                    record_id=args.get("record_id"),
-                    slot_range=eff_scope.slot_range,
-                    rb_range=eff_scope.rb_range,
-                    mounts=mounts,
-                    scope=eff_scope,
-                )
-                produced_arts = [art]
-                for did in call_ds_ids:
-                    if did not in queried_dataset_ids:
-                        queried_dataset_ids.append(did)
-
-            elif tool_name == "request_clarification":
-                clar_q = str(args.get("question") or "请确认待分析的目标数据集与分析口径。").strip()
-                clar_reason = str(args.get("reason") or "存在待确认的分析范围或目标歧义。").strip()
-                missing_slot = str(args.get("missing_slot") or "scope").strip()
-                raw_opts = args.get("options")
-                raw_opt_labels = [
-                    str(o).strip()
-                    for o in (raw_opts if isinstance(raw_opts, list) else [])
-                    if str(o).strip()
-                ]
-                if not raw_opt_labels:
-                    raw_opt_labels = ["使用当前全部已启用数据集继续", "取消本轮分析"]
-                hitl_options: list[dict[str, str]] = [
-                    {"id": f"opt_{i + 1}", "label": lbl} for i, lbl in enumerate(raw_opt_labels)
-                ]
-                if not any(o["id"] == "cancel" or "取消" in o["label"] for o in hitl_options):
-                    hitl_options.append({"id": "cancel", "label": "取消本轮分析"})
-
-                hitl_payload = sanitize_json_value(
-                    {
-                        "trace_id": str(state.get("trace_id") or ""),
-                        "question": str(state.get("question") or ""),
-                        "scope": eff_scope.model_dump(mode="json"),
-                        "intent": dict(state.get("parsed_intent") or {}),
-                        "mount_config_hash": mount_hash,
-                        "hitl_prompt": clar_q,
-                        "options": hitl_options,
-                        "raw_options": raw_opt_labels,
-                        "reason": clar_reason,
-                        "missing_slot": missing_slot,
-                        "source_tool": "request_clarification",
-                        "call_id": call_id,
-                    }
-                )
-                if state.get("analysis_id") and state.get("session_id") and getattr(rt, "db", None) is not None:
-                    with contextlib.suppress(Exception):
-                        rt.db.save_turn(
-                            analysis_id=str(state["analysis_id"]),
-                            session_id=str(state["session_id"]),
-                            parent_analysis_id=state.get("parent_analysis_id"),
-                            question=str(state.get("question") or ""),
-                            parsed_intent=dict(state.get("parsed_intent") or {}),
-                            status="WAITING_HITL",
-                            stop_reason="HITL_CLARIFICATION_REQUIRED",
-                            mount_config_hash=mount_hash,
-                            checkpoint=hitl_payload,
-                            plan_id=memory.active_plan.plan_id if memory.active_plan else None,
-                            plan_action=str(state.get("plan_action") or ""),
-                        )
-                emit_turn_event(
-                    "hitl_interrupt",
-                    state,
-                    node="v70_tool_executor",
-                    step_no=steps_taken,
-                    payload={
-                        "status": "WAITING_HITL",
-                        "mount_config_hash": mount_hash,
-                        "ambiguity_kind": missing_slot,
-                        "hitl_prompt": clar_q,
-                        "options": hitl_options,
-                        "reason": clar_reason,
-                        "missing_slot": missing_slot,
-                        "source_tool": "request_clarification",
-                    },
-                )
-                try:
-                    resume_data = interrupt(hitl_payload)
-                except RuntimeError as intr_exc:
-                    if "runnable context" in str(intr_exc).lower() or "get_config" in str(intr_exc).lower():
-                        # 离线/单测直接调用节点（非 LangGraph runnable 上下文）：优雅返回纯 JSON-native WAITING_HITL 状态
-                        assembled_ctx["hitl_clarification"] = hitl_payload
-                        assembled_ctx["claim_registry"] = claim_registry
-                        assembled_ctx["audit_row_count"] = audit_row_count
-                        return {
-                            "turn_artifacts": [r.model_dump(mode="json") for r in new_refs],
-                            "steps_taken": steps_taken,
-                            "cache_hits": rt.get_turn_cache_hits(),
-                            "investigator_messages": investigator_messages,
-                            "consecutive_sql_errors": consecutive_sql_errors,
-                            "audit_events": audit_events,
-                            "queried_dataset_ids": queried_dataset_ids,
-                            "assembled_context": sanitize_json_value(assembled_ctx),
-                            "working_memory": memory.model_dump(mode="json"),
-                            "turn_status": "WAITING_HITL",
-                            "planner_decision": {
-                                "action": "WAITING_HITL",
-                                "pending_tool_calls": [],
-                                "clarification": hitl_payload,
-                            },
-                        }
-                    raise
-
-                # 从 LangGraph Command(resume=...) 恢复：将用户澄清结果写回 tool message，供 Investigator 续跑
-                resume_dict = resume_data if isinstance(resume_data, dict) else {"user_choice": str(resume_data or "")}
-                if resume_dict.get("refreshed_mounts"):
-                    mounts = [SessionDatasetMount.model_validate(m) for m in resume_dict["refreshed_mounts"]]
-                    mount_hash = compute_mount_config_hash(mounts)
-                if resume_dict.get("refreshed_working_memory"):
-                    refreshed_mem = SessionWorkingMemory.model_validate(resume_dict["refreshed_working_memory"])
-                    for rf in refreshed_mem.background.active_facts():
-                        memory.background.upsert_fact(rf)
-                if resume_dict.get("slot_range") is not None:
-                    eff_scope.slot_range = tuple(resume_dict["slot_range"])  # type: ignore[assignment]
-                if resume_dict.get("rb_range") is not None:
-                    eff_scope.rb_range = tuple(resume_dict["rb_range"])  # type: ignore[assignment]
-                user_choice_s = str(resume_dict.get("user_choice") or "").strip()
-                sel_ds_ids = resume_dict.get("selected_dataset_ids")
-                clar_ack = sanitize_json_value(
-                    {
-                        "status": "clarification_received",
-                        "missing_slot": missing_slot,
-                        "question": clar_q,
-                        "user_choice": user_choice_s,
-                        "selected_dataset_ids": sel_ds_ids if isinstance(sel_ds_ids, list) else None,
-                        "slot_range": list(eff_scope.slot_range) if eff_scope.slot_range is not None else None,
-                        "rb_range": list(eff_scope.rb_range) if eff_scope.rb_range is not None else None,
-                    }
-                )
-                assembled_ctx["hitl_clarification"] = hitl_payload
-                assembled_ctx["hitl_resolution"] = clar_ack
-                if not is_shortcut_run:
-                    investigator_messages = append_tool_result_message(
-                        investigator_messages,
-                        call_id=call_id,
-                        tool_name=tool_name,
-                        payload_dict=clar_ack,
-                    )
-                emit_turn_event(
-                    "sql_or_tool_step",
-                    state,
-                    node="v70_tool_executor",
-                    step_no=steps_taken,
-                    payload={
-                        "step_no": steps_taken,
-                        "call_id": call_id,
-                        "tool_name": tool_name,
-                        "op": op_label,
-                        "phase": "completed",
-                        "sql_or_params_preview": preview,
-                        "latency_ms": round((time.perf_counter() - t_call) * 1000.0, 2),
-                        "registered_claims_cnt": 0,
-                        "ui_step_label": f"已收到用户澄清 ({user_choice_s[:24] or missing_slot})",
-                    },
-                )
-                continue
-
-            else:
-                error_payload = {
-                    "error": "UnknownToolError",
-                    "tool_name": tool_name,
-                    "message": (
-                        f"未知工具 '{tool_name}'。可用原语：discover_workspace, load_skill, "
-                        "run_sql, run_stat_tool, emit_chart, request_clarification, propose_conclusion。"
-                    ),
-                }
-
-        except OperationCancelledError:
-            raise
-        except BaseException as _maybe_intr:
-            if type(_maybe_intr).__name__ in ("GraphInterrupt", "NodeInterrupt"):
-                raise
-            if not isinstance(_maybe_intr, Exception):
-                raise
-            exc = _maybe_intr
-            if isinstance(exc, SqlColumnNotFoundError):
-                batch_sql_errs.append(f"col_not_found:{exc.missing_col}")
-                error_payload = {
-                    "error": "SqlColumnNotFoundError",
-                    "missing_col": exc.missing_col,
-                    "referenced_views": exc.referenced_views,
-                    "other_views_with_col": exc.other_views_with_col,
-                    "suggestions": exc.suggestions,
-                    "candidate_columns": exc.candidate_columns,
-                    "message": str(exc),
-                }
-            elif isinstance(exc, UnsafeSqlError):
-                if is_uwtime_guard_error(exc):
-                    # Wave 1: uwTime guard NEVER increments SQL circuit breaker
-                    error_payload = {
-                        "error": "SafeSqlUwTimeError",
-                        "message": str(exc) or _UWTIME_GUARD_GUIDANCE,
-                        "fix_guidance": _UWTIME_GUARD_GUIDANCE,
-                        "counts_toward_sql_breaker": False,
-                        "uwTime_guard": True,
-                    }
-                else:
-                    batch_sql_errs.append(f"unsafe_sql:{str(exc)[:80]}")
-                    error_payload = {
-                        "error": "UnsafeSqlError",
-                        "message": str(exc),
-                        "fix_guidance": (
-                            "请遵守只读视图沙箱规范：仅查询预清洗视图、对 dBm 绝对功率列使用 rf_dbm_mean(col)/rf_p50(col)、"
-                            "禁止查 v_l1_srs_arrays（改用 run_stat_tool(op='array_channel_stats')）。"
-                        ),
-                    }
-            elif isinstance(exc, KeyError):
-                error_payload = {
-                    "error": "KeyError",
-                    "message": str(exc),
-                    "available_skills": list(SKILL_IDS) if tool_name == "load_skill" else [],
-                }
-            else:
-                if is_uwtime_guard_error(exc):
-                    error_payload = {
-                        "error": "SafeSqlUwTimeError",
-                        "message": str(exc) or _UWTIME_GUARD_GUIDANCE,
-                        "fix_guidance": _UWTIME_GUARD_GUIDANCE,
-                        "counts_toward_sql_breaker": False,
-                        "uwTime_guard": True,
-                    }
-                else:
-                    if tool_name == "run_sql":
-                        batch_sql_errs.append(f"{type(exc).__name__}:{str(exc)[:80]}")
-                    error_payload = {
-                        "error": type(exc).__name__,
-                        "message": str(exc)[:400],
-                    }
-
-        call_latency_ms = round((time.perf_counter() - t_call) * 1000.0, 2)
-
-        if error_payload is not None:
-            has_chart_so_far = any(bool(getattr(r, "chart_spec_path", None)) for r in new_refs)
-            footer_for_msg = _build_round_budget_footer(has_chart_so_far) if idx_tc == last_tc_idx else None
-            emit_turn_event(
-                "sql_or_tool_step",
-                state,
-                node="v70_tool_executor",
-                step_no=steps_taken,
-                payload={
-                    "step_no": steps_taken,
-                    "call_id": call_id,
-                    "tool_name": tool_name,
-                    "op": op_label,
-                    "phase": "error",
-                    "sql_or_params_preview": preview,
-                    "latency_ms": call_latency_ms,
-                    "registered_claims_cnt": 0,
-                    "error_hint": str(error_payload.get("message") or "")[:240],
-                    "ui_step_label": f"{tool_name} 执行报错（准备自修）",
-                },
-            )
-            if not is_shortcut_run:
-                investigator_messages = append_tool_result_message(
-                    investigator_messages,
-                    call_id=call_id,
-                    tool_name=tool_name,
-                    payload_dict=error_payload,
-                    budget_footer=footer_for_msg,
-                )
-            continue
-
-        # 成功分支：合并 ClaimableMetric、记录 ArtifactRef（含 domain_workflow child_chart_refs 透传）、更新先验列表、发射 SSE
-        primary_art = produced_arts[0]
-        total_added_claims = 0
-        merged_briefs: dict[str, dict[str, Any]] = {}
-        cur_scope_hash = compute_scope_hash(eff_scope, call_ds_ids, mount_hash)
-        seen_new_ref_ids: set[str] = {r.artifact_id for r in new_refs}
-        collected_child_chart_refs: list[dict[str, Any]] = []
-
-        for idx_a, prod_art in enumerate(produced_arts):
-            ref = ArtifactRef.model_validate(prod_art.model_dump())
-            if ref.artifact_id not in seen_new_ref_ids:
-                seen_new_ref_ids.add(ref.artifact_id)
-                new_refs.append(ref)
-            if prod_art.artifact_id not in seen_prior_aids:
-                seen_prior_aids.add(prod_art.artifact_id)
-                prior_loaded_arts.append(prod_art)
-
-            briefs, added = _merge_artifact_claims_into_registry(claim_registry, prod_art)
-            merged_briefs.update(briefs)
-            total_added_claims += added
-
-            emit_turn_event(
-                "artifact_ready",
-                state,
-                node="v70_tool_executor",
-                step_no=steps_taken,
-                payload={
-                    "artifact_id": prod_art.artifact_id,
-                    "tool_name": prod_art.tool_name,
-                    "evidence_type": prod_art.evidence_type.value,
-                    "grain": prod_art.grain.value,
-                    "coverage_status": prod_art.coverage_status,
-                    "cache_hit": False,
-                    "row_count": prod_art.row_count,
-                    "has_chart_spec": bool(prod_art.chart_spec_path),
-                    "brief_highlights": prod_art.brief_highlights,
-                    "tool_latency_ms": call_latency_ms if idx_a == 0 else 0.0,
-                },
-            )
-
-            if memory.active_plan is not None:
-                entry, ev_anchors, _ = artifact_to_index_entry(
-                    prod_art,
-                    turn_id=state["analysis_id"],
-                    scope_hash=cur_scope_hash,
-                    mount_config_hash=mount_hash,
-                    dataset_ids=call_ds_ids,
-                    focus=memory.active_plan.focus,
-                )
-                existing_idx = next(
-                    (i for i, x in enumerate(memory.active_plan.artifact_index) if x.artifact_id == entry.artifact_id),
-                    None,
-                )
-                if existing_idx is not None:
-                    memory.active_plan.artifact_index[existing_idx] = entry
-                else:
-                    memory.active_plan.artifact_index.append(entry)
-                for ev_a in ev_anchors:
-                    _upsert_known_event(memory.active_plan.focus, ev_a)
-
-            # Wave 1: 无损透传 domain_workflow 等产物携带的全部 child_chart_refs / child_chart_artifact_ids
-            prod_sd = prod_art.summary_dict if isinstance(prod_art.summary_dict, dict) else {}
-            raw_child_refs = prod_sd.get("child_chart_refs")
-            child_ref_objs: list[ArtifactRef] = []
-            seen_child_local: set[str] = set()
-            if isinstance(raw_child_refs, list):
-                for raw_cr in raw_child_refs:
-                    try:
-                        cr_obj = (
-                            raw_cr if isinstance(raw_cr, ArtifactRef) else ArtifactRef.model_validate(raw_cr)
-                        )
-                    except Exception:
-                        continue
-                    if cr_obj.artifact_id and cr_obj.artifact_id not in seen_child_local:
-                        seen_child_local.add(cr_obj.artifact_id)
-                        child_ref_objs.append(cr_obj)
-            raw_child_ids = prod_sd.get("child_chart_artifact_ids")
-            if isinstance(raw_child_ids, list):
-                for raw_cid in raw_child_ids:
-                    cid_s = str(raw_cid or "").strip()
-                    if not cid_s or cid_s in seen_child_local:
-                        continue
-                    loaded_c = rt.load_artifact(cid_s)
-                    if loaded_c is not None:
-                        seen_child_local.add(cid_s)
-                        child_ref_objs.append(ArtifactRef.model_validate(loaded_c.model_dump()))
-
-            for child_ref in child_ref_objs:
-                collected_child_chart_refs.append(child_ref.model_dump(mode="json"))
-                if child_ref.artifact_id not in seen_new_ref_ids:
-                    seen_new_ref_ids.add(child_ref.artifact_id)
-                    new_refs.append(child_ref)
-                loaded_child = rt.load_artifact(child_ref.artifact_id)
-                if loaded_child is not None:
-                    if loaded_child.artifact_id not in seen_prior_aids:
-                        seen_prior_aids.add(loaded_child.artifact_id)
-                        prior_loaded_arts.append(loaded_child)
-                    c_briefs, c_added = _merge_artifact_claims_into_registry(claim_registry, loaded_child)
-                    merged_briefs.update(c_briefs)
-                    total_added_claims += c_added
-                    if memory.active_plan is not None:
-                        c_entry, c_anchors, _ = artifact_to_index_entry(
-                            loaded_child,
-                            turn_id=state["analysis_id"],
-                            scope_hash=cur_scope_hash,
-                            mount_config_hash=mount_hash,
-                            dataset_ids=call_ds_ids,
-                            focus=memory.active_plan.focus,
-                        )
-                        c_existing = next(
-                            (
-                                i
-                                for i, x in enumerate(memory.active_plan.artifact_index)
-                                if x.artifact_id == c_entry.artifact_id
-                            ),
-                            None,
-                        )
-                        if c_existing is not None:
-                            memory.active_plan.artifact_index[c_existing] = c_entry
-                        else:
-                            memory.active_plan.artifact_index.append(c_entry)
-                        for ev_a in c_anchors:
-                            _upsert_known_event(memory.active_plan.focus, ev_a)
-                emit_turn_event(
-                    "artifact_ready",
-                    state,
-                    node="v70_tool_executor",
-                    step_no=steps_taken,
-                    payload={
-                        "artifact_id": child_ref.artifact_id,
-                        "tool_name": child_ref.tool_name,
-                        "evidence_type": child_ref.evidence_type.value,
-                        "grain": child_ref.grain.value,
-                        "coverage_status": child_ref.coverage_status,
-                        "cache_hit": False,
-                        "row_count": child_ref.row_count,
-                        "has_chart_spec": bool(child_ref.chart_spec_path),
-                        "brief_highlights": child_ref.brief_highlights,
-                        "tool_latency_ms": 0.0,
-                    },
-                )
-
-        emit_turn_event(
-            "sql_or_tool_step",
-            state,
-            node="v70_tool_executor",
-            step_no=steps_taken,
-            payload={
-                "step_no": steps_taken,
-                "call_id": call_id,
-                "tool_name": tool_name,
-                "op": op_label,
-                "phase": "completed",
-                "sql_or_params_preview": preview,
-                "latency_ms": call_latency_ms,
-                "registered_claims_cnt": total_added_claims,
-                "ui_step_label": f"完成 {ui_label}",
-            },
-        )
-
-        # Wave 1: 若当前数据集存在严重子实体功率/流间撕裂且问句涉及功率/SINR/BFGain/Rank/速率，
-        # 且本步 run_sql 尚未按 resourceId 分组或覆盖高阶流，则在回执中置顶防稀释提醒
-        tool_anti_dilution_warn: str | None = None
-        disp_sig = assembled_ctx.get("subentity_dispersion_signal")
-        q_text = str(state.get("question") or "")
-        if (
-            tool_name == "run_sql"
-            and isinstance(disp_sig, dict)
-            and disp_sig
-            and is_query_in_dispersion_scope(q_text)
-        ):
-            res_t, stream_t = evaluate_dispersion_signal_flags(disp_sig)
-            sql_low = str(args.get("sql") or "").lower()
-            warn_bits: list[str] = []
-            if res_t and "resourceid" not in sql_low:
-                sp_v = disp_sig.get("p90_spread_db") or disp_sig.get("delta_p50_spread_db") or 0.0
-                warn_bits.append(
-                    f"【防稀释警报】检测到同轮发跨 resourceId 严重功率撕裂（极差约 {float(sp_v):.1f} dB，全局均值已被稀释），"
-                    "请按 resourceId 分组查 v_l1_srs_resource 拆解各资源独立轨迹。"
-                )
-            if stream_t and "instbfsinrgain[2]" not in sql_low and "instbfsinrgain[3]" not in sql_low:
-                k_hi = max(1, int(disp_sig.get("active_bfgain_dims") or 4) - 1)
-                warn_bits.append(
-                    f"【防稀释警报】检测到高阶空间流塌陷，请查 v_l1_srs_resource 覆盖全部活跃流 instBfSinrGain[0..{k_hi}]。"
-                )
-            if warn_bits:
-                tool_anti_dilution_warn = " ".join(warn_bits)
-
-        if not is_shortcut_run:
-            has_chart_so_far = any(bool(getattr(r, "chart_spec_path", None)) for r in new_refs)
-            footer_for_msg = _build_round_budget_footer(has_chart_so_far) if idx_tc == last_tc_idx else None
-            compact_payload = _build_compact_v70_tool_payload(
-                tool_name=tool_name,
-                op_label=op_label,
-                artifact=primary_art,
-                registered_claims=merged_briefs,
-                child_chart_refs=collected_child_chart_refs or None,
-                anti_dilution_warning=tool_anti_dilution_warn,
-            )
-            investigator_messages = append_tool_result_message(
-                investigator_messages,
-                call_id=call_id,
-                tool_name=tool_name,
-                payload_dict=compact_payload,
-                budget_footer=footer_for_msg,
-            )
-
-    if batch_sql_ok > 0 or batch_sql_errs:
-        consecutive_sql_errors = record_sql_batch_round(
-            consecutive_sql_errors,
-            sql_succeeded_in_round=batch_sql_ok,
-            sql_errors_in_round=batch_sql_errs,
-        )
-
-    # Wave 2 (Verifier 3.0): 合并分桶实体白名单、小分组同列差值并执行 SUPERSEDED_TAINTED 脏均值作废
-    merged_entities = merge_queried_entity_whitelists(
-        assembled_ctx.get("queried_entity_whitelist"),
-        None,
-    )
-    accum_deltas: list[dict[str, Any]] = list(assembled_ctx.get("auto_derived_deltas") or [])
-    for loaded_a in prior_loaded_arts:
-        a_sd = loaded_a.summary_dict if isinstance(loaded_a.summary_dict, dict) else {}
-        rows_src = a_sd.get("sql_rows") if isinstance(a_sd.get("sql_rows"), list) else None
-        if not rows_src and isinstance(getattr(loaded_a, "sample_rows", None), list):
-            rows_src = loaded_a.sample_rows
-        if isinstance(a_sd.get("queried_entity_whitelist"), dict):
-            merged_entities = merge_queried_entity_whitelists(merged_entities, a_sd["queried_entity_whitelist"])
-        elif rows_src:
-            merged_entities = merge_queried_entity_whitelists(
-                merged_entities, extract_queried_entity_whitelist(rows_src)
-            )
-        raw_deltas = a_sd.get("auto_derived_deltas")
-        if not isinstance(raw_deltas, list) and rows_src:
-            raw_deltas = build_small_group_auto_deltas(rows_src, catalog=getattr(rt, "catalog", None))
-        if isinstance(raw_deltas, list):
-            for d_item in raw_deltas:
-                if isinstance(d_item, dict) and d_item not in accum_deltas and len(accum_deltas) < 256:
-                    accum_deltas.append(d_item)
-    if memory.active_plan is not None and memory.active_plan.active_contrast_anchor is not None:
-        anc_m = memory.active_plan.active_contrast_anchor
-        anc_ent: dict[str, list[Any]] = {}
-        if anc_m.crntis:
-            anc_ent["crnti"] = list(anc_m.crntis)
-        if anc_m.cell_keys:
-            anc_ent["cell_key"] = list(anc_m.cell_keys)
-        if anc_m.ambrs:
-            anc_ent["ambr"] = list(anc_m.ambrs)
-        if anc_m.changepoint_wall_hms:
-            anc_ent["wall_time_hms"] = [anc_m.changepoint_wall_hms]
-        if anc_ent:
-            merged_entities = merge_queried_entity_whitelists(merged_entities, anc_ent)
-
-    tainted_blacklist = supersede_tainted_claims(
-        claim_registry,
-        list(assembled_ctx.get("forbidden_tainted_values") or []),
-    )
-
-    assembled_ctx["claim_registry"] = claim_registry
-    assembled_ctx["audit_row_count"] = audit_row_count
-    assembled_ctx["queried_entity_whitelist"] = merged_entities
-    assembled_ctx["auto_derived_deltas"] = accum_deltas
-    assembled_ctx["forbidden_tainted_values"] = tainted_blacklist
-
-    updates: dict[str, Any] = {
-        "turn_artifacts": [r.model_dump(mode="json") for r in new_refs],
-        "steps_taken": steps_taken,
-        "cache_hits": rt.get_turn_cache_hits(),
-        "investigator_messages": investigator_messages,
-        "consecutive_sql_errors": consecutive_sql_errors,
-        "audit_events": audit_events,
-        "queried_dataset_ids": queried_dataset_ids,
-        "assembled_context": assembled_ctx,
-        "working_memory": memory.model_dump(mode="json"),
-    }
-
-    if is_shortcut_run:
-        # 快捷按钮（explicit_shortcut == "joint_5step" / RL-1）确定性直达合成节点，零额外回环
-        proposal = ConclusionProposal(
-            conclusion_kind=(
-                ConclusionKind.AB_EVALUATION
-                if (has_ab_arms and not state.get("user_restricted_single_arm"))
-                else ConclusionKind.DESCRIPTIVE_OBSERVATION
-            ),
-            summary_points=[
-                r.brief_highlights for r in new_refs[:4] if r.brief_highlights
-            ]
-            or ["已完成显式快捷确定性分析，请查看核验指标与图表。"],
-        )
-        updates["conclusion_proposal"] = proposal.model_dump(mode="json")
-        updates["planner_decision"] = {"action": "SHORTCUT_DONE", "pending_tool_calls": []}
-    else:
-        updates["planner_decision"] = {"action": "TOOLS_COMPLETED", "pending_tool_calls": []}
-
-    return updates
-
-
-def route_after_v70_tool_executor(
-    state: AgentGraphState,
-) -> Literal["v70_investigator", "v70_synthesizer", "__end__"]:
-    dec = state.get("planner_decision") or {}
-    if dec.get("action") == "WAITING_HITL" or str(state.get("turn_status") or "") == "WAITING_HITL":
-        return "__end__"
-    if dec.get("action") == "SHORTCUT_DONE":
-        return "v70_synthesizer"
-    return "v70_investigator"
+# ---------------- v7.0 Node 3: Extracted to v70_executor_node.py ----------------
 
 
 # ---------------- v7.0 Node 4: 2-Layer Anti-Bias Critic Gate ----------------
@@ -3153,6 +1741,8 @@ def v70_synthesizer_node(
     assembled_ctx = state.get("assembled_context") or {}
     fast_reason = str(assembled_ctx.get("fast_terminal_reason") or "NONE")
 
+    trimmed_fast_msgs = _trim_v70_checkpoint_messages(list(state.get("investigator_messages") or []))
+
     # 0-LLM 极速终态 1：SESSION_CONTROL
     if fast_mode == "SESSION_CONTROL" or fast_reason == "SESSION_CONTROL":
         act_briefs: list[str] = []
@@ -3178,6 +1768,7 @@ def v70_synthesizer_node(
         report.rendered_markdown = render_final_report_markdown(report)
         return {
             "final_report": report.model_dump(mode="json"),
+            "investigator_messages": trimmed_fast_msgs,
             "next_mining_leads": [],
             "turn_status": "COMPLETED",
         }
@@ -3204,6 +1795,7 @@ def v70_synthesizer_node(
         report.rendered_markdown = render_final_report_markdown(report)
         return {
             "final_report": report.model_dump(mode="json"),
+            "investigator_messages": trimmed_fast_msgs,
             "next_mining_leads": [],
             "turn_status": "COMPLETED_FACT_ONLY",
         }
@@ -3225,6 +1817,7 @@ def v70_synthesizer_node(
         report.rendered_markdown = render_final_report_markdown(report)
         return {
             "final_report": report.model_dump(mode="json"),
+            "investigator_messages": trimmed_fast_msgs,
             "next_mining_leads": [],
             "turn_status": "COMPLETED_FACT_ONLY",
         }
@@ -3245,6 +1838,7 @@ def v70_synthesizer_node(
         report.rendered_markdown = render_final_report_markdown(report)
         return {
             "final_report": report.model_dump(mode="json"),
+            "investigator_messages": trimmed_fast_msgs,
             "next_mining_leads": [],
             "turn_status": "COMPLETED",
         }
@@ -3363,9 +1957,22 @@ def v70_synthesizer_node(
     if "investigator_llm_calls" not in synth_ctx:
         synth_ctx["investigator_llm_calls"] = int(assembled_ctx.get("investigator_llm_calls") or 0)
 
-    # 将本轮简明结论沉淀至 active_plan.key_conclusions，供后续 TIER0_SUPPLEMENT_FACTS 与跨轮记忆复用
-    if memory.active_plan is not None and final_report.chat_summary:
-        conc_line = final_report.chat_summary.replace("\n", " ").strip()[:220]
+    # OPT-10: 提取并跨轮归并结构化 HypothesisLedger（confirmed_chain / ruled_out_branches / open_questions），
+    # 彻底替代原 220 字截断文本摘要，同时兼容刷新 key_conclusions 供 TIER0_SUPPLEMENT_FACTS 复用
+    if memory.active_plan is not None:
+        ledger_upd = extract_hypothesis_ledger_update(proposal, final_report=final_report)
+        memory.active_plan.structured_hypothesis_ledger = merge_hypothesis_ledger(
+            memory.active_plan.structured_hypothesis_ledger,
+            ledger_upd,
+        )
+        synth_ctx["hypothesis_ledger_brief"] = format_hypothesis_ledger_brief(
+            memory.active_plan.structured_hypothesis_ledger
+        )
+        conc_line = (
+            "；".join(ledger_upd.confirmed_chain[:3])
+            if ledger_upd.confirmed_chain
+            else (final_report.chat_summary or "").replace("\n", " ").strip()
+        )
         if conc_line and (not memory.active_plan.key_conclusions or memory.active_plan.key_conclusions[-1] != conc_line):
             memory.active_plan.key_conclusions.append(conc_line)
             if len(memory.active_plan.key_conclusions) > 12:
@@ -3415,6 +2022,24 @@ def v70_synthesizer_node(
     }
 
 
+
+# ============================================================================
+# Explicit backward-compatible re-exports of v7.0 Node 3 executor & helpers
+# ============================================================================
+from .v70_executor_node import (  # noqa: E402, F401
+    _HARNESS_PSEUDO_DISPLAY_UNITS_LOWER,
+    _V70_ROLE_ARM_EQ_RE,
+    _V70_ROLE_ARM_IN_RE,
+    _build_compact_v70_tool_payload,
+    _canonical_metric_token,
+    _infer_covered_dataset_ids_for_query,
+    _merge_artifact_claims_into_registry,
+    build_v72_pacing_footer,
+    merge_queried_entity_whitelists,
+    route_after_v70_tool_executor,
+    supersede_tainted_claims,
+    v70_tool_executor_node,
+)
 
 # ============================================================================
 # Explicit backward-compatible re-exports of v6.2 legacy nodes & helpers

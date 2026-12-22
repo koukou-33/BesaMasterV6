@@ -24,7 +24,6 @@ Layer B (`evaluate_layer_b_skeptic`):
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import time
@@ -1524,58 +1523,168 @@ def _collect_small_sample_warnings(claim_registry: dict[str, dict[str, Any]]) ->
     return warnings[:5]
 
 
-# ---------------- Layer A Public Entrypoint ----------------
+# ---------------- Layer A Public Entrypoint & OPT-02 Generic Cross-Layer Scope Guard ----------------
 
+from .focus_cohort import (  # noqa: E402
+    detect_conditional_subset_query,
+    get_layer_exclusive_catalog_columns,
+    resolve_metric_population_scope,
+)
 
-_WEAK_FIELD_SUBSET_QUERY_RE = re.compile(
-    r"(?:preSinr\s*(?:[<>≤≥＜＞]=?|小于|低于|不超过)\s*-?\d"
-    r"|(?<!强)弱场(?:子集|用户|场景|下|样本|对比|看|呢|条件|区间)"
-    r"|(?:只看|仅看|限定|筛选|过滤)\s*(?<!强)弱场)",
+_CROSS_LAYER_BOUNDARY_DISCLOSURE_RE = re.compile(
+    r"(?:未分层|全量(?:背景|统计|均值|数据|样本)|未对齐|不含\s*[A-Za-z0-9_\u4e00-\u9fa5]{1,24}\s*列|"
+    r"无法按.{0,24}切分|观测边界|作用域边界|FULL_MOUNT|仅作全量背景)",
     re.IGNORECASE,
 )
+
+_COUNT_ONLY_SELECT_RE = re.compile(
+    r"^\s*SELECT\s+(?:[A-Za-z0-9_,\s.`\"]+\s*,\s*)?COUNT\s*\([^)]*\)(?:\s+AS\s+[A-Za-z0-9_]+)?\s+FROM\b",
+    re.IGNORECASE,
+)
+
+
+def _check_inv3_cross_layer_subset_consistency(
+    state: dict[str, Any],
+    artifacts: list[dict[str, Any]],
+    proposal: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
+    """OPT-02 Field-agnostic cross-layer subset consistency rule:
+    whenever the user requests a conditional subset comparison on ANY physical column belonging
+    exclusively to one layer (e.g. L1 `preSinr`/`usrRsrp`/`taValue`/`srsUeNiDb`/`bwpId` or L2 `suRank`/`bler_pct`),
+    and the artifacts/claims include opposite-layer metrics with `population_scope == 'FULL_MOUNT'`
+    (not aligned via `v_segment_window` / `v_focus_segment_window` / `v_focus_cohort`), require either
+    cross-layer aligned subset querying OR filter-layer KPI evidence + explicit scope boundary disclosure.
+    """
+    if not claim_registry:
+        return None
+    user_query = str(state.get("user_query") or state.get("question") or "").strip()
+    if not user_query:
+        return None
+    asm = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    av_cols = asm.get("active_view_columns") if isinstance(asm.get("active_view_columns"), dict) else None
+    spec = detect_conditional_subset_query(user_query, active_view_columns=av_cols)
+    if spec is None:
+        return None
+
+    filter_layer = spec["filter_layer"]
+    opposite_layer = spec["opposite_layer"]
+    filter_col = spec.get("column")
+    l1_only, l2_only = get_layer_exclusive_catalog_columns(active_view_columns=av_cols)
+
+    art_meta_by_id: dict[str, dict[str, str]] = {}
+    has_opposite_full_mount = False
+    has_cross_layer_aligned_subset = False
+    has_filter_layer_subset_kpi = False
+
+    for art in artifacts or []:
+        if not isinstance(art, dict):
+            continue
+        aid = str(art.get("artifact_id") or "")
+        sd = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        sql_txt = str(sd.get("executed_sql") or sd.get("sql") or sd.get("clean_sql") or art.get("executed_sql") or "").strip()
+        view_s = str(sd.get("view") or "").strip()
+        op_s = str(sd.get("op") or art.get("op") or "").strip()
+        if aid:
+            art_meta_by_id[aid] = {"sql": sql_txt, "view": view_s, "op": op_s}
+
+        pop_s, layer_s = resolve_metric_population_scope(
+            population_scope=str(sd.get("population_scope") or ""),
+            scope_source_layer=str(sd.get("scope_source_layer") or ""),
+            sql_or_digest=sql_txt,
+            view_hint=view_s,
+            op_hint=op_s,
+            l1_only_cols=l1_only,
+            l2_only_cols=l2_only,
+        )
+        if layer_s == "cross_layer_joined" and pop_s == "SUBSET_FILTERED":
+            has_cross_layer_aligned_subset = True
+        elif layer_s == opposite_layer and pop_s == "FULL_MOUNT":
+            has_opposite_full_mount = True
+        elif layer_s == filter_layer and pop_s == "SUBSET_FILTERED":
+            if not _COUNT_ONLY_SELECT_RE.match(sql_txt):
+                has_filter_layer_subset_kpi = True
+
+    reg = claim_registry if isinstance(claim_registry, dict) else {}
+    for cid, cdict in reg.items():
+        if not isinstance(cdict, dict):
+            continue
+        aid_c = str(cdict.get("artifact_id") or "")
+        mp_c = str(cdict.get("metric_path") or cid)
+        if not aid_c and "::" in mp_c:
+            aid_c = mp_c.split("::", 1)[0].strip()
+        am = art_meta_by_id.get(aid_c, {})
+        dig_c = am.get("sql") or str(cdict.get("sql_or_op_digest") or "")
+        pop_c, layer_c = resolve_metric_population_scope(
+            population_scope=str(cdict.get("population_scope") or ""),
+            scope_source_layer=str(cdict.get("scope_source_layer") or ""),
+            sql_or_digest=dig_c,
+            metric_text=f"{mp_c} {cdict.get('label') or ''}",
+            view_hint=am.get("view", ""),
+            op_hint=am.get("op", ""),
+            l1_only_cols=l1_only,
+            l2_only_cols=l2_only,
+        )
+        if layer_c == "cross_layer_joined" and pop_c == "SUBSET_FILTERED":
+            has_cross_layer_aligned_subset = True
+        elif layer_c == opposite_layer and pop_c == "FULL_MOUNT":
+            has_opposite_full_mount = True
+        elif layer_c == filter_layer and pop_c == "SUBSET_FILTERED":
+            lbl_mp = f"{mp_c} {cdict.get('label') or ''}".lower()
+            is_cnt = bool(re.search(r"(?:^|[._])(?:n|cnt|count|n_rows|row_cnt|sample_cnt)(?:$|[._])|样本数|行数|条", lbl_mp))
+            if not is_cnt:
+                has_filter_layer_subset_kpi = True
+
+    if not has_opposite_full_mount or has_cross_layer_aligned_subset:
+        return None
+
+    prop_texts: list[str] = [
+        *(str(sp or "") for sp in (proposal.get("summary_points") or [])),
+        str(proposal.get("companion_leads_and_boundary") or ""),
+        str(proposal.get("draft_report_markdown") or ""),
+    ]
+    joined_prop = " ".join(t for t in prop_texts if t)
+    has_disclosure = bool(_CROSS_LAYER_BOUNDARY_DISCLOSURE_RE.search(joined_prop))
+
+    opp_col_map = l2_only if opposite_layer == "l2_only" else l1_only
+    prop_toks = {t.lower() for t in re.findall(r"[A-Za-z][A-Za-z0-9_]{1,40}", joined_prop)}
+    cites_opp_metric = bool(prop_toks & set(opp_col_map.keys())) or (
+        opposite_layer == "l2_only"
+        and bool(re.search(r"(?:L2\s*537|L2\s*侧|误块|误码|频谱效率|谱效|吞吐|传输块|\bbler\b)", joined_prop, re.IGNORECASE))
+    ) or (
+        opposite_layer == "l1_only"
+        and bool(re.search(r"(?:L1\s*SRS|L1\s*侧|\bsinr\b|\brsrp\b)", joined_prop, re.IGNORECASE))
+    )
+
+    if has_filter_layer_subset_kpi and (has_disclosure or not cites_opp_metric):
+        return None
+
+    col_desc = f"`{filter_col}`" if filter_col else f"该 {filter_layer} 物理条件（{spec.get('regime_label') or '条件子集'}）"
+    opp_view = "`v_l2_537_valid`" if opposite_layer == "l2_only" else "`v_l1_srs_valid`"
+    flt_view = "`v_l1_srs_valid` / `v_l1_ue_sounding_round`" if filter_layer == "l1_only" else "`v_l2_537_valid`"
+    return (
+        f"INV-3 跨层子集作用域一致性拦截：用户按 {col_desc} 限定条件子集，但对侧视图 {opp_view} 产出的指标为 `FULL_MOUNT`（未按该条件跨层对齐）。"
+        f"严禁将未过滤的全量对侧指标直接当作条件子集结论！"
+        f"请选择以下任一方式补证后再提交结论："
+        f"(1) 优先通过 `v_segment_window`（或 `v_focus_segment_window` / `v_focus_cohort`）执行跨层对齐条件查询；"
+        f"(2) 或先在 {flt_view} 完成目标 KPI 的条件子集对比，并在结论中显式声明 {opp_view} 不含 {col_desc}、全量指标仅作未分层背景。"
+    )
 
 
 def _check_inv3_l1_subset_l2_mismatch(
     state: dict[str, Any],
     artifacts: list[dict[str, Any]],
     proposal: dict[str, Any],
+    claim_registry: dict[str, dict[str, Any]] | None = None,
 ) -> str | None:
-    """Guard against cross-layer subset filter mismatch: user explicitly filters by an L1-only signal column
-    (e.g. `preSinr < 10 dB` / `preSinr 小于 10` / `弱场下对比` / `如果只看弱场呢` weak-field subset),
-    yet proposal omits L1 postSinr comparison and presents unfiltered `v_l2_537_valid` metrics as
-    the filtered subset verdict.
-    """
-    user_query = str(state.get("user_query") or state.get("question") or "").strip()
-    if not user_query:
-        return None
-    if not _WEAK_FIELD_SUBSET_QUERY_RE.search(user_query):
-        return None
+    """Backward-compatible wrapper delegating to OPT-02 generic cross-layer subset consistency check."""
+    return _check_inv3_cross_layer_subset_consistency(
+        state,
+        artifacts,
+        proposal,
+        claim_registry=claim_registry,
+    )
 
-    has_l1_post_sinr_filtered = False
-    has_unfiltered_l2_query = False
-    for art in artifacts:
-        summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
-        sql_txt = str(summary.get("executed_sql") or summary.get("sql") or summary.get("clean_sql") or "")
-        view = str(summary.get("view") or "").lower()
-        where_a = str(summary.get("group_a_where") or summary.get("where_sql") or "")
-        probe = f"{sql_txt} {view} {where_a}"
-        if re.search(r"preSinr", probe, re.IGNORECASE) and re.search(
-            r"(?:postSinr|postSinrPerUe|instBfSinrGain)", probe, re.IGNORECASE
-        ):
-            has_l1_post_sinr_filtered = True
-        if re.search(r"v_l2_537", probe, re.IGNORECASE) and not re.search(
-            r"JOIN\s+v_segment_window", sql_txt, re.IGNORECASE
-        ):
-            has_unfiltered_l2_query = True
-
-    if has_unfiltered_l2_query and not has_l1_post_sinr_filtered:
-        return (
-            "INV-3 跨层弱场子集过滤一致性拦截：`v_l2_537_valid` 不含 `preSinr` 列，"
-            "严禁将未按 `preSinr` 过滤的全量 L2 537 统计直接当作弱场子集对比结论！"
-            "请立即在 `v_l1_srs_valid`（或 `v_l1_ue_sounding_round`）中按用户指定的 `preSinr` 条件过滤，"
-            "先对比 A/B 组的 `postSinr`（及 `preSinr`）净增益后再提交结论；若提及全量 L2 须明示为未分层全量背景。"
-        )
-    return None
 
 
 _FEATURE_ACTIVATION_RATIO_RE = re.compile(
@@ -1760,7 +1869,12 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
         triggered_rules.append("INV-3")
         feedback_items.append(inv3)
 
-    inv3_subset = _check_inv3_l1_subset_l2_mismatch(state, artifacts, proposal)
+    inv3_subset = _check_inv3_cross_layer_subset_consistency(
+        state,
+        artifacts,
+        proposal,
+        claim_registry=claim_registry,
+    )
     if inv3_subset:
         triggered_rules.append("INV-3_SUBSET_FILTER")
         feedback_items.append(inv3_subset)

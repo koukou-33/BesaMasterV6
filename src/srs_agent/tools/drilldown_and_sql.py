@@ -14,7 +14,12 @@ import duckdb
 
 from ..data.duckdb_session import open_session_duckdb
 from ..data.header_norm import build_clean_array_sql_expr, sql_ident
-from ..safe_sql import UnsafeSqlError, analyze_and_validate_readonly_sql, run_sandboxed_sql
+from ..safe_sql import (
+    ALLOWED_VIEWS as _SAFE_SQL_ALLOWED_VIEWS,
+    UnsafeSqlError,
+    analyze_and_validate_readonly_sql,
+    run_sandboxed_sql,
+)
 
 try:
     from ..safe_sql import SafeSqlUwTimeError  # type: ignore[attr-defined]
@@ -38,9 +43,18 @@ _UWTIME_GUARD_GUIDANCE: str = (
     "请直接使用它们排序或过滤，无需将无日期的 uwTime 转为 TIMESTAMP。"
 )
 
+_SQL_TOOL_ALLOWED_VIEWS: frozenset[str] = _SAFE_SQL_ALLOWED_VIEWS | frozenset(
+    {
+        "v_focus_cohort",
+        "v_focus_segment_window",
+    }
+)
+
 _DERIVED_VIEW_NAMES: frozenset[str] = frozenset(
     {
         "v_segment_window",
+        "v_focus_cohort",
+        "v_focus_segment_window",
         "v_l1_ue_sounding_round",
         "v_l1_srs_resource",
         "v_l1_timefreq_ni",
@@ -88,17 +102,18 @@ def is_uwtime_guard_error(exc: BaseException) -> bool:
 
 
 def _open_session_duckdb_compat(db: Any, *, catalog: Any | None = None, **kwargs: Any) -> Any:
-    """Pass `catalog=rt.catalog` when `open_session_duckdb` accepts it (backward-safe)."""
+    """Pass `catalog=rt.catalog` and `active_cohort_recipe` when `open_session_duckdb` accepts them (backward-safe)."""
     call_kwargs = dict(kwargs)
-    if catalog is not None:
-        try:
-            sig = inspect.signature(open_session_duckdb)
-            if "catalog" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                call_kwargs["catalog"] = catalog
-        except (TypeError, ValueError):
-            pass
+    try:
+        sig = inspect.signature(open_session_duckdb)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if catalog is not None and ("catalog" in sig.parameters or has_var_kw):
+            call_kwargs["catalog"] = catalog
+        if "active_cohort_recipe" in call_kwargs and "active_cohort_recipe" not in sig.parameters and not has_var_kw:
+            call_kwargs.pop("active_cohort_recipe", None)
+    except (TypeError, ValueError):
+        if catalog is not None:
+            call_kwargs["catalog"] = catalog
     return open_session_duckdb(db, **call_kwargs)
 
 _AUTO_CLAIM_SKIP_COLS_LOWER: frozenset[str] = frozenset(
@@ -984,13 +999,39 @@ def _get_sql_scope_ast_conn() -> duckdb.DuckDBPyConnection:
 def _slice_ast_clause(raw_sql_bytes: bytes, node: Any) -> str | None:
     if not isinstance(node, dict):
         return None
-    loc = node.get("query_location")
-    ln = node.get("query_location_length")
-    if isinstance(loc, int) and isinstance(ln, int) and loc >= 0 and ln > 0 and loc + ln <= len(raw_sql_bytes):
-        txt = raw_sql_bytes[loc : loc + ln].decode("utf-8", errors="replace").strip()
-        txt = re.sub(r"\s+", " ", txt)
-        return txt or None
-    return None
+    spans: list[tuple[int, int]] = []
+
+    def _collect_spans(obj: Any) -> None:
+        if isinstance(obj, list):
+            for it in obj:
+                _collect_spans(it)
+            return
+        if not isinstance(obj, dict):
+            return
+        loc = obj.get("query_location")
+        ln = obj.get("query_location_length")
+        if isinstance(loc, int) and isinstance(ln, int) and loc >= 0 and ln > 0 and loc + ln <= len(raw_sql_bytes):
+            spans.append((loc, loc + ln))
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _collect_spans(v)
+
+    _collect_spans(node)
+    if not spans:
+        return None
+    start = min(s for s, _ in spans)
+    end = max(e for _, e in spans)
+    txt = raw_sql_bytes[start:end].decode("utf-8", errors="replace").strip()
+    # Expand end by trailing ')' if an expression ended inside parens (e.g. NOT IN / compound parens)
+    while txt.count("(") > txt.count(")") and end < len(raw_sql_bytes):
+        next_ch = raw_sql_bytes[end : end + 1].decode("utf-8", errors="replace")
+        if next_ch in (" ", "\t", "\n", "\r", ")"):
+            end += 1
+            txt = raw_sql_bytes[start:end].decode("utf-8", errors="replace").strip()
+        else:
+            break
+    txt = re.sub(r"\s+", " ", txt)
+    return txt or None
 
 
 def _extract_limit_from_ast_node(node: dict[str, Any]) -> int | None:
@@ -1101,6 +1142,218 @@ def extract_sql_scope_from_ast(
         "limit_n": limit_n,
         "scope_tag": scope_tag,
     }
+
+
+_L1_VIEW_NAMES_LOWER: frozenset[str] = frozenset(
+    {
+        "v_l1_srs_valid",
+        "v_l1_srs_resource",
+        "v_l1_ue_sounding_round",
+        "v_l1_timefreq_ni",
+        "v_l1_srs_raw",
+        "v_audit_rows",
+    }
+)
+_L2_VIEW_NAMES_LOWER: frozenset[str] = frozenset({"v_l2_537_valid", "v_l2_537_tti"})
+_CROSS_LAYER_VIEW_NAMES_LOWER: frozenset[str] = frozenset({"v_segment_window", "v_focus_segment_window"})
+
+_BOILERPLATE_WHERE_ATOM_RE = re.compile(
+    r"^\s*(?:TRUE|1\s*=\s*1|flow_status\s*=\s*'VALID_FLOW'|"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:dataset_id|role_arm)\s*(?:=|IN)\s*[^()]+|"
+    r"[A-Za-z_\"][A-Za-z0-9_\[\]\".]*\s+IS\s+NOT\s+NULL)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_business_where_predicate(where_expr: str | None) -> bool:
+    """Return True if a SQL WHERE clause contains any business filter predicate (beyond routing/NOT NULL boilerplate)."""
+    raw = str(where_expr or "").strip()
+    if not raw:
+        return False
+    while raw.startswith("(") and raw.endswith(")"):
+        inner = raw[1:-1].strip()
+        if not inner:
+            return False
+        depth = 0
+        ok = True
+        for ch in inner:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    ok = False
+                    break
+        if ok and depth == 0:
+            raw = inner
+        else:
+            break
+    if _BOILERPLATE_WHERE_ATOM_RE.match(raw):
+        return False
+    atoms = re.split(r"\bAND\b", raw, flags=re.IGNORECASE)
+    return any(a.strip() and not _BOILERPLATE_WHERE_ATOM_RE.match(a.strip()) for a in atoms)
+
+
+def _layer_for_single_view(vname: str, *, active_cohort_recipe: dict[str, Any] | None = None) -> str:
+    vl = str(vname or "").strip().lower()
+    if vl in _CROSS_LAYER_VIEW_NAMES_LOWER:
+        return "cross_layer_joined"
+    if vl == "v_focus_cohort":
+        bv = str((active_cohort_recipe or {}).get("base_view") or "").strip().lower()
+        if bv in _CROSS_LAYER_VIEW_NAMES_LOWER:
+            return "cross_layer_joined"
+        if bv in _L1_VIEW_NAMES_LOWER:
+            return "l1_only"
+        if bv in _L2_VIEW_NAMES_LOWER:
+            return "l2_only"
+        return "cross_layer_joined"
+    if vl in _L1_VIEW_NAMES_LOWER:
+        return "l1_only"
+    if vl in _L2_VIEW_NAMES_LOWER:
+        return "l2_only"
+    return ""
+
+
+def classify_sql_population_scope(
+    sql: str,
+    referenced_views: Iterable[str] = (),
+    *,
+    sql_scope: dict[str, Any] | None = None,
+    active_cohort_recipe: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """OPT-02: Derive `(population_scope, scope_source_layer)` directly from the reachable SQL AST.
+
+    Walks ONLY CTEs actually referenced by the top-level query (preventing unreferenced CTEs from
+    spoofing cross-layer alignment or subset filtering).
+    Returns:
+      - `population_scope`: `"SUBSET_FILTERED"` or `"FULL_MOUNT"`
+      - `scope_source_layer`: `"l1_only"`, `"l2_only"`, `"cross_layer_joined"`, or `""`
+    """
+    clean_sql = str(sql or "").strip()
+    reachable_views: set[str] = set()
+    reachable_wheres: list[str] = []
+    parsed_ok = False
+
+    if clean_sql:
+        raw_bytes = clean_sql.encode("utf-8")
+        try:
+            con = _get_sql_scope_ast_conn()
+            row = con.execute("SELECT json_serialize_sql(?)", [clean_sql]).fetchone()
+            obj = json.loads(row[0]) if (row and row[0]) else None
+        except Exception:
+            obj = None
+
+        if isinstance(obj, dict) and obj.get("error") is False:
+            stmts = obj.get("statements") or []
+            top_node = stmts[0].get("node") if (stmts and isinstance(stmts[0], dict)) else None
+            if isinstance(top_node, dict):
+                parsed_ok = True
+                visited_ctes: set[str] = set()
+
+                def _walk_reachable(qnode: Any, cte_env: dict[str, dict[str, Any]]) -> None:
+                    if not isinstance(qnode, dict):
+                        return
+                    local_env = dict(cte_env)
+                    for entry in ((qnode.get("cte_map") or {}).get("map") or []):
+                        if isinstance(entry, dict):
+                            ck = str(entry.get("key") or "").strip().lower()
+                            qn = (entry.get("value") or {}).get("query_node")
+                            if ck and isinstance(qn, dict):
+                                local_env[ck] = qn
+
+                    ntype = qnode.get("type")
+                    if ntype == "SELECT_NODE":
+                        wc = _slice_ast_clause(raw_bytes, qnode.get("where_clause"))
+                        if wc:
+                            reachable_wheres.append(wc)
+
+                        def _walk_tref(tref: Any) -> None:
+                            if not isinstance(tref, dict):
+                                return
+                            tt = tref.get("type")
+                            if tt == "BASE_TABLE":
+                                tn = str(tref.get("table_name") or "").strip().lower()
+                                if tn in local_env:
+                                    if tn not in visited_ctes:
+                                        visited_ctes.add(tn)
+                                        _walk_reachable(local_env[tn], local_env)
+                                elif tn:
+                                    reachable_views.add(tn)
+                            elif tt == "JOIN":
+                                _walk_tref(tref.get("left"))
+                                _walk_tref(tref.get("right"))
+                                _walk_subq_expr(tref.get("condition"), local_env)
+                            elif tt == "SUBQUERY":
+                                sq = tref.get("subquery")
+                                if isinstance(sq, dict):
+                                    _walk_reachable(sq.get("node"), local_env)
+
+                        def _walk_subq_expr(expr: Any, env: dict[str, dict[str, Any]]) -> None:
+                            if isinstance(expr, list):
+                                for it in expr:
+                                    _walk_subq_expr(it, env)
+                            elif isinstance(expr, dict):
+                                if expr.get("class") == "SUBQUERY" or expr.get("type") == "SUBQUERY":
+                                    sq = expr.get("subquery")
+                                    if isinstance(sq, dict):
+                                        _walk_reachable(sq.get("node"), env)
+                                for v in expr.values():
+                                    if isinstance(v, (dict, list)):
+                                        _walk_subq_expr(v, env)
+
+                        _walk_tref(qnode.get("from_table"))
+                        _walk_subq_expr(qnode.get("where_clause"), local_env)
+                    elif ntype in ("SET_OPERATION_NODE", "RECURSIVE_CTE_NODE"):
+                        _walk_reachable(qnode.get("left"), local_env)
+                        _walk_reachable(qnode.get("right"), local_env)
+                        for ch in qnode.get("children") or []:
+                            _walk_reachable(ch, local_env)
+
+                _walk_reachable(top_node, {})
+
+    if not parsed_ok:
+        reachable_views = {str(v).strip().lower() for v in (referenced_views or []) if str(v).strip()}
+        if not reachable_views and clean_sql:
+            for m in re.finditer(
+                r"\b(v_l1_srs_valid|v_l1_srs_resource|v_l1_ue_sounding_round|v_l1_timefreq_ni|"
+                r"v_l1_srs_raw|v_audit_rows|v_l2_537_valid|v_l2_537_tti|"
+                r"v_segment_window|v_focus_cohort|v_focus_segment_window)\b",
+                clean_sql,
+                re.IGNORECASE,
+            ):
+                reachable_views.add(m.group(1).lower())
+        if sql_scope and sql_scope.get("where_expr"):
+            reachable_wheres.append(str(sql_scope["where_expr"]))
+        elif clean_sql:
+            m_w = re.search(r"\bWHERE\b(.+?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bHAVING\b|\bLIMIT\b|$)", clean_sql, re.IGNORECASE | re.DOTALL)
+            if m_w:
+                reachable_wheres.append(m_w.group(1).strip())
+
+    # Determine source layer
+    layers: set[str] = set()
+    for vn in reachable_views:
+        ly = _layer_for_single_view(vn, active_cohort_recipe=active_cohort_recipe)
+        if ly:
+            layers.add(ly)
+    if "cross_layer_joined" in layers or ("l1_only" in layers and "l2_only" in layers):
+        scope_source_layer = "cross_layer_joined"
+    elif "l1_only" in layers:
+        scope_source_layer = "l1_only"
+    elif "l2_only" in layers:
+        scope_source_layer = "l2_only"
+    else:
+        scope_source_layer = ""
+
+    # Determine population_scope
+    if "v_focus_cohort" in reachable_views or "v_focus_segment_window" in reachable_views:
+        population_scope = "SUBSET_FILTERED"
+    elif any(_has_business_where_predicate(w) for w in reachable_wheres):
+        population_scope = "SUBSET_FILTERED"
+    else:
+        population_scope = "FULL_MOUNT"
+
+    return population_scope, scope_source_layer
+
 
 
 def _extract_row_sample_size(
@@ -1446,13 +1699,25 @@ def run_safe_sql_tool(
     purpose: str = "",
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
+    active_cohort_recipe: dict[str, Any] | Any | None = None,
 ) -> ToolArtifact:
     """在 AST 按需列裁剪物化 + `SET enable_external_access = false;` 白名单沙箱中执行只读 SQL。"""
     t0 = time.perf_counter()
 
+    cohort_dict: dict[str, Any] | None = None
+    if active_cohort_recipe is not None:
+        if hasattr(active_cohort_recipe, "model_dump"):
+            cohort_dict = dict(active_cohort_recipe.model_dump(mode="json"))
+        elif isinstance(active_cohort_recipe, dict):
+            cohort_dict = dict(active_cohort_recipe)
+
     # 1. 前置 C++ AST 校验与裁剪计划提取（含 uwTime 护栏、dBm 裸 AVG 护栏与 v_l1_srs_arrays 阻断）
     try:
-        plan = analyze_and_validate_readonly_sql(sql, catalog=rt.catalog)
+        plan = analyze_and_validate_readonly_sql(
+            sql,
+            allowed_views=_SQL_TOOL_ALLOWED_VIEWS,
+            catalog=rt.catalog,
+        )
     except Exception as exc:
         if is_uwtime_guard_error(exc):
             return _build_uwtime_guard_artifact(
@@ -1468,27 +1733,36 @@ def run_safe_sql_tool(
             rt.logger.emit("tool_exec", "sql_sandbox_blocked", {"sql": sql, "reason": str(exc)}, level="WARNING")
         raise
 
-    qfp = compute_query_fingerprint(
-        {
-            "tool": "run_safe_sql",
-            "ds": sorted(dataset_ids),
-            "sql": plan.clean_sql,
-            "scope": scope.model_dump() if scope else {},
+    uses_focus_view = bool(plan.referenced_views & {"v_focus_cohort", "v_focus_segment_window"})
+    qfp_payload: dict[str, Any] = {
+        "tool": "run_safe_sql",
+        "ds": sorted(dataset_ids),
+        "sql": plan.clean_sql,
+        "scope": scope.model_dump() if scope else {},
+    }
+    if uses_focus_view and cohort_dict:
+        qfp_payload["cohort"] = {
+            "base_view": cohort_dict.get("base_view"),
+            "where_sql": cohort_dict.get("where_sql"),
+            "anchor_window": cohort_dict.get("anchor_window"),
+            "key_grain": cohort_dict.get("key_grain"),
         }
-    )
+    qfp = compute_query_fingerprint(qfp_payload)
     if (cached := rt.get_cached(qfp)) is not None:
         return cached
 
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
     eff_mem_limit = _resolve_sql_memory_limit(getattr(rt.settings, "duckdb_memory_limit", "512MB"), cap_mb=512)
     audit_row_cnt = 0
+    focus_cohort_rows_meta: int | None = None
+    focus_segment_window_rows_meta: int | None = None
     materialized_cols_map: dict[str, list[str]] = {}
     mat_ms = 0.0
     from ..data import duckdb_session as _duckdb_session_mod
 
     has_ext_recipe_builder = callable(getattr(_duckdb_session_mod, "build_narrow_recipe_select_sql", None))
     if has_ext_recipe_builder:
-        defer_views = "v_segment_window" not in plan.referenced_views
+        defer_views = not bool(plan.referenced_views & {"v_segment_window", "v_focus_cohort", "v_focus_segment_window"})
     else:
         needs_derived_views = bool(plan.referenced_views & _DERIVED_VIEW_NAMES) or any(
             c.lower() in _DERIVED_VIRTUAL_COLS_LOWER for c in plan.referenced_columns
@@ -1505,8 +1779,13 @@ def run_safe_sql_tool(
         threads=rt.settings.duckdb_threads,
         memory_limit=eff_mem_limit,
         defer_views=defer_views,
+        active_cohort_recipe=cohort_dict if uses_focus_view else None,
     ) as (con, meta):
         recipes: dict[str, dict[str, Any]] = meta.get("_view_recipes") or {}
+        if meta.get("focus_cohort_rows") is not None:
+            focus_cohort_rows_meta = int(meta["focus_cohort_rows"])
+        if meta.get("focus_segment_window_rows") is not None:
+            focus_segment_window_rows_meta = int(meta["focus_segment_window_rows"])
 
         # 2. 在裁剪/删除 v_audit_rows 前先检查流控/结构异常行数（INV-1 / SQL-26 自动打标 partial）
         if meta.get("has_l1"):
@@ -1532,6 +1811,8 @@ def run_safe_sql_tool(
             "v_l2_537_valid": bool(meta.get("has_l2")),
             "v_l2_537_tti": bool(meta.get("has_l2")),
             "v_segment_window": bool(meta.get("has_l1") and meta.get("has_l2")),
+            "v_focus_cohort": "v_focus_cohort" in (meta.get("available_views") or []),
+            "v_focus_segment_window": "v_focus_segment_window" in (meta.get("available_views") or []),
         }
         for av in meta.get("available_views") or []:
             if av and av != "v_l1_srs_arrays":
@@ -1639,6 +1920,8 @@ def run_safe_sql_tool(
         # 先按依赖逆序卸载全部原始 Parquet 视图（含未引用视图及 v_l1_srs_arrays），再将极窄临时表就地重命名
         if not defer_views:
             for v_drop in (
+                "v_focus_segment_window",
+                "v_focus_cohort",
                 "v_segment_window",
                 "v_l1_ue_sounding_round",
                 "v_l1_timefreq_ni",
@@ -1665,6 +1948,7 @@ def run_safe_sql_tool(
                 timeout_seconds=rt.settings.sql_timeout_s,
                 max_rows=500,
                 lock_external_access=True,
+                allowed_views=_SQL_TOOL_ALLOWED_VIEWS,
                 catalog=rt.catalog,
                 enforce_dbm_guard=True,
             )
@@ -1738,6 +2022,14 @@ def run_safe_sql_tool(
     claims: dict[str, ClaimableMetric] = {}
     sql_rows_for_summary = rows[:_AUTO_CLAIM_MAX_ROWS]
     sql_scope = extract_sql_scope_from_ast(plan.clean_sql, fallback_limit=plan.top_limit)
+    population_scope, scope_source_layer = classify_sql_population_scope(
+        plan.clean_sql,
+        plan.referenced_views,
+        sql_scope=sql_scope,
+        active_cohort_recipe=cohort_dict,
+    )
+    sql_scope["population_scope"] = population_scope
+    sql_scope["scope_source_layer"] = scope_source_layer
     scope_tag = str(sql_scope.get("scope_tag") or "")
     sql_is_aggregated = _is_aggregated_sql(plan.clean_sql)
     is_scoped_filtered_query = bool(
@@ -1757,6 +2049,7 @@ def run_safe_sql_tool(
     cm_fields = set(getattr(ClaimableMetric, "model_fields", {}).keys())
     has_prov_fields = {"provenance_kind", "sql_or_op_digest", "sample_size"}.issubset(cm_fields)
     has_v3_fields = {"status", "suspect_sentinel_unfiltered", "source_column"}.issubset(cm_fields)
+    has_pop_scope_fields = {"population_scope", "scope_source_layer"}.issubset(cm_fields)
 
     # 判定本次 SQL 是否直接查未清洗原始视图 v_l1_srs_raw 且未显式过滤硬件哨兵
     clean_views_in_sql = plan.referenced_views & {
@@ -1862,6 +2155,9 @@ def run_safe_sql_tool(
                 cm_kwargs["status"] = "ACTIVE"
                 cm_kwargs["suspect_sentinel_unfiltered"] = is_suspect_tainted
                 cm_kwargs["source_column"] = _extract_canonical_source_col(col_k)
+            if has_pop_scope_fields:
+                cm_kwargs["population_scope"] = population_scope
+                cm_kwargs["scope_source_layer"] = scope_source_layer
             if "notes" in cm_fields and scope_tag:
                 cm_kwargs["notes"] = f"sql_scope: {scope_tag}"
             if "sql_scope" in cm_fields:
@@ -1903,6 +2199,8 @@ def run_safe_sql_tool(
         "sql": plan.clean_sql,
         "executed_sql": plan.clean_sql,
         "sql_scope": sql_scope,
+        "population_scope": population_scope,
+        "scope_source_layer": scope_source_layer,
         "sql_rows": sql_rows_for_summary,
         "audit_row_count": audit_row_cnt,
         "audit_row_cnt": audit_row_cnt,
@@ -1913,6 +2211,10 @@ def run_safe_sql_tool(
         "auto_derived_deltas": auto_derived_deltas,
         "is_unfiltered_raw_query": is_unfiltered_raw_query,
     }
+    if focus_cohort_rows_meta is not None:
+        summary_dict["focus_cohort_rows"] = focus_cohort_rows_meta
+    if focus_segment_window_rows_meta is not None:
+        summary_dict["focus_segment_window_rows"] = focus_segment_window_rows_meta
     if truncation_hint:
         summary_dict["truncation_hint"] = truncation_hint
 

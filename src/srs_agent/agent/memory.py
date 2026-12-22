@@ -19,17 +19,14 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import math
 import re
-from pathlib import Path
 from typing import Any, Literal
 
 from ..schemas import (
     STAGE_RANK,
     ArtifactIndexEntry,
     ArtifactRef,
-    ContrastAnchor,
     DomainFact,
     DrillLevel,
     EventAnchor,
@@ -50,6 +47,28 @@ from ..schemas import (
     ToolArtifact,
     compute_scope_hash,
     extract_cell_display_id,
+)
+from .focus_cohort import (  # noqa: F401
+    ALLOWED_COHORT_BASE_VIEWS,
+    CohortRecipe,
+    ContrastAnchor,
+    HypothesisLedger,
+    _extract_covered_metrics_and_cells_from_payload,
+    _extract_key_metrics_digest,
+    artifact_to_index_entry,
+    build_cohort_recipe,
+    expand_event_wall_time_window,
+    extract_hypothesis_ledger_update,
+    format_focus_cohort_brief,
+    format_hypothesis_ledger_brief,
+    inject_cohort_and_ledger_into_turn_context,
+    is_meaningful_cohort_where,
+    merge_hypothesis_ledger,
+    narrow_cohort_recipe,
+    record_causal_probe_into_focus_state_25,
+    sync_focus_state_25_on_turn,
+    update_plan_cohort_from_sql,
+    validate_cohort_where_sql,
 )
 
 VALID_MEMORY_TURN_STATUSES: tuple[str, ...] = (
@@ -510,32 +529,6 @@ def sync_legacy_subject_assertion_into_memory(
             if outcome != "UNCHANGED":
                 changed = True
     return changed
-
-
-def expand_event_wall_time_window(
-    wall_time: str | None,
-    *,
-    pre_seconds: int = 15,
-    post_seconds: int = 10,
-) -> tuple[str, str] | None:
-    """围绕事件发生时刻（HH:MM:SS[.mmm]）计算确定性前后对比窗口（默认 [-15s, +10s]）。"""
-    if not wall_time:
-        return None
-    m = _HMS_RE.search(str(wall_time))
-    if not m:
-        return None
-    h, mi, s = int(m.group("h")), int(m.group("m")), int(m.group("s"))
-    total = h * 3600 + mi * 60 + s
-    start_s = max(0, total - int(pre_seconds))
-    end_s = min(86399, total + int(post_seconds))
-
-    def _fmt(sec: int) -> str:
-        hh = sec // 3600
-        mm = (sec % 3600) // 60
-        ss = sec % 60
-        return f"{hh:02d}:{mm:02d}:{ss:02d}"
-
-    return (_fmt(start_s), _fmt(end_s))
 
 
 def build_topic_signature(
@@ -1844,223 +1837,8 @@ def reset_or_switch_plan_in_memory(
     return memory
 
 
-def _extract_covered_metrics_and_cells_from_payload(
-    payload: dict[str, Any],
-    fallback_metrics: list[str],
-    fallback_cells: list[str],
-) -> tuple[list[str], list[str], list[EventAnchor], dict[str, Any] | None]:
-    """从 ToolArtifact / summary_dict 中确定性提取 covered_metrics、cells_covered、突变事件锚点与因果评估结果。"""
-    metrics: list[str] = []
-    cells: list[str] = []
-    events: list[EventAnchor] = []
-    embedded_causal: dict[str, Any] | None = None
-
-    def _add_m(val: Any) -> None:
-        if isinstance(val, str) and val.strip():
-            ms = val.strip()
-            if ms not in metrics:
-                metrics.append(ms)
-        elif isinstance(val, (list, tuple, set)):
-            for item in val:
-                _add_m(item)
-
-    def _add_c(val: Any) -> None:
-        if isinstance(val, str) and val.strip():
-            cs = val.strip()
-            if cs not in cells:
-                cells.append(cs)
-        elif isinstance(val, (list, tuple, set)):
-            for item in val:
-                _add_c(item)
-
-    _add_m(payload.get("covered_metrics"))
-    _add_m(payload.get("metrics_covered"))
-    _add_c(payload.get("cells_covered"))
-
-    units = payload.get("units")
-    if isinstance(units, dict):
-        _add_m(list(units.keys()))
-
-    summary = payload.get("summary_dict")
-    if not isinstance(summary, dict):
-        sp_str = payload.get("summary_json_path")
-        if sp_str:
-            sp = Path(str(sp_str))
-            if sp.is_file():
-                try:
-                    disk_obj = json.loads(sp.read_text(encoding="utf-8"))
-                    if isinstance(disk_obj, dict):
-                        if isinstance(disk_obj.get("units"), dict):
-                            _add_m(list(disk_obj["units"].keys()))
-                        if isinstance(disk_obj.get("claimable_metrics"), dict) and not payload.get("claimable_metrics"):
-                            payload = {**payload, "claimable_metrics": disk_obj["claimable_metrics"]}
-                        summary = disk_obj.get("summary_dict") if isinstance(disk_obj.get("summary_dict"), dict) else disk_obj
-                except Exception:
-                    summary = None
-
-    if isinstance(summary, dict):
-        for mk in ("metric", "metrics", "target_metrics", "primary_metric", "anchor_metric", "feature_field"):
-            _add_m(summary.get(mk))
-        for ck in ("cell_key", "cells", "cell_keys", "target_cell", "peer_cell"):
-            _add_c(summary.get(ck))
-        if isinstance(summary.get("by_metric"), dict):
-            _add_m(list(summary["by_metric"].keys()))
-        if isinstance(summary.get("by_cell"), dict):
-            _add_c(list(summary["by_cell"].keys()))
-
-        # changepoint_scan 提取
-        cp_block = summary.get("changepoint_scan") if isinstance(summary.get("changepoint_scan"), dict) else summary
-        if isinstance(cp_block, dict) and isinstance(cp_block.get("changepoints"), list):
-            cp_metric = str(cp_block.get("metric") or (metrics[0] if metrics else (fallback_metrics[0] if fallback_metrics else "metric")))
-            _add_m(cp_metric)
-            for ev_raw in cp_block["changepoints"]:
-                if not isinstance(ev_raw, dict):
-                    continue
-                ck = ev_raw.get("cell_key")
-                _add_c(ck)
-                wt = ev_raw.get("wall_time")
-                events.append(
-                    EventAnchor(
-                        source_artifact_id=str(payload.get("artifact_id") or "") or None,
-                        metric=str(ev_raw.get("metric") or cp_metric),
-                        cell_key=str(ck) if ck is not None else None,
-                        peer_cell=str(ev_raw.get("peer_cell")) if ev_raw.get("peer_cell") else None,
-                        wall_time=str(wt) if wt is not None else None,
-                        sfn=int(ev_raw["sfn"]) if ev_raw.get("sfn") is not None else None,
-                        radio_slot=int(ev_raw["radio_slot"]) if ev_raw.get("radio_slot") is not None else None,
-                        event_frame_seq=int(ev_raw["event_frame_seq"]) if ev_raw.get("event_frame_seq") is not None else None,
-                        value_before=ev_raw.get("value_before"),
-                        value_after=ev_raw.get("value_after"),
-                        step_delta=ev_raw.get("step_delta"),
-                        pattern=str(ev_raw["pattern"]) if ev_raw.get("pattern") else None,
-                        significance_score=float(ev_raw.get("significance_score") or 0.0),
-                        expanded_wall_time_range=expand_event_wall_time_window(str(wt)) if wt else None,
-                    )
-                )
-
-        # coupling / co_moving_scan 多指标覆盖提取（支撑 Tier-0 / Tier-1 判定）
-        coup_block = summary.get("coupling") if isinstance(summary.get("coupling"), dict) else summary
-        if isinstance(coup_block, dict):
-            _add_m(coup_block.get("primary_metric"))
-            _add_m(coup_block.get("anchor_metric"))
-            _add_c(coup_block.get("target_cell"))
-            _add_c(coup_block.get("peer_cell"))
-            for list_key in (
-                "co_moving",
-                "co_moving_metrics",
-                "stable_reference_metrics",
-                "stable_metrics",
-                "did_comparison",
-                "lead_lag",
-                "discrete_flips",
-            ):
-                raw_items = coup_block.get(list_key)
-                if isinstance(raw_items, list):
-                    for item in raw_items:
-                        if isinstance(item, dict):
-                            _add_m(item.get("metric") or item.get("metric_name") or item.get("name"))
-                elif isinstance(raw_items, dict):
-                    _add_m(list(raw_items.keys()))
-
-        if isinstance(summary.get("causal_evaluation"), dict):
-            embedded_causal = summary["causal_evaluation"]
-        elif isinstance(summary.get("evaluated_hypotheses"), list):
-            embedded_causal = summary
-
-    if not metrics and fallback_metrics:
-        metrics = list(fallback_metrics)
-    if not cells and fallback_cells:
-        cells = list(fallback_cells)
-
-    return metrics, cells, events, embedded_causal
-
-
-def _extract_key_metrics_digest(payload: dict[str, Any], limit: int = 12) -> dict[str, float | int | str | None]:
-    existing = payload.get("key_metrics_digest")
-    if isinstance(existing, dict) and existing:
-        out: dict[str, float | int | str | None] = {}
-        for k, v in list(existing.items())[:limit]:
-            if v is None or isinstance(v, (int, float, str, bool)):
-                out[str(k)] = v
-        return out
-
-    digest: dict[str, float | int | str | None] = {}
-    cm_map = payload.get("claimable_metrics")
-    if isinstance(cm_map, dict):
-        for path, cm in cm_map.items():
-            val = cm.get("value") if isinstance(cm, dict) else getattr(cm, "value", None)
-            if val is None or isinstance(val, (int, float, str)):
-                digest[str(path)] = val
-                if len(digest) >= limit:
-                    break
-    return digest
-
-
-def artifact_to_index_entry(
-    art: ToolArtifact | ArtifactRef | ArtifactIndexEntry | dict[str, Any],
-    *,
-    turn_id: str,
-    scope_hash: str,
-    mount_config_hash: str,
-    dataset_ids: list[str] | None = None,
-    focus: FocusFrame | None = None,
-) -> tuple[ArtifactIndexEntry, list[EventAnchor], dict[str, Any] | None]:
-    """将任意工具产物对象或字典标准化为轻量 ArtifactIndexEntry（自动填充 covered_metrics 与 key_metrics_digest）。"""
-    if isinstance(art, ArtifactIndexEntry):
-        upd: dict[str, Any] = {}
-        if not art.turn_id and turn_id:
-            upd["turn_id"] = turn_id
-            upd["created_turn_id"] = turn_id
-        if not art.scope_hash and scope_hash:
-            upd["scope_hash"] = scope_hash
-        if not art.mount_config_hash and mount_config_hash:
-            upd["mount_config_hash"] = mount_config_hash
-        entry = art.model_copy(update=upd) if upd else art
-        return entry, [], None
-
-    payload = art.model_dump() if isinstance(art, (ToolArtifact, ArtifactRef)) else dict(art)
-    fb_metrics = list(focus.target_metrics) if focus else []
-    fb_cells = list(focus.target_cells) if focus else []
-    covered_m, covered_c, events, embedded_causal = _extract_covered_metrics_and_cells_from_payload(
-        payload, fb_metrics, fb_cells
-    )
-    for ev in events:
-        if turn_id and not ev.source_turn_id:
-            ev.source_turn_id = turn_id
-
-    ev_type_raw = payload.get("evidence_type") or EvidenceType.STATS_SUMMARY
-    ev_type = ev_type_raw if isinstance(ev_type_raw, EvidenceType) else EvidenceType(str(ev_type_raw))
-    grain_raw = payload.get("grain") or (focus.primary_grain if focus else DrillLevel.CELL)
-    grain = grain_raw if isinstance(grain_raw, DrillLevel) else DrillLevel(str(grain_raw))
-    eff_turn = str(payload.get("created_turn_id") or payload.get("turn_id") or turn_id or "")
-
-    entry = ArtifactIndexEntry(
-        artifact_id=str(payload["artifact_id"]),
-        turn_id=eff_turn,
-        created_turn_id=eff_turn,
-        tool_name=str(payload.get("tool_name") or "unknown_tool"),
-        op=str(payload.get("op") or ""),
-        evidence_type=ev_type,
-        grain=grain,
-        coverage_status=payload.get("coverage_status") or "complete",
-        dataset_ids=list(payload.get("dataset_ids") or dataset_ids or []),
-        mount_config_hash=str(payload.get("mount_config_hash") or mount_config_hash or ""),
-        scope_hash=str(payload.get("scope_hash") or scope_hash or ""),
-        query_fingerprint=str(payload.get("query_fingerprint") or ""),
-        semantic_fingerprint=str(payload.get("semantic_fingerprint") or ""),
-        covered_metrics=covered_m,
-        metrics_covered=covered_m,
-        cells_covered=covered_c,
-        wall_time_range=payload.get("wall_time_range") or (focus.wall_time_range if focus else None),
-        row_count=int(payload.get("row_count") or 0),
-        brief_highlights=str(payload.get("brief_highlights") or ""),
-        key_metrics_digest=_extract_key_metrics_digest(payload),
-        summary_json_path=str(payload.get("summary_json_path") or ""),
-        chart_spec_path=payload.get("chart_spec_path"),
-        reusable=bool(payload.get("reusable", True)),
-        stale_reason=payload.get("stale_reason"),
-    )
-    return entry, events, embedded_causal
+# Artifact index helpers (`_extract_covered_metrics_and_cells_from_payload`,
+# `_extract_key_metrics_digest`, `artifact_to_index_entry`) live in `.focus_cohort` and are re-exported above.
 
 
 def _upsert_causal_evaluation_into_ledger(
@@ -2349,185 +2127,7 @@ def finalize_plan_after_turn(
     return memory
 
 
-# ---------------- Wave 3: FocusState 2.5 跨轮强类型锚点/双臂记忆与正交无损回切 ----------------
+# FocusState 2.5 (`sync_focus_state_25_on_turn`, `record_causal_probe_into_focus_state_25`),
+# `CohortRecipe` (OPT-09), and `HypothesisLedger` (OPT-10) live in `.focus_cohort` and are re-exported above.
 
-_FS25_REACTIVATE_RE = re.compile(
-    r"(?:回到刚才|回到之前|切回刚才|切回之前|继续刚才|刚才那个|刚才的|之前那个|原突变|原变点)",
-    re.IGNORECASE,
-)
-
-_FS25_ANCHOR_FOLLOWUP_RE = re.compile(
-    r"(?:那一段|那段|突变|变点|下降点|掉坑那段|当时|同一时刻|那个时刻|后两流|那两流|这几个端口|端口)",
-    re.IGNORECASE,
-)
-
-_FS25_GLOBAL_ORTHOGONAL_RE = re.compile(
-    r"(?:全时段|全局|整体(?:的)?|先看下整体|换个问题|另外看下|顺便看下)",
-    re.IGNORECASE,
-)
-
-_FS25_HMS_RE = re.compile(r"\b(\d{2}:\d{2}:\d{2})\b")
-_FS25_SFN_RE = re.compile(r"\bSFN\s*(\d{1,4})\b", re.IGNORECASE)
-
-
-def sync_focus_state_25_on_turn(
-    memory: SessionWorkingMemory,
-    question: str,
-    *,
-    session_id: str,
-    turn_id: str,
-    locked_arms: dict[str, str] | None = None,
-    user_restricted_single_arm: bool = False,
-    known_cells: list[str] | None = None,
-) -> dict[str, Any]:
-    """FocusState 2.5 跨轮接力与正交切换状态机（支持 CE-01 / CE-07 / CE-08 / REG-P8-01）。
-
-    1. 显式回切历史锚点（如“回到刚才 01:33:52 的突变”）：归档当前计划并无损重激活携带匹配 `ContrastAnchor` 的归档计划；
-    2. 正交全局新话题（如当前锁定 `01:33:52` 局部变点，本轮问“先看下全时段整体的 SPF 生效比例”）：
-       无损归档原计划（保留其 `active_contrast_anchor`），新启干净计划（`active_contrast_anchor=None`）防局部窗口污染；
-    3. 同主线追问：保留 `active_contrast_anchor`、`active_sub_entities`、`verified_stage_ledger` 与 `locked_arms`。
-    """
-    q = str(question or "").strip()
-    action = "KEEP_ACTIVE"
-    now = dt.datetime.now(dt.timezone.utc).isoformat()
-
-    q_hms = _FS25_HMS_RE.findall(q)
-    q_sfns = _FS25_SFN_RE.findall(q)
-
-    # 1) 检查是否需要从 archived_plans 无损重激活历史 ContrastAnchor（CE-08 T4）
-    wants_reactivate = bool(_FS25_REACTIVATE_RE.search(q))
-    matched_arch_idx: int | None = None
-    if memory.archived_plans and (wants_reactivate or q_hms or q_sfns):
-        cur_anc = memory.active_plan.active_contrast_anchor if memory.active_plan else None
-        cur_matches = False
-        if cur_anc is not None:
-            if q_hms and cur_anc.changepoint_wall_hms in q_hms:
-                cur_matches = True
-            if q_sfns and cur_anc.changepoint_sfn_slot and any(f"SFN {s}" in cur_anc.changepoint_sfn_slot for s in q_sfns):
-                cur_matches = True
-        if not cur_matches:
-            for idx in range(len(memory.archived_plans) - 1, -1, -1):
-                ap = memory.archived_plans[idx]
-                anc = ap.active_contrast_anchor
-                if anc is None:
-                    continue
-                if q_hms and anc.changepoint_wall_hms and anc.changepoint_wall_hms in q_hms:
-                    matched_arch_idx = idx
-                    break
-                if q_sfns and anc.changepoint_sfn_slot and any(f"SFN {s}" in anc.changepoint_sfn_slot for s in q_sfns):
-                    matched_arch_idx = idx
-                    break
-                if wants_reactivate and matched_arch_idx is None:
-                    matched_arch_idx = idx
-
-    if matched_arch_idx is not None:
-        restored = memory.archived_plans.pop(matched_arch_idx)
-        restored.status = "ACTIVE"
-        restored.updated_at_turn_id = turn_id
-        restored.updated_at = now
-        if memory.active_plan is not None:
-            old_p = memory.active_plan
-            old_p.status = "PAUSED"
-            old_p.updated_at = now
-            memory.archived_plans.append(old_p)
-        memory.active_plan = restored
-        action = "REACTIVATED_ANCHOR_PLAN"
-    elif memory.active_plan is not None and memory.active_plan.active_contrast_anchor is not None:
-        # 2) 检查是否发生正交全局话题切换（CE-08 T3：全时段整体 SPF 等）
-        cur_anc = memory.active_plan.active_contrast_anchor
-        refs_cur_anchor = bool(
-            _FS25_ANCHOR_FOLLOWUP_RE.search(q)
-            or (cur_anc.changepoint_wall_hms and cur_anc.changepoint_wall_hms in q)
-            or (q_sfns and cur_anc.changepoint_sfn_slot and any(f"SFN {s}" in cur_anc.changepoint_sfn_slot for s in q_sfns))
-        )
-        is_global_ortho = bool(_FS25_GLOBAL_ORTHOGONAL_RE.search(q)) and not refs_cur_anchor
-        if not is_global_ortho and not refs_cur_anchor:
-            # 若原锚点为 bfgain/rsrp/ta/se 局部突变，新问句切换至全时段 SPF/CLI 且未引用局部变点，也触发正交归档
-            trig_low = str(cur_anc.trigger_metric or "").lower()
-            if re.search(r"\bspf\b|生效比例|生效率|时频干扰|波导", q, re.IGNORECASE) and "spf" not in trig_low:
-                is_global_ortho = True
-        if is_global_ortho:
-            old_p = memory.active_plan
-            old_p.status = "PAUSED"
-            old_p.updated_at = now
-            memory.archived_plans.append(old_p)
-            memory.active_plan = InvestigationPlan(
-                session_id=session_id,
-                title=q[:60] or "正交全局调查计划",
-                problem_statement=q[:240] or "正交全局调查",
-                root_question=q[:500] or "正交全局调查",
-                topic_signature="v71_orthogonal_global",
-                focus=FocusFrame(
-                    primary_intent=PrimaryIntent.METRIC_OBSERVE,
-                    stage=InvestigationStage.OBSERVE,
-                    target_cells=list(known_cells or []),
-                ),
-                locked_arms=dict(old_p.locked_arms) if (old_p.locked_arms and not user_restricted_single_arm) else {},
-                active_contrast_anchor=None,
-                created_at_turn_id=turn_id,
-                updated_at_turn_id=turn_id,
-            )
-            action = "ARCHIVED_FOR_ORTHOGONAL_GLOBAL"
-
-    # 3) 双臂硬锁同步（REG-P8-01 / CE-07：除非当轮显式限定单臂，否则常驻锁定双臂）
-    if memory.active_plan is not None:
-        if locked_arms and not user_restricted_single_arm:
-            memory.active_plan.locked_arms = dict(locked_arms)
-        elif user_restricted_single_arm:
-            memory.active_plan.locked_arms = {}
-
-    return {
-        "action": action,
-        "active_plan_id": memory.active_plan.plan_id if memory.active_plan else None,
-        "has_active_anchor": bool(memory.active_plan and memory.active_plan.active_contrast_anchor is not None),
-        "active_anchor_id": (
-            memory.active_plan.active_contrast_anchor.anchor_id
-            if (memory.active_plan and memory.active_plan.active_contrast_anchor)
-            else None
-        ),
-        "archived_plan_count": len(memory.archived_plans),
-    }
-
-
-def record_causal_probe_into_focus_state_25(
-    memory: SessionWorkingMemory,
-    *,
-    op: str,
-    summary_dict: dict[str, Any],
-    brief_highlights: str,
-    turn_id: str,
-) -> None:
-    """将三大因果深挖探针的锚点、子实体分裂与阶段实证摘要持久化进 FocusState 2.5。"""
-    if memory.active_plan is None or not isinstance(summary_dict, dict):
-        return
-    plan = memory.active_plan
-    raw_anc = summary_dict.get("anchor")
-    if isinstance(raw_anc, dict) and raw_anc.get("ref_ts_ms") and raw_anc.get("anom_ts_ms"):
-        try:
-            cand_anc = ContrastAnchor.model_validate(raw_anc)
-            is_degenerate = (
-                cand_anc.changepoint_ts_ms is None
-                or tuple(cand_anc.ref_ts_ms) == tuple(cand_anc.anom_ts_ms)
-            )
-            if not is_degenerate:
-                plan.active_contrast_anchor = cand_anc
-        except Exception:
-            pass
-    sub_ent = summary_dict.get("active_sub_entities")
-    if isinstance(sub_ent, dict):
-        merged_sub = dict(plan.active_sub_entities or {})
-        for k, v in sub_ent.items():
-            if v:
-                merged_sub[k] = v
-        plan.active_sub_entities = merged_sub
-    if brief_highlights:
-        plan.verified_stage_ledger.append(
-            {
-                "turn_id": turn_id,
-                "op": str(op),
-                "highlight": str(brief_highlights)[:240],
-            }
-        )
-        if len(plan.verified_stage_ledger) > 12:
-            plan.verified_stage_ledger = plan.verified_stage_ledger[-12:]
 

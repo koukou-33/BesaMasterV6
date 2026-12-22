@@ -95,6 +95,9 @@ _ALLOWED_MSGPACK_MODULES: list[tuple[str, str]] = [
         "ClaimableMetric",
         "VerifiedClaim",
         "TurnMetrics",
+        "ContrastAnchor",
+        "CohortRecipe",
+        "HypothesisLedger",
     )
 ]
 
@@ -123,7 +126,7 @@ def fold_old_tool_messages(
 def _create_checkpointer(
     checkpoint_db_path: Path,
 ) -> tuple[Any, sqlite3.Connection | None]:
-    """优先启用 WAL + INCREMENTAL auto_vacuum 模式 SqliteSaver (langgraph_checkpoints.sqlite)；受限环境优雅降级至 MemorySaver。"""
+    """优先启用 WAL + INCREMENTAL auto_vacuum + secure_delete 模式 SqliteSaver (langgraph_checkpoints.sqlite)；受限环境优雅降级至 MemorySaver。"""
     serde = JsonPlusSerializer(allowed_msgpack_modules=_ALLOWED_MSGPACK_MODULES)
     try:
         from langgraph.checkpoint.sqlite import SqliteSaver
@@ -134,13 +137,16 @@ def _create_checkpointer(
             check_same_thread=False,
             timeout=30.0,
         )
-        # ROB-02: 对新建检查点库开启 INCREMENTAL auto_vacuum，配合轮末裁剪即时回收空闲页防止长会话膨胀
+        # ROB-02 & Gate D: 对新建检查点库开启 INCREMENTAL auto_vacuum 与 secure_delete，
+        # 配合轮末裁剪即时覆写并回收已删除中间 superstep 的空闲页（确保 reasoning_content 残留 == 0 B）
         with contextlib.suppress(Exception):
             has_tables = bool(
                 conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
             )
             if not has_tables:
                 conn.execute("PRAGMA auto_vacuum=INCREMENTAL;")
+        with contextlib.suppress(Exception):
+            conn.execute("PRAGMA secure_delete=ON;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA busy_timeout=30000;")

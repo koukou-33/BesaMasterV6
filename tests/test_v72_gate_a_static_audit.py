@@ -123,11 +123,13 @@ def test_gate_a_zero_holdout_case_ids_in_src() -> None:
 
 
 def test_gate_a_zero_single_case_patch_symbols_and_early_shackle() -> None:
-    """Gate A: zero occurrences of banned single-case post-processors and `inv_steps_now >= 2 and has_chart_now`."""
+    """Gate A: zero occurrences of banned single-case post-processors, `_WEAK_FIELD_SUBSET_QUERY_RE`,
+    and `inv_steps_now >= 2 and has_chart_now`."""
     banned_symbols = (
         "_collect_om01_excluded_crntis",
         "_filter_unrequested_bimodal_power_median",
         "_extract_bt10_forbidden_coord_cols",
+        "_WEAK_FIELD_SUBSET_QUERY_RE",
         "inv_steps_now >= 2 and has_chart_now",
     )
     hits: list[str] = []
@@ -150,6 +152,20 @@ def test_gate_a_zero_single_case_patch_symbols_and_early_shackle() -> None:
                     hits.append(f"{py_path.relative_to(REPO_ROOT)}:{lineno} contains {sym!r}")
 
     assert not hits, f"Gate A banned symbols/branches still present in src/srs_agent/: {hits}"
+
+
+def test_v72_gate_a_all_python_modules_under_2500_lines() -> None:
+    """Gate A: EVERY `.py` file under `src/srs_agent/` MUST have `<= 2,500` lines."""
+    max_lines = 2500
+    py_files = sorted(SRC_ROOT.rglob("*.py"))
+    assert py_files, f"No Python modules found under {SRC_ROOT}"
+    offenders: list[str] = []
+    for py_path in py_files:
+        line_count = len(py_path.read_text(encoding="utf-8").splitlines())
+        if line_count > max_lines:
+            offenders.append(f"{py_path.relative_to(REPO_ROOT)}: {line_count} lines (> {max_lines})")
+
+    assert not offenders, f"Gate A module size limit ({max_lines}L) exceeded: {offenders}"
 
 
 # ---------------------------------------------------------------------------

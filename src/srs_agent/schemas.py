@@ -386,6 +386,9 @@ class ClaimableMetric(BaseModel):
     status: Literal["ACTIVE", "SUPERSEDED_TAINTED"] = "ACTIVE"
     suspect_sentinel_unfiltered: bool = False
     source_column: str | None = None
+    # v7.2 OPT-02: 通用总体/子集作用域与源层标签（"FULL_MOUNT" | "SUBSET_FILTERED"；"l1_only" | "l2_only" | "cross_layer_joined"）
+    population_scope: str = "FULL_MOUNT"
+    scope_source_layer: str = ""
 
 
 class ArtifactRef(BaseModel):
@@ -510,6 +513,8 @@ class VerifiedClaim(BaseModel):
     sql_or_op_digest: str | None = None
     sample_size: int | None = None
     status: Literal["ACTIVE", "SUPERSEDED_TAINTED"] = "ACTIVE"
+    population_scope: str = "FULL_MOUNT"
+    scope_source_layer: str = ""
 
 
 class SuspectFieldRef(BaseModel):
@@ -1004,8 +1009,30 @@ class ContrastAnchor(BaseModel):
     trigger_metric: str | None = None
 
 
+class CohortRecipe(BaseModel):
+    """BesaMaster v7.2 OPT-09 会话级零拷贝动态焦点子集配方（支持跨步/跨轮无漂移继承与正交归档重激活）。"""
+
+    cohort_id: str = Field(default_factory=lambda: f"coh_{uuid.uuid4().hex[:8]}")
+    base_view: str = "v_l1_srs_valid"
+    where_sql: str = "TRUE"
+    anchor_window: tuple[float, float] | None = None
+    key_grain: str = "record"
+    label: str = ""
+    row_count: int | None = None
+    parent_cohort_id: str | None = None
+    narrowing_history: list[str] = Field(default_factory=list)
+
+
+class HypothesisLedger(BaseModel):
+    """BesaMaster v7.2 OPT-10 跨轮结构化假设演进账本（替代 220 字截断文本摘要，防止重复查证已排除分支）。"""
+
+    confirmed_chain: list[str] = Field(default_factory=list)
+    ruled_out_branches: list[str] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+
+
 class InvestigationPlan(BaseModel):
-    """Layer M2 / M3 单个完整诊断问题的工作计划聚合根（支持 FocusState 2.5、跨计划关联与结论摘要）。"""
+    """Layer M2 / M3 单个完整诊断问题的工作计划聚合根（支持 FocusState 2.5、动态子集配方与结构化假设账本）。"""
 
     plan_id: str = Field(default_factory=lambda: f"plan_{uuid.uuid4().hex[:10]}")
     session_id: str
@@ -1021,6 +1048,8 @@ class InvestigationPlan(BaseModel):
     # FocusState 2.5 跨轮强类型寄存器（纯 JSON 兼容，满足 strict msgpack 零 stderr）
     locked_arms: dict[str, str] = Field(default_factory=dict)
     active_contrast_anchor: ContrastAnchor | None = None
+    active_cohort_recipe: CohortRecipe | None = None
+    structured_hypothesis_ledger: HypothesisLedger = Field(default_factory=HypothesisLedger)
     active_sub_entities: dict[str, Any] = Field(default_factory=dict)
     verified_stage_ledger: list[dict[str, Any]] = Field(default_factory=list)
     plan_steps: list[PlanStep] = Field(default_factory=list)

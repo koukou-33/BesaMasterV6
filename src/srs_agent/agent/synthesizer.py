@@ -1690,23 +1690,24 @@ def synthesize_v70_report(
     summary_points = [_strip_raw_pseudo_unit(sp) for sp in summary_points]
     auto_derived_deltas = _sanitize_derived_deltas(auto_derived_deltas)
 
-    # 弱场未过滤 L2 537 指标过滤（Phase 2 OPT-02 将替换为通用 population_scope 契约；
-    # Phase 1 严守 Gate A：绝不将合法 L2 全量值写入 ForbiddenTaintedValues）
-    _weak_field_question_re = re.compile(
-        r"(?:preSinr\s*(?:[<>≤≥＜＞]=?|小于|低于|不超过)\s*-?\d"
-        r"|(?<!强)弱场(?:子集|用户|场景|下|样本|对比|看|呢|条件|区间)"
-        r"|(?:只看|仅看|限定|筛选|过滤)\s*(?<!强)弱场)",
-        re.IGNORECASE,
+    # OPT-02 通用跨层 population_scope 子集一致性守卫（100% 字段无关，替代原 preSinr 单题弱场正则；
+    # 严守 Gate A：绝不将合法 FULL_MOUNT 值写入 ForbiddenTaintedValues）
+    from .focus_cohort import (
+        detect_conditional_subset_query,
+        get_layer_exclusive_catalog_columns,
+        resolve_metric_population_scope,
     )
-    _weak_field_lt_question_re = re.compile(
-        r"(?:preSinr\s*(?:<=|≤|<|＜|小于|低于|不超过)\s*-?\d"
-        r"|(?<!强)弱场(?:子集|用户|场景|下|样本|对比|看|呢|条件|区间)"
-        r"|(?:只看|仅看|限定|筛选|过滤)\s*(?<!强)弱场)",
-        re.IGNORECASE,
-    )
-    if _weak_field_question_re.search(question):
-        art_meta_by_id: dict[str, str] = {}
-        any_l2_artifact = False
+
+    asm_ctx_s = state.get("assembled_context") if isinstance(state, dict) and isinstance(state.get("assembled_context"), dict) else {}
+    av_cols_s = asm_ctx_s.get("active_view_columns") if isinstance(asm_ctx_s.get("active_view_columns"), dict) else None
+    subset_spec = detect_conditional_subset_query(question, active_view_columns=av_cols_s)
+    if subset_spec is not None:
+        flt_layer = subset_spec["filter_layer"]
+        opp_layer = subset_spec["opposite_layer"]
+        l1_only_cols, l2_only_cols = get_layer_exclusive_catalog_columns(active_view_columns=av_cols_s)
+
+        art_info_by_id: dict[str, dict[str, str]] = {}
+        any_opp_artifact = False
         for art in artifacts or []:
             aid = getattr(art, "artifact_id", None) or (art.get("artifact_id") if isinstance(art, dict) else None)
             sd = (
@@ -1714,157 +1715,158 @@ def synthesize_v70_report(
                 if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
                 else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
             )
-            exec_sql_attr = str(
-                getattr(art, "executed_sql", "")
-                if not isinstance(art, dict)
-                else (art.get("executed_sql") or "")
+            sql_s = str(
+                sd.get("executed_sql")
+                or sd.get("sql")
+                or (getattr(art, "executed_sql", "") if not isinstance(art, dict) else (art.get("executed_sql") or ""))
+                or ""
             ).strip()
-            meta_parts = [
-                str(sd.get("sql") or "").strip(),
-                str(sd.get("executed_sql") or "").strip(),
-                exec_sql_attr,
-                str(sd.get("view") or "").strip(),
-                str(sd.get("op") or "").strip(),
-                str(sd.get("workflow") or "").strip(),
-            ]
-            meta_str = " ".join(p for p in meta_parts if p).strip()
-            if aid and meta_str:
-                art_meta_by_id[str(aid)] = meta_str
-            if re.search(r"(?:v_l2_537|joint_l1_l2|joint_ambr)", meta_str, re.IGNORECASE):
-                any_l2_artifact = True
+            view_s = str(sd.get("view") or "").strip()
+            op_s = str(sd.get("op") or sd.get("workflow") or "").strip()
+            if aid:
+                art_info_by_id[str(aid)] = {
+                    "sql": sql_s,
+                    "view": view_s,
+                    "op": op_s,
+                    "population_scope": str(sd.get("population_scope") or ""),
+                    "scope_source_layer": str(sd.get("scope_source_layer") or ""),
+                }
+            _, art_layer = resolve_metric_population_scope(
+                population_scope=str(sd.get("population_scope") or ""),
+                scope_source_layer=str(sd.get("scope_source_layer") or ""),
+                sql_or_digest=sql_s,
+                view_hint=view_s,
+                op_hint=op_s,
+                l1_only_cols=l1_only_cols,
+                l2_only_cols=l2_only_cols,
+            )
+            if art_layer == opp_layer or (opp_layer == "l2_only" and re.search(r"v_l2_537|joint_l1_l2", f"{sql_s} {view_s} {op_s}", re.IGNORECASE)):
+                any_opp_artifact = True
 
-        def _claim_digest_str(c: VerifiedClaim) -> str:
+        def _claim_scope(c: VerifiedClaim) -> tuple[str, str, str]:
             aid_s = str(getattr(c, "artifact_id", "") or "").strip()
             mp_s = str(getattr(c, "metric_path", "") or "").strip()
-            parts: list[str] = []
-            if aid_s and aid_s in art_meta_by_id:
-                parts.append(art_meta_by_id[aid_s])
-            elif "::" in mp_s:
-                pref_aid = mp_s.split("::", 1)[0].strip()
-                if pref_aid in art_meta_by_id:
-                    parts.append(art_meta_by_id[pref_aid])
-            dig_s = str(getattr(c, "sql_or_op_digest", "") or "").strip()
-            if dig_s:
-                parts.append(dig_s)
-            return " ".join(parts).strip()
-
-        _l1_filtered_re = re.compile(r"(?:preSinr|v_l1_srs|v_l1_ue_sounding_round)", re.IGNORECASE)
-        _l1_metric_re = re.compile(
-            r"(?:preSinr|postSinr|instBfSinrGain|bfGain|usrRsrp|srsUeNiDb|cheReliaRho|taValue|l1_summary|\bsinr\b|\brsrp\b)",
-            re.IGNORECASE,
-        )
-        _l2_view_re = re.compile(r"(?:v_l2_537|l2_summary)", re.IGNORECASE)
-        _l2_filtered_guard_re = re.compile(r"JOIN\s+v_segment_window", re.IGNORECASE)
-        _l2_only_metric_re = re.compile(
-            r"(?:tb_total_bytes|total_tb_bytes|tb0tbbytelength|se_byte_per_rb|byte_per_rb|bler_pct|bler|"
-            r"surank|schedrank|schrank|cw0sumcs|tb0schmcs|allocrbnum|total_alloc_rb|valid_drb_rows|l2_summary|"
-            r"(?<![A-Za-z0-9_])mcs(?![A-Za-z0-9_])|传输块|频谱效率|谱效|误块率|误码率|吞吐)",
-            re.IGNORECASE,
-        )
-
-        def _is_unfiltered_l2_claim(c: VerifiedClaim) -> bool:
-            dig = _claim_digest_str(c)
-            txt = f"{c.metric_path or ''} {c.claim_text or ''}"
-            if _l2_only_metric_re.search(txt):
-                return not bool(_l2_filtered_guard_re.search(dig))
-            if _l2_view_re.search(dig):
-                if _l1_metric_re.search(txt) and _l1_filtered_re.search(dig):
-                    return False
-                return not bool(_l2_filtered_guard_re.search(dig))
-            return False
-
-        unfiltered_l2_claims: list[VerifiedClaim] = []
-        if claims:
-            has_l1_filtered_claim = any(
-                _l1_filtered_re.search(_claim_digest_str(c))
-                or (
-                    bool(re.search(r"(?:preSinr|postSinr|instBfSinrGain)", f"{c.metric_path or ''} {c.claim_text or ''}", re.IGNORECASE))
-                    and not _l2_view_re.search(_claim_digest_str(c))
-                )
-                for c in claims
+            if not aid_s and "::" in mp_s:
+                aid_s = mp_s.split("::", 1)[0].strip()
+            ainfo = art_info_by_id.get(aid_s, {})
+            dig_s = ainfo.get("sql") or str(getattr(c, "sql_or_op_digest", "") or "").strip()
+            pop_c, layer_c = resolve_metric_population_scope(
+                population_scope=str(getattr(c, "population_scope", "") or ainfo.get("population_scope", "")),
+                scope_source_layer=str(getattr(c, "scope_source_layer", "") or ainfo.get("scope_source_layer", "")),
+                sql_or_digest=dig_s,
+                metric_text=f"{mp_s} {c.claim_text or ''}",
+                view_hint=ainfo.get("view", ""),
+                op_hint=ainfo.get("op", ""),
+                l1_only_cols=l1_only_cols,
+                l2_only_cols=l2_only_cols,
             )
-            if has_l1_filtered_claim:
-                unfiltered_l2_claims = [c for c in claims if _is_unfiltered_l2_claim(c)]
-                if unfiltered_l2_claims:
-                    removed_l2_cids = {c.claim_id for c in unfiltered_l2_claims}
-                    removed_l2_mpaths = {c.metric_path for c in unfiltered_l2_claims if c.metric_path}
-                    claims = [c for c in claims if c.claim_id not in removed_l2_cids]
-                    if isinstance(registry, dict):
-                        def _reg_entry_unfiltered_l2(rk: str, rv: Any) -> bool:
-                            rv_mp = str(
-                                getattr(rv, "metric_path", "")
-                                if not isinstance(rv, dict)
-                                else (rv.get("metric_path") or "")
-                            )
-                            rv_lbl = str(
-                                getattr(rv, "label", "")
-                                if not isinstance(rv, dict)
-                                else (rv.get("label") or "")
-                            )
-                            if rk in removed_l2_cids or rk in removed_l2_mpaths or (rv_mp and rv_mp in removed_l2_mpaths):
-                                return True
-                            rv_dig_parts: list[str] = []
-                            if "::" in rv_mp:
-                                pref_aid = rv_mp.split("::", 1)[0].strip()
-                                if pref_aid in art_meta_by_id:
-                                    rv_dig_parts.append(art_meta_by_id[pref_aid])
-                            rv_raw_dig = str(
-                                getattr(rv, "sql_or_op_digest", "")
-                                if not isinstance(rv, dict)
-                                else (rv.get("sql_or_op_digest") or "")
-                            ).strip()
-                            if rv_raw_dig:
-                                rv_dig_parts.append(rv_raw_dig)
-                            rv_dig = " ".join(rv_dig_parts)
-                            rv_txt = f"{rv_mp} {rv_lbl}"
-                            if _l2_only_metric_re.search(rv_txt):
-                                return not bool(_l2_filtered_guard_re.search(rv_dig))
-                            if _l2_view_re.search(rv_dig):
-                                if _l1_metric_re.search(rv_txt) and _l1_filtered_re.search(rv_dig):
-                                    return False
-                                return not bool(_l2_filtered_guard_re.search(rv_dig))
-                            return False
+            return pop_c, layer_c, dig_s
 
-                        registry = {k: v for k, v in registry.items() if not _reg_entry_unfiltered_l2(k, v)}
+        unaligned_opp_claims: list[VerifiedClaim] = []
+        inferred_filter_col: str | None = subset_spec.get("column")
+        if claims:
+            scoped_claims = [(c, *_claim_scope(c)) for c in claims]
+            has_flt_subset = any(pop == "SUBSET_FILTERED" and ly == flt_layer for _, pop, ly, _ in scoped_claims)
+            if not inferred_filter_col:
+                flt_col_map = l1_only_cols if flt_layer == "l1_only" else l2_only_cols
+                for _, pop, ly, dig_s in scoped_claims:
+                    if pop == "SUBSET_FILTERED" and ly == flt_layer and dig_s:
+                        m_w = re.search(r"\bWHERE\b(.+?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|$)", dig_s, re.IGNORECASE | re.DOTALL)
+                        w_txt = m_w.group(1) if m_w else dig_s
+                        for tok in re.findall(r"[A-Za-z][A-Za-z0-9_]{1,40}", w_txt):
+                            if tok.lower() in flt_col_map:
+                                inferred_filter_col = flt_col_map[tok.lower()]
+                                break
+                        if inferred_filter_col:
+                            break
+            if has_flt_subset:
+                unaligned_opp_claims = [
+                    c for c, pop, ly, _ in scoped_claims if ly == opp_layer and pop == "FULL_MOUNT"
+                ]
+                if unaligned_opp_claims:
+                    removed_cids = {c.claim_id for c in unaligned_opp_claims}
+                    removed_mpaths = {c.metric_path for c in unaligned_opp_claims if c.metric_path}
+                    claims = [c for c in claims if c.claim_id not in removed_cids]
+                    opp_col_map = l2_only_cols if opp_layer == "l2_only" else l1_only_cols
+                    if isinstance(registry, dict):
+                        def _reg_unaligned_opp(rk: str, rv: Any) -> bool:
+                            rv_mp = str(getattr(rv, "metric_path", "") if not isinstance(rv, dict) else (rv.get("metric_path") or ""))
+                            if rk in removed_cids or rk in removed_mpaths or (rv_mp and rv_mp in removed_mpaths):
+                                return True
+                            rv_aid = rv_mp.split("::", 1)[0].strip() if "::" in rv_mp else ""
+                            ainfo = art_info_by_id.get(rv_aid, {})
+                            rv_dig = ainfo.get("sql") or str(
+                                getattr(rv, "sql_or_op_digest", "") if not isinstance(rv, dict) else (rv.get("sql_or_op_digest") or "")
+                            )
+                            rv_lbl = str(getattr(rv, "label", "") if not isinstance(rv, dict) else (rv.get("label") or ""))
+                            rv_pop = str(getattr(rv, "population_scope", "") if not isinstance(rv, dict) else (rv.get("population_scope") or ""))
+                            rv_ly = str(getattr(rv, "scope_source_layer", "") if not isinstance(rv, dict) else (rv.get("scope_source_layer") or ""))
+                            p_r, l_r = resolve_metric_population_scope(
+                                population_scope=rv_pop or ainfo.get("population_scope", ""),
+                                scope_source_layer=rv_ly or ainfo.get("scope_source_layer", ""),
+                                sql_or_digest=rv_dig,
+                                metric_text=f"{rv_mp} {rv_lbl}",
+                                view_hint=ainfo.get("view", ""),
+                                op_hint=ainfo.get("op", ""),
+                                l1_only_cols=l1_only_cols,
+                                l2_only_cols=l2_only_cols,
+                            )
+                            return l_r == opp_layer and p_r == "FULL_MOUNT"
+
+                        registry = {k: v for k, v in registry.items() if not _reg_unaligned_opp(k, v)}
 
                     filtered_deltas: list[dict[str, Any]] = []
                     for d_item in auto_derived_deltas:
                         d_sig = f"{d_item.get('column', '')} {d_item.get('metric', '')} {d_item.get('label', '')}"
-                        if (
-                            (_l2_only_metric_re.search(d_sig) or _l2_view_re.search(d_sig))
-                            and not _l2_filtered_guard_re.search(d_sig)
-                        ):
+                        d_toks = {t.lower() for t in re.findall(r"[A-Za-z][A-Za-z0-9_]{1,40}", d_sig)}
+                        is_opp_d = bool(d_toks & set(opp_col_map.keys())) or (
+                            opp_layer == "l2_only" and bool(re.search(r"v_l2_537|误块|误码|频谱效率|谱效|传输块", d_sig, re.IGNORECASE))
+                        )
+                        if is_opp_d and not re.search(r"v_segment_window|v_focus_segment_window|v_focus_cohort", d_sig, re.IGNORECASE):
                             continue
                         filtered_deltas.append(d_item)
                     auto_derived_deltas = filtered_deltas
 
-                    _unfiltered_l2_sp_re = re.compile(
-                        r"(?:(?<![A-Za-z0-9_])(?:bler|bler_pct|se|se_byte_per_rb|byte_per_rb|rank|surank|schedrank|schrank|"
-                        r"tb|tb_total_bytes|tb0tbbytelength|mcs|cw0sumcs|tb0schmcs|allocrbnum|v_l2_537)(?![A-Za-z0-9_])"
-                        r"|L2\s*537|L2\s*侧|误块|误码|频谱效率|谱效|吞吐|传输块|字节数)",
-                        re.IGNORECASE,
+                    opp_sp_re = (
+                        re.compile(
+                            r"(?:(?<![A-Za-z0-9_])(?:bler|bler_pct|se|se_byte_per_rb|byte_per_rb|rank|surank|schedrank|schrank|"
+                            r"tb|tb_total_bytes|tb0tbbytelength|mcs|cw0sumcs|tb0schmcs|allocrbnum|v_l2_537)(?![A-Za-z0-9_])"
+                            r"|L2\s*537|L2\s*侧|误块|误码|频谱效率|谱效|吞吐|传输块|字节数)",
+                            re.IGNORECASE,
+                        )
+                        if opp_layer == "l2_only"
+                        else re.compile(r"(?:v_l1_srs|v_l1_ue_sounding_round|L1\s*SRS|L1\s*侧)", re.IGNORECASE)
                     )
                     cleaned_sps: list[str] = []
                     for sp in summary_points:
                         sp_s = str(sp or "").strip()
                         if not sp_s:
                             continue
-                        if not _unfiltered_l2_sp_re.search(sp_s):
+                        if not opp_sp_re.search(sp_s):
                             cleaned_sps.append(sp_s)
                             continue
                         clauses = [cl.strip() for cl in re.split(r"(?<=[；;。])", sp_s) if cl.strip()]
-                        kept_clauses = [cl for cl in clauses if not _unfiltered_l2_sp_re.search(cl)]
+                        kept_clauses = [cl for cl in clauses if not opp_sp_re.search(cl)]
                         if kept_clauses:
                             cleaned_sps.append("".join(kept_clauses).strip())
                     summary_points = cleaned_sps
 
-        _weak_l2_boundary_note = (
-            "观测边界：L2 537 视图不含 preSinr 列，无法按 preSinr 门限切分弱场样本，本轮弱场对比严格以 L1 实测为准。"
+        col_disp = inferred_filter_col or ("L1 物理条件" if flt_layer == "l1_only" else "L2 调度条件")
+        scope_word = subset_spec.get("regime_label") or "子集"
+        opp_view_zh = "L2 537 视图" if opp_layer == "l2_only" else "L1 SRS 视图"
+        flt_layer_zh = "L1" if flt_layer == "l1_only" else "L2"
+        boundary_note = (
+            f"观测边界：{opp_view_zh}不含 {col_disp} 列，无法按 {col_disp} 门限切分{scope_word}样本，"
+            f"本轮{scope_word}对比严格以 {flt_layer_zh} 实测为准。"
         )
-        _is_weak_field_lt = bool(_weak_field_lt_question_re.search(question))
-        _l2_mounted = ("l2_537" in mounted_sources) or any_l2_artifact
-        if unfiltered_l2_claims or (_is_weak_field_lt and _l2_mounted):
-            boundaries = list(dict.fromkeys([_weak_l2_boundary_note, *boundaries]))
+        opp_mounted = ("l2_537" in mounted_sources if opp_layer == "l2_only" else "l1_srs" in mounted_sources) or any_opp_artifact
+        has_cross_joined_claim = any(
+            _claim_scope(c)[1] == "cross_layer_joined" and _claim_scope(c)[0] == "SUBSET_FILTERED"
+            for c in claims
+        )
+        if unaligned_opp_claims or (opp_mounted and not has_cross_joined_claim):
+            boundaries = list(dict.fromkeys([boundary_note, *boundaries]))
+
 
     # dBm 物理量纲净化（OPT-01 / Gate A）：ForbiddenTaintedValues 严格仅收录
     # ① 未清洗硬件哨兵污染值（SUPERSEDED_TAINTED）；② 对 dBm 绝对功率违规执行算术 AVG() 的错误值。

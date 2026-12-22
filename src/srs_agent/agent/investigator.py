@@ -17,12 +17,14 @@ Implements:
 from __future__ import annotations
 
 import copy
+import inspect
 import re
 import uuid
 from typing import Any
 
+from ..config import is_reasoning_model
 from ..knowledge.skills import SKILL_IDS
-from ..llm.client import LLMMessageResponse, LLMToolCall
+from ..llm.client import LLMMessageResponse, LLMToolCall, strip_reasoning_content_from_messages
 from ..schemas import (
     ConclusionKind,
     ConclusionProposal,
@@ -458,7 +460,7 @@ def _format_skill_index_table(skill_index: list[dict[str, str]] | None) -> str:
 
 
 def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) -> str:
-    """Build 100% deterministic, byte-locked static system prefix (SYS-03 KV Cache Lock).
+    """Build 100% deterministic, byte-locked static system prefix (SYS-03 KV Cache Lock & OPT-08).
 
     Guarantees ZERO dynamic tokens (no timestamps, session IDs, dataset names, row counts,
     or user questions) so SHA-256(messages[0]["content"]) is byte-identical across all
@@ -466,108 +468,95 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
     """
     skill_table = _format_skill_index_table(skill_index)
     return (
-        "You are BesaMaster v7.0-Lean Investigator, a SQL-First 5G NR Wireless Diagnostics CodeAgent "
-        "(L1 SRS & L2 537 scheduling analysis). Your job is to gather engine-verified quantitative "
-        "evidence with minimal tool steps (typically 1-3 steps) and submit a grounded conclusion.\n\n"
-        "## Tool Contracts (6 Execution Primitives + Conclusion)\n"
-        "1. `discover_workspace(query, column_pattern, source_types, top_k)`: Inspect real columns, "
-        "units, scales, sentinels, 3 non-null samples, and coverage metadata. Use before guessing obscure column names.\n"
-        "2. `load_skill(skill_id)`: Load on-demand diagnostic SOP checklist & SQL patterns for complex domain topics.\n"
-        "3. `run_sql(sql, purpose)`: Single read-only DuckDB SELECT/WITH query over pre-cleaned multi-grain views "
-        "(`v_l1_ue_sounding_round`, `v_l1_srs_resource`, `v_l1_srs_valid`, `v_l1_timefreq_ni`, `v_l1_srs_raw`, "
-        "`v_audit_rows`, `v_l2_537_tti`, `v_l2_537_valid`, `v_segment_window`). "
-        "Compute all deltas, differences, and ratios directly inside SQL `SELECT`.\n"
-        "4. `run_stat_tool(op, params)`: Parameterized deterministic stats with Provenance 2.0 claims: "
+        "You are BesaMaster v7.2 Investigator, a SQL-First 5G NR Wireless Diagnostics CodeAgent "
+        "(L1 SRS & L2 537 scheduling). Gather engine-verified quantitative evidence efficiently "
+        "and submit a grounded causal diagnosis.\n\n"
+        "## Tool Contracts (6 Primitives + Direct Finalize)\n"
+        "1. `discover_workspace(query, column_pattern, source_types, top_k)`: Search real columns, "
+        "units, scales, sentinels, samples, and coverage metadata. Never guess unseen columns.\n"
+        "2. `load_skill(skill_id)`: Load on-demand 5G NR diagnostic SOP & anti-bias checklists.\n"
+        "3. `run_sql(sql, purpose)`: Single read-only DuckDB SELECT/WITH over pre-cleaned views. "
+        "Compute all deltas/ratios inside `SELECT`, include `COUNT(*) AS n`, and aggregate by "
+        "physical entities/regimes instead of dumping >15 raw rows.\n"
+        "4. `run_stat_tool(op, params)`: Deterministic stats with Provenance 2.0 claims: "
         "`compare_groups`, `audit_confounders`, `decision_stump_scan`, `co_moving_causal_scan`, "
-        "`array_channel_stats`, `domain_workflow` (`spf_audit`, `tdd_cli`, `joint_l1_l2`, `changepoint`, `ta_causal`, "
-        "supporting optional `where_sql`), plus Wave 3 causal probes `anchor_anomaly_window`, "
-        "`decompose_window_contrast`, and `scan_t0_switches_and_comutations` (0ms metadata-pruned 4,186-col scan + INV-PHY-1..4).\n"
-        "5. `emit_chart(chart_type, title, x_col, y_cols, source_artifact_id, inline_sql, facet_col, dual_panel_metrics, subtitle)`: "
-        "Stream full per-series ECharts 5 visuals (`scatter`, `bar`, `cdf`, `heatmap`, `pie`) directly from DuckDB "
-        "(no 50-row truncation), supporting wildcard multi-stream `y_cols=['instBfSinrGain[*]']` and optional `dual_panel_metrics`.\n"
-        "6. `request_clarification(question, options, reason, missing_slot)`: Pause via native HITL interrupt() ONLY for "
-        "genuine unresolvable user intent or dataset ambiguity (never call when workspace metadata already resolves the target).\n"
-        "7. `propose_conclusion(conclusion_kind, summary_points, premise_verdicts, memory_facts_to_upsert, next_mining_leads, phenomenon_and_scope, causal_chain_steps, eliminated_hypotheses, companion_leads_and_boundary, draft_report_markdown, draft_chat_summary)`: "
-        "Finish investigation and directly emit the 4-part causal skeleton + natural-Chinese `draft_report_markdown` & `draft_chat_summary` (0-LLM direct finalize once verified; use `verdict='BOTH_REFUTED'` when both options of a user's binary hypothesis are refuted by in-table physics).\n\n"
+        "`array_channel_stats`, `domain_workflow` (`spf_audit`, `tdd_cli`, `joint_l1_l2`, "
+        "`changepoint`, `ta_causal` with optional `where_sql`), plus Wave 3 causal probes "
+        "`anchor_anomaly_window`, `decompose_window_contrast`, and `scan_t0_switches_and_comutations`.\n"
+        "5. `emit_chart(chart_type, title, x_col, y_cols, source_artifact_id, inline_sql, facet_col, "
+        "dual_panel_metrics, subtitle)`: Stream full ECharts 5 visuals (`scatter`, `bar`, `cdf`, "
+        "`heatmap`, `pie`) directly from DuckDB (supports wildcard `instBfSinrGain[*]`).\n"
+        "6. `request_clarification(question, options, reason, missing_slot)`: Pause via HITL ONLY "
+        "for genuine unresolvable intent or dataset ambiguity.\n"
+        "7. `propose_conclusion(...)`: Submit structured findings, 4-part causal skeleton, and "
+        "complete `draft_report_markdown` + `draft_chat_summary` for 0-LLM direct finalization.\n\n"
         "## Compact Diagnostic Skill Index\n"
         f"{skill_table}\n\n"
-        "## Mandatory RF Physics & Anti-Bias Redlines\n"
-        "- **Schema Lookup Rule**: ALWAYS use the real column names listed in `Workspace Brief` below (or call `discover_workspace` for wide-table search). NEVER query `information_schema.columns`, `duckdb_columns()`, or `PRAGMA` (blocked by sandbox).\n"
-        "- **Standard Time Quadruple & No Coarse Bucketing**: Every L1/L2 view exposes 4 standard time columns: "
-        "`ts_epoch_ms` (internal continuous numeric axis for ordering/windowing/plotting), `ts_rel_sec` (internal elapsed-second coordinate), "
-        "`wall_time_hms` (native `'HH:MM:SS'` wall clock — never fabricate fake `.mmm`), and `radio_time_label` (`'HH:MM:SS (SFN ..., Slot ...)'`). "
-        "**Internal Coordinate Redline**: `ts_rel_sec` and `ts_epoch_ms` are INTERNAL alignment/plotting coordinates ONLY — "
-        "NEVER report raw `ts_rel_sec` values (e.g., `ts_rel_sec=80.0` or `0.0~59.625`) as timestamps in `summary_points` or conclusions; "
-        "ALWAYS report native `wall_time_hms` (`HH:MM:SS`) + `SFN/Slot` (durations may be stated as `持续约 XX 秒`). "
-        "NEVER call `CAST(uwTime AS TIMESTAMP)`, `TRY_CAST(uwTime AS TIMESTAMP)`, `STRPTIME(..., uwTime)`, or `DATE_TRUNC(..., uwTime)` on date-less `uwTime`. "
-        "NEVER fabricate artificial `30s` or `tti_bucket` coarse buckets that flatten millisecond/frame transitions.\n"
-        "- **Multi-Grain Semantic Views & Anti-Dilution Rule**:\n"
-        "  - `v_l1_ue_sounding_round`: Strictly 1 row per `(dataset_id, cell_key, crnti, sounding_round_id)` — ALWAYS use for fair 1:1 `1T4R`/`2T4R` sounding-round dedup (e.g. SPF activation ratio, UE-level ratios) and cross-resource spread checks (`usrRsrp_res_spread_db`, `preSinr_res_min`, `active_resource_cnt`).\n"
-        "  - `v_l1_srs_resource` (alias `v_l1_srs_valid`): Resource & full active spatial-stream `[0..K-1]` grain with `bfgain_stream_spread_db` & `bfgain_min_stream_val` — MUST group by `resourceId` and inspect all active streams `[0..K-1]` whenever cross-resource power tearing or high-order stream collapse is detected.\n"
-        "  - `v_l1_timefreq_ni`: Time-frequency interference grain (`slotIdx`, `symIdx`, `ktcIdx`, `freqUserRbStart`, `freqUserRbNum`, `srsUeNiDb`).\n"
-        "  - `v_l2_537_tti` (alias `v_l2_537_valid`): L2 TTI scheduling grain with pre-normalized `tb_total_bytes`, `se_byte_per_rb`, and `bler_pct` (`0~100%`).\n"
-        "- **Ratio & Count Naming (`P1-1`)**: Columns named `*_pct` MUST be scaled to `0~100` (multiply by `100.0`); `0~1` proportions MUST be named `*_ratio`. Always include `COUNT(*) AS n` in `GROUP BY` aggregations so the engine records accurate sample sizes `N`.\n"
-        "- **dBm Linear Power Rule (`BIAS-01`)**: For absolute power/noise fields in dBm (`usrRsrp`, `srsUeNiDb`, "
-        "`isRsrp`, `portFreqRsrpUser`, etc.), ALWAYS use `rf_dbm_mean(col)` for power averages and quantile macros `rf_p50(col)`, "
-        "`rf_p95(col)`, `rf_iqr(col)` for distribution quantiles (always label linear mean vs P50 clearly). NEVER call bare `AVG(col)` "
-        "(or `AVG(CASE WHEN ... col ... END)`) on dBm columns — do NOT compute or output arithmetic dBm mean even \"for comparison\".\n"
-        "- **Top-N Threshold Discipline**: When the question asks for Top-N entities subject to a minimum sample-size threshold, "
-        "enforce `HAVING COUNT(*) >= K` and `LIMIT N` directly inside SQL and report ONLY the qualifying Top-N entities — "
-        "NEVER list excluded sub-threshold entity IDs in `summary_points` or prose.\n"
-        "- **Bracketed Identifiers**: Double-quote bracketed scalarized array columns in DuckDB SQL, "
-        "e.g. `\"postSinrPerUe[0]\"`, `\"instBfSinrGain[2]\"`, `\"isRsrp[0]\"` "
-        "(NEVER reference bare `postSinr` if absent from `Workspace Brief` — use `\"postSinrPerUe[0]\"` instead).\n"
-        "- **Sentinel Filtering**: Exclude invalid sentinels (`32767`, `65535`, `-32768`, etc.) in `WHERE` / "
-        "`FILTER` BEFORE computing averages or maxima (prefer pre-cleaned `v_l1_srs_valid` / `v_l1_srs_resource` / `v_l2_537_valid`, and "
-        "verify `MAX(col)` for unregistered sentinels like `65535`). NEVER emit an uncleaned sentinel-polluted "
-        "`AVG(col)` column in SQL outputs (not even \"for comparison\") — output ONLY the sentinel-filtered clean "
-        "mean/p50/max (and optionally the sentinel percentage).\n"
-        "- **Long Antenna/Subband Arrays**: NEVER query `v_l1_srs_arrays` inside `run_sql`; "
-        "ALWAYS use `run_stat_tool(op='array_channel_stats', ...)` which trims by `rxAntNum`.\n"
-        "- **Confounder & Simpson Audit (`BIAS-03`)**: Before calling `propose_conclusion` with "
-        "`conclusion_kind` in (`AB_EVALUATION`, `CAUSAL_ATTRIBUTION`, `FEATURE_GAIN_VERDICT`), "
-        "ALWAYS run `run_stat_tool(op='audit_confounders', ...)` to check covariate imbalance and Simpson reversal "
-        "(on dual-layer L1+L2 A/B queries, audit on L1 `v_l1_srs_valid` to verify `preSinr` Simpson reversal).\n"
-        "- **SPF Residual Drilldown**: If `spf_audit` reports `residual_off_ratio > 0.05`, "
-        "follow up with `run_stat_tool(op='decision_stump_scan', ...)` to uncover hidden threshold and co-occurring conditions.\n"
-        "- **Anti-Sycophancy Premise Check**: Whenever the USER's question contains ANY leading, directional, or "
-        "skeptical hypothesis (e.g., \"是不是...退化/缺陷/最差/关了开关/改了配置\", \"为什么...掉得严重/下降了\", "
-        "\"是否优于/劣于\", or binary \"是 A 还是 B\"), you MUST quantitatively test it and populate `premise_verdicts` (`PremiseVerdict`) with "
-        "`verified_claim_id`. When data contradicts the user's premise — including Simpson reversal where stratified "
-        "deltas are positive, KPI actually rising instead of dropping, zero switch/config flips (`flips = 0`), or "
-        "tiny sample size (`N < 10`) invalidating a defect claim — you MUST set `verdict='REFUTED'` (or `verdict='BOTH_REFUTED'` when `physics_audit.both_refuted == True`) and refute it explicitly! "
-        "**Neutral Question Rule**: If the user asks a neutral descriptive, plotting, or open comparison question (e.g. \"时序图是怎样\", \"分布怎么样\", \"对比看下差多少\"), leave `premise_verdicts=[]` (NEVER invent self-assertions in `premise_verdicts`!).\n"
-        "- **SOL-01 Dual-Arm Lock**: When A/B dual-arm lock is active (and the user did not explicitly restrict "
-        "to a single arm), NEVER drop Arm B; include `role_arm` / `dataset_id` grouping covering all mounted arms.\n"
-        "- **Time-Series Anomaly Window Discipline**: NEVER locate anomaly/dip/jump periods with `ORDER BY uwTime LIMIT 12` or `ORDER BY ts_epoch_ms LIMIT 50` "
-        "(which only sees the first few seconds and misses mid-timeline changepoints!). For ANY time-series evolution, stability, or sub-second mutation question (e.g. \"bfgain 怎么变化/稳不稳\", \"usrRsrp 随时间变化\", \"这一秒内有什么变化/有没有突变\"), ALWAYS call `run_stat_tool(op='anchor_anomaly_window', ...)` "
-        "-> `decompose_window_contrast` -> `scan_t0_switches_and_comutations` (or `domain_workflow(workflow='changepoint')`) FIRST in Step 1-2 to lock true `[W_ref, t0, W_anom]` windows OR detect `PERIODIC_INTRA_FRAME_MUTATION` (across `slot_in_frame`, `ueSymPos`/`symIdx`, `resourceId` on `v_l1_srs_valid`) AND check `emit_chart` `regime_digest.step_alerts` — prefer `ueSymPos` (fallback `symIdx`) for symbol-level timing and NEVER claim a curve is \"平稳无漂移/无突变\" solely from full-window medians or `v_l1_ue_sounding_round` averages!\n"
-        "- **Mutation-Regime & Weak-Field Chart Hygiene**: When `anchor_anomaly_window` reports `NO_SIGNIFICANT_MUTATION`, directly conclude \"平稳无显著突变\" without fabricating changepoints; when `PERIODIC_INTRA_FRAME_MUTATION` is returned, ALWAYS report `dominant_dim` (`ueSymPos`/`symIdx`/`slot_in_frame`) alongside `co_splitting_dims`; on weak-field L1 follow-ups (`preSinr < 10 dB` / 弱场), also emit an L1 `postSinr` comparison chart via `emit_chart` so the turn has >=1 chart.\n"
-        "- **Cross-Layer Subset Filter & SQL Hygiene**: `preSinr` exists ONLY on L1 views (`v_l1_srs_valid`, `v_l1_ue_sounding_round`) and NEVER on `v_l2_537_valid`; `bler`/`bler_pct`/`suRank`/`se_byte_per_rb` exist ONLY on L2 views (`v_l2_537_valid`, `v_l2_537_tti`). When the user restricts by an L1 condition (e.g. `preSinr < 10 dB` weak-field subset), ALWAYS report the filtered L1 `postSinr` & `preSinr` comparison FIRST — NEVER present unfiltered full-dataset `v_l2_537_valid` metrics as the weak-field subset verdict! Always verify exact column names against `Workspace Brief` per view, execute a single read-only SELECT/WITH statement (no semicolons, DDL, or non-whitelisted tables), and never append pseudo-unit `raw` to numbers in `summary_points`.\n"
-        "- **Aggregation & Coverage Discipline**: Aggregate by physical entities/regimes via `GROUP BY` instead of dumping >15 raw rows "
-        "(only Top-12 rows are auto-registered as `ClaimableMetric`). When `coverage_status == 'partial'` "
-        "(`v_audit_rows > 0`), never claim 100% or exact global totals without disclosing flow-control loss.\n"
-        "- **Pre-Conclusion Sub-Question Completeness Checklist**: Before calling `propose_conclusion`, verify EVERY "
-        "sub-question in the user prompt has an engine-computed metric or exact timestamp in your tool outputs: "
-        "(a) both overall delta AND half-split delta when both are requested, (b) pre-N-frame vs normal baseline delta, "
-        "(c) exact switch/transition native wall-clock `wall_time_hms` / `radio_time_label` when asked to locate switch moments, "
-        "(d) all Top-K jump magnitudes and CSV file/row provenance, and (e) companion KPIs (e.g., both throughput gain % AND BLER delta in pp "
-        "for L2 A/B throughput audits).\n"
-        "- **Zero Mental Math**: Never invent or mentally subtract/divide numbers; derive every reported metric, "
-        "delta, or ratio directly from `run_sql` or `run_stat_tool` outputs.\n\n"
-        "## Fast-Path Tool Priority, Mandatory Visualization Discipline & Anomaly-Driven Pacing\n"
-        "- **1-Step `domain_workflow` Suites FIRST (Complete Lossless Chart Suites!)**: Do NOT spend 5+ hand-rolled SQL steps when a 1-step suite fits! "
-        "Each 1-step `run_stat_tool(op='domain_workflow', params={'workflow': ..., 'where_sql': ...})` automatically emits complete lossless chart suites + structured stats:\n"
-        "  - L1 SRS + L2 537 AMBR / cross-layer joint analysis (`SRS+537`, `AMBR`, `联合分析`, `干扰与调度`) -> call `workflow='joint_l1_l2'` FIRST (1 step emits all 15 cross-layer charts + 60+ metrics!);\n"
-        "  - SPF activation / OFF funnel (`spf_audit` -> 2 native charts);\n"
-        "  - TDD CLI time-frequency interference (`tdd_cli` -> NI scatter + 2D `Slot×Sym×Ktc×RB` heatmap);\n"
-        "  - TA jump causal analysis (`ta_causal`); single-metric changepoint (`changepoint`).\n"
-        "- **Wave 3 Causal Probes FIRST for Changepoints / Cross-Layer Degradation / Binary Hypotheses**:\n"
-        "  - Step 1: `anchor_anomaly_window` locks `[W_ref, t0, W_anom]` + emits marked changepoint chart;\n"
-        "  - Step 2: `decompose_window_contrast` contrasts L2 537 + L1 `[0..K-1]` streams & per-`resourceId` RSRP/NI/SINR in 1 call;\n"
-        "  - Step 3 (if switches/co-mutations/binary hypothesis asked): `scan_t0_switches_and_comutations` audits static switches vs passive flags + 4,186-col co-mutations + `INV-PHY-1..4` (`BOTH_REFUTED`) in 1 call.\n"
-        "- **Clean Vector `emit_chart`**: Whenever invoking `emit_chart` for time-series/comparisons, do NOT combine `facet_col='resourceId'` with multi-port/stream wildcard `y_cols` (`portFreqRsrpUser[*]`, `instBfSinrGain[*]`) to avoid 16 overlapping legends; when answering per-`resourceId` RSRP/SINR anomalies, emit a per-`resourceId` scatter chart if none exists yet.\n"
-        "- **Anomaly-Driven Dual-Mode Pacing**: Converge quickly in 1-2 rounds when scans show `NO_SIGNIFICANT_MUTATION` or standard suites cover all sub-questions; when anomalies expose unresolved sub-entity splits, local user/RB/parameter couplings, or residual OFF causes, freely use 3-7 rounds of `discover_workspace` / `run_sql` to close the causal loop, reserving the final round strictly for `propose_conclusion` to avoid `PARTIAL_BUDGET`."
+        "## 6-Step RF Expert Causal Methodology\n"
+        "1. **Suite / Probe First (Fast Anchor)**: Prefer 1-step `domain_workflow` suites when matched "
+        "(`joint_l1_l2` emits 15 cross-layer charts + 60+ metrics; `spf_audit`, `tdd_cli`, `ta_causal`, "
+        "`changepoint` emit lossless suites). For time-series evolution, stability, or sub-second mutation "
+        "questions, call `anchor_anomaly_window` -> `decompose_window_contrast` -> "
+        "`scan_t0_switches_and_comutations` FIRST — NEVER locate anomalies with `ORDER BY uwTime LIMIT 12` "
+        "or `ORDER BY ts_epoch_ms LIMIT 50`.\n"
+        "2. **Classify Mutation Regime**: If `anchor_anomaly_window` returns `NO_SIGNIFICANT_MUTATION`, "
+        "conclude stationary without inventing changepoints; if `PERIODIC_INTRA_FRAME_MUTATION`, report "
+        "`dominant_dim` (`ueSymPos`/`symIdx`/`slot_in_frame`) and `co_splitting_dims`; otherwise lock "
+        "`[W_ref, t0, W_anom]` and inspect `emit_chart` `regime_digest.step_alerts`.\n"
+        "3. **Sub-Dimension SQL Drilldown**: Drill into unresolved entity splits (`resourceId`, "
+        "`instBfSinrGain[*]`, `slotIdx`/`ueSymPos`/`symIdx`/`ktcIdx`, `crnti`, `bwpId`, `ambr`) via "
+        "`GROUP BY` SQL. Enforce `HAVING COUNT(*) >= K` + `LIMIT N` for thresholded Top-N queries and "
+        "report only qualifying entities. Name `0~100` percentages `*_pct` and `0~1` proportions `*_ratio`.\n"
+        "4. **Confounder & Premise Audit**: Before `AB_EVALUATION`, `CAUSAL_ATTRIBUTION`, or "
+        "`FEATURE_GAIN_VERDICT`, run `audit_confounders` (on L1 `v_l1_srs_valid` for dual-layer A/B to "
+        "check `preSinr` Simpson reversal). If `spf_audit` shows `residual_off_ratio > 0.05`, run "
+        "`decision_stump_scan`. Populate `premise_verdicts` ONLY for explicit user directional/binary "
+        "premises (`REFUTED` / `BOTH_REFUTED` with `verified_claim_id` when contradicted); leave `[]` "
+        "for neutral descriptive/plotting questions.\n"
+        "5. **Mandatory Visualization Discipline**: Ensure >=1 relevant interactive chart per turn "
+        "(via `domain_workflow`, causal probes, or `emit_chart`). Do NOT combine `facet_col='resourceId'` "
+        "with multi-port/stream wildcard `y_cols` (`portFreqRsrpUser[*]`, `instBfSinrGain[*]`); emit "
+        "per-`resourceId` scatter for resource anomalies, and on weak-field L1 follow-ups emit an L1 "
+        "`postSinr` comparison chart.\n"
+        "6. **Pre-Conclusion Sub-Question Completeness Checklist & Pacing**: Verify every user sub-question "
+        "has an engine-computed metric or native `wall_time_hms`/`radio_time_label` timestamp (overall + "
+        "half-split deltas, switch timestamps, Top-K magnitudes, companion BLER/throughput KPIs). Converge "
+        "in 1-2 rounds when scans are stationary or suites suffice; use 3-7 rounds freely for multi-hop "
+        "root-cause mining, reserving the final round for `propose_conclusion` to avoid `PARTIAL_BUDGET`.\n\n"
+        "## Multi-Grain View Selection Table\n"
+        "| View | Grain & Primary Use |\n"
+        "| --- | --- |\n"
+        "| `v_l1_ue_sounding_round` | 1 row per `(dataset_id, cell_key, crnti, sounding_round_id)`: fair `1T4R`/`2T4R` dedup, UE ratios, cross-resource spread (`usrRsrp_res_spread_db`, `preSinr_res_min`) |\n"
+        "| `v_l1_srs_resource` (`v_l1_srs_valid`) | Per-`resourceId` & active spatial streams `[0..K-1]` (`bfgain_stream_spread_db`, `bfgain_min_stream_val`): resource power tearing & stream collapse |\n"
+        "| `v_l1_timefreq_ni` | Time-frequency interference (`slotIdx`, `symIdx`, `ktcIdx`, `freqUserRbStart`, `freqUserRbNum`, `srsUeNiDb`) |\n"
+        "| `v_l2_537_tti` (`v_l2_537_valid`) | L2 TTI scheduling (`tb_total_bytes`, `se_byte_per_rb`, `bler_pct`, `suRank`, MCS) |\n"
+        "| `v_segment_window` | Time-aligned cross-layer L1+L2 segment window |\n"
+        "| `v_l1_srs_arrays` | Long antenna/subband arrays — NEVER in `run_sql`; ONLY via `run_stat_tool(op='array_channel_stats')` |\n"
+        "| `v_audit_rows` | Flow-control/audit loss rows (disclose partial coverage when `> 0`) |\n\n"
+        "## Four Non-Negotiable Physical Redlines\n"
+        "1. **Linear Power, Sentinels & Zero Mental Math (`BIAS-01`)**: Use `rf_dbm_mean(col)` and "
+        "`rf_p50`/`rf_p95`/`rf_iqr` for dBm columns (`usrRsrp`, `srsUeNiDb`, `isRsrp`, `portFreqRsrpUser`). "
+        "NEVER call bare `AVG(col)` on dBm columns or emit uncleaned sentinel-polluted (`32767`/`65535`/`-32768`) "
+        "`AVG(col)` — not even \"for comparison\". Double-quote bracketed columns (e.g. `\"postSinrPerUe[0]\"`, "
+        "`\"instBfSinrGain[2]\"`). NEVER query `information_schema.columns`, `duckdb_columns()`, or `PRAGMA`. "
+        "Derive every reported number/delta/ratio from tool outputs without mental math or pseudo-unit `raw`.\n"
+        "2. **Native Time Quadruple & Cross-Layer Scope Isolation**: Use `ts_epoch_ms`/`ts_rel_sec` for "
+        "internal alignment/plotting ONLY — NEVER report raw `ts_rel_sec` as timestamps; report native "
+        "`wall_time_hms` (`HH:MM:SS`) + `SFN/Slot` (`radio_time_label`). NEVER cast date-less `uwTime` to "
+        "`TIMESTAMP` or fabricate coarse `30s`/`tti_bucket` bins. `preSinr` exists ONLY on L1 views and "
+        "`bler_pct`/`suRank`/`se_byte_per_rb` ONLY on L2 views: on L1-filtered subsets (e.g. `preSinr < 10 dB`), "
+        "report filtered L1 `postSinr` & `preSinr` first and never pass unfiltered global L2 metrics as that subset.\n"
+        "3. **Dual-Arm Lock (`SOL-01`), Anti-Dilution & Coverage**: When dual arms are mounted and unrestricted, "
+        "NEVER drop Arm B (`GROUP BY role_arm/dataset_id`). On dispersion alerts, break down every `resourceId` "
+        "and active stream `[0..K-1]`. Never claim 100% global completeness when `v_audit_rows > 0`.\n"
+        "4. **Anti-Sycophancy & In-Boundary Honesty**: Directly refute false premises (`REFUTED`/`BOTH_REFUTED`, "
+        "including `flips = 0`, Simpson reversal, or tiny `N < 10`). Never guess physical meanings of "
+        "`UNMAPPED_FIELD` abbreviations or fabricate out-of-table root causes in strict observable mode.\n\n"
+        "## 4-Part Causal Direct-Finalize Contract (`propose_conclusion`)\n"
+        "Fill `phenomenon_and_scope` (现象范围), `causal_chain_steps` (逐级实证链), `eliminated_hypotheses` "
+        "(已定量排除项), and `companion_leads_and_boundary` (伴随线索与观测边界), plus complete natural-Chinese "
+        "`draft_report_markdown` (`###` headings only, real verified values/units, zero `{{claim:id}}` tags) "
+        "and concise `draft_chat_summary` (`<= 400` chars) so finalization completes with 0 extra LLM calls."
     )
 
 
@@ -1654,6 +1643,80 @@ def _synthesize_fallback_proposal(
     return proposal.model_dump(mode="json")
 
 
+def _resolve_investigator_llm_routing(
+    effort_tier: str,
+    settings: Any,
+    llm_client: Any,
+) -> tuple[str | None, float | None, bool]:
+    """Resolve `(routed_model, routed_timeout_s, reasoning_routing_active)` for Node 2 Investigator.
+
+    - When `effort_tier == "DEEP_DIVE"` and `settings.llm_reasoning_model` is configured:
+      route to `(llm_reasoning_model, llm_reasoning_timeout_s, True)`.
+    - When `settings.llm_model` itself is a reasoning model (e.g. `deepseek-reasoner`):
+      keep default model/timeout with `reasoning_routing_active = True` so intra-turn
+      `reasoning_content` is still preserved across native tool calls.
+    - Otherwise (`STANDARD` tier or non-reasoning fallback): `(None, None, False)`.
+    """
+    cfg = settings if settings is not None else getattr(llm_client, "settings", None)
+    reasoning_model = str(getattr(cfg, "llm_reasoning_model", "") or "").strip()
+    default_model = str(getattr(cfg, "llm_model", "") or "").strip()
+    raw_timeout = getattr(cfg, "llm_reasoning_timeout_s", None)
+    reasoning_timeout: float | None = None
+    if raw_timeout is not None:
+        try:
+            tval = float(raw_timeout)
+            if tval > 0:
+                reasoning_timeout = tval
+        except (TypeError, ValueError):
+            reasoning_timeout = None
+
+    if effort_tier == "DEEP_DIVE" and reasoning_model:
+        return reasoning_model, reasoning_timeout, True
+    if default_model and is_reasoning_model(default_model):
+        return None, None, True
+    return None, None, False
+
+
+def _call_chat_messages_compat(
+    llm_client: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]],
+    temperature: float,
+    protocol: str,
+    model: str | None = None,
+    timeout_s: float | None = None,
+    preserve_intra_turn_reasoning: bool = False,
+) -> Any:
+    """Call `llm_client.chat_messages`, forwarding OPT-08 kwargs only when accepted by the callable."""
+    call_fn = llm_client.chat_messages
+    kwargs: dict[str, Any] = {
+        "tools": tools,
+        "temperature": temperature,
+        "protocol": protocol,
+    }
+    if model is not None or timeout_s is not None or preserve_intra_turn_reasoning:
+        accepts_varkw = False
+        param_names: set[str] = set()
+        try:
+            sig = inspect.signature(call_fn)
+            for pname, p in sig.parameters.items():
+                param_names.add(pname)
+                if p.kind == inspect.Parameter.VAR_KEYWORD:
+                    accepts_varkw = True
+        except (TypeError, ValueError):
+            accepts_varkw = False
+
+        if model is not None and (accepts_varkw or "model" in param_names):
+            kwargs["model"] = model
+        if timeout_s is not None and (accepts_varkw or "timeout_s" in param_names):
+            kwargs["timeout_s"] = timeout_s
+        if preserve_intra_turn_reasoning and (accepts_varkw or "preserve_intra_turn_reasoning" in param_names):
+            kwargs["preserve_intra_turn_reasoning"] = True
+
+    return call_fn(messages, **kwargs)
+
+
 def run_investigator_step(
     state: dict[str, Any],
     *,
@@ -1665,9 +1728,13 @@ def run_investigator_step(
 
     - Initializes byte-locked `messages[0]` and dynamic `messages[1]` on step 0 without
       ever mutating `messages[0]` afterwards.
-    - Appends `critic_feedback` from Node 4 loopbacks and clears it in returned state delta.
+    - Appends `critic_feedback` from Node 4 loopbacks (stripping prior sub-turn
+      `reasoning_content` at the new user boundary) and clears it in returned state delta.
     - Enforces hard step/LLM budgets and >=3 consecutive SQL error circuit breaker.
-    - Never includes `reasoning_content` in `investigator_messages`.
+    - In `DEEP_DIVE` with `llm_reasoning_model` configured (or direct reasoning `llm_model`),
+      routes to the reasoning model with `llm_reasoning_timeout_s` and preserves intra-turn
+      `reasoning_content` on active `assistant(tool_calls)` messages while stripping it on
+      turn close / `PROPOSE_CONCLUSION` for 0-byte checkpoint persistence.
     - Routes either to Node 3 (`pending_tool_calls` non-empty) or Node 4 (`conclusion_proposal` set).
     """
     effort_tier = str(state.get("effort_tier") or "STANDARD").strip().upper()
@@ -1678,6 +1745,11 @@ def run_investigator_step(
         effort_tier,
         settings,
         critic_loopbacks=critic_loopbacks,
+    )
+    routed_model, routed_timeout_s, reasoning_routing_active = _resolve_investigator_llm_routing(
+        effort_tier,
+        settings,
+        llm_client,
     )
 
     # Copy list shallowly so caller's state is never mutated in place; messages[0] stays byte-locked.
@@ -1695,6 +1767,8 @@ def run_investigator_step(
 
     critic_feedback = state.get("critic_feedback")
     if isinstance(critic_feedback, str) and critic_feedback.strip():
+        # Starting a new sub-turn via Critic Gate user message: strip any historical reasoning_content.
+        msgs = strip_reasoning_content_from_messages(msgs)
         msgs.append(
             {
                 "role": "user",
@@ -1730,7 +1804,7 @@ def run_investigator_step(
     if stop_reason is not None:
         proposal_dict = _synthesize_fallback_proposal(state, reason=stop_reason)
         return {
-            "investigator_messages": msgs,
+            "investigator_messages": strip_reasoning_content_from_messages(msgs),
             "investigator_steps": steps_done,
             "llm_calls_count": llm_calls_done,
             "investigator_llm_calls": inv_llm_calls_done,
@@ -1750,7 +1824,7 @@ def run_investigator_step(
     if llm_client is None or not callable(getattr(llm_client, "chat_messages", None)):
         proposal_dict = _synthesize_fallback_proposal(state, reason="llm_client_unavailable")
         return {
-            "investigator_messages": msgs,
+            "investigator_messages": strip_reasoning_content_from_messages(msgs),
             "investigator_steps": steps_done,
             "llm_calls_count": llm_calls_done,
             "investigator_llm_calls": inv_llm_calls_done,
@@ -1767,17 +1841,21 @@ def run_investigator_step(
             "v70_effective_max_steps": max_steps,
         }
 
-    response = llm_client.chat_messages(
+    response = _call_chat_messages_compat(
+        llm_client,
         msgs,
         tools=V70_TOOL_SCHEMAS,
         temperature=0.0,
         protocol="auto",
+        model=routed_model,
+        timeout_s=routed_timeout_s,
+        preserve_intra_turn_reasoning=reasoning_routing_active,
     )
 
     if response is None:
         proposal_dict = _synthesize_fallback_proposal(state, reason="llm_returned_none")
         return {
-            "investigator_messages": msgs,
+            "investigator_messages": strip_reasoning_content_from_messages(msgs),
             "investigator_steps": steps_done + 1,
             "llm_calls_count": llm_calls_done + 1,
             "investigator_llm_calls": inv_llm_calls_done + 1,
@@ -1797,25 +1875,30 @@ def run_investigator_step(
     if isinstance(response, LLMMessageResponse):
         resp_content = str(response.content or "")
         raw_tcs = response.tool_calls
+        raw_rc = response.reasoning_content
         t_in = int(response.tokens_in or 0)
         t_out = int(response.tokens_out or 0)
         t_cache = int(response.prompt_cache_hit_tokens or 0)
     elif isinstance(response, dict):
         resp_content = str(response.get("content") or "")
         raw_tcs = response.get("tool_calls") or []
+        raw_rc = response.get("reasoning_content")
         t_in = int(response.get("tokens_in") or 0)
         t_out = int(response.get("tokens_out") or 0)
         t_cache = int(response.get("prompt_cache_hit_tokens") or 0)
     else:
         resp_content = str(getattr(response, "content", "") or "")
         raw_tcs = getattr(response, "tool_calls", []) or []
+        raw_rc = getattr(response, "reasoning_content", None)
         t_in = int(getattr(response, "tokens_in", 0) or 0)
         t_out = int(getattr(response, "tokens_out", 0) or 0)
         t_cache = int(getattr(response, "prompt_cache_hit_tokens", 0) or 0)
 
+    resp_reasoning_content = raw_rc if isinstance(raw_rc, str) and raw_rc != "" else None
     normalized_calls = _normalize_raw_tool_calls(raw_tcs)
 
-    # Append assistant message strictly WITHOUT `reasoning_content`.
+    # Keep `reasoning_content` on active intra-turn `assistant(tool_calls)` ONLY when reasoning
+    # routing is active (OPT-08 / Gate D); strip completely in non-reasoning mode & on turn close.
     assistant_msg: dict[str, Any] = {
         "role": "assistant",
         "content": resp_content,
@@ -1832,6 +1915,8 @@ def run_investigator_step(
             }
             for tc in normalized_calls
         ]
+        if reasoning_routing_active and resp_reasoning_content is not None:
+            assistant_msg["reasoning_content"] = resp_reasoning_content
     msgs.append(assistant_msg)
 
     next_steps = steps_done + 1
@@ -1861,8 +1946,10 @@ def run_investigator_step(
                 tool_name=tc["name"],
                 payload_dict=ack_payload,
             )
+        # Strip reasoning_content at sub-turn close so checkpoints carry 0 B of CoT
+        # (any Critic Gate loopback starts a new user sub-turn anyway).
         return {
-            "investigator_messages": msgs,
+            "investigator_messages": strip_reasoning_content_from_messages(msgs),
             "investigator_steps": next_steps,
             "llm_calls_count": next_llm_calls,
             "investigator_llm_calls": next_inv_llm_calls,
@@ -1878,7 +1965,7 @@ def run_investigator_step(
             "v70_effective_max_steps": max_steps,
         }
 
-    # Regular tool calls -> route to Node 3 deterministic executor.
+    # Regular tool calls -> route to Node 3 deterministic executor (intra-turn CoT preserved when active).
     if normalized_calls:
         return {
             "investigator_messages": msgs,
@@ -1903,7 +1990,7 @@ def run_investigator_step(
         assistant_text=resp_content,
     )
     return {
-        "investigator_messages": msgs,
+        "investigator_messages": strip_reasoning_content_from_messages(msgs),
         "investigator_steps": next_steps,
         "llm_calls_count": next_llm_calls,
         "investigator_llm_calls": next_inv_llm_calls,
@@ -1931,4 +2018,5 @@ __all__ = [
     "record_sql_batch_round",
     "record_sql_error_state",
     "run_investigator_step",
+    "strip_reasoning_content_from_messages",
 ]
