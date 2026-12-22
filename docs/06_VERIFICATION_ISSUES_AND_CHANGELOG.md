@@ -1556,4 +1556,15 @@
   1. **新增 `OPT-16`（`<2ms` `CRNTI` 时空并发度 0-LLM 预画像 + `UDT vs CDT` 双向交叉核验 + `treat_crntis_as_single_ue` 串联开关）**：
      - `v70_intake` 元数据快照自动计算多 `crnti` 活跃时间窗重叠率并区分 `SEQUENTIAL_HANDOFF_SINGLE_UE`（真 UDT 切换接力）、`CONCURRENT_MULTI_UE`（真 CDT 多终端同帧并发）与 `DOMINANT_UE_WITH_BACKGROUND`；
      - 补齐简写 `UDT / 单用户拉网` 词表并执行“文本声明 × 数据拓扑”交叉对齐：**真 UDT** 首步开启 `treat_crntis_as_single_ue=True` 全局串联检测跨 `crnti` 切换跳变（0 误拆、0 误弹 HITL）；**真 CDT 被误称 UDT** 时严禁强行合并伪造瞬移锯齿，直接按独立 `crnti` 分组呈现并置顶 `REFUTED` 前提纠偏（超大并发 CDT 触发 HITL 澄清），同步纳入 `Gate C` 对偶验收红线。
-  2. **`V-76` 四项设计议题拍板与两项物理边界补丁（附录 B）**：锁定 `propose_conclusion` 草稿必填 + 最新未折叠步单份 `active_claims_digest`、`v_focus_cohort` `<1ms EXPLAIN` 真实绑定校验与受控初始化/缩窄、`Authoritative Cohort Precedence` 区分“同排行门槛收紧”与“单实体下钻”防误杀 + 匿名小样本 `boundaries`、`per-AMBR` `O(D)` 批量 SQL 与 `exclude_defaults=True` 紧凑落盘、双独立数据集挂载视图层 L2 `radio_slot` 周期校准及 Redline B `lu == ""` 离散量词/比例派生列白名单。
+  2. **`V-76` 四项设计议题拍板与两项物理边界补丁（附录 B）**：锁定 `propose_conclusion` 草稿必填 + 最新未折叠步单份 `active_claims_digest`、`v_focus_cohort` `<1ms EXPLAIN` 真实绑定校验与受控初始化/缩窄、`Authoritative Cohort Precedence` 区分“同排行门槛收紧”与“单实体下钻”防误杀 + 匿名小样本 `boundaries`、`per-AMBR` `O(D)` 批量 SQL 与 `exclude_defaults=True` 紧凑落盘、双独立数据集挂载视图层 L2 `radio_slot` 周期校准及 Redline B `lu == ""` 离散量词/比例派生列白名单（已由 `4c9bf86` 落地四轨核心修复）。
+
+---
+
+### V-77（物理角色基线定稿）：基带“三级（小区/用户/资源）× 四类（开关/参数/双态状态/四类测量）”角色体系、`VALIDITY_STATE` 门控与 `OPT-17` 轮发重算锚定规范
+
+- **对齐资产**：已同步落地 [`_concepts.yaml`](../knowledge_assets/field_catalog/_concepts.yaml)、[`signal_chain_ontology.yaml`](../knowledge_assets/field_catalog/signal_chain_ontology.yaml)、[`l1_srs/README.md`](../knowledge_assets/field_catalog/l1_srs/README.md)（新增 2.2b 决策树总表与五大铁律）及 [`docs/13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md)（新增 `OPT-17` 与 `Gate E` 核验线）：
+  1. **确立基带控制块“三级 × 四类”统一分类树**：按 **小区级（`cell`）**、**用户级（`ue` 及空间流子维 `stream`）**、**资源级（`resource` 及波束/阵面/频域子维 `beam/antenna/rb`）** + **第 0 层记录/报文头** 规范全部字段归属；新增第 17 类物理角色 **`VALIDITY_STATE`（数据有效性与 Port DTX 前置门控状态）**，与特性生效输出标志 `FEATURE_FLAG` 彻底解耦。
+  2. **锁定两条基带落盘与轮发视图聚合铁律（`OPT-17`）**：
+     - **用户级/空间流级重算行锚定**：未凑齐全部端口/频段重算的其余 `resource` 行填无效值并在视图层过滤为 `NULL`，`v_l1_ue_sounding_round` 统一以 **`instBfSinrGain[0] IS NOT NULL`（即过滤后 `bfgain` 有有效值）** 定位重算有效行（替代原 `ARG_MIN` 取首行旧值与 `rf_p50` 淹没新重算值）；
+     - **资源级 DTX 实测低值前置门控**：`resourceDtxStatus = 1 (DTX)` 时同行资源级瞬时测量填实测底噪低值而非固定哨兵，由 `VALIDITY_STATE` 驱动轮发视图与探针单独统计 `dtx_resource_cnt / dtx_ratio` 并在计算有效信道 `usrRsrp_round_dbm / usrRsrp_res_spread_db` 时前置隔离 DTX 行；同步明确 `v1.yaml` 三项纠偏（`preSinr` `resource->ue` 滤波、`preSinrUeCurr` `ue->resource` 瞬时、`postSinrPerUe` `UNMAPPED->stream/SINR` 及 `resourceDtxStatus->VALIDITY_STATE`）。
+

@@ -44,9 +44,10 @@ physical_roles:
   PROPAGATION_DELAY: 传播时延 / 距离指示（如 TA；定点量纲 scale 由 Code Agent 结合基带源码核实补齐）
   CHANNEL_DISPERSION: 信道时延扩展 / 多径 / 多普勒色散特征（定点量纲 scale 由 Code Agent 结合基带源码核实补齐）
   BF_GAIN: 波束赋形增益及其分子/分母
-  FEATURE_SWITCH: 特性配置开关（小区级或用户级静态/半静态配置）
-  FEATURE_FLAG: 特性实际生效标志 / 状态标志（用于非零占比与三值归因）
-  THRESHOLD: 特性触发或保护门限
+  FEATURE_SWITCH: 特性配置开关（小区级、用户级或资源级静态/半静态控制开关）
+  FEATURE_FLAG: 特性实际生效标志 / 算法运行态输出标志（如用户级 SPF 生效状态，测量有效前提下的下游果）
+  VALIDITY_STATE: 数据有效性与 DTX 门控状态（如小区有效/无效状态、资源/Port 级 DTX 状态；DTX 时同行瞬时测量填实测低值，需前置门控隔离）
+  THRESHOLD: 特性触发、切换或保护门限参数
   DIAGNOSTIC_ARRAY: 高维天线/波束/频域/PDP 数组（表头按最大规格展开、有效列填值、尾部留空，折叠为 LIST 存入附表）
 
 # 3. 第一性原理因果预期表（推导结果在报告中标记为 principle_inference，不替代源码精确公式）

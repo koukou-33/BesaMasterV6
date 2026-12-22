@@ -59,7 +59,28 @@ int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64 | float32 | floa
 - 必须使用小写精确拼写（例如写 `uint16` 而非 `UINT16`/`unsigned short`，写 `float32` 而非 `float`）；
 - `array_families` 中的每个数组族**必须显式声明 `dtype`**；当 `status` 为 `CODE_VERIFIED` 或 `VERIFIED` 时，数组族 `dtype` **严禁为 `unknown`**。
 
-### 2.3 `data_level` 合法白名单（共 10 个，直接驱动 `v7.1` 多物理粒度防稀释视图）
+### 2.2b 基带控制块“三级 × 四类”物理角色对号入座总表（人工补典与 Code Agent 刷源码首选决策树）
+
+在判定任一基带 SRS 字段的 `data_level` 与 `physical_role` 时，严格按基带真实上下文归属（**小区级 Cell Context / 用户级 UE Context / 资源级 Resource Context** + **第 0 层记录坐标与报文头**）对号入座，并遵守两条基带落盘物理铁律：
+1. **用户级/空间流级重算更新铁律**：同一个用户在多端口/多频段轮发（如 `1T4R` 打出 4 条 `resource` 记录）时，**用户级滤波测量（`2c`）、空间四流测量（`2d`：`bfgain/postSinr/rho`）与重算状态只在凑齐全部端口/频段触发重算的那一行更新，其余未重算行填无效值过滤（在 `sentinels` 登记后置 `NULL`）**；引擎统一以 **`instBfSinrGain[0] IS NOT NULL`（即过滤无效值后 `bfgain` 有值）** 作为该轮发重算有效行的唯一判据。
+2. **资源级 DTX 实测低值门控铁律**：当资源/Port 处于 DTX 状态（如 `resourceDtxStatus = 1`）时，同行的资源级瞬时测量（`3c-ii`：如 `usrRsrp`、`preSinrUeCurr`）**填的是实测底噪低值而非无效哨兵**；因此必须将 `1c / 3b` 有效性/DTX 状态归入 **`VALIDITY_STATE`**（与 `2b` 特性生效结果 `FEATURE_FLAG` 严格区分），驱动视图前置隔离 DTX 行防 `30+ dB` 假衰落极差。
+
+| 基带层级 | 细分功能分类 | 字典 `data_level` | 字典 `physical_role` | 典型代表字段与引擎聚合/门控行为 |
+| :--- | :--- | :--- | :--- | :--- |
+| **0. 记录与报文头** | 时间/帧号/主键/TLV长度 | `record` / `cell` / `ue` | `TIME_COORD` / `IDENTITY` | `uwTime`, `frmNum`, `ueSymPos`, `crnti`, `uwLenth`（非物理，从变点归因中强制剔除） |
+| **1. 小区级**<br>*(全小区基本一致)* | **1a. 开关** | `cell` | `FEATURE_SWITCH` | `srsSpfSwitch`（$t_0$ 主动改参审计） |
+| | **1b. 参数（生效/切换门限、阈值）** | `cell` | `THRESHOLD` / `FREQ_RESOURCE` | `spfPreSinrThd`, `spfPreSinr3D4DThd`（门限比对与改参审计） |
+| | **1c. 状态（有效/无效）** | `cell` | `VALIDITY_STATE` | 小区有效/无效前置门控状态 |
+| **2. 用户级**<br>*(同用户跨 resource 一致或仅在凑齐重算行更新)* | **2a. 开关与用户参数** | `ue` | `FEATURE_SWITCH` / `LAYER_COUNT` / `TERMINAL_CAPABILITY` | `codeUsrSpfSw`, `ueLayerNum`, `ueAntSwitch`（相同时间不同 `resource` 一致，按轮发去重） |
+| | **2b. 状态（用户特性生效状态）** | `ue` | `FEATURE_FLAG` | `codeUsrSpfFlag`, `spfModelType`（被动算法运行结果，按轮发重算有效行去重统计生效率） |
+| | **2c. 用户级滤波测量数据** | `ue` | `SINR` / `SIGNAL_POWER` / `INTERFERENCE_NOISE` | **滤波 `preSinr`**、`userLevelRsrp`、`userLevelNi`（`notes` 标 `[FILTERED]`；未重算行无效值置 `NULL`，轮发视图锚定 `bfgain` 非空重算行） |
+| | **2d. 空间流级测量数据** | `stream` *(隶属 `ue`)* | `BF_GAIN` / `SINR` / `CHANNEL_DISPERSION` | 四流 **`instBfSinrGain[0..3]`**、**`postSinrPerUe[0..3]`**、**`cheReliaRho[0..3]`**（只在凑齐全部端口重算那一个频段位置更新，其余行无效值置 `NULL`） |
+| **3. 资源级**<br>*(各 resource/port 独立实时取值)* | **3a. 开关与资源参数** | `resource` | `FEATURE_SWITCH` / `FREQ_RESOURCE` | 资源控制开关、`srsPeriod`、`freqUserRbNum`、`freqUserRbStart`、`ktcIdx` |
+| | **3b. 状态（如 Port 级 DTX 状态）** | `resource` | `VALIDITY_STATE` | **`resourceDtxStatus`**（`0=正常, 1=DTX`；DTX 时同行瞬时测量填实测低值，作为前置门控隔离 DTX 行并单独统计 DTX 率） |
+| | **3c-i. 站级/波束级/通道级测量** | `beam` / `antenna` / `rb` | `SIGNAL_POWER` / `INTERFERENCE_NOISE` / `DIAGNOSTIC_ARRAY` | 波束级 `rsrp`/波束级 `ni`、通道 `isRsrp[0..63]`、频域 `freqAntNi`、前级 `bfDagc` |
+| | **3c-ii. 资源级瞬时测量数据** | `resource` | `SIGNAL_POWER` / `INTERFERENCE_NOISE` / `SINR` / `PROPAGATION_DELAY` | 单资源 **`usrRsrp`**、**`srsUeNiDb`**、**瞬时 `preSinrUeCurr`**、**`taValue`**（`notes` 标 `[INSTANTANEOUS]`；严禁跨 `resourceId` 简单平均抹平，结合 `resourceDtxStatus=0` 抓单路掉底） |
+
+### 2.3 `data_level` 合法白名单（共 10 个，直接驱动多物理粒度防稀释视图）
 
 对齐 `schemas.DataLevel`：
 
@@ -67,50 +88,51 @@ int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64 | float32 | floa
 cell | ue | resource | stream | antenna | beam | rb | pdp | record | unknown
 ```
 
-| 取值 | 典型归属对象 | `v7.1` 多粒度引擎消费行为 |
+| 取值 | 典型归属对象 | 多粒度引擎消费行为 |
 | :--- | :--- | :--- |
-| `cell` | 小区级配置/开关/门限/硬件形态（如 `logicCellId`、`rxAntNum`、`srsSpfSwitch`、`spfPreSinrThd`） | 轮发级去重；小区级半静态开关参与 $t_0$ 参数翻转审计 |
-| `ue` | 终端/连接级属性、用户级综合指标与特性开关/标志（如 `crnti`、`ueLayerNum`、`codeUsrSpfFlag`、`userLevelRsrp`） | 在 `v_l1_ue_sounding_round` 按轮发周期归一去重（消除 `1T4R` 4行/轮 vs `2T4R` 2行/轮权重膨胀） |
-| `resource` | 单次 SRS 轮发资源级测量量（如 `taValue`、`srsMaxTmDelay`、`usrRsrp`、`srsUeNiDb`、`preSinr`、`freqUserRbNum`） | 在 `v_l1_srs_resource` 按 `resourceId` 保留明细，并在轮发视图自动计算跨 Resource 极差（防全局均值稀释单路掉底） |
-| `stream` | 分流/分端口级短数组或指标（如 `instBfSinrGain[0..3]`、`postSinrPerUe[0..3]`、`cheReliaRho[0..3]`、`portFreqRsrpUser[0..3]`） | 动态识别全部活跃流维数 `[0..K-1]`，监控高阶流短板与流间极差 |
+| `cell` | 小区级开关/参数门限/有效性状态/硬件形态（如 `logicCellId`、`rxAntNum`、`srsSpfSwitch`、`spfPreSinrThd`） | 轮发级去重；小区级半静态开关/门限参与 $t_0$ 参数翻转审计 |
+| `ue` | 用户级开关/参数、特性生效状态与**用户级滤波测量**（如 `crnti`、`ueLayerNum`、`codeUsrSpfSw`、`codeUsrSpfFlag`、**滤波 `preSinr`**、`userLevelRsrp`） | 未重算行无效值置 `NULL`；在 `v_l1_ue_sounding_round` 锚定 `instBfSinrGain[0] IS NOT NULL` 重算有效行去重（消除 `1T4R` 4行 vs `2T4R` 2行膨胀与旧值滞后） |
+| `resource` | 单次 SRS 资源级开关/配置参数、Port 级 DTX 状态与**资源级瞬时测量**（如 `resourceDtxStatus`、`taValue`、`usrRsrp`、`srsUeNiDb`、**瞬时 `preSinrUeCurr`**、`freqUserRbNum`、`srsPeriod`） | 在 `v_l1_srs_resource` 按 `resourceId` 保留明细；轮发视图结合 `VALIDITY_STATE`（非 DTX 门控）计算跨 Resource 极差防稀释 |
+| `stream` | **隶属用户级**的空间四流短数组或指标（如 `instBfSinrGain[0..3]`、`postSinrPerUe[0..3]`、`cheReliaRho[0..3]`） | 仅在凑齐全部端口重算位置有有效值（其余行无效值置 `NULL`）；动态识别活跃流 `[0..K-1]`，监控高阶流短板与流间极差 |
 | `antenna` | 分接收天线通道级数组（如 `isRsrp[0..255]`、`freqAntNi`） | 按 `rxAntNum` 动态截断有效通道，用于阵面一致性与前级通道排查 |
-| `beam` | 分波束级数组（如波束关断位图、波束权重） | 折叠存储于 `v_l1_srs_arrays` 按需流式统计 |
+| `beam` | 站级/分波束级测量数组（如波束级 RSRP、波束级 NI、波束权重） | 折叠存储于 `v_l1_srs_arrays` 按需流式统计波束偏斜 |
 | `rb` | 分 RB / 子带级频域数组 | 频域子带干扰偏斜分析 |
 | `pdp` | 时延功率谱抽头级数组（如 `taPdp[0..895]`） | 按 `pdpLen` 截断有效抽头 |
 | `record` | 单条跟踪记录级时间坐标、TLV 封装头/长度及任务级计数（如 `uwTtiCnt1`、`frmNum`、`symIdx`、`uwLenth`） | 记录级坐标或 TLV 报文元数据 |
 | `unknown` | **仅限未核实的 `UNMAPPED_FIELD` 占位使用**；升级为 `CODE_VERIFIED` / `VERIFIED` 时必须改为具体物理层级 | 未定级占位 |
 
-### 2.4 `physical_role` 合法白名单（共 16 个，对齐 `_concepts.yaml`）
+### 2.4 `physical_role` 合法白名单（共 17 个，对齐 `_concepts.yaml`）
 
 | 分类 | `physical_role` | 语义说明与典型字段 | 下游自动指标提取 (`catalog.py`) |
 | :--- | :--- | :--- | :--- |
-| **无线物理观测指标** | `SIGNAL_POWER` | 有用信号功率（如 `usrRsrp`、`userLevelRsrp`、`portFreqRsrpUser`） | 参与提取 |
-| | `INTERFERENCE_NOISE` | 底噪与干扰功率（如 `srsUeNiDb`、`userLevelNi`） | 参与提取 |
-| | `SINR` | 信干噪比（如 `preSinr`、`preSinrUeCurr`） | 参与提取 |
+| **无线物理测量指标** | `SIGNAL_POWER` | 有用信号功率（如资源级瞬时 `usrRsrp`、波束级 RSRP、用户级滤波 `userLevelRsrp`） | 参与提取 |
+| | `INTERFERENCE_NOISE` | 底噪与干扰功率（如资源级 `srsUeNiDb`、波束级 NI、用户级 `userLevelNi`） | 参与提取 |
+| | `SINR` | 信干噪比（如用户级滤波 `preSinr`、空间流 `postSinrPerUe`、资源级瞬时 `preSinrUeCurr`） | 参与提取 |
 | | `PROPAGATION_DELAY` | 传播时延/定时提前/绝对到达时刻偏移（如 `taValue`） | 参与提取 |
-| | `CHANNEL_DISPERSION` | 信道色散、多径末径/时延扩展、多普勒、莱斯 K 因子（如 `srsMaxTmDelay`、`kFactor`、`userDopplerLevel`） | 参与提取 |
-| | `BF_GAIN` | 波束赋形增益及其分子/分母 | 概念本体合法角色 |
-| **能力与特性状态** | `LAYER_COUNT` | 空间流数配置（如 `ueLayerNum`，注意区分终端能力 vs 调度 Rank） | 参与提取 |
-| | `TERMINAL_CAPABILITY` | 终端收发/选发能力（如 `selLayerNum`） | 参与提取 |
-| | `FEATURE_SWITCH` | **特性静态/半静态配置开关**（源自 RRC/OAM/配置下发，如 `srsSpfSwitch`、`codeUsrSpfSw`） | 参与提取 + **$t_0$ 主动参数变更审计** |
-| | `FEATURE_FLAG` | **特性实际生效标志/运行态离散状态**（算法实时计算输出，如 `codeUsrSpfFlag`、`resourceDtxStatus`） | 参与提取 + **运行态被动越限结果** |
-| | `THRESHOLD` | 特性触发或保护门限（如 `spfPreSinrThd`、`spfPreSinr3D4DThd`） | 参与提取 + **$t_0$ 门限配置变更审计** |
-| **频域资源** | `FREQ_RESOURCE` | BWP、RB 起始/带宽、资源 ID、梳齿（仅 `freqUserRbNum`/`freqUserRbStart` 参与默认指标提取，其余仅作分组/条件坐标） | 仅白名单列参与 |
-| **非物理标识/坐标** | `TIME_COORD` | 墙钟、帧/子帧/时隙/符号及内部更新时间戳（如 `uwTtiCnt1`、`frmNum`、`bfUpdataTime`、`tlv2_slot`） | **强制屏蔽** |
-| | `IDENTITY` | 小区/终端/芯片内部 ID、TLV 封装元信息与非物理软件计数（如 `crnti`、`chipUeId`、`uwLenth`、`tlv*_len`） | **强制屏蔽** |
-| | `SERVING_STATE` | 服务/协作态标志（如 `compFlag`） | **强制屏蔽** |
-| **高维数组** | `DIAGNOSTIC_ARRAY` | 折叠存储于 `l1_srs_arrays` 的高维天线/波束/频域/PDP/前级 DAGC 数组（如 `isRsrp`、`taPdp`、`bfDagc`、`dfmIfDagc`） | 数组族专用 |
+| | `CHANNEL_DISPERSION` | 信道相关性/色散、多径时延扩展、多普勒、莱斯 K 因子（如空间流 `cheReliaRho`、`srsMaxTmDelay`、`kFactor`） | 参与提取 |
+| | `BF_GAIN` | 用户级空间流波束赋形增益及其分子/分母（如 `instBfSinrGain[0..3]`） | 概念本体合法角色 |
+| **开关、参数与双态状态** | `FEATURE_SWITCH` | **三级静态/半静态控制开关**（小区级 `srsSpfSwitch`、用户级 `codeUsrSpfSw`、资源级控制开关） | 参与提取 + **$t_0$ 主动参数变更审计** |
+| | `THRESHOLD` | **门限与阈值参数**（如生效门限 `spfPreSinrThd`、切换门限 `spfPreSinr3D4DThd`） | 参与提取 + **$t_0$ 门限配置变更审计** |
+| | `VALIDITY_STATE` | **数据有效性与 DTX 前置门控状态**（如小区有效/无效状态、资源 Port 级 `resourceDtxStatus`；DTX 时同行瞬时测量为实测底噪低值，需前置门控隔离） | 参与提取 + **前置有效性/DTX 门控** |
+| | `FEATURE_FLAG` | **特性实际生效状态/算法输出标志**（测量有效前提下的下游输出，如用户级 `codeUsrSpfFlag`） | 参与提取 + **运行态被动越限结果** |
+| | `LAYER_COUNT` | 用户级空间流数配置参数（如 `ueLayerNum`，注意区分终端能力 vs 调度 Rank） | 参与提取 |
+| | `TERMINAL_CAPABILITY` | 用户级终端收发/轮发能力参数（如 `selLayerNum`、`ueAntSwitch`） | 参与提取 |
+| **时频与周期资源参数** | `FREQ_RESOURCE` | 资源级/用户级轮发周期 `srsPeriod`、BWP、RB 起始/带宽 `freqUserRbNum`、梳齿 `ktcIdx` | 白名单列参与 + **$t_0$ 资源配置审计** |
+| **非物理标识/坐标** | `TIME_COORD` | 墙钟、帧/子帧/时隙/符号及内部更新时间戳（如 `uwTtiCnt1`、`frmNum`、`ueSymPos`、`bfUpdataTime`） | **强制屏蔽** |
+| | `IDENTITY` | 小区/终端/资源/轮次 ID、TLV 封装元信息与软件计数（如 `crnti`、`sounding_round_id`、`uwLenth`、`tlv*_len`） | **强制屏蔽** |
+| | `SERVING_STATE` | 服务/协作态归属标志（如 `compFlag`） | **强制屏蔽** |
+| **高维数组** | `DIAGNOSTIC_ARRAY` | 折叠存储于 `l1_srs_arrays` 的高维天线通道/波束/频域/PDP/前级 DAGC 数组（如 `isRsrp`、`taPdp`、`bfDagc`、`dfmIfDagc`） | 数组族专用 |
 
-### 2.5 `sentinels` 哨兵规范（对齐 `v1.yaml` `sentinel_policy` 与 `v7.1` 自动准入契约）
+### 2.5 `sentinels` 哨兵规范（对齐 `v1.yaml` `sentinel_policy` 与未重算行无效值过滤契约）
 
 - **`kind` 合法 3 枚举**（严禁杜撰 `UNMEASURED`、`OVERFLOW`、`DISABLED` 等非法枚举）：
-  - `UNMEASURABLE`：测量失败、低信噪比、DTX 或定时估计算法无法输出有效结果（进入散点图顶层 `✕` 哨兵通道并计入特殊点占比）；
-  - `INVALID_INIT`：硬件寄存器或 C 结构体 `memset`/默认初始化未写入的占位值（如 `0x7FFF`、`0x8000`、`0xFFFF`）；
-  - `NOT_APPLICABLE`：当前特性未开启、模式不适用或分支跳过时填充的固定值。
-- **`source`、`code_ref` 与 `v7.1` 运行时准入规则**：
+  - `UNMEASURABLE`：测量失败、低信噪比或定时估计算法无法输出有效结果（进入散点图顶层 `✕` 哨兵通道并计入特殊点占比；注意 `resourceDtxStatus=1` 时若瞬时测量填实测低值，靠 `VALIDITY_STATE` 门控而非固定哨兵值）；
+  - `INVALID_INIT`：硬件寄存器、C 结构体默认初始化或**多端口轮发未凑齐重算行填充的无效占位值**（如 `0x7FFF`、`0x8000`、`0xFFFF` 等）；
+  - `NOT_APPLICABLE`：当前特性未开启、未到达重算频段位置、模式不适用或分支跳过时填充的固定无效值。
+- **`source`、`code_ref` 与运行时准入规则**：
   - 四级优先级：`SESSION_EXCLUDE_VALUES` > `HUMAN` > `CODE_AGENT` > `AUTO_HEURISTIC_UNMAPPED_ONLY`；
-  - Code Agent 新增哨兵**必须填写 `source: CODE_AGENT`、`verified: false` 以及非空源码位置 `code_ref`**（严禁触碰已有 `source: HUMAN` 条目）；
-  - **`v7.1` 自动生效机制**：只要 `source: CODE_AGENT` 条目具备合法 `code_ref`，[`KnowledgeCatalog.get_sentinels_map`](../../../src/srs_agent/knowledge/catalog.py) 在构建 `v_*_valid` 视图时**默认自动将其置为 `NULL`**（无需人工逐条手改 4,000 列的 `verified: true` 即可在生产环境生效；专家复核后升级 `verified: true` 锁定权威基线）；
+  - Code Agent 新增哨兵**必须填写 `source: CODE_AGENT`、`verified: false` 以及非空源码位置 `code_ref`**（严禁触碰已有 `source: HUMAN` 条目及任何 `status: VERIFIED` 人工权威字段的核心语义属性）；
+  - **自动生效机制**：只要 `source: CODE_AGENT` 条目具备合法 `code_ref`，[`KnowledgeCatalog.get_sentinels_map`](../../../src/srs_agent/knowledge/catalog.py) 在构建 `v_*_valid` 视图时**默认自动将其置为 `NULL`**（确保未凑齐重算的 3 行自动变为 `NULL`，仅凑齐重算行的 `instBfSinrGain[0]` 保留有效非空值）；
   - **原始值铁律**：`sentinels.value` **必须填写 CSV 中的原始未缩放数值**（如 `32767`、`65535`、`-32768`），视图引擎严格先对原始值匹配哨兵置 `NULL`，然后再乘 `scale`。
 
 ### 2.6 字段完整属性速查表
@@ -120,38 +142,42 @@ cell | ue | resource | stream | antenna | beam | rb | pdp | record | unknown
 | `status` | 必填 | `UNMAPPED_FIELD` / `CODE_VERIFIED` / `VERIFIED` |
 | `tlv_segment` | 必填 | 保留原值（`tlv0`/`tlv1`/`tlv2`/`tlv3`），切勿改动 |
 | `dtype` | 必填 | 13 个合法类型之一（`CODE_VERIFIED` / `VERIFIED` 时数组族 `dtype` 不能为 `unknown`） |
-| `physical_role` | 核实后必填 | 16 个 `_concepts.yaml` 合法角色之一（`CODE_VERIFIED` 与 `VERIFIED` 均强校验） |
-| `data_level` | 必填 | 10 个 `DataLevel` 合法枚举之一（核实后禁止留 `unknown`） |
+| `physical_role` | 核实后必填 | 17 个 `_concepts.yaml` 合法角色之一（`CODE_VERIFIED` 与 `VERIFIED` 均强校验） |
+| `data_level` | 必填 | 10 个 `DataLevel` 合法枚举之一（核实后禁止留 `unknown`；特别注意区分用户级滤波 `ue` 与资源级瞬时 `resource`） |
 | `zh_name` | 核实后必填 | 精准中文名；`UNMAPPED_FIELD` 占位为 `TBD` |
-| `unit` | 核实后必填 | 物理单位（如 `dBm`/`dB`/`Ts`/`ns`/`us`/`rb`/`count`/`flag`/`enum`/`id`/`bytes`/`bitmap`）；未知暂填 `raw` |
-| `scale` | 核实后必填 | 原始值到 `unit` 的线性换算系数（**`v7.1` `v_*_valid` 视图将自动乘此系数**；若 CSV 导出已为物理值**必须填 `1.0`**，严禁二次缩放） |
+| `unit` | 核实后必填 | 物理单位（如 `dBm`/`dB`/`Ts`/`ns`/`us`/`rb`/`slot`/`count`/`flag`/`enum`/`id`/`bytes`/`bitmap`）；未知暂填 `raw` |
+| `scale` | 核实后必填 | 原始值到 `unit` 的线性换算系数（`v_*_valid` 视图自动乘此系数；若 CSV 导出已为物理值**必须填 `1.0`**，严禁二次缩放） |
 | `offset` | 偏置定标按需 | 可选零点偏移（默认 `0.0`，换算式 `physical = (raw + offset) * scale`） |
 | `aliases` | 建议填写 | 观测指标填精准工程缩写/中文俗称；**非物理/内部元数据列一律填 `[]`** |
-| `code_ref` | Code Agent 必填 | 基带源码精确位置，格式 `"path/to/file.c:L123 (memberName)"` |
-| `notes` | Code Agent 必填 | **复数键名**；物理量须按第 4 节 4 段式模板填写，非物理列须以 `[NON_PHYSICAL_METADATA]` 标明 |
-| `sentinels` | 必填（无则 `[]`） | 哨兵对象列表，**`value` 必须为 CSV 原始未缩放值**，含 `kind`、`meaning`、`source`、`code_ref`、`verified` |
+| `code_ref` | Code Agent 必填 | 基带源码精确位置，格式 `"path/to/file.c:L123 (memberName)"`（人工 `VERIFIED` 允许 `null`） |
+| `notes` | Code Agent 必填 | **复数键名**；物理量须按第 4 节模板写明滤波 `[FILTERED]` / 瞬时 `[INSTANTANEOUS]` 及重算更新条件，非物理列须以 `[NON_PHYSICAL_METADATA]` 标明 |
+| `sentinels` | 必填（无则 `[]`） | 哨兵对象列表，**`value` 必须为 CSV 原始未缩放值**（含未凑齐重算行的无效占位值），含 `kind`、`meaning`、`source` |
 | `valid_range` | 物理量推荐 | `[min, max]` 换算为目标物理 `unit` 后的正常有效范围 |
 | `extreme_bounds` | 关键物理量推荐 | `{low: ..., high: ...}`（目标物理 `unit` 口径），驱动散点图极端值 `◇` 分级通道 |
 | `allowed_values` | 离散/开关推荐 | 合法枚举集合，如 `[0, 1]`、`[1, 2, 4, 8]` |
 | `linear_power_mean` | dBm 功率类必填 | `true` 表示聚合时先转线性毫瓦域求均值再转回 dBm（同时触发 SQL AST 拦截裸 `AVG()`） |
 | `never_drop` | 关键控制列按需 | `true` 防止 ETL 裁剪关键坐标或有效长度约束列（如 `rxAntNum`、`ueLayerNum`） |
-| `cell_continuity_fill` | 小区级配置按需 | 小区半静态开关/门限可为 `true`；用户瞬时生效标志（如 `codeUsrSpfFlag`）**必须为 `false`** |
+| `cell_continuity_fill` | 小区级配置按需 | 小区半静态开关/门限可为 `true`；用户/资源运行态标志（如 `codeUsrSpfFlag`、`resourceDtxStatus`）**必须为 `false`** |
 | `feature_tags` | 特性相关按需 | 关联特性标签列表，如 `[SPF]` |
 
-### 2.7 `v7.1` 分段因果引擎专项对齐四大铁律（外部 Code Agent 刷源码必查）
+### 2.7 分段因果引擎专项对齐五大铁律（人工补典与外部 Code Agent 刷源码必查）
 
-1. **严禁混淆 `FEATURE_SWITCH` 与 `FEATURE_FLAG`（直接决定“参数变更 vs 信道越限”归因正误）**：
-   - 必须顺着 C 结构体成员往上追赋值来源：只有源自 **OAM / RRC / 小区或终端半静态配置结构体**的开关才允许标 `FEATURE_SWITCH`（门限标 `THRESHOLD`）；
-   - 凡是在 L1 周期/TTI 算法函数内**根据 SINR、RSRP、RB 数、相关性或 DTX 条件动态计算赋值**的标志位（如 `codeUsrSpfFlag`、`postSinrIrcFlag`、`bfGainAlgInd`、`resourceDtxStatus`），**一律标为 `FEATURE_FLAG` 且 `cell_continuity_fill: false`**。若误标为 `FEATURE_SWITCH`，下游诊断会把信道恶化导致的算法回退误判为“后台修改了开关参数”！
-2. **核对 CSV 导出序列化代码，严防 `scale` 二次缩放**：
+1. **三态严格二分：主动开关 `FEATURE_SWITCH` vs 被动特性结果 `FEATURE_FLAG` vs 有效性/DTX 门控 `VALIDITY_STATE`**：
+   - 源自 **OAM / RRC / 半静态配置结构体**的控制开关标 `FEATURE_SWITCH`（门限参数标 `THRESHOLD`，周期/带宽配置参数标 `FREQ_RESOURCE`）；
+   - 源自 L1 测量正常前提下算法输出的**特性生效状态**（如 `codeUsrSpfFlag`、`postSinrIrcFlag`、`bfGainAlgInd`）标 `FEATURE_FLAG`；
+   - 源自小区/资源/Port **数据有效性与 DTX 检出状态**（如 `resourceDtxStatus`：DTX 时同行瞬时测量填实测底噪低值）**必须标 `VALIDITY_STATE`**，驱动下游前置隔离无效/DTX 行，杜绝误诊为空口深衰落。
+2. **严格区分“用户级重算滤波/空间流列（`ue` / `stream`）”与“资源级逐行瞬时列（`resource`）”**：
+   - 核查 C 源码更新时机：凡只在**凑齐全部发射端口/跳频子带位置触发重算**时才更新、其余 `resource` 行填无效值的字段（如滤波 `preSinr`、四流 `instBfSinrGain[0..3]`、`postSinrPerUe[0..3]`、`cheReliaRho[0..3]`），`data_level` 必须标 `ue` 或 `stream`，并务必把未更新行填充的无效值录入 `sentinels`（使引擎通过 `instBfSinrGain[0] IS NOT NULL` 精准锚定重算行）；
+   - 凡每次单 `resource` 到达即实时测量的字段（如 `usrRsrp`、`srsUeNiDb`、瞬时 `preSinrUeCurr`、`taValue`），`data_level` 必须标 `resource`（或波束/通道子维 `beam`/`antenna`/`rb`）。
+3. **核对 CSV 导出序列化代码，严防 `scale` 二次缩放**：
    - 填 `scale` 前必须同时查看① C 打点结构体定标注释（如 Q6/Q8/Q15）与② CHR/CSV 解析导出工具代码（或核对 3 个真实 CSV 非空样本值）：
    - 若导出 CSV 时已除以 `64.0 / 256.0` 转为浮点物理值，**必须填 `scale: 1.0`**；仅当 CSV 中落盘的确实是原始定点整数（如 `cheReliaRho` 落盘 `0..32767`、`usSrsMaxTmDelay` 落盘 Q6 整数）时，才填写对应缩放系数 `scale`（如 `0.0000305185`、`0.015625`）。
-3. **基带前级接口诊断列（DAGC / MARP / DFM 相关列）专项核实要求**：
+4. **基带前级接口诊断列（DAGC / MARP / DFM 相关列）专项核实要求**：
    - 对 SRS TLV 中采集的前级数字前端/自动增益/校准相关列（如标量/短数组 `almnetBaseDagc`、`dagcAndHisCheFilterFlag`、`dbgAgcGain`，及 `array_families` 中的 `bfDagc`、`dfmIfDagc`）：
      - 核实源码写明其前级输入模块（如 MARP/DFM 接口增益字）、每个数组下标对应的物理对象（天线通道 / 波束 / 时隙 / 频段）及异常跳变/饱和截幅含义写入 4 段式 `notes`；
      - 严格区分**前级增益数据列**与**报文打包长度列**（如 `dfmIfdagcLen` 必须按第 3.1 节标为 `IDENTITY` + `[NON_PHYSICAL_METADATA / TLV_META]`，严禁混为增益物理量）。
-4. **支持标量 `fields` 与数组族 `array_families` 双通道补丁**：
-   - `apply_field_catalog_patch` 在 `v7.1` 同时支持更新 `fields` 与 `array_families`；补全 `array_families` 时务必核实 `dtype != unknown` 并在 `notes` 中写明动态有效长度控制列（如 `rxAntNum`、`ueLayerNum`、`pdpLen`、`dfmIfdagcLen`）。
+5. **支持标量 `fields` 与数组族 `array_families` 双通道补丁（人工 `VERIFIED` 严禁覆盖）**：
+   - `apply_field_catalog_patch` 同时支持更新 `fields` 与 `array_families`（对专家人工录入的 `status: VERIFIED` 字段执行顶层防覆盖硬锁）；补全 `array_families` 时务必核实 `dtype != unknown` 并在 `notes` 中写明动态有效长度控制列（如 `rxAntNum`、`ueLayerNum`、`pdpLen`、`dfmIfdagcLen`）。
 
 ---
 

@@ -30,10 +30,11 @@ causal_roles:
     is_active_cause: true
 
   RUNTIME_PASSIVE_FLAG:
-    zh_name: 运行态被动标志
-    description: 基带算法根据实时信道测量与门限比对输出的被动结果标志；主开关零翻转时为信道越限的下游果，严禁当成后台关开关
+    zh_name: 运行态被动标志与有效性/DTX门控状态
+    description: 基带算法根据实时信道测量输出的被动结果标志（FEATURE_FLAG）及前置数据有效性/Port DTX 门控状态（VALIDITY_STATE）；主开关零翻转时为信道越限或终端静默的下游状态，严禁当成后台关开关
     bound_physical_roles:
       - FEATURE_FLAG
+      - VALIDITY_STATE
     col_hints:
       - codeUsrSpfFlag
       - spfModelType
@@ -56,6 +57,7 @@ causal_roles:
       - isRsrp
       - srsUeNiDb
       - preSinr
+      - preSinrUeCurr
       - cheReliaRho
       - srsMaxTmDelay
       - kFactor
@@ -109,7 +111,7 @@ causal_roles:
 physics_invariants:
   INV-PHY-1:
     title: 同用户多 Resource 共传播环境定律
-    statement: 同小区同频段同轮发周期内同一用户的不同 resourceId 共享外部大尺度路损与宽带外部底噪。若部分 resourceId 独立掉底（如 -120 dBm）而同刻其余 resourceId 功率完好且底噪 NI 平稳，确定性证伪“外界空口传播环境恶化/宽带外部干扰”。
+    statement: 同小区同频段同轮发周期内同一用户的不同 resourceId 共享外部大尺度路损与宽带外部底噪。若部分 resourceId 独立掉底（如 -120 dBm）而同刻其余 resourceId 功率完好且底噪 NI 平稳，须先核查该 resource 的 VALIDITY_STATE（如 resourceDtxStatus=1 Port DTX），确定性证伪“外界空口传播环境恶化/宽带外部干扰”。
     refutes_hypotheses:
       - EXTERNAL_PROPAGATION_ENVIRONMENT
       - WIDEBAND_EXTERNAL_INTERFERENCE
@@ -220,6 +222,12 @@ polarity_and_deadbands:
       min_cliffs_delta: 0.0
       unit: ""
     FEATURE_FLAG:
+      better_direction: NEUTRAL_STATE
+      ab_deadband: 0.0
+      changepoint_deadband: 0.0
+      min_cliffs_delta: 0.0
+      unit: ""
+    VALIDITY_STATE:
       better_direction: NEUTRAL_STATE
       ab_deadband: 0.0
       changepoint_deadband: 0.0
