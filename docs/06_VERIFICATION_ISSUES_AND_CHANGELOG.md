@@ -1466,3 +1466,32 @@
   - Gate 5：`LANGGRAPH_STRICT_MSGPACK=true srs-agent eval-multiturn`：**7/7**（14 核验轮次，`numeric_hallucination_rate=0.0`，`STDERR_BYTES=0`）；
   - Gate 6：`srs-agent eval-holdout --mode mock`：**30/30 Perfect PASS / 30/30 Sabotaged CAUGHT**（`Composite=1.000`，`ZeroHalluc=100.0%`）。
 
+
+---
+
+### V-72：L1+L2 跨层 `ASOF` 对齐、1s 周期突变与 Holdout 回归收口、15 kHz SCS 全链路贯通及工作台图表交互加固（`c435f58`）
+
+- **核心闭环内容**：
+  1. **L1+L2 跨层对齐与联合分析**：`etl_l2_537.py` 跨 SFN-1024 连续解卷 `radio_slot`；`v_segment_window` 升级为 `ts_epoch_ms ASOF LEFT JOIN` 并补齐完整 L1/L2 KPI 与 `role_arm`/`ambr`；`audit_confounders` 支持经 `v_segment_window` 对 L2 目标按时间对齐的 L1 `preSinr` 分层复核；保留 `schErrCode==0x0` 传统口径并新增全量 DRB BLER/HARQ NACK、分 `crnti` `suRank-schRank` 剪刀差及 L1∩L2 严格交集裁剪。
+  2. **探针退化锚点防护与 SQL 时序方向保序**：清理周期/无突变模式下的 `changepoint_wall_hms` 残留并阻止退化锚点污染 `active_contrast_anchor`；`*_spread*` 归入 `LOWER_IS_BETTER` 并支持多 UE 分 `crnti` 变点扫描；`drilldown_and_sql.py` 保序配对同实体 `before -> after` 消除差值方向反转。
+  3. **Verifier 3.0、Synthesizer 与 15 kHz SCS 图表加固**：扩展空口网格与统计常量豁免修复 1s 周期场景高频返修；全链路贯通 `scs_khz`（15/30/60 kHz）、`dual_panel_metrics`、`>=20x` 跨量纲自动双 Y 轴/子图与工作台 `[联合图(AMBR) | 自定义分析图(N)]` 切换器。
+- **门禁实测**：全量离线 `pytest` **421/421 PASS**，`srs-agent validate` PASS，`run_eval` **30/30**，`eval-multiturn` **7/7**，`eval-holdout --mode mock` **30/30 + 30/30**。
+
+
+---
+
+### V-73：架构深度复盘与《`v7.2` 脚手架松绑、去特判与专家级自主深挖优化规格书》（[`docs/13`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md)）基线定稿
+
+- **复盘背景**：基于 `V-59 ~ V-72`（`c435f58`）演进日志与全仓 65,078 行代码审计，明确 **Layer 0 多物理粒度 DuckDB 数据底座、时间-空口精确标定、无损图表双通道与 `v1.yaml` 动态消费管道完全成立**；制约未知问题自主深挖上限的主因在于**上层脚手架在多轮点状热修后演变为“有轨电车铁轨”**（单题后置删改正则、Investigator↔Synthesizer 查写裂脑、Verifier 全文抠无害阿拉伯数字并整篇退化机械表、`inv_steps>=2 and has_chart` 早收口紧箍咒、跨轮缺少通用样本子集视图 `v_focus_cohort` 以及 `l1_srs/v1.yaml` 91.1% 未映射）。
+- **核心架构裁定与规格书基线（详见 [`docs/13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md)）**：
+  1. **六大优化方向（`OPT-01 ~ OPT-15`）**：
+     - **方向一（去考题特判化）**：清理 `OM-01/BT-01/BT-10` 合成器末端删改补丁（`OPT-01`），用通用 `population_scope` 跨层子集契约替代 `_WEAK_FIELD_SUBSET_QUERY_RE`（`OPT-02`），将 `BT-09` 小样本 `REFUTED` 精准绑定至目标分组 `verified_claim_id`（`OPT-03`）；
+     - **方向二（查思写单脑化 & Verifier 靶向减负）**：扩展 `propose_conclusion` 直出结构化因果链与报告草稿实现 1-Pass 零冗余直出（`OPT-04`），重构 `Verifier` 仅核验四类高危真值红线并以单句微修替代整篇退化保底表（`OPT-05`）；
+     - **方向三（探索松绑 & 双档推理模型）**：移除 `inv_steps >= 2 and has_chart_now` 硬催收口（`OPT-06`），明确宏算子只做初筛雷达、自由 `run_sql` 做深度解剖（`OPT-07`），瘦身静态 Prompt 并**正式纳入 `DEEP_DIVE` 档位 `deepseek-reasoner` 双档路由支持**（明晰轮内 `last user message` 之后 `assistant(tool_calls)` 的 `reasoning_content` 保活协议与轮末瘦身契约，防止 DeepSeek Thinking Tools HTTP 400 误降级，`OPT-08`）；
+     - **方向四（跨步/跨轮样本与假设接力）**：新增零拷贝会话动态焦点子集视图 `v_focus_cohort`（`OPT-09`）与结构化三元组 `HypothesisLedger`（`OPT-10`）；
+     - **方向五（`v1.yaml` 双阶段补全与权威写保护）**：拍板**“研发期专家人工先行补充关键字段（`VERIFIED`）+ 投产前外部基带 CodeAgent 批量刷长尾（`CODE_VERIFIED`）”**，前置加固 `crystallizer.py` 对 `status: VERIFIED` 字段的顶层语义防覆盖硬锁并交付 `catalog-gap-report --emit-yaml-skeleton`（`OPT-11`），伴随扫描执行已核实列与 `UNMAPPED_FIELD` 置信度双层隔离输出（`OPT-12`）；
+     - **方向六（模块化瘦身与黑盒盲测）**：拆分 4,000+ 行巨型文件（`OPT-13`），建立反单题特判准入守卫（`OPT-14`）与测试团队独立黑盒泛化盲测集（`OPT-15`）。
+  2. **“SRS 轮发周期”角色划分基线裁定**：周期配置值（如 `srsPeriod`）归入 `physical_role: FREQ_RESOURCE`（严禁误标为 `TIME_COORD` 导致被非物理列过滤器剔除）；半静态周期/天线轮发开关归入 `FEATURE_SWITCH`（或 `TERMINAL_CAPABILITY`），运行期自适应输出标志归入 `FEATURE_FLAG`；轮发聚合批次键 `sounding_round_id` 归入 `IDENTITY`。
+- **当前状态**：架构优化规格书已定稿入库，供研发团队按 Phase 1~3 制定开发计划，专家同步启动高频关键字段手工补典。
+
+

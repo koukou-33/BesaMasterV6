@@ -1,0 +1,255 @@
+# BesaMaster 架构松绑、去特判与专家级自主深挖优化规格书（`v7.2` 演进基线 · 供研发制定开发计划）
+
+- **当前代码基线**：`main` @ `c435f58`（`V-72`，`src/srs_agent/` 共约 65,078 行，离线 `pytest` 421/421、Holdout Mock 30/30）
+- **核心诊断结论**：现有 **Layer 0 多物理粒度 DuckDB 视图、时间-空口精确标定、无损 ECharts 双通道、`v1.yaml` 动态消费管道与物理信号链本体** 属于高质量核心资产，**无需推倒重来**；当前限制系统上限的根源在于**上层脚手架（Harness / Synthesizer / Verifier / 宏算子）在多轮点状热修后演变成了“有轨电车铁轨”**，压制了模型面对未知与非标故障时的自主探索和因果叙事能力。
+- **总体优化目标**：**保留坚实物理数据底座，将上层脚手架从“代答铁轨”退回“安全防撞护栏”**——用通用语义契约替代单题正则补丁，打通“查-思-写”同一大脑，释放异常驱动的自由 SQL 多步深挖能力，支持 `DEEP_DIVE` 推理模型双档路由，并以“专家人工先行补核心 + 投产前 CodeAgent 批量刷长尾”双阶段点亮 4,186 列基带字典燃料。
+
+> [!IMPORTANT]
+> **研发执行总原则（先立规矩再动刀）**：严禁再针对单一测试题面在 `agent/`、`verifier.py`、`tools/` 中新增关键词特判或删数正则；每一项改造必须沉淀为**通用数据结构、视图契约或物理不变量**，并在保持存量 421 项单测与 30 道 Holdout 零退化的前提下实现上层代码净瘦身。
+
+---
+
+## 一、演进前后架构控制流对比
+
+```mermaid
+flowchart LR
+    subgraph Before["现状 (V-72 铁轨式重脚手架)"]
+        B1["Investigator 查数\n(百行禁令 + 2步有图即催收口)"] --> B2["巨型宏算子包办分支\n(自由 SQL 空间被挤压)"]
+        B2 --> B3["扁平 summary_points\n+ 140行无序 claim_table"]
+        B3 --> B4["Synthesizer 二次 LLM 猜重点\n(+ OM01/BT01/弱场 等单题删改正则)"]
+        B4 --> B5["Verifier 全文逐字抠阿拉伯数字\n(高频触发返修或退化为机械表)"]
+    end
+
+    subgraph After["目标 (护栏式真 CodeAgent 架构)"]
+        A1["精简方法论大脑 + 双档模型路由 + v1.yaml\n(无异常快收口 / 有异常自由 SQL 追击)"] --> A2["快探针仅做初筛雷达\n+ v_focus_cohort 跨步/跨轮样本继承"]
+        A2 --> A3["查-思-写一体输出结构化因果链\n(现象 -> 实证链 -> 已排除项 -> 观测边界)"]
+        A3 --> A4["靶向 Verifier 仅核验核心度量真值与越界红线\n(过审直出，单句微修永不整篇退化机械表)"]
+    end
+```
+
+---
+
+## 二、六大优化方向与 15 项详细优化清单（`OPT-01 ~ OPT-15`）
+
+### 方向一：脚手架“去考题特判化”——将后置打地鼠正则退回通用数据契约层
+
+#### `OPT-01`：清理合成器中的单题硬编码删改补丁，下沉为查询回执与算子入口通用契约
+- **现状痛点与代码定位**：
+  - [`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)（第 3497–3843 行）串行堆叠了专门面向单道评测题的后置篡改函数：`_collect_om01_excluded_crntis`（为 `OM-01` 扫门槛并塞黑名单）、`_filter_unrequested_bimodal_power_median`（为 `BT-01` 从账本删掉合法计算的 `rf_p50` 并塞黑名单）、`_extract_bt10_forbidden_coord_cols`（为 `BT-10` 做末端字符串抹除）。
+  - 把合法统计值（如中位数或低样本切片）强行塞入 `ForbiddenTaintedValues` 伪装成“硬件哨兵脏值”，在开放实网问法下极易误杀正常多维统计报告。
+- **具体优化方案**：
+  1. **算子入口物理净源（替代 `BT-10` 末端擦字）**：在 `co_moving_causal_scan`、`decision_stump_scan`、`scan_t0_switches_and_comutations` 候选列入口统一调用 [`catalog.is_non_physical_field()`](../src/srs_agent/knowledge/catalog.py) 与系统坐标白名单，从源头物理剔除 `radio_slot`、`record_id`、`ts_epoch_ms`、`sounding_round_id`，移除合成器末端文本替换补丁；
+  2. **查询过滤自描述（替代 `OM-01` 后置重扫）**：由 SQL AST / Auto-Claim 直接提取查询自身的 `HAVING / WHERE / LIMIT` 作用域标签，满足过滤条件的返回集天然入账，禁止合成器二次用正则猜测问句门槛去篡改 `queried_entities` 与污染黑名单；
+  3. **`ForbiddenTaintedValues` 严格回归物理本义（替代 `BT-01` 伪黑名单）**：黑名单**仅允许**收录两类真物理错误——① 未过滤硬件极值哨兵（`65535/32767/-32768`）产出的污染统计值；② 对绝对 `dBm` 功率列违规执行算术 `AVG()` 的错误值。纯均值问句的展示聚焦由结构化结论主干控制，不再将合法 `P50` 打成“污染黑名单”。
+- **优化目的**：消除后置规则对新问法的连锁误伤，使 [`synthesizer.py`](../src/srs_agent/agent/synthesizer.py) 回归纯净职责（目标削减该文件 `30%+` 特判代码）。
+
+#### `OPT-02`：用通用“跨层对齐视图 + 指标总体/子集作用域标签”替代“弱场 `preSinr` 删 L2 正则”
+- **现状痛点与代码定位**：
+  - [`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)（第 1521–1570 行）与 [`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)（第 3577–3798 行）使用 `_WEAK_FIELD_SUBSET_QUERY_RE` 硬匹配 `“弱场 / preSinr < X”` 来删光未 `JOIN` 的 L2 537 指标。一旦工程师换成问“远点 `taValue > 50`”、“弱覆盖 `usrRsrp < -105`”或“高干扰 `srsUeNiDb > -100`”下的 L2 吞吐/误码，该正则完全失效。
+- **具体优化方案**：
+  1. **为 `ClaimableMetric` 增加通用作用域元数据 `population_scope`**：自动由 SQL AST 标记该指标是 `FULL_MOUNT`（全量未切片）还是 `SUBSET_FILTERED`（携带业务列 `WHERE` 过滤，记录过滤涉及的源层 `l1_only / l2_only / cross_layer_joined`）；
+  2. **通用跨层子集一致性规则**：在 `Critic Gate` 中用一条与字段名无关的通用规则替换 `_WEAK_FIELD_SUBSET_QUERY_RE`——*当用户问句要求特定条件子集对比，而某层指标产自 `FULL_MOUNT`（未经过 `v_segment_window` 或 `v_focus_cohort` 跨层对齐过滤）时，引导通过 `v_segment_window` 补查跨层对齐子集，或显式标注该层未携带对应切分键*。
+- **优化目的**：从“只会防 `preSinr` 一道题”升级为**任意 L1/L2 字段跨层条件切片均能自动对齐或诚实定界**，且能借助 `v_segment_window` 真正算出跨层子集表现。
+
+#### `OPT-03`：将全局小样本强锁 `REFUTED` 收敛为“被指控目标分组精准绑定核验”
+- **现状痛点与代码定位**：
+  - [`critic_gate.py`](../src/srs_agent/agent/critic_gate.py)（第 943–964 行）与 [`verifier.py`](../src/srs_agent/verifier.py) 在问句含“严重缺陷/最差”时扫描**整个注册表**，只要任意旁支 Claim 出现 `0 < sample_size < 10` 就强锁 `REFUTED`。真机大样本（如主故障组 `N=3,000`）若顺带查出某边缘组 `N=4`，会被错误翻案。
+- **具体优化方案**：
+  - 将小样本反过度归因检查严格绑定到 **`PremiseVerdict.verified_claim_id`（即支撑或反驳用户缺陷预设的那个目标分组主指标）**：仅当**目标最差/异常分组自身**的有效样本量 `N < 10` 时，才触发小样本证伪（`REFUTED`）；旁支非目标分组的小样本仅生成常规风险提示，绝不篡改主结论方向。
+- **优化目的**：保留 `BT-09` 统计严谨性的同时，100% 消除真机大样本故障被旁支小样本误判为“无缺陷”的生产风险。
+
+---
+
+### 方向二：打通“查-思-写”一体因果大脑 & `Verifier 3.0` 靶向减负
+
+#### `OPT-04`：升级 `propose_conclusion` 为结构化因果链直出（消除 Investigator ↔ Synthesizer 裂脑）
+- **现状痛点与代码定位**：
+  - [`investigator.py`](../src/srs_agent/agent/investigator.py)（第 265–356 行）查完数据后只向后传递几条扁平 `summary_points`；[`synthesizer.py`](../src/srs_agent/agent/synthesizer.py)（第 3907–3960 行）再启动一个完全没见过排查过程的 LLM，从最多 140 条扁平 `claim_table` 中重新拼报告，导致因果推演链断裂、报告呈流水账化，且白白多花 1~2 次大负载 LLM 调用。
+- **具体优化方案**：
+  1. 扩展 `propose_conclusion` 结构，让拥有完整多步排查记忆的 **Investigator** 直接输出结构化因果诊断骨架 + 报告正文草稿：
+     - `phenomenon_and_scope`：锁定的异常现象、时间窗/样本集与核心定量指标；
+     - `causal_chain_steps`：按信号链顺序列出已实证的逐级传导关系（如 `537 dlMcs 掉坑` ← `Rank=3 下流 [2..3] BFGain 塌陷` ← `resourceId=2,3 RSRP 跌落 37.5 dB`）；
+     - `eliminated_hypotheses`：已定量排除的因素（如主动配置开关 `0` 翻转、底噪 `NI` 平稳、带宽未变排除 PSD 跳变）；
+     - `companion_leads_and_boundary`：表内伴随跳变指标佐证与当前挂载表观测终点；
+     - `draft_report_markdown` & `draft_chat_summary`：一气呵成的中文诊断报告与精简摘要。
+  2. **零冗余合成快路径（1-Pass Direct Finalize）**：`Critic Gate` 通过后，直接用 `Verifier` 校验 Investigator 提交的 `draft_report_markdown`；**校验通过即 `0` 次额外 LLM 调用直出终稿**，仅在格式缺失或触发靶向微修时才调用轻量修复。
+- **优化目的**：① 让最终报告真正具备无线专家“剥洋葱式”的因果严密感；② 单轮减少 `1~2` 次 LLM 调用，实网端到端耗时降低 **`25% ~ 35%`**。
+
+#### `OPT-05`：重构 `Verifier 3.0` 为“核心度量断言靶向核验”，停止对普通自然语言抠数字与整篇降级
+- **现状痛点与代码定位**：
+  - [`verifier.py`](../src/srs_agent/verifier.py)（2,785 行）对全文所有阿拉伯数字做穷举式正则匹配，逼迫 `_V3_SAFE_PROTOCOL_PATTERNS` 不断打补丁豁免 `10 ms 无线帧`、`14 个符号`、`95% CI` 等正常表述；且一旦微修未完全消除某个边缘数字，整篇深度分析就会跌落为冷冰冰的 5 列机械保底表。
+- **具体优化方案**：
+  1. **聚焦四类高危真值核验（严守 0% 业务幻觉）**：
+     - **红线 A（黑名单脏值）**：100% 拦截未清洗硬件哨兵污染值与裸算术 dBm 均值；
+     - **红线 B（带物理统计量纲与业务计数断言的数值及方向）**：凡紧邻无线测量单位（`dBm / dB / % / pp / Mbps / Byte/RB / Ts / us / ms / σ / 倍`）或明确业务样本/翻转计数谓语的数值，必须在 `ActiveStatLedger`（含同列派生差值）中对齐且增减极性一致；
+     - **红线 C（核心实体 ID 真实性）**：正文与表格中引用的 `crnti`、`cell_key` 必须真实存在于 `QueriedEntityWhitelist` 或用户原问句中；
+     - **红线 D（`InBoundaryGuard` 默认不越界）**：默认模式下严禁对未挂载层或表外硬件下无据定论。
+  2. **解除无害自然语言数字枷锁**：不带业务测量单位的段落序号、3GPP 帧结构背景解释、由合法起止墙钟自然推算的窗口跨度说明（如 `01:33:48 至 01:33:56（共 9 秒窗口）`）不再判为幻觉违例；
+  3. **单句手术刀降级替代整篇跌落保底表**：若 1 次轻量微修后仍有极个别句子含未锚定统计数，仅对该违规单句做确定性数值对齐或移除（附上核验指标表作补充），**100% 保留其余已过审的因果分析段落**，仅在 LLM 完全离线或空响应时才启用纯表格保底。
+- **优化目的**：将实网 `Verify-Repair` 返工率压降至 **`< 5%`**，彻底释放自然语言推演表达力，消灭“因 1 个小数字把整篇专家分析砸成机械表”的体验断崖。
+
+---
+
+### 方向三：解开探索紧箍咒——从“宏算子两步催交卷”升级为“初筛雷达 + 自由 SQL 追击 + 双档推理模型”
+
+#### `OPT-06`：移除 `inv_steps >= 2 and has_chart_now` 早收口紧箍咒，建立“未解异常驱动”的弹性探索节奏
+- **现状痛点与代码定位**：
+  - [`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)（第 4436–4440 行）写死了 `if inv_steps_now >= 2 and has_chart_now: return "...请立即调用 propose_conclusion 收口，切勿继续发送冗余 SQL 消耗步数！"`。由于 `anchor_anomaly_window` 在第 1 步就会自动产出一张图，模型在第 2 步刚结束就收到“切勿继续发 SQL”的强警告，直接扼杀了第 3~6 步针对异常细节的自主 SQL 深挖。
+- **具体优化方案**：
+  1. **删除 `inv_steps_now >= 2 and has_chart_now` 的硬催促分支**；
+  2. **按“现象复杂度与未解线索”分级引导**：
+     - **快速通道（1~2 步收口）**：平稳无突变（`NO_SIGNIFICANT_MUTATION`）、单一全局统计盘点或标准看家套图已完整覆盖全部子问时，提示直接收口；
+     - **深挖通道（允许充分使用 3~7 步）**：当探针或 SQL 暴露出子实体分裂、局部用户/局部 RB 异常、残余未解释 OFF 比例、或伴随跳变列需进一步交叉验证时，尾注改为**正向引导**：*“若当前异常尚有未验证的细分子维（如特定用户/RB段/参数耦合），可继续调用 `discover_workspace` / `run_sql` 定向追查（剩余可用轮次: N）。”* 仅在 `remaining_inv_rounds <= 1` 时注入软着陆收口提示。
+- **优化目的**：做到**“简单问题不啰嗦（5~8s），复杂非标问题敢往深处挖（自主写 3~5 步递进 SQL 查清根因）”**。
+
+#### `OPT-07`：明确“宏算子只做初筛雷达、自由 `run_sql` 做深度解剖”的职责边界
+- **现状痛点与代码定位**：
+  - [`causal_probes.py`](../src/srs_agent/tools/causal_probes.py)（4,214 行）与 [`stat_tools.py`](../src/srs_agent/tools/stat_tools.py)（4,971 行）不断膨胀，试图在算子内部穷举所有业务分支，反而弱化了模型组合使用 `discover_workspace + run_sql + emit_chart` 解构未知故障的能力。
+- **具体优化方案**：
+  1. **冻结宏算子边界**：`domain_workflow` 聚焦四大标准看家成套报告；`anchor / decompose / scan_t0` 聚焦 4,186 列向量化初筛（定时间窗、扫全表 Top 伴随列、验主动开关翻转）；
+  2. **结构化输出“待自由 SQL 追击线索（`drilldown_candidates`）”**：当初筛雷达发现局部异常（例如仅部分 `crnti` 劣化、仅特定 `bwpId/ktcIdx/freqUserRbStart` 偏斜、或扫出高跳变伴随列 `colX`）时，在回执中返回结构化候选切片提示（不替模型下死结论），由 Investigator 自主编写针对性 `GROUP BY / JOIN` SQL 完成因果闭环并按需调用 `emit_chart` 绘制证据图。
+- **优化目的**：控制算子代码膨胀，让系统面对**从未预设过的新型现网复合故障**时具备真正的自主假设检验能力。
+
+#### `OPT-08`：静态 System Prompt 瘦身提纯 + `DEEP_DIVE` 档位正式支持推理模型（`deepseek-reasoner`）双档路由
+- **已拍板决策**：**正式纳入支持**（日常 `STANDARD` 走高吞吐 `deepseek-chat`，`DEEP_DIVE` 深度疑难档位支持切换 `deepseek-reasoner`）。
+- **现状痛点与代码定位**：
+  - [`investigator.py`](../src/srs_agent/agent/investigator.py)（第 380–490 行）静态 System Prompt 堆叠了大量已被底层代码自动兜底的防御性琐碎禁令，稀释了核心排障方法论的注意力权重；
+  - 现有消息链路在**三处硬剥离了 `reasoning_content`**：① [`LLMMessageResponse`](../src/srs_agent/llm/client.py)（第 34–41 行）未采集该字段；② [`investigator.py::run_investigator_step`](../src/srs_agent/agent/investigator.py)（第 1565–1582 行）追加 `assistant_msg` 时显式丢弃 `reasoning_content`；③ [`client.py::_sanitize_messages_native`](../src/srs_agent/llm/client.py)（第 292–310 行）无差别剔除所有消息的 `reasoning_content`。若直接将 `model` 配为 `deepseek-reasoner` 调原生 Tools，第 2 步工具回传会立即触发 DeepSeek API **HTTP 400**（`Missing reasoning_content field in the assistant message`），并被 `_is_unsupported_tools_http_error`（第 205–208 行）误判为“不支持原生工具”而错误降级为 `json_codeact`。
+- **具体优化方案**：
+  1. **静态 Prompt 提纯（目标瘦身 40%，保持字节锁死命中 KV Cache）**：移除已由 SQL AST / 视图层硬保障的重复文字警告与考题特例，提炼为清晰的**“六步无线专家因果定位法 + 多粒度视图选型表 + 四条不可妥协物理红线”**；
+  2. **双档模型与独立超时配置（[`config.py`](../src/srs_agent/config.py)）**：新增 `llm_reasoning_model`（`SRS_LLM_REASONING_MODEL`，如 `deepseek-reasoner`，未配置时自动回退 `llm_model`）与 `llm_reasoning_timeout_s: float = 120.0`（`SRS_LLM_REASONING_TIMEOUT_S`，避免思维链长输出撞上默认 `60s` 超时）；仅在 `effort_tier == "DEEP_DIVE"` 时将 Node 2 `Investigator`（及可选 Layer B `Skeptic`）路由至推理模型，轻量修复与 `STANDARD` 档保持 `deepseek-chat`；
+  3. **`deepseek-reasoner` 轮内 `reasoning_content` 保活与轮末瘦身契约（研发必守防坑点）**：
+     - 在 `LLMMessageResponse` 补齐 `reasoning_content: str | None = None`，并在 `investigator.py` 同一用户轮次的多步工具循环内将其保留在含 `tool_calls` 的 `assistant` 消息上；
+     - 改造 `_sanitize_messages_native`：以消息列表中**最后一条 `role == "user"` 消息**（含首轮用户提问或 `Critic Gate` 回环整改注入的新 `user` 消息）为分界线——**分界线之后的本子轮 `assistant(tool_calls)` 消息原样保留 `reasoning_content`**，**分界线之前的历史子轮消息自动剥离 `reasoning_content`**；同时对推理模型请求自动省略不支持的 `temperature` 等采样参数；
+     - 在本轮收口落盘（`_trim_v70_checkpoint_messages`）时统一剥离全部 `reasoning_content`，确保 `langgraph_checkpoints.sqlite` 零体积膨胀。
+- **优化目的**：大幅减少日常模式下非推理模型在长禁令下的机械僵化，同时真正打通 `deepseek-reasoner` 原生多步工具调用协议，为疑难复合故障提供高上限自主推理引擎。
+
+---
+
+### 方向四：跨步与跨轮“动态样本子集视图（`v_focus_cohort`）”与结构化假设账本
+
+#### `OPT-09`：新增会话级零拷贝动态焦点子集视图 `v_focus_cohort`
+- **现状痛点与代码定位**：
+  - 当前 `FocusState 2.5`（[`memory.py`](../src/srs_agent/agent/memory.py)）仅能跨轮继承连续时间窗 `ContrastAnchor`。当多轮排障按**非时间窗条件**逐步收窄目标群（如 T1 锁定“高 Rank 高 BLER 的 3 个异常用户与特定时隙” → T2 想跨层看这批异常样本的 L1 各流 `bfgain` → T3 在这批样本中排除某干扰符号再看残余问题）时，每轮重建 `:memory:` DuckDB 都会丢失精确样本集定义，模型手写重拼条件极易前后口径漂移。
+- **具体优化方案**：
+  1. 在 `InvestigationPlan` 中新增声明式子集配方 `active_cohort_recipe`（包含 `{base_view, where_sql, anchor_window?, key_grain, label}`，写入前经 `safe_sql` 只读 AST 校验）；
+  2. 在 [`duckdb_session.py::open_session_duckdb`](../src/srs_agent/data/duckdb_session.py) 中，自动将该配方挂载为 `:memory:` 临时视图 **`v_focus_cohort`**（若同时挂载 L1+L2，同步提供跨层对齐子集视图 `v_focus_segment_window`），并在 `Workspace Brief` 中显式展示当前焦点子集定义与命中样本数；
+  3. 支持模型在深挖过程中主动缩窄 `cohort`，并在正交话题切换时随历史计划一并无损归档与回切重激活。
+- **优化目的**：补齐多步/多轮交互最关键的“数据状态接力棒”，保证跨轮跨层深挖在任意复杂切片条件下 **100% 样本口径零漂移**。
+
+#### `OPT-10`：将跨轮文本摘要升级为结构化“假设演进账本（`HypothesisLedger`）”
+- **现状痛点与代码定位**：
+  - [`harness_nodes.py`](../src/srs_agent/agent/harness_nodes.py)（第 5497–5503 行）每轮结束仅截取 220 字 `chat_summary` 拼进 `key_conclusions`，多轮会诊到第 3~5 轮时容易遗忘前序已排除的分支或重复跑相同查询。
+- **具体优化方案**：
+  - 与 `OPT-04` 对齐，每轮收口自动向工作记忆写入结构化三元组：
+    1. `confirmed_chain`（前序轮次已实证的层级结论与锚定数值）；
+    2. `ruled_out_branches`（前序轮次已定量证伪的方向，明确提示后续轮次无需重查）；
+    3. `open_questions`（当前尚未闭环、待下一轮继续下钻的表内线索）。
+- **优化目的**：让分段多轮交互真正像两位无线专家对着同一张排查白板连续推演，不重查、不翻案、步步深入。
+
+---
+
+### 方向五：4,186 列基带源码字典（`v1.yaml`）双阶段补全与人工权威字段写保护
+
+#### `OPT-11`：双阶段字典演进（专家人工先行补齐 + 投产前 CodeAgent 批量灌装）与 `VERIFIED` 字段级防覆盖锁
+- **已拍板决策**：**研发期先由专家人工补充高频关键字段（记为 `status: VERIFIED`），实际投产使用前再由外部基带源码 CodeAgent 批量补全长尾未映射列（记为 `status: CODE_VERIFIED`）**。
+- **现状痛点与代码隐患定位**：
+  1. [`l1_srs/v1.yaml`](../knowledge_assets/field_catalog/l1_srs/v1.yaml) 中 `91.1%`（469/515）的标量列与 `82.0%`（50/61）的数组族仍为 `UNMAPPED_FIELD (zh_name: TBD)`，其余 3,500+ 列未入典；
+  2. **人工 `VERIFIED` 字段被后续 CodeAgent 覆盖的高危漏洞**：当前 [`crystallizer.py::apply_field_catalog_patch`](../src/srs_agent/knowledge/crystallizer.py)（第 88–148 行）**仅对 `sentinels` 内部的 `source == "HUMAN"` 做了保护**，第 146 行 `updated_field = {**existing, **effective_patch}` 允许 `actor="CODE_AGENT"` 直接覆盖顶层字段属性（甚至把专家手工修订的 `status: VERIFIED` 降级回 `CODE_VERIFIED`，或篡改人工确认的 `physical_role` / `data_level` / `scale` / `unit` / `zh_name`）！
+- **具体优化方案**：
+  1. **加固 `crystallizer.py` 字段级 `VERIFIED` 权威写保护（Phase 1 优先落地）**：
+     - 当 `actor == "CODE_AGENT"` 且目标字段（或 `array_families` 条目）当前 `status == "VERIFIED"` 时，**严禁覆盖任何核心业务语义属性**（`status`、`physical_role`、`data_level`、`dtype`、`scale`、`offset`、`unit`、`zh_name` 及 `source: HUMAN` 哨兵）；仅允许在原字段 `code_ref` 为空时非破坏性补充 `code_ref`，若源码扫描存在量纲/角色分歧则输出到 `conflict_report` 供专家审阅，100% 保护前期人工补典成果；
+  2. **前置开发 `srs-agent catalog-gap-report <csv_paths...> --emit-yaml-skeleton`（同时服务人工快填与 CodeAgent 批处理）**：
+     - 扫描真实 4,186 列 CSV / Parquet，自动剔除全空列与恒定包装头，按非空率、非常数活跃度与 TLV 分段排序输出活跃 `UNMAPPED_FIELD` 缺口报告（附带 `min/max` 与 3 个真实非空样本值，一键生成符合 `validator.py` 规范的 YAML 填空模板，人工补齐无需手抄字段结构）；
+  3. **分两阶段点亮核心与全量活跃列（均通过 `srs-agent validate` 强校验门禁）**：
+     - **阶段 A（当前人工优先补齐，`status: VERIFIED`，`code_ref` 可选为 `null`）**：优先补齐高频排障关键列——如 `srsPeriod`（`physical_role: FREQ_RESOURCE`）、`periodicFlg`、`ueAntSwitch`、核心功控/BWP/RB 资源配置列及常用算法门限开关；
+     - **阶段 B（投产前外部基带源码 CodeAgent 批量刷典，`status: CODE_VERIFIED`，强制要求非空 `code_ref`）**：消费 `catalog-gap-report` 任务单，按 **P0 资源控制参数 → P1 算法内部 `FEATURE_FLAG`/权值相干指标 → P2 前级 DAGC/MARP 射频前端诊断列** 分批刷满剩余活跃 `UNMAPPED_FIELD`。
+- **优化目的**：既让专家当前手工补齐的每一条权威经验立即在全链路生效且**永不被后续自动化刷典冲掉**，又为投产前外部 CodeAgent 规模化刷满数百个活跃物理列铺平安全轨道。
+
+#### `OPT-12`：伴随扫描对已核实列与未映射列执行“置信度双层隔离输出”
+- **现状痛点与代码定位**：
+  - 在投产前外部 CodeAgent 尚未 100% 覆盖全部长尾列期间，`scan_t0_switches_and_comutations` 扫出的伴随跳变列中仍会混有 `UNMAPPED_FIELD` 列。
+- **具体优化方案**：
+  - 在 `scan_t0` 回执与合成契约中，将伴随跳变显式拆分为：
+    1. `verified_comutations`（`status in {VERIFIED, CODE_VERIFIED}`）：附带完整 `zh_name`、`notes`、`causal_role`，可直接用于物理机理归因佐证；
+    2. `unmapped_raw_leads`（`status == UNMAPPED_FIELD`）：仅如实汇报“表内未映射原始列 `<col>` 在 $t_0$ 同步发生显著跳变（`before -> after`），当前字典未登记其物理定义，可供对照基带源码或优先补入 `v1.yaml`”，**严禁大模型根据英文缩写望文生义猜测其物理含义**。
+- **优化目的**：在“先人工补核心、后 CodeAgent 刷全量”的演进过渡期内，兼顾 4,186 列全表异动零漏检与“未入典字段绝不瞎猜”的严谨边界。
+
+---
+
+### 方向六：工程模块化瘦身与“去过拟合”开放盲测门禁
+
+#### `OPT-13`：超大核心文件职责解耦拆分（降低维护耦合与改一处坏三处风险）
+- **现状痛点与代码定位**：
+  - 单文件体量已远超安全维护阈值：`harness_nodes.py`（5,542 行）、`stat_tools.py`（4,971 行）、`chart_spec.py`（4,562 行）、`synthesizer.py`（4,235 行）、`causal_probes.py`（4,214 行）。
+- **具体优化方案**（在清理完 `OPT-01~05` 特判冗余后顺势按子包模块化，保持对外导出接口兼容）：
+  - 将 `synthesizer.py` 拆分为 `claim_collector.py`（账本收集与作用域标记）、`narrative_renderer.py`（因果报告与摘要渲染）、`fallback_table.py`（极端离线保底）；
+  - 将 `causal_probes.py` 拆分为 `anchor_detector.py`、`window_decomposer.py`、`t0_comutation_scanner.py`；
+  - 将 `harness_nodes.py` 中的 `v6.2` 兼容节点与当前主干独立分文件维护。
+- **优化目的**：消除数千行巨型文件中的隐式状态耦合，提升后续迭代开发效率与可测试性。
+
+#### `OPT-14`：建立“反考题特判”代码准入检查（Code Review & CI 架构守卫）
+- **具体优化方案**：
+  - 在研发合入规范与静态检查中明确：**严禁在 `src/srs_agent/` 生产代码中引入与特定评测用例 ID 或特定测试题面句式强绑定的数值抹除/强锁分支**；所有新增门禁规则必须具备跨指标泛化性（例如规则对 `preSinr` 成立，则对 `usrRsrp / taValue / srsUeNiDb` 同类角色必须自动同等成立）。
+- **优化目的**：从工程制度上根治“面向考卷堆补丁”的路径依赖。
+
+#### `OPT-15`：增设测试团队独立维护的“非标复合故障 × 无提示口语”黑盒泛化盲测集
+- **现状痛点**：现有回归集题面与数据结构对研发完全透明，容易诱发局部调优过拟合。
+- **具体优化方案**：
+  - 保留现有 **421 项单测 + 30 单轮 + 7 多轮 + 30 Holdout** 作为自动化防退化底线；
+  - 由测试团队基于真实外场日志（及构造的非标复合异常：如 `srsPeriod` 改参致高速权值老化、局部 RB 段窄带干扰、跨层距离拉远功控受限叠加多流回退、多轮 `v_focus_cohort` 渐进剥离）建立**研发不可见题面的黑盒盲测集**，重点考核：
+    1. 换用全新口语问法时结论数值与定性的一致率（目标 `100%`）；
+    2. 宏算子未预设的非标故障能否自主通过 `2~5` 步 `run_sql` 挖出真因（目标 `>= 85%`）；
+    3. 报告因果链逻辑完整性与 `Verify-Repair` 首轮直通率（目标一次通过率 `>= 95%`，0 无故退化机械表）。
+- **优化目的**：让验收标准真正对齐“现网未知问题识别准、无偏差、挖得深”的最终业务目标。
+
+---
+
+## 三、建议研发排期优先级（三阶段平滑落地路线）
+
+> [!TIP]
+> 结合已拍板的两项决策（① **先人工补充关键 `v1.yaml` 字段、投产前再用 CodeAgent 批量刷典**；② **纳入 `DEEP_DIVE` 推理模型 `deepseek-reasoner` 支持**），建议研发按以下三个阶段制定开发计划，每阶段均可独立验证交付：
+
+| 阶段 | 包含优化项 | 核心交付目标与量化验收线 |
+| :--- | :--- | :--- |
+| **Phase 1（P0 核心突破 + 人工补典底座）：<br>查思写单脑化 + Verifier 靶向减负 + 去单题正则 + `VERIFIED` 写保护** | `OPT-01`、`OPT-03`、`OPT-04`、`OPT-05`、`OPT-06`、`OPT-11a`（`VERIFIED` 写保护 + `catalog-gap-report` 骨架工具）、`OPT-12`、`OPT-14` | • 打通 Investigator 因果草稿直出，单轮减少 1~2 次 LLM 调用，P50 耗时下降 `25%+`；<br>• 清理 `OM-01/BT-01/BT-09/BT-10` 特判隐患与第 2 步硬催收口紧箍咒；`Verify-Repair` 返工率压至 `< 5%`，消灭非离线整篇跌落机械表；<br>• 落地 `crystallizer.py` 对手工 `VERIFIED` 字段的防覆盖硬锁与活跃列缺口导出工具，支撑专家同步手工补典及未映射列双层安全输出；存量 421 单测与 30 Holdout 全绿。 |
+| **Phase 2（P1 深度推理与跨轮接力）：<br>`deepseek-reasoner` 双档路由 + `v_focus_cohort` 动态子集 + 跨层通用作用域** | `OPT-02`、`OPT-07`、`OPT-08`、`OPT-09`、`OPT-10`、`OPT-13` | • 提纯静态 System Prompt，正式打通 `DEEP_DIVE` 档位 `deepseek-reasoner` 轮内 `reasoning_content` 保活与原生多步 Tools 路由；<br>• 上线 `v_focus_cohort` 零拷贝会话子集视图与结构化 `HypothesisLedger`，打通 `preSinr/taValue/usrRsrp` 全通用跨层子集分析，并完成超大模块解耦拆分。 |
+| **Phase 3（投产前知识全量灌装 & 终验）：<br>外部基带 CodeAgent 批量刷典 + 开放黑盒盲测** | `OPT-11b`（投产前外部 CodeAgent 批量补全 `CODE_VERIFIED`）、`OPT-15` | • 投产前由外部基带源码 CodeAgent 消费 `catalog-gap-report` 分批刷满剩余活跃 `UNMAPPED_FIELD`（零破坏已手工录入的 `VERIFIED` 字段）；<br>• 通过测试团队独立维护的“非标未知故障 × 可变口语 × `STANDARD`/`DEEP_DIVE` 双档”黑盒盲测签收。 |
+
+---
+
+## 附录 A：核心字段角色划分裁定（以“SRS 轮发周期”为例）与人工补典速查卡
+
+### A.1 “SRS 轮发周期”相关字段的三类角色划分标准
+在 [`_concepts.yaml`](../knowledge_assets/field_catalog/_concepts.yaml) 与 [`signal_chain_ontology.yaml`](../knowledge_assets/ontology/signal_chain_ontology.yaml) 现有 16 类 `physical_role` 体系下（无需扩充枚举即可零冲突接入）：
+1. **轮发周期配置值（如 `srsPeriod`，配置 10/20/40/80 slot 或 ms）**：
+   - `physical_role: FREQ_RESOURCE`（时频资源配置维度，在因果本体中自动映射为 `STATIC_CONFIG_SWITCH` 主动配置层与 `NEUTRAL_STATE` 中性极性，参与 $t_0$ 改参翻转扫描与高速权值老化归因）；
+   - `data_level: ue`（若源码实为按 `resourceId` 独立配不同周期则填 `resource`）；
+   - **避坑红线**：**切勿填为 `TIME_COORD`**（`catalog.py:254` 会将 `TIME_COORD` 视为纯粹行时间戳从伴随参数扫描中剔除，导致改周期引发的赋形劣化漏检）。
+2. **周期/非周期与轮发模式开关（如 `periodicFlg`、`ueAntSwitch`、`longPeriodFlag`）**：
+   - 若为 RRC/OAM 半静态下发配置：填 `physical_role: FEATURE_SWITCH`（终端天线轮发能力枚举如 `1T4R/2T4R` 亦可填 `TERMINAL_CAPABILITY`），`data_level: ue`；
+   - 若为 L1 基带运行期自适应升降周期输出标志：填 `physical_role: FEATURE_FLAG`，避免把被动结果误判为人工改参。
+3. **ETL 派生的单轮探测批次聚合键（如 `sounding_round_id`）**：
+   - 填 `physical_role: IDENTITY`（仅作 `GROUP BY` 分组标识，不参与物理变点归因）。
+
+### A.2 专家人工补齐 [`l1_srs/v1.yaml`](../knowledge_assets/field_catalog/l1_srs/v1.yaml) 标准模板
+手工修订某条 `UNMAPPED_FIELD` 时，保持原 `tlv_segment` 不变，按如下最小完备结构改写并运行 `srs-agent validate` 自检即可立即生效：
+
+```yaml
+  srsPeriod:
+    status: VERIFIED              # 人工确认填 VERIFIED（允许 code_ref: null，且受最高优先级保护）
+    tlv_segment: tlv1             # 保持原字段所在 tlv_segment 不动
+    dtype: uint16                 # int8/16/32/64 | uint8/16/32/64 | float32/64 | string | bool
+    physical_role: FREQ_RESOURCE  # 16 类合法角色之一（见 l1_srs/README.md 2.4 节）
+    data_level: ue                # cell | ue | resource | stream | antenna | beam | rb | pdp | record
+    zh_name: SRS 轮发周期
+    unit: slot                    # 真实物理单位（如 dBm / dB / slot / ms / flag / count / enum）
+    scale: null                   # 若原始定点值需乘系数（如 0.01）则填浮点数，无需缩放填 null
+    notes: UE SRS 探测轮发周期配置；周期过大时高速场景易导致下行赋形权值老化。
+    code_ref: null
+    sentinels:                    # 若有无效占位值（如 65535），source 务必标为 HUMAN
+    - value: 65535
+      kind: INVALID_MEASUREMENT
+      source: HUMAN
+      meaning: 未配置或无效周期占位
+```
