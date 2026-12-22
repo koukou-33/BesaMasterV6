@@ -336,20 +336,26 @@ def test_gate_e_verified_array_families_write_lock(tmp_path: Path) -> None:
 def test_opt11a_catalog_gap_report_csv_parquet_yaml_skeleton_and_cli(tmp_path: Path) -> None:
     """Stream CSV & Parquet via DuckDB, exclude all-null & constant wrapper headers, rank active
     UNMAPPED_FIELD/uncatalogued columns, emit validator-compliant YAML skeleton with Appendix A.1 guidance."""
+    v1_fields = yaml.safe_load((KNOWLEDGE_DIR / "field_catalog" / "l1_srs" / "v1.yaml").read_text(encoding="utf-8"))["fields"]
+    unmapped_pool = [
+        k for k, v in v1_fields.items() if (v or {}).get("status") == "UNMAPPED_FIELD" and "[" not in k
+    ]
+    unm_const_1, unm_const_2, unm_active_1, unm_active_2 = unmapped_pool[:4]
+
     csv_path = tmp_path / "NR_SRS_gap_sample.csv"
-    # Columns mix: VERIFIED, UNMAPPED_FIELD (pos, srsPeriod), uncatalogued active (customDeltaMetric),
-    # all-null (allNullUnmapped), constant wrapper header (uwTag1, constHeaderCol)
+    # Columns mix: VERIFIED, active UNMAPPED_FIELD, uncatalogued active (customDeltaMetric),
+    # all-null (allNullUnmapped), constant unmapped/wrapper headers
     header = [
         "uwDate",
         "uwTime",
-        "tag",
-        "uwTag1",
+        unm_const_1,
+        unm_const_2,
         "constHeaderCol",
         "allNullUnmapped",
         "logicCellId",
         "usrRsrp",
-        "pos",
-        "srsPeriod",
+        unm_active_1,
+        unm_active_2,
         "customDeltaMetric",
     ]
     rows = [
@@ -373,30 +379,30 @@ def test_opt11a_catalog_gap_report_csv_parquet_yaml_skeleton_and_cli(tmp_path: P
     assert report["total_rows"] == 4
     assert report["verified_columns_count"] >= 4  # uwDate, uwTime, logicCellId, usrRsrp
     assert report["excluded_all_null_count"] >= 1  # allNullUnmapped
-    assert report["excluded_constant_count"] >= 2  # tag, uwTag1, constHeaderCol
+    assert report["excluded_constant_count"] >= 2  # unm_const_1, unm_const_2, constHeaderCol
 
     gaps_by_col = {g["column"]: g for g in report["active_gaps"]}
     # Excluded columns MUST NOT appear
-    for excluded in ("allNullUnmapped", "uwTag1", "constHeaderCol", "usrRsrp", "logicCellId"):
+    for excluded in ("allNullUnmapped", unm_const_2, "constHeaderCol", "usrRsrp", "logicCellId"):
         assert excluded not in gaps_by_col
 
     # Active unmapped & uncatalogued columns MUST appear with accurate stats & 3 samples
-    assert "pos" in gaps_by_col
-    assert "srsPeriod" in gaps_by_col
+    assert unm_active_1 in gaps_by_col
+    assert unm_active_2 in gaps_by_col
     assert "customDeltaMetric" in gaps_by_col
 
-    pos_g = gaps_by_col["pos"]
-    assert pos_g["catalog_status"] == "UNMAPPED_FIELD"
-    assert pos_g["non_null_rate"] == 1.0
-    assert pos_g["distinct_count"] == 4
-    assert pos_g["min"] == 10 and pos_g["max"] == 18
-    assert len(pos_g["sample_values"]) == 3
+    g1 = gaps_by_col[unm_active_1]
+    assert g1["catalog_status"] == "UNMAPPED_FIELD"
+    assert g1["non_null_rate"] == 1.0
+    assert g1["distinct_count"] == 4
+    assert g1["min"] == 10 and g1["max"] == 18
+    assert len(g1["sample_values"]) == 3
 
-    period_g = gaps_by_col["srsPeriod"]
-    assert period_g["non_null_rate"] == 1.0
-    assert period_g["distinct_count"] == 3
-    assert period_g["min"] == 20 and period_g["max"] == 80
-    assert len(period_g["sample_values"]) == 3
+    g2 = gaps_by_col[unm_active_2]
+    assert g2["non_null_rate"] == 1.0
+    assert g2["distinct_count"] == 3
+    assert g2["min"] == 20 and g2["max"] == 80
+    assert len(g2["sample_values"]) == 3
 
     custom_g = gaps_by_col["customDeltaMetric"]
     assert custom_g["catalog_status"] == "UNCATALOGUED"
@@ -404,22 +410,22 @@ def test_opt11a_catalog_gap_report_csv_parquet_yaml_skeleton_and_cli(tmp_path: P
     assert custom_g["distinct_count"] == 3
     assert custom_g["inferred_dtype"] == "float32"
 
-    # Ranking: non_null_rate=1.0 & distinct=4 (pos) before non_null_rate=1.0 & distinct=3 (srsPeriod) before 0.75 (customDeltaMetric)
+    # Ranking: non_null_rate=1.0 & distinct=4 (unm_active_1) before non_null_rate=1.0 & distinct=3 (unm_active_2) before 0.75 (customDeltaMetric)
     ranked_cols = [g["column"] for g in report["active_gaps"]]
-    assert ranked_cols.index("pos") < ranked_cols.index("srsPeriod") < ranked_cols.index("customDeltaMetric")
+    assert ranked_cols.index(unm_active_1) < ranked_cols.index(unm_active_2) < ranked_cols.index("customDeltaMetric")
 
     # Markdown report renders cleanly
     md_text = render_gap_report_markdown(report)
-    assert "`srsPeriod`" in md_text and "`pos`" in md_text
+    assert f"`{unm_active_2}`" in md_text and f"`{unm_active_1}`" in md_text
 
     # YAML skeleton includes Appendix A.1 guidance and is 100% validator.py-compliant!
     skel_yaml = report["yaml_skeleton"]
     assert "FREQ_RESOURCE" in skel_yaml
     assert "TIME_COORD" in skel_yaml
-    assert "srsPeriod" in skel_yaml
+    assert unm_active_2 in skel_yaml
     parsed_skel = yaml.safe_load(skel_yaml)
     assert parsed_skel["source_type"] == "l1_srs"
-    assert "srsPeriod" in parsed_skel["fields"]
+    assert unm_active_2 in parsed_skel["fields"]
     assert "customDeltaMetric" in parsed_skel["fields"]
 
     # Merge emitted YAML skeleton fields into staged knowledge_assets and run validator.py!
@@ -484,7 +490,7 @@ def test_opt11a_catalog_gap_report_csv_parquet_yaml_skeleton_and_cli(tmp_path: P
     assert j_loaded["source_type"] == "l1_srs"
     assert len(j_loaded["active_gaps"]) == 3
     y_loaded = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
-    assert "srsPeriod" in y_loaded["fields"]
+    assert unm_active_2 in y_loaded["fields"]
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +501,15 @@ def test_opt11a_catalog_gap_report_csv_parquet_yaml_skeleton_and_cli(tmp_path: P
 def test_opt12_gate_e_dual_layer_comutation_isolation_and_coord_hygiene(tmp_path: Path) -> None:
     """scan_t0_switches_and_comutations splits verified_comutations vs unmapped_raw_leads cleanly,
     attaches non-speculation contract notice, and blocks all system coordinates from leaking."""
+    v1_fields = yaml.safe_load((KNOWLEDGE_DIR / "field_catalog" / "l1_srs" / "v1.yaml").read_text(encoding="utf-8"))["fields"]
+    unmapped_col = next(
+        k
+        for k, v in v1_fields.items()
+        if (v or {}).get("status") == "UNMAPPED_FIELD"
+        and "[" not in k
+        and not any(tok in k.lower() for tok in ("cnt", "time", "id", "len", "tag", "num", "idx"))
+    )
+
     header = [
         "uwDate",
         "uwTime",
@@ -510,7 +525,7 @@ def test_opt12_gate_e_dual_layer_comutation_isolation_and_coord_hygiene(tmp_path
         "preSinr",
         "srsUeNiDb",
         "instBfSinrGain[0]",
-        "pos",               # UNMAPPED_FIELD in l1_srs/v1.yaml
+        unmapped_col,        # UNMAPPED_FIELD in l1_srs/v1.yaml
         "xyzAbcUnmapped",    # completely uncatalogued raw column
     ]
     rows: list[list[Any]] = []
@@ -525,7 +540,7 @@ def test_opt12_gate_e_dual_layer_comutation_isolation_and_coord_hygiene(tmp_path
         ni = -112.0  # stable NI
         bf = 1.5 if is_after else 9.0
         # Non-monotonic step jumps on unmapped columns (values alternate slightly so not monotonic clock)
-        pos_v = (500 + (i % 3)) if is_after else (10 + (i % 3))
+        unm_v = (500 + (i % 3)) if is_after else (10 + (i % 3))
         xyz_v = (880 + (i % 4)) if is_after else (120 + (i % 4))
         rows.append(
             [
@@ -543,7 +558,7 @@ def test_opt12_gate_e_dual_layer_comutation_isolation_and_coord_hygiene(tmp_path
                 sinr,
                 ni,
                 bf,
-                pos_v,
+                unm_v,
                 xyz_v,
             ]
         )
@@ -579,8 +594,8 @@ def test_opt12_gate_e_dual_layer_comutation_isolation_and_coord_hygiene(tmp_path
     # Strictly disjoint
     assert v_cols.isdisjoint(u_cols)
     assert {"usrRsrp", "preSinr", "instBfSinrGain[0]"}.issubset(v_cols)
-    assert {"pos", "xyzAbcUnmapped"}.issubset(u_cols)
-    assert not ({"pos", "xyzAbcUnmapped"} & v_cols)
+    assert {unmapped_col, "xyzAbcUnmapped"}.issubset(u_cols)
+    assert not ({unmapped_col, "xyzAbcUnmapped"} & v_cols)
 
     # Verified entries carry rich semantic fields
     for item in v_list:

@@ -16,34 +16,34 @@ flow_control_block_key:
 - symIdx
 fields:
   pos:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv0
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: record
+    zh_name: 标志计数
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   uwTag1:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv0
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: string
+    physical_role: IDENTITY
+    data_level: record
+    zh_name: tag0头
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   uwLenth:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv0
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: record
+    zh_name: 日志数据长度
     unit: raw
     scale: null
     code_ref: null
@@ -173,23 +173,23 @@ fields:
     code_ref: null
     sentinels: []
   tag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: record
+    zh_name: tag1 head
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   len:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: record
+    zh_name: tag1 len
     unit: raw
     scale: null
     code_ref: null
@@ -211,12 +211,12 @@ fields:
     code_ref: null
     sentinels: []
   ueId:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: ue
+    zh_name: L1内部用户标识
     unit: raw
     scale: null
     code_ref: null
@@ -235,12 +235,12 @@ fields:
     code_ref: null
     sentinels: []
   cellMode:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: cell
+    zh_name: 小区双工制式
     unit: raw
     scale: null
     code_ref: null
@@ -259,12 +259,12 @@ fields:
     sentinels: []
     notes: 基站实际接收天线通道数（如 64T64R 为 64，8T8R 为 8）。CSV 表头按最大规格（如 256 列）展开，实际行仅前 rxAntNum 列有数据、后续列为空 NULL；设为 never_drop 供多规格混排数据集精确截断。
   coverageType:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: THRESHOLD
+    data_level: cell
+    zh_name: 小区覆盖类型
     unit: raw
     scale: null
     code_ref: null
@@ -294,14 +294,13 @@ fields:
     code_ref: null
     sentinels: []
   bwpFilterClearFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
-    scale: null
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: BWP 重配滤波清除标志
+    unit: flag
     code_ref: null
     sentinels: []
   freqUserRbStart:
@@ -333,13 +332,13 @@ fields:
     code_ref: null
     sentinels: []
   srsAbsBlockRbStart:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: 资源块内起始RB
+    unit: rb
     scale: null
     code_ref: null
     sentinels: []
@@ -379,24 +378,24 @@ fields:
     sentinels: []
     notes: L1 SRS 跟踪中的 ueLayerNum 指终端能力的流数/SRS 互易总端口数（一般仅 1/2/4/8，如 1T4R 与 2T4R 终端均为 4），而非 L2 537 实际调度流数（Rank 1..4/1..8）；跨层联查时严禁与调度流数混用。
   maxRank:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: LAYER_COUNT
+    data_level: ue
+    zh_name: 终端上行最大流数
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsPeriod:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: SRS轮发周期
+    unit: slot
     scale: null
     code_ref: null
     sentinels: []
@@ -429,89 +428,89 @@ fields:
     sentinels: []
     notes: SRS 频域梳齿偏移索引（Comb Offset，取值 0..Ktc-1），用于区分同符号不同梳齿子载波组上的干扰分布与邻区导频碰撞定位。
   specialGuaranteeUser:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 特殊用户标识，L2指示
+    unit: flag
     scale: null
     code_ref: null
     sentinels: []
   packetFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
-    unit: raw
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 用户数据包状态
+    unit: flag
     scale: null
     code_ref: null
     sentinels: []
   csVal0:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: 码分位0循环移位值
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   isRecfgFuzzyPhaseFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 重配模糊期标志
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   csVal1:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: 码分位1循环移位值
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   csVal2:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: 码分位2循环移位值
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   csVal3:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: 码分位3循环移位值
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   cpMode:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 循环前缀模式
     unit: raw
     scale: null
     code_ref: null
@@ -553,78 +552,78 @@ fields:
     code_ref: null
     sentinels: []
   usage0:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: SRS资源用途，第一用途
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   usage1:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FREQ_RESOURCE
+    data_level: resource
+    zh_name: SRS资源用途，第二用途
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   postMeasFlg:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: postSinr测量标志位
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srs3IMeasFlg:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 3I测量标志位
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   bfFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: resource
+    zh_name: 权值计算标志位
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   deltaSinrMeasFlg:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: resource
+    zh_name: bfgain计算标志位
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   servingTrpInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 服务小区用户标识
     unit: raw
     scale: null
     code_ref: null
@@ -644,353 +643,353 @@ fields:
     - SPF
     notes: compFlag != 0 表示非服务用户；与 codeUsrSpfSw=0 共现时仅作验证线索，不单独断言根因。
   reMeasureInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 重测量指示
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsIcCellFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 小区级IC开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   timeFreqMeasSelDl:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 下行时频域测量选择
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   timeFreqMeasSelUl:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 上行时频域测量选择
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsPdpDenoiseInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 分波束降噪特性开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsPdBitmap:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 分port降噪位图
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   aoaMeasInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: AOA测量指示
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   multiPortTaMeasFlg:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 多port ta测量标志
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   pdpDynDenoiseSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: PDP动态降噪开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   dfteDftType:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: DFT权值类型
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   hbfFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: HBF小区级开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   intrfEngineFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 窄带干扰工程化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   noiseReduction:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 降噪开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   longPeriodFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 长周期用户指示、BBL上移用户指示
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   h2HighSpeedFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 高速用户指示
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   highSpeedSinrAdjustSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 高速Sinr调整开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   flowPowerFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 流功率开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   distributedAntWeightOptSw:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 分布式天线权值开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsPdpFilterCoefSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: PDP滤波系数开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsDtxWeightOptSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: DTX权值优化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   postSinrIrcFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: IRC postSinr优化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsIntrfAvoidSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 干扰避让开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   weightPrioritySwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 权值优先级开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   secNumInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 小区扇区数指示
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsMeasSelSw:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 测量选择开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   dtxMeasOptSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: DTX测量优化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsPpdTimeDomianNiFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: PDP时域降噪开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   rimnAndReuse3Sw:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: reuse3开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsIcSwStatus:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: IC开关状态
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   drxFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 用户休眠期配置开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   metaAauFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: meta AAU开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsNeibIotInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 领区IOT测量开关
     unit: raw
     scale: null
     code_ref: null
@@ -1023,23 +1022,23 @@ fields:
     - SPF
     notes: "[INSTANTANEOUS] 单 SRS 资源实时瞬时 preSinr，无需缩放；受 VALIDITY_STATE（resourceDtxStatus=0）门控，用于 SPF 生效判决（<= spfPreSinrThd）及 3D/4D 模型切换判决（与 spfPreSinr3D4DThd 比较）。"
   rifGain:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 射频增益
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   usrDtx:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: VALIDITY_STATE
+    data_level: ue
+    zh_name: 用户级dtx状态
     unit: raw
     scale: null
     code_ref: null
@@ -1058,133 +1057,133 @@ fields:
     sentinels: []
     notes: "【VALIDITY_STATE 门控语义】0=正常非DTX（终端有效发射并完成探测），1=DTX（终端静默未发射，同行资源级瞬时测量如 usrRsrp/preSinrUeCurr 填实测底噪低值而非固定哨兵，须在轮发聚合与跨资源极差计算中前置隔离）；严禁将非空值 0 误判为触发 DTX，统计 DTX 必须过滤 resourceDtxStatus = 1！"
   portDtx0:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: VALIDITY_STATE
+    data_level: resource
+    zh_name: port0 dtx状态
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   portDtx1:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: VALIDITY_STATE
+    data_level: resource
+    zh_name: port1 dtx状态
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   portDtx2:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: VALIDITY_STATE
+    data_level: resource
+    zh_name: port2 dtx状态
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   portDtx3:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: VALIDITY_STATE
+    data_level: resource
+    zh_name: port3 dtx状态
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsSiceSwStatus:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: sice权值优化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsSiceCellFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: SICE小区级开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsBiCarrierUserNiSw:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: bicarrier开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsUpscaleMode:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: SRS规格提升开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   isRptDlRsrp:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: 下行RSRP上报开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   cellfreeSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_SWITCH
+    data_level: cell
+    zh_name: cellfree开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsRsrpAbnProtectThld:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: THRESHOLD
+    data_level: cell
+    zh_name: 异常rsrp保护门限
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsAveNum:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: srs平均次数
     unit: raw
     scale: null
     code_ref: null
@@ -1227,7 +1226,7 @@ fields:
       source: HUMAN
       code_ref: null
       verified: true
-    notes: 待由 Code Agent 结合基带源码核实定点缩放系数 scale（区分 TA 命令步进、采样点 Ts 或微秒定点数）与完整哨兵集，详见 docs/04_CODE_AGENT_COLLAB_AND_CASE.md。
+    notes: 首经位置
   preSinr:
     status: VERIFIED
     tlv_segment: tlv1
@@ -1316,133 +1315,133 @@ fields:
     code_ref: null
     sentinels: []
   uePostSinrLen:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: resource
+    zh_name: posrSinr数组长度
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   rsrpLen:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: resource
+    zh_name: rsrp 数组长度
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   totalLen:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: resource
+    zh_name: 总长度
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   chipBfUeId:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: ue
+    zh_name: L1内部芯片级权值用户id
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   chipUeId:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: IDENTITY
+    data_level: ue
+    zh_name: L1内部芯片级用户ID
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   srsBfDropStatus:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: resource
+    zh_name: 权值丢弃状态
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   isFvarUeFlg:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: FVAR 特性开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   btarFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: BTAR 特性开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   spadimTddMmInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 融合权开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   smpFlg:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 融合权开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   evdCompFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: 协作evd权值开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   ripMoveFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: cell
+    zh_name: rip移动性开关
     unit: raw
     scale: null
     code_ref: null
@@ -1459,12 +1458,12 @@ fields:
     code_ref: null
     sentinels: []
   abba:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: ABBA 权值优化开关
     unit: raw
     scale: null
     code_ref: null
@@ -1481,34 +1480,34 @@ fields:
     code_ref: null
     sentinels: []
   suuFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: SUU 权值优化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   moveBfAlgoSwitch:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 移动性权值优化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   ueCqiPortNum:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: csi port个数
     unit: raw
     scale: null
     code_ref: null
@@ -1525,56 +1524,56 @@ fields:
     code_ref: null
     sentinels: []
   bfGainAlgInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: bfgain计算标志位
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   csirsVecTypeInd:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: csirs权值类型指示
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   sujtDelayCmpFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: CoMM 相位补偿开关 
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   sujtWeightEnhOptSw:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: CoMM权值提升优化开关
     unit: raw
     scale: null
     code_ref: null
     sentinels: []
   sujtCrossChipFlag:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 片间CoMM指示
     unit: raw
     scale: null
     code_ref: null
@@ -3594,12 +3593,12 @@ fields:
     code_ref: null
     sentinels: []
   optWorkBeamIdx:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
-    dtype: unknown
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    dtype: uint32
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: 最优工作波束索引
     unit: raw
     scale: null
     code_ref: null
@@ -5907,6 +5906,7 @@ array_families:
     physical_role: SIGNAL_POWER
     data_level: stream
     zh_name: 分端口频域用户 RSRP
+    notes: "portFreqRsrpUser[0]和portFreqRsrpUser[1]标识的是rsrp，portFreqRsrpUser[2]和portFreqRsrpUser[3]标识的是preSinr"
     unit: dBm
     dtype: float32
   isRsrp:
@@ -5946,17 +5946,17 @@ array_families:
     dtype: float32
     notes: "原始定点值除以 32767 得归一化信道可靠性相关系数 cheReliaRho[i]/32767，联合分析常关注 [0] 与 [1]。"
   suEigenValue:
-    status: UNMAPPED_FIELD
+    status: VERIFIED
     tlv_segment: tlv1
     length: 4
     storage: main_flat
-    physical_role: null
-    data_level: unknown
-    zh_name: TBD
+    physical_role: CHANNEL_DISPERSION
+    data_level: stream
+    zh_name: 各流信道特征值
     unit: raw
     scale: null
     code_ref: null
-    dtype: unknown
+    dtype: uint32
   beamVecIdA:
     status: UNMAPPED_FIELD
     tlv_segment: tlv1

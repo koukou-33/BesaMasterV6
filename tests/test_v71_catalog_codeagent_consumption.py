@@ -102,26 +102,31 @@ def test_cat01_code_agent_sentinels_auto_active_and_human_protected(tmp_path: Pa
     staged_assets = _stage_knowledge_assets(tmp_path)
     l1_yaml = staged_assets / "field_catalog" / "l1_srs" / "v1.yaml"
 
-    # 确认仓库中 pos 确为 UNMAPPED_FIELD，且 taValue 已有 source=HUMAN 哨兵 32767
+    # 确认仓库中存在 UNMAPPED_FIELD 占位列，且 taValue 已有 source=HUMAN 哨兵 32767
     raw_cat = yaml.safe_load(l1_yaml.read_text(encoding="utf-8"))
-    assert raw_cat["fields"]["pos"]["status"] == "UNMAPPED_FIELD"
+    target_col = next(
+        k
+        for k, v in raw_cat["fields"].items()
+        if (v or {}).get("status") == "UNMAPPED_FIELD" and "[" not in k
+    )
+    assert raw_cat["fields"][target_col]["status"] == "UNMAPPED_FIELD"
     assert any(
         s.get("value") == 32767 and s.get("source") == "HUMAN"
         for s in (raw_cat["fields"]["taValue"].get("sentinels") or [])
     )
 
-    # 1) 将 UNMAPPED_FIELD 数值列 `pos` 升级为 CODE_VERIFIED 并写入 CODE_AGENT 哨兵 65535 (verified=False)
+    # 1) 将 UNMAPPED_FIELD 数值列升级为 CODE_VERIFIED 并写入 CODE_AGENT 哨兵 65535 (verified=False)
     patch_unmapped = apply_field_catalog_patch(
         staged_assets,
         source_type="l1_srs",
-        field_name="pos",
+        field_name=target_col,
         actor="CODE_AGENT",
         patch={
             "status": "CODE_VERIFIED",
             "dtype": "uint16",
             "physical_role": "PROPAGATION_DELAY",
             "data_level": "resource",
-            "zh_name": "定时定位偏移计数",
+            "zh_name": "测试未映射待补全列",
             "unit": "raw",
             "code_ref": "a.c:10",
             "sentinels": [
@@ -162,7 +167,7 @@ def test_cat01_code_agent_sentinels_auto_active_and_human_protected(tmp_path: Pa
 
     rt = _make_runtime(tmp_path / "ws_cat01", staged_assets)
     sent_map = rt.catalog.get_sentinels_map("l1_srs", trust_code_agent=True)
-    assert 65535 in sent_map.get("pos", [])
+    assert 65535 in sent_map.get(target_col, [])
     assert 65535 in sent_map.get("preSinr", [])
     assert 32767 in sent_map.get("taValue", [])
 
@@ -186,7 +191,7 @@ def test_cat01_code_agent_sentinels_auto_active_and_human_protected(tmp_path: Pa
             "srsUeNiDb",
             "preSinr",
             "taValue",
-            "pos",
+            target_col,
         ],
         rows=[
             [100, "2026-10-11", "10:00:01", 101, 0, 12, 10, 0, 0, 1001, 0, 2, -88.0, -112.0, 12, 15, 12],
@@ -197,11 +202,11 @@ def test_cat01_code_agent_sentinels_auto_active_and_human_protected(tmp_path: Pa
     ds_id = _ingest_l1_csv(rt, csv_path, "ds_cat01")
 
     with open_session_duckdb(rt.db, dataset_ids=[ds_id], catalog=rt.catalog) as (con, meta):
-        # 确认 CODE_VERIFIED 的 `pos` 不是靠 UNMAPPED 自动启发式，而是直接消费字典哨兵
-        assert "pos" not in (meta.get("auto_detected_sentinels") or {})
+        # 确认 CODE_VERIFIED 列不是靠 UNMAPPED 自动启发式，而是直接消费字典哨兵
+        assert target_col not in (meta.get("auto_detected_sentinels") or {})
 
-        raw_pos = [r[0] for r in con.execute("SELECT pos FROM v_l1_srs_raw ORDER BY frmNum").fetchall()]
-        valid_pos = [r[0] for r in con.execute("SELECT pos FROM v_l1_srs_valid ORDER BY frmNum").fetchall()]
+        raw_pos = [r[0] for r in con.execute(f'SELECT "{target_col}" FROM v_l1_srs_raw ORDER BY frmNum').fetchall()]
+        valid_pos = [r[0] for r in con.execute(f'SELECT "{target_col}" FROM v_l1_srs_valid ORDER BY frmNum').fetchall()]
         assert raw_pos == [12, 24, 65535]
         assert valid_pos == [12, 24, None]
 
