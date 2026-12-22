@@ -692,3 +692,135 @@ def test_gate_d_checkpoint_trim_zero_reasoning_content_residual(tmp_path: Path) 
     assert b"reasoning_content" not in raw_db_bytes
     assert b"SECRET_COT_RESIDUAL_999" not in raw_db_bytes
     assert b"SECRET_COT_WRITE_999" not in raw_db_bytes
+
+
+# ---------------------------------------------------------------------------
+# 5. Gate C (OPT-16): Dual UDT (6 Sequential Handoff CRNTIs) vs CDT (6 Concurrent CRNTIs)
+# ---------------------------------------------------------------------------
+
+
+def test_gate_c_opt16_udt_vs_cdt_dual_topology_crosscheck(tmp_path: Path) -> None:
+    """Gate C dual check:
+    1) True UDT (6 sequential handoff CRNTIs) -> SEQUENTIAL_HANDOFF_SINGLE_UE, 1-step stitched cross-CRNTI jump detection;
+    2) True CDT (6 concurrent CRNTIs mislabeled as UDT) -> CONCURRENT_MULTI_UE, PREMISE_CONFLICT_CDT, hard merge block & INV-6 REFUTED.
+    """
+    from srs_agent.agent.harness_nodes import v70_intake_node
+    from srs_agent.agent.v70_executor_node import v70_tool_executor_node
+    from srs_agent.tools.stat_tools import run_stat_tool
+
+    settings = AppSettings(workspace_dir=tmp_path / "ws_opt16", knowledge_dir=REPO_ROOT / "knowledge_assets")
+    settings.ensure_dirs()
+    rt = ToolRuntime(settings=settings, db=MetadataDB(settings.sqlite_path), catalog=KnowledgeCatalog(settings.knowledge_dir))
+
+    headers = [
+        "uwDate", "uwTime", "frmNum", "subFrmNum", "slotId", "ueSymPos", "symIdx",
+        "logicCellId", "crnti", "resourceId", "preSinr", "usrRsrp", "taValue", "srsUeNiDb",
+    ]
+    # 1) True UDT: 6 sequential CRNTIs with handoff step jump at 10003 -> 10004
+    udt_rows = []
+    for seg_idx, uid in enumerate([10001, 10002, 10003, 10004, 10005, 10006]):
+        for k in range(8):
+            sec = seg_idx * 8 + k
+            ta = 20 if seg_idx < 3 else 140
+            udt_rows.append([
+                "2026-12-22", f"10:00:{sec:02d}", (sec * 10) % 1024, 0, 7, 12, 12,
+                101, uid, 0, 15.0, -85.0, ta, -112.0,
+            ])
+    udt_csv = _write_csv(tmp_path / "udt6.csv", headers, udt_rows)
+    ds_udt, _ = ingest_dataset([str(udt_csv)], settings=rt.settings, db=rt.db, display_name="UDT6", workers=1)
+    s_udt = rt.db.create_session("sess_gc_udt6")
+    m_udt = SessionDatasetMount(session_id=s_udt.session_id, dataset_id=ds_udt.dataset_id, alias_label="UDT6", enabled=True)
+    rt.db.mount_dataset(m_udt)
+
+    in_udt = v70_intake_node(
+        {"session_id": s_udt.session_id, "analysis_id": "gc_udt", "question": "这是一份udt，看看这个用户的ta变化"},
+        rt=rt,
+    )
+    assert in_udt["assembled_context"]["crnti_topology"]["topology"] == "SEQUENTIAL_HANDOFF_SINGLE_UE"
+    assert in_udt["assembled_context"]["udt_cdt_crosscheck"]["status"] == "UDT_CONFIRMED"
+    assert in_udt["assembled_context"]["udt_cdt_crosscheck"]["recommend_hitl"] is False
+
+    anc_udt = run_stat_tool(
+        rt,
+        op="anchor_anomaly_window",
+        dataset_ids=[ds_udt.dataset_id],
+        params={"view": "v_l1_srs_valid", "metric_col": "taValue", "treat_crntis_as_single_ue": True},
+        mounts=[m_udt],
+    )
+    assert anc_udt.summary_dict.get("treat_crntis_as_single_ue") is True
+    assert anc_udt.summary_dict.get("t0_coincides_with_crnti_handoff") is True
+    assert len(anc_udt.summary_dict.get("crnti_handoff_events") or []) == 5
+
+    # 2) True CDT: 6 concurrent CRNTIs mislabeled as UDT
+    cdt_rows = []
+    for sec in range(16):
+        for u_idx in range(6):
+            uid = 20001 + u_idx
+            ta = 15 if u_idx % 2 == 0 else 160
+            cdt_rows.append([
+                "2026-12-22", f"10:00:{sec:02d}", (sec * 10) % 1024, 0, 7, 12, 12,
+                101, uid, 0, 15.0, -85.0, ta, -112.0,
+            ])
+    cdt_csv = _write_csv(tmp_path / "cdt6.csv", headers, cdt_rows)
+    ds_cdt, _ = ingest_dataset([str(cdt_csv)], settings=rt.settings, db=rt.db, display_name="CDT6", workers=1)
+    s_cdt = rt.db.create_session("sess_gc_cdt6")
+    m_cdt = SessionDatasetMount(session_id=s_cdt.session_id, dataset_id=ds_cdt.dataset_id, alias_label="CDT6", enabled=True)
+    rt.db.mount_dataset(m_cdt)
+
+    in_cdt = v70_intake_node(
+        {"session_id": s_cdt.session_id, "analysis_id": "gc_cdt", "question": "这是一份udt，这个用户的ta怎么变化的"},
+        rt=rt,
+    )
+    ctx_cdt = in_cdt["assembled_context"]
+    assert ctx_cdt["crnti_topology"]["topology"] == "CONCURRENT_MULTI_UE"
+    assert ctx_cdt["udt_cdt_crosscheck"]["status"] == "PREMISE_CONFLICT_CDT"
+    assert ctx_cdt["udt_cdt_crosscheck"]["forbid_merge"] is True
+
+    # Hard block merge in executor + INV-6 requires REFUTED
+    ex_cdt = v70_tool_executor_node(
+        {
+            **in_cdt,
+            "session_id": s_cdt.session_id,
+            "analysis_id": "gc_cdt",
+            "question": "这是一份udt，这个用户的ta怎么变化的",
+            "target_dataset_ids": [ds_cdt.dataset_id],
+            "assembled_context": ctx_cdt,
+            "planner_decision": {
+                "action": "CALL_TOOLS",
+                "pending_tool_calls": [
+                    {
+                        "call_id": "tc_cdt_1",
+                        "name": "run_stat_tool",
+                        "arguments": {
+                            "op": "anchor_anomaly_window",
+                            "params": {"view": "v_l1_srs_valid", "metric_col": "taValue", "treat_crntis_as_single_ue": True},
+                        },
+                    }
+                ],
+            },
+            "investigator_messages": [],
+            "artifacts": [],
+            "claim_registry": {},
+        },
+        rt=rt,
+    )
+    cdt_aids = [r["artifact_id"] for r in (ex_cdt.get("turn_artifacts") or [])]
+    assert cdt_aids
+    cdt_art = rt.load_artifact(cdt_aids[0])
+    assert cdt_art is not None and not cdt_art.summary_dict.get("treat_crntis_as_single_ue")
+
+    gate_cdt = evaluate_layer_a_gate(
+        {
+            "question": "这是一份udt，这个用户的ta怎么变化的",
+            "assembled_context": ctx_cdt,
+            "conclusion_proposal": {
+                "conclusion_kind": "DESCRIPTIVE_OBSERVATION",
+                "summary_points": ["单用户TA锯齿跳变"],
+                "premise_verdicts": [],
+            },
+            "claim_registry": {"c1": {"metric_path": "$.n", "value": 6.0, "unit": "个"}},
+            "audit_events": [],
+        }
+    )
+    assert "INV-6" in gate_cdt["triggered_rules"]
+

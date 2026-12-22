@@ -1567,6 +1567,184 @@ def _build_inline_sql_claims(
     return claims
 
 
+def _extract_crnti_handoff_markers(
+    rows: list[dict[str, Any]],
+    *,
+    x_col: str,
+    max_markers: int = 12,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[int]]:
+    """按数值时间轴稳定排序 rows 并扫描跨 CRNTI 切换边界，返回 (sorted_rows, capped_markers, total_handoffs, stitched_crntis)。"""
+    if not rows:
+        return rows, [], 0, []
+
+    def _ci_get(r: dict[str, Any], col_name: str) -> Any:
+        if not col_name:
+            return None
+        if col_name in r:
+            return r[col_name]
+        low = col_name.lower()
+        for k, v in r.items():
+            if str(k).lower() == low:
+                return v
+        return None
+
+    def _as_finite_float(v: Any) -> float | None:
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return None
+        return fv if math.isfinite(fv) else None
+
+    # 优先选择数值时间列排序：ts_epoch_ms > radio_slot > x_col
+    sort_col: str | None = None
+    for cand in ("ts_epoch_ms", "radio_slot", x_col):
+        if not cand:
+            continue
+        if any(isinstance(r, dict) and _as_finite_float(_ci_get(r, cand)) is not None for r in rows[:50]):
+            sort_col = cand
+            break
+
+    if sort_col is not None:
+        indexed = list(enumerate(rows))
+        indexed.sort(
+            key=lambda item: (
+                0 if (isinstance(item[1], dict) and _as_finite_float(_ci_get(item[1], sort_col)) is not None) else 1,
+                _as_finite_float(_ci_get(item[1], sort_col)) if isinstance(item[1], dict) and _as_finite_float(_ci_get(item[1], sort_col)) is not None else 0.0,
+                item[0],
+            )
+        )
+        ordered_rows = [r for _, r in indexed]
+    else:
+        ordered_rows = list(rows)
+
+    def _parse_crnti(v: Any) -> int | str | None:
+        if v is None or isinstance(v, bool):
+            return None
+        fv = _as_finite_float(v)
+        if fv is not None:
+            return int(round(fv))
+        sv = str(v).strip()
+        return sv or None
+
+    markers: list[dict[str, Any]] = []
+    total_handoffs = 0
+    seen_crntis: set[int] = set()
+    prev_crnti: int | str | None = None
+
+    for r in ordered_rows:
+        if not isinstance(r, dict):
+            continue
+        cur_crnti = _parse_crnti(_ci_get(r, "crnti"))
+        if cur_crnti is None:
+            continue
+        if isinstance(cur_crnti, int):
+            seen_crntis.add(cur_crnti)
+        if prev_crnti is not None and cur_crnti != prev_crnti:
+            total_handoffs += 1
+            if len(markers) < max_markers:
+                ts_ms = _as_finite_float(_ci_get(r, "ts_epoch_ms"))
+                raw_x = _ci_get(r, x_col)
+                fx = _as_finite_float(raw_x)
+                x_val: Any = fx if fx is not None else (raw_x if raw_x is not None else ts_ms)
+                wall_raw = _ci_get(r, "wall_time_hms") or _ci_get(r, "uwTime")
+                wall_hms = str(wall_raw).strip() if wall_raw is not None else ""
+                if not wall_hms and ts_ms is not None:
+                    wall_hms = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).strftime("%H:%M:%S")
+                markers.append(
+                    {
+                        "from_crnti": prev_crnti,
+                        "to_crnti": cur_crnti,
+                        "x_value": x_val,
+                        "ts_epoch_ms": ts_ms,
+                        "wall_time_hms": wall_hms or None,
+                        "label": f"切换 CRNTI {prev_crnti}→{cur_crnti}",
+                    }
+                )
+        prev_crnti = cur_crnti
+
+    return ordered_rows, markers, total_handoffs, sorted(seen_crntis)
+
+
+def _inject_crnti_handoff_marklines(
+    custom_spec: dict[str, Any],
+    markers: list[dict[str, Any]],
+) -> None:
+    """向 custom_spec['echarts_option'] 主序列注入跨 CRNTI 切换垂直虚线 markLine（保留已有 markLine.data）。"""
+    if not markers or not isinstance(custom_spec, dict):
+        return
+    echarts_opt = custom_spec.get("echarts_option")
+    if not isinstance(echarts_opt, dict):
+        return
+    series_list = echarts_opt.get("series")
+    if not isinstance(series_list, list) or not series_list:
+        return
+    primary_series = next(
+        (s for s in series_list if isinstance(s, dict) and str(s.get("type") or "").lower() in ("scatter", "line")),
+        series_list[0] if isinstance(series_list[0], dict) else None,
+    )
+    if not isinstance(primary_series, dict):
+        return
+
+    new_ml_items: list[dict[str, Any]] = []
+    spec_mls = list(custom_spec.get("mark_lines") or [])
+    for idx_m, m in enumerate(markers[:12]):
+        xv = m.get("x_value")
+        if xv is None:
+            continue
+        color = "#38bdf8" if idx_m % 2 == 0 else "#f59e0b"
+        lbl = str(m.get("label") or f"切换 CRNTI {m.get('from_crnti')}→{m.get('to_crnti')}")
+        new_ml_items.append(
+            {
+                "xAxis": xv,
+                "name": lbl,
+                "lineStyle": {
+                    "color": color,
+                    "type": "dashed",
+                    "width": 1.5,
+                    "opacity": 0.85,
+                },
+                "label": {
+                    "show": True,
+                    "formatter": lbl,
+                    "position": "insideEndTop",
+                    "fontSize": 10,
+                    "color": color,
+                },
+            }
+        )
+        if isinstance(xv, (int, float)) and not isinstance(xv, bool) and math.isfinite(float(xv)):
+            spec_mls.append(
+                {
+                    "x_slot": float(xv),
+                    "kind": "feature_toggle",
+                    "label": lbl,
+                    "grid_index": 0,
+                }
+            )
+
+    if not new_ml_items:
+        return
+    existing_ml = primary_series.get("markLine")
+    if isinstance(existing_ml, dict):
+        existing_data = list(existing_ml.get("data") or [])
+        existing_ml["data"] = existing_data + new_ml_items
+        existing_ml.setdefault("silent", True)
+        existing_ml.setdefault("symbol", ["none", "none"])
+    else:
+        primary_series["markLine"] = {
+            "silent": True,
+            "symbol": ["none", "none"],
+            "animation": False,
+            "data": new_ml_items,
+        }
+    custom_spec["mark_lines"] = spec_mls
+    cb = custom_spec.get("children_breakdown")
+    if isinstance(cb, dict):
+        cb["echarts_option"] = echarts_opt
+
+
 def run_emit_chart(
     rt: ToolRuntime,
     *,
@@ -1584,6 +1762,7 @@ def run_emit_chart(
     scope: ScopeFilter | None = None,
     prior_artifacts: list[Any] | None = None,
     scs_khz: int | None = None,
+    treat_crntis_as_single_ue: bool = False,
 ) -> ToolArtifact:
     """BesaMaster v7.1 高保真数图双通道原语（`emit_chart`）。
 
@@ -1604,6 +1783,7 @@ def run_emit_chart(
     req_ct = ChartType(ct_norm)
     y_cols_input = [str(c).strip() for c in (y_cols or []) if str(c or "").strip()]
     ds_list = list(dataset_ids or [])
+    single_ue_stitch = bool(treat_crntis_as_single_ue)
 
     rows: list[dict[str, Any]] = []
     limitations: list[str] = []
@@ -1687,6 +1867,17 @@ def run_emit_chart(
     )
 
     eff_facet_col = facet_col
+    handoff_markers: list[dict[str, Any]] = []
+    handoff_total_cnt = 0
+    stitched_crntis: list[int] = []
+    if single_ue_stitch:
+        if eff_facet_col and str(eff_facet_col).strip().lower() == "crnti":
+            eff_facet_col = None
+        if rows:
+            rows, handoff_markers, handoff_total_cnt, stitched_crntis = _extract_crnti_handoff_markers(
+                rows, x_col=x_col, max_markers=12
+            )
+
     if (
         eff_facet_col
         and rows
@@ -1762,6 +1953,8 @@ def run_emit_chart(
         dual_panel_metrics=dual_panel_metrics,
         scs_khz=eff_scs,
     )
+    if single_ue_stitch and handoff_markers:
+        _inject_crnti_handoff_marklines(custom_spec, handoff_markers)
 
     # Channel B：构建紧凑体制分段认知摘要（<400 Tokens）
     regime_digest = _build_regime_digest(
@@ -1772,6 +1965,23 @@ def run_emit_chart(
         dual_panel_metrics=dual_panel_metrics,
         catalog=getattr(rt, "catalog", None),
     )
+    handoff_note = ""
+    if single_ue_stitch:
+        ts_list_str = ", ".join(
+            f"{m.get('wall_time_hms') or m.get('x_value')}({m['from_crnti']}→{m['to_crnti']})"
+            for m in handoff_markers[:6]
+        )
+        handoff_note = (
+            f"单终端接力串联 {len(stitched_crntis)} 个 CRNTI，共 {handoff_total_cnt} 次切换"
+            + (f"（参考线: {ts_list_str}）" if ts_list_str else "")
+        )
+        regime_digest["treat_crntis_as_single_ue"] = True
+        regime_digest["crnti_handoff_count"] = handoff_total_cnt
+        regime_digest["crnti_handoff_markers"] = handoff_markers
+        if regime_digest.get("summary_line"):
+            regime_digest["summary_line"] = f"{regime_digest['summary_line']} | {handoff_note}"
+        else:
+            regime_digest["summary_line"] = handoff_note
 
     if source_mode == "inline_sql" and executed_sql_clean and rows:
         inherited_claims = _build_inline_sql_claims(
@@ -1852,6 +2062,7 @@ def run_emit_chart(
             "rows_digest": rows_digest,
             "row_cnt": len(rows),
             "scs_khz": eff_scs,
+            "treat_crntis_as_single_ue": single_ue_stitch,
             "scope": scope.model_dump() if scope else {},
         }
     )
@@ -1895,6 +2106,11 @@ def run_emit_chart(
         "chart_path": None,
         "chart_spec_path": None,
     }
+    if single_ue_stitch:
+        summary_dict["treat_crntis_as_single_ue"] = True
+        summary_dict["stitched_crntis"] = stitched_crntis
+        summary_dict["crnti_handoff_markers"] = handoff_markers
+        summary_dict["crnti_handoff_count"] = handoff_total_cnt
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 

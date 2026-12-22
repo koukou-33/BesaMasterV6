@@ -19,6 +19,7 @@ from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM
 from ..knowledge.catalog import fmt_col_zh, sql_col_ref
 from ..schemas import (
     ClaimableMetric,
+    ContrastAnchor,
     DrillLevel,
     EvidenceType,
     ScopeFilter,
@@ -27,6 +28,7 @@ from ..schemas import (
 )
 from .causal_probes import (
     _MAX_PROBE_CLAIMS,
+    _backfill_anchor_wall_hms,
     _build_probe_entity_whitelist,
     _clean_display_unit,
     _ensure_anchor_for_probe,
@@ -38,7 +40,7 @@ from .causal_probes import (
     _resolve_compatible_where_for_view,
     _resolve_scs_khz_for_probe,
 )
-from .registry import ToolRuntime, compute_semantic_fingerprint
+from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
 from .stat_tools import (
     _check_audit_row_count,
     _describe_view_cols,
@@ -69,9 +71,53 @@ def exec_decompose_window_contrast(
     qfp: str,
     digest: str,
     t0: float,
+    treat_crntis_as_single_ue: bool | None = None,
 ) -> ToolArtifact:
     """同锚点跨层与多子维无稀释拆解算子：在严格对齐的 [W_ref vs W_anom] 内同时拆解 L2 537 与 L1 SRS 全流/全资源。"""
-    anchor = _ensure_anchor_for_probe(rt, dataset_ids=dataset_ids, params=params, mounts=mounts, scope=scope)
+    raw_anchor_param = params.get("anchor")
+    anchor_carries_single_ue = False
+    if isinstance(raw_anchor_param, dict):
+        anchor_carries_single_ue = bool(raw_anchor_param.get("treat_crntis_as_single_ue", False))
+    elif raw_anchor_param is not None:
+        anchor_carries_single_ue = bool(getattr(raw_anchor_param, "treat_crntis_as_single_ue", False))
+        extra_meta = getattr(raw_anchor_param, "model_extra", None)
+        if isinstance(extra_meta, dict) and extra_meta.get("treat_crntis_as_single_ue"):
+            anchor_carries_single_ue = True
+
+    if treat_crntis_as_single_ue is not None:
+        single_ue_stitch = bool(treat_crntis_as_single_ue)
+    elif "treat_crntis_as_single_ue" in params and params["treat_crntis_as_single_ue"] is not None:
+        single_ue_stitch = bool(params["treat_crntis_as_single_ue"])
+    else:
+        single_ue_stitch = anchor_carries_single_ue
+
+    if single_ue_stitch and raw_anchor_param is None and not (params.get("ref_ts_ms") and params.get("anom_ts_ms")):
+        sub_params = {
+            k: v
+            for k, v in params.items()
+            if k in ("view", "metric_col", "metric", "where_sql", "direction", "min_segment_rows")
+        }
+        sub_params["treat_crntis_as_single_ue"] = True
+        sub_qfp = compute_query_fingerprint(
+            {"tool": "stat_tool", "op": "anchor_anomaly_window", "ds": sorted(dataset_ids), "params": sub_params}
+        )
+        from .anchor_detector import exec_anchor_anomaly_window
+
+        anc_art = exec_anchor_anomaly_window(
+            rt,
+            dataset_ids=dataset_ids,
+            params=sub_params,
+            mounts=mounts,
+            scope=scope,
+            qfp=sub_qfp,
+            digest=sub_qfp[:10],
+            t0=time.perf_counter(),
+            treat_crntis_as_single_ue=True,
+        )
+        anchor = _backfill_anchor_wall_hms(ContrastAnchor.model_validate(anc_art.summary_dict["anchor"]))
+    else:
+        anchor = _ensure_anchor_for_probe(rt, dataset_ids=dataset_ids, params=params, mounts=mounts, scope=scope)
+
     where_raw = str(params.get("where_sql") or "").strip()
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
     limitations: list[str] = []
@@ -79,21 +125,41 @@ def exec_decompose_window_contrast(
     anomalous_streams: list[int] = []
     anomalous_resource_ids: list[int] = []
     intact_resource_ids: list[int] = []
+    stitched_crnti_set: set[int] = {int(c) for c in (anchor.crntis or []) if not isinstance(c, bool)}
 
     if _is_degenerate_anchor(anchor):
+        dim_hint = "ueSymPos / slot_in_frame / resourceId" if single_ue_stitch else "ueSymPos / slot_in_frame / resourceId / crnti"
         diag_reason = (
             "当前锚点无有效单变点分界（changepoint_ts_ms 为空或 W_ref 与 W_anom 完全重合，"
             "属于周期性帧内/时隙内突变或全窗平稳无突变体制），已跳过退化窗口前后对比拆解以避免伪造 delta=0.0 声明与左轴伪 t0 图表。"
-            "建议改用按 ueSymPos / slot_in_frame / resourceId / crnti 分组的 SQL 对比或周期性突变结论。"
+            f"建议改用按 {dim_hint} 分组的 SQL 对比或周期性突变结论。"
         )
         limitations.append(diag_reason)
         active_sub_entities = {
             "cell_keys": list(anchor.cell_keys),
-            "crntis": list(anchor.crntis),
+            "crntis": sorted(stitched_crnti_set),
             "anomalous_streams": [],
             "anomalous_resource_ids": [],
             "intact_resource_ids": [],
         }
+        deg_summary: dict[str, Any] = {
+            "op": "decompose_window_contrast",
+            "skipped_degenerate_anchor": True,
+            "reason": "NO_CHANGEPOINT_ANCHOR",
+            "anchor": anchor.model_dump(),
+            "queried_entity_whitelist": _build_probe_entity_whitelist(anchor),
+            "l2_decomposition": {},
+            "l1_decomposition": {},
+            "active_sub_entities": active_sub_entities,
+            "drilldown_candidates": [],
+            "child_chart_refs": [],
+            "child_chart_artifact_ids": [],
+            "chart_artifact_ids": [],
+        }
+        if single_ue_stitch:
+            deg_summary["treat_crntis_as_single_ue"] = True
+            deg_summary["stitched_crntis"] = sorted(stitched_crnti_set)
+            deg_summary["anchor"]["treat_crntis_as_single_ue"] = True
         return rt.register_artifact(
             tool_name="stat_tool",
             op="decompose_window_contrast",
@@ -112,20 +178,7 @@ def exec_decompose_window_contrast(
             ),
             row_count=0,
             brief_highlights=diag_reason,
-            summary_dict={
-                "op": "decompose_window_contrast",
-                "skipped_degenerate_anchor": True,
-                "reason": "NO_CHANGEPOINT_ANCHOR",
-                "anchor": anchor.model_dump(),
-                "queried_entity_whitelist": _build_probe_entity_whitelist(anchor),
-                "l2_decomposition": {},
-                "l1_decomposition": {},
-                "active_sub_entities": active_sub_entities,
-                "drilldown_candidates": [],
-                "child_chart_refs": [],
-                "child_chart_artifact_ids": [],
-                "chart_artifact_ids": [],
-            },
+            summary_dict=deg_summary,
             claimable_metrics={},
             limitations=limitations,
             latency_ms=(time.perf_counter() - t0) * 1000.0,
@@ -158,6 +211,17 @@ def exec_decompose_window_contrast(
                 anchor=anchor,
             )
             w_ref, w_anom = _resolve_anchor_window_filters(con, "v_l2_537_valid", l2_cols, anchor, w_l2)
+            if single_ue_stitch and _resolve_col_name("crnti", l2_cols):
+                c_col = sql_ident(_resolve_col_name("crnti", l2_cols) or "crnti")
+                try:
+                    for (cr_v,) in con.execute(
+                        f"SELECT DISTINCT TRY_CAST({c_col} AS BIGINT) FROM v_l2_537_valid "
+                        f"WHERE ({w_l2}) AND (({w_ref}) OR ({w_anom})) AND {c_col} IS NOT NULL"
+                    ).fetchall():
+                        if cr_v is not None:
+                            stitched_crnti_set.add(int(cr_v))
+                except Exception:
+                    pass
 
             l2_metrics_map = {
                 "tb_total_bytes": _resolve_col_name("tb_total_bytes", l2_cols),
@@ -385,6 +449,17 @@ def exec_decompose_window_contrast(
                 anchor=anchor,
             )
             w_ref, w_anom = _resolve_anchor_window_filters(con, "v_l1_srs_valid", l1_cols, anchor, w_l1)
+            if single_ue_stitch and _resolve_col_name("crnti", l1_cols):
+                c_col = sql_ident(_resolve_col_name("crnti", l1_cols) or "crnti")
+                try:
+                    for (cr_v,) in con.execute(
+                        f"SELECT DISTINCT TRY_CAST({c_col} AS BIGINT) FROM v_l1_srs_valid "
+                        f"WHERE ({w_l1}) AND (({w_ref}) OR ({w_anom})) AND {c_col} IS NOT NULL"
+                    ).fetchall():
+                        if cr_v is not None:
+                            stitched_crnti_set.add(int(cr_v))
+                except Exception:
+                    pass
 
             # 1) 空间流 [0..K-1] 全流对比
             stream_families = ("instBfSinrGain", "postSinrPerUe", "cheReliaRho")
@@ -869,9 +944,15 @@ def exec_decompose_window_contrast(
                 metric=s0_col,
                 suggested_where=f"{s0_ref} IS NOT NULL",
                 reason=(
-                    f"L1 异常空间流={sorted(anomalous_streams)} 出现显著劣化，建议用 run_sql 按 crnti/resourceId 联合核查各流增益与通道相关性"
+                    f"L1 异常空间流={sorted(anomalous_streams)} 出现显著劣化，建议用 run_sql 按 resourceId 核查各流增益与通道相关性（单终端串联口径下不按 crnti 拆分并发用户）"
+                    if single_ue_stitch
+                    else f"L1 异常空间流={sorted(anomalous_streams)} 出现显著劣化，建议用 run_sql 按 crnti/resourceId 联合核查各流增益与通道相关性"
                 ),
-                suggested_sql_hint=f"SELECT crnti, resourceId, AVG({s0_ref}) FROM v_l1_srs_valid GROUP BY 1, 2",
+                suggested_sql_hint=(
+                    f"SELECT resourceId, AVG({s0_ref}) FROM v_l1_srs_valid GROUP BY 1"
+                    if single_ue_stitch
+                    else f"SELECT crnti, resourceId, AVG({s0_ref}) FROM v_l1_srs_valid GROUP BY 1, 2"
+                ),
             )
         )
     drilldown_candidates.extend(freq_bwp_skew_leads[:2])
@@ -897,15 +978,20 @@ def exec_decompose_window_contrast(
                     )
                 )
 
+    stitched_crntis_sorted = sorted(stitched_crnti_set)
     active_sub_entities = {
         "cell_keys": list(anchor.cell_keys),
-        "crntis": list(anchor.crntis),
+        "crntis": stitched_crntis_sorted if single_ue_stitch else list(anchor.crntis),
         "anomalous_streams": sorted(anomalous_streams),
         "anomalous_resource_ids": sorted(anomalous_resource_ids),
         "intact_resource_ids": sorted(intact_resource_ids),
     }
 
     parts_hl: list[str] = [f"同锚点 [{anchor.ref_wall_range or 'W_ref'} vs {anchor.anom_wall_range or 'W_anom'}] 跨层拆解完成："]
+    if single_ue_stitch:
+        parts_hl.append(
+            f"单终端 UDT 串联时间轴口径（已将 {len(stitched_crntis_sorted)} 个接力 CRNTI 视为同一物理终端整体对比 W_ref vs W_anom）"
+        )
     if l2_section.get("metric_contrasts"):
         deg_l2 = [f"{x['metric']}({x['delta']:+.2f}{x['unit']})" for x in l2_section["metric_contrasts"] if x["verdict"] == "DEGRADED"]
         parts_hl.append("L2 劣化项=" + (", ".join(deg_l2) if deg_l2 else "无显著劣化"))
@@ -922,6 +1008,7 @@ def exec_decompose_window_contrast(
         "anchor": anchor.model_dump(),
         "queried_entity_whitelist": _build_probe_entity_whitelist(
             anchor,
+            extra_crntis=stitched_crntis_sorted if single_ue_stitch else None,
             resource_ids=[*anomalous_resource_ids, *intact_resource_ids],
         ),
         "l2_decomposition": l2_section,
@@ -932,6 +1019,10 @@ def exec_decompose_window_contrast(
         "child_chart_artifact_ids": child_ids,
         "chart_artifact_ids": child_ids,
     }
+    if single_ue_stitch:
+        summary_out["treat_crntis_as_single_ue"] = True
+        summary_out["stitched_crntis"] = stitched_crntis_sorted
+        summary_out["anchor"]["treat_crntis_as_single_ue"] = True
     if drilldown_candidates:
         summary_out["next_mining_leads"] = build_drilldown_next_mining_leads(drilldown_candidates, max_items=3)
 

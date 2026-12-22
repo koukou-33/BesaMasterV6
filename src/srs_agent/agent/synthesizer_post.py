@@ -38,6 +38,7 @@ from ..verifier import (
     question_has_user_premise,
     validate_premise_verdicts,
 )
+from .crnti_topology import format_cdt_refutation_contrast, is_cdt_premise_refutation, resolve_anti_sycophancy_banner_tags
 
 _BLOCK_MD_START_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|>\s+|\d+\.\s+|\|)")
 
@@ -569,7 +570,10 @@ def build_anti_sycophancy_banners(
             )
             continue
 
-        if is_dispersion and num_val is not None and num_val > 0:
+        cdt_contrast = format_cdt_refutation_contrast(pv)
+        if cdt_contrast:
+            contrast_phrase = cdt_contrast
+        elif is_dispersion and num_val is not None and num_val > 0:
             contrast_phrase = "实测波动幅度较大、并不稳定，与预设前提不符"
         elif pv.expected_direction == "EXISTS" and num_val is not None and abs(num_val) <= 1e-9:
             contrast_phrase = "实测未发生（零翻转），并未出现该异常/变更"
@@ -596,8 +600,7 @@ def build_anti_sycophancy_banners(
     chat_clauses = list(dict.fromkeys(chat_clauses))
     chat_clauses = chat_clauses[:1] if has_both else chat_clauses[:2]
 
-    rep_tag = "【前提纠偏 / 双证伪裁决 (BOTH_REFUTED)】" if has_both else "【前提纠偏 / 结论前置】"
-    chat_tag = "【双证伪裁决 (BOTH_REFUTED)】" if has_both else "【前提纠偏】"
+    rep_tag, chat_tag = resolve_anti_sycophancy_banner_tags(target_verdicts, has_both=has_both)
     report_banner = f"**{rep_tag}{' '.join(report_clauses)}**"
     chat_banner = sanitize_chat_summary_text(f"**{chat_tag}{' '.join(chat_clauses)}**")
     return report_banner, chat_banner
@@ -1685,7 +1688,7 @@ def build_universal_deterministic_fallback_report(
         validated_verdicts, pv_violations = validate_premise_verdicts(
             fb_raw_verdicts,
             registry or final_claims,
-            question=question or None,
+            question=None if is_cdt_premise_refutation(fb_raw_verdicts) else (question or None),
         )
         all_bounds.extend(_redact_local_paths(v) for v in pv_violations)
 
@@ -1711,7 +1714,8 @@ def build_universal_deterministic_fallback_report(
             else:
                 refuted_tpl_parts.append("用户预设前提不成立（REFUTED），实测结果与预设方向相反。")
         if refuted_tpl_parts:
-            tpl_blocks.append(f"**【前提纠偏 / 结论前置】{' '.join(refuted_tpl_parts)}**")
+            fb_rep_tag, _ = resolve_anti_sycophancy_banner_tags(validated_verdicts, has_both=False)
+            tpl_blocks.append(f"**{fb_rep_tag}{' '.join(refuted_tpl_parts)}**")
 
     if no_sig_mut_fb:
         stable_blk = (

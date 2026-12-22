@@ -33,6 +33,7 @@ from ..schemas import (
     safe_json_dumps,
     sanitize_json_value,
 )
+from .crnti_topology import format_crnti_topology_brief
 from .critic_gate import evaluate_dispersion_signal_flags, is_query_in_dispersion_scope
 
 DEFAULT_MAX_TOOL_RESULT_CHARS: int = 1800
@@ -187,9 +188,9 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "decision_stump_scan: {view, target_condition_sql, candidate_features?, where_sql?, top_k?}; "
                             "co_moving_causal_scan: {view, target_col, where_sql?, candidate_cols?, top_k?}; "
                             "array_channel_stats: {array_col, where_sql?, group_by?, trim_col?}; "
-                            "domain_workflow: {workflow: 'spf_audit'|'changepoint'|'joint_l1_l2'|'tdd_cli'|'ta_causal', where_sql?, ...}; "
-                            "anchor_anomaly_window: {view?, metric_col?, where_sql?, direction?}; "
-                            "decompose_window_contrast: {anchor?, where_sql?}; "
+                            "domain_workflow: {workflow: 'spf_audit'|'changepoint'|'joint_l1_l2'|'tdd_cli'|'ta_causal', where_sql?, treat_crntis_as_single_ue?: bool, ...}; "
+                            "anchor_anomaly_window: {view?, metric_col?, where_sql?, direction?, treat_crntis_as_single_ue?: bool}; "
+                            "decompose_window_contrast: {anchor?, where_sql?, treat_crntis_as_single_ue?: bool}; "
                             "scan_t0_switches_and_comutations: {anchor?, where_sql?, top_k?}."
                         ),
                     },
@@ -263,6 +264,14 @@ V70_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "subtitle": {
                         "type": "string",
                         "description": "Optional chart subtitle disclosing scope or unit.",
+                    },
+                    "treat_crntis_as_single_ue": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional. Set true ONLY for verified sequential-handoff single-UE (UDT) logs "
+                            "to stitch CRNTIs along global ts_epoch_ms and mark CRNTI handoff transitions; "
+                            "NEVER set true on concurrent multi-UE CDT data."
+                        ),
                     },
                 },
                 "required": ["chart_type", "title", "x_col", "y_cols"],
@@ -574,7 +583,13 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "and active stream `[0..K-1]`. Never claim 100% global completeness when `v_audit_rows > 0`.\n"
         "4. **Anti-Sycophancy & In-Boundary Honesty**: Directly refute false premises (`REFUTED`/`BOTH_REFUTED`, "
         "including `flips = 0`, Simpson reversal, or tiny `N < 10`). Never guess physical meanings of "
-        "`UNMAPPED_FIELD` abbreviations or fabricate out-of-table root causes in strict observable mode.\n\n"
+        "`UNMAPPED_FIELD` abbreviations or fabricate out-of-table root causes in strict observable mode.\n"
+        "5. **UDT vs CDT CRNTI Topology**: When Workspace Brief confirms `SEQUENTIAL_HANDOFF_SINGLE_UE` "
+        "(true UDT), pass `treat_crntis_as_single_ue=True` on Step 1 (no per-CRNTI split, no HITL). "
+        "When Workspace Brief raises `[Premise Conflict Alert: ... CDT multi-UE pattern]`, NEVER merge "
+        "concurrent CRNTIs (`treat_crntis_as_single_ue=False`): for `K <= 8` analyze per `crnti` + "
+        "`PremiseVerdict(verdict=\"REFUTED\")` starting with `【前提纠偏：实测为多用户并发 CDT】`; "
+        "for `K > 8` call `request_clarification`.\n\n"
         "## Verifier 3.0 Direct-Writing Redlines (0-LLM Finalize)\n"
         "- **Ledger-Only Values & Zero Mental Math**: Cite ONLY numbers/deltas/counts verified in tool outputs / `active_claims_digest`; compute every delta/ratio in SQL `SELECT`.\n"
         "- **No Unverified p-values**: NEVER write `p<0.05` or claim statistical significance unless an engine-computed `p_value` claim exists in the ledger.\n"
@@ -880,6 +895,17 @@ def _format_workspace_brief(state: dict[str, Any]) -> str:
             lines.append("Anti-Dilution Dispersion Alert:")
             for item in alert_items:
                 lines.append(f"  - {item}")
+
+    # OPT-16: CRNTI Spatio-Temporal Topology & UDT vs CDT Bidirectional Cross-Check
+    ws_meta_raw = state.get("workspace_metadata") if isinstance(state.get("workspace_metadata"), dict) else {}
+    crnti_topo = _get_state_or_assembled(state, "crnti_topology") or ws_meta_raw.get("crnti_topology")
+    udt_cdt_cc = _get_state_or_assembled(state, "udt_cdt_crosscheck") or ws_meta_raw.get("udt_cdt_crosscheck")
+    topo_brief = format_crnti_topology_brief(
+        crnti_topo if isinstance(crnti_topo, dict) else None,
+        udt_cdt_cc if isinstance(udt_cdt_cc, dict) else None,
+    )
+    if topo_brief:
+        lines.append(topo_brief)
 
     known_cells = state.get("known_cells") or []
     if known_cells:
@@ -1316,10 +1342,20 @@ def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
                 return candidate
             # Still over budget (e.g. digest itself is large): return compact JSON preserving active_claims_digest intact
             minimal: dict[str, Any] = {}
-            for keep_k in ("status", "artifact_id", "row_count", "brief_highlights", "error", "budget_hint"):
+            for keep_k in (
+                "status",
+                "artifact_id",
+                "row_count",
+                "brief_highlights",
+                "error",
+                "budget_hint",
+                "udt_cdt_guard_warning",
+                "anti_dilution_warning",
+                "focus_cohort_status",
+            ):
                 if keep_k in compact:
                     kv = compact[keep_k]
-                    minimal[keep_k] = (kv[:180] + "...") if isinstance(kv, str) and len(kv) > 180 else kv
+                    minimal[keep_k] = (kv[:220] + "...") if isinstance(kv, str) and len(kv) > 220 else kv
             minimal["truncated"] = True
             minimal["active_claims_digest"] = digest_val
             return safe_json_dumps(minimal)

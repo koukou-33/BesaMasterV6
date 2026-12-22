@@ -72,7 +72,9 @@ EXPLICIT_SCOPE_RESET_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 ASSERTION_CLAUSE_RE = re.compile(
-    r"([^，。；;\n]*(?:均为|都是|其实是|视为|按同一个|同一(?:个)?用户|同一个终端|假设|前提)[^，。；;\n]*)",
+    r"([^，,。；;\n]*(?:均为|都是|其实是|视为|按同一个|同一(?:个)?用户|同一个终端|假设|前提"
+    r"|这是一份\s*udt|是\s*udt|(?<![A-Za-z0-9_])udt(?![A-Za-z0-9_])"
+    r"|单用户拉网|单终端路测|单用户路测|单终端拉网|单终端|单用户)[^，,。；;\n]*)",
     re.IGNORECASE,
 )
 CELL_MENTION_RE = re.compile(r"(?:\d+_)?\d+\s*号?小区|小区\s*(?:\d+_)?\d+", re.IGNORECASE)
@@ -219,12 +221,22 @@ def is_intra_dataset_cell_comparison(q: str) -> bool:
     return len(CELL_MENTION_RE.findall(q)) >= 2 or bool(CROSS_CELL_PHRASE_RE.search(q))
 
 
+_SHORT_UDT_ASSERTION_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])udt(?![A-Za-z0-9_])|单用户|单终端)",
+    re.IGNORECASE,
+)
+
+
 def extract_subject_assertion(q: str) -> str | None:
-    m = ASSERTION_CLAUSE_RE.search(q)
-    if not m:
-        return None
-    clause = m.group(1).strip()
-    return clause if len(clause) >= 6 else None
+    for m in ASSERTION_CLAUSE_RE.finditer(q):
+        clause = m.group(1).strip()
+        is_udt = bool(_SHORT_UDT_ASSERTION_RE.search(clause))
+        if is_udt and not _has_non_negated_match(_SHORT_UDT_ASSERTION_RE, clause):
+            continue
+        min_len = 4 if is_udt else 6
+        if len(clause) >= min_len:
+            return clause
+    return None
 
 
 def shift_hms(hms_str: str, delta_sec: int) -> str | None:

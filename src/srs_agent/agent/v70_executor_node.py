@@ -53,6 +53,7 @@ from ..tools.joint_analysis import run_joint_ambr_analysis
 from ..tools.registry import ToolRuntime
 from ..tools.render_chart import run_emit_chart
 from ..tools.stat_tools import run_stat_tool
+from .crnti_topology import resolve_udt_cdt_crosscheck_from_state
 from .critic_gate import (
     evaluate_dispersion_signal_flags,
     is_query_in_dispersion_scope,
@@ -560,6 +561,7 @@ def _build_compact_v70_tool_payload(
     claim_registry: dict[str, dict[str, Any]] | None = None,
     auto_derived_deltas: list[dict[str, Any]] | None = None,
     cohort_update_notice: str | None = None,
+    udt_cdt_guard_warning: str | None = None,
 ) -> dict[str, Any]:
     """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 1800 chars，削减冗余字段控制单轮 Token）。"""
     sd = artifact.summary_dict if isinstance(artifact.summary_dict, dict) else {}
@@ -573,6 +575,8 @@ def _build_compact_v70_tool_payload(
     }
     if anti_dilution_warning:
         payload["anti_dilution_warning"] = anti_dilution_warning
+    if udt_cdt_guard_warning:
+        payload["udt_cdt_guard_warning"] = udt_cdt_guard_warning
     if cohort_update_notice:
         payload["focus_cohort_status"] = cohort_update_notice
     if registered_claims:
@@ -1456,6 +1460,12 @@ def v70_tool_executor_node(
         t_call = time.perf_counter()
         produced_arts: list[ToolArtifact] = []
         error_payload: dict[str, Any] | None = None
+        tool_udt_cdt_guard_warn: str | None = None
+        udt_cdt_cc: dict[str, Any] = (
+            assembled_ctx.get("udt_cdt_crosscheck")
+            if isinstance(assembled_ctx.get("udt_cdt_crosscheck"), dict)
+            else resolve_udt_cdt_crosscheck_from_state(state)
+        )
 
         try:
             if tool_name == "discover_workspace":
@@ -1538,6 +1548,37 @@ def v70_tool_executor_node(
                     stat_params = {
                         k: v for k, v in args.items() if k not in ("op", "params", "dataset_ids")
                     }
+                if "treat_crntis_as_single_ue" not in stat_params and "treat_crntis_as_single_ue" in args:
+                    stat_params["treat_crntis_as_single_ue"] = args.get("treat_crntis_as_single_ue")
+                explicit_single_ue_flag = "treat_crntis_as_single_ue" in stat_params
+                # OPT-16 Hard Anti-Fabrication Guard: block merging concurrent CDT CRNTIs into a single UE
+                if udt_cdt_cc.get("forbid_merge") and bool(stat_params.get("treat_crntis_as_single_ue")):
+                    stat_params["treat_crntis_as_single_ue"] = False
+                    k_cc = int(udt_cdt_cc.get("distinct_crnti_cnt") or 0)
+                    hitl_hint = (
+                        "请调用 request_clarification 请用户指定目标 crnti 或切换全小区分布"
+                        if k_cc > 8
+                        else "请按独立 crnti 分组呈现并在 premise_verdicts 中标记 verdict='REFUTED'（首句置顶【前提纠偏：实测为多用户并发 CDT】）"
+                    )
+                    tool_udt_cdt_guard_warn = (
+                        f"已拦截并强制关闭 treat_crntis_as_single_ue=False：实测存在 {k_cc or '多个'} 个同时段并发重叠 CRNTI（多用户 CDT），"
+                        f"严禁合并为单用户序列；{hitl_hint}。"
+                    )
+                elif (
+                    not explicit_single_ue_flag
+                    and str(udt_cdt_cc.get("status") or "") == "UDT_CONFIRMED"
+                    and bool(udt_cdt_cc.get("user_claimed_single_ue"))
+                    and bool(udt_cdt_cc.get("recommend_treat_crntis_as_single_ue"))
+                    and (
+                        stat_op in ("anchor_anomaly_window", "decompose_window_contrast")
+                        or (
+                            stat_op == "domain_workflow"
+                            and str(stat_params.get("workflow") or "").strip().lower() in ("ta_causal", "changepoint")
+                        )
+                    )
+                ):
+                    stat_params["treat_crntis_as_single_ue"] = True
+
                 # Wave 3: FocusState 2.5 自动继承 active_contrast_anchor，严禁继承退化锚点
                 if (
                     stat_op in ("decompose_window_contrast", "scan_t0_switches_and_comutations")
@@ -1611,6 +1652,20 @@ def v70_tool_executor_node(
                     if isinstance(raw_y, list)
                     else ([str(raw_y)] if raw_y else [])
                 )
+                raw_single_ue = args.get("treat_crntis_as_single_ue")
+                eff_single_ue: bool | None = bool(raw_single_ue) if raw_single_ue is not None else None
+                if udt_cdt_cc.get("forbid_merge") and eff_single_ue is True:
+                    eff_single_ue = False
+                    k_cc = int(udt_cdt_cc.get("distinct_crnti_cnt") or 0)
+                    hitl_hint = (
+                        "请调用 request_clarification 请用户指定目标 crnti 或切换全小区分布"
+                        if k_cc > 8
+                        else "请按独立 crnti 分组呈现并在 premise_verdicts 中标记 verdict='REFUTED'（首句置顶【前提纠偏：实测为多用户并发 CDT】）"
+                    )
+                    tool_udt_cdt_guard_warn = (
+                        f"已拦截 emit_chart 的 treat_crntis_as_single_ue=True 并覆写为 False：实测存在 {k_cc or '多个'} 个同时段并发重叠 CRNTI（多用户 CDT），"
+                        f"严禁合并为单用户序列；{hitl_hint}。"
+                    )
                 cur_cohort = (
                     memory.active_plan.active_cohort_recipe
                     if (memory.active_plan is not None and memory.active_plan.active_cohort_recipe is not None)
@@ -1640,6 +1695,10 @@ def v70_tool_executor_node(
                         "dual_panel_metrics" in emit_sig.parameters or has_var_kw
                     ):
                         emit_kwargs["dual_panel_metrics"] = args.get("dual_panel_metrics")
+                    if eff_single_ue is not None and (
+                        "treat_crntis_as_single_ue" in emit_sig.parameters or has_var_kw
+                    ):
+                        emit_kwargs["treat_crntis_as_single_ue"] = eff_single_ue
                     if cur_cohort is not None and (
                         "active_cohort_recipe" in emit_sig.parameters or has_var_kw
                     ):
@@ -1954,9 +2013,13 @@ def v70_tool_executor_node(
                     compact_kwargs["auto_derived_deltas"] = prev_deltas + art_deltas
                 if cohort_notice and "cohort_update_notice" in cp_sig:
                     compact_kwargs["cohort_update_notice"] = cohort_notice
+                if tool_udt_cdt_guard_warn and "udt_cdt_guard_warning" in cp_sig:
+                    compact_kwargs["udt_cdt_guard_warning"] = tool_udt_cdt_guard_warn
             except (TypeError, ValueError):
                 pass
             compact_payload = compact_payload_fn(**compact_kwargs)
+            if tool_udt_cdt_guard_warn and isinstance(compact_payload, dict) and "udt_cdt_guard_warning" not in compact_payload:
+                compact_payload["udt_cdt_guard_warning"] = tool_udt_cdt_guard_warn
             investigator_messages = append_msg_fn(
                 investigator_messages,
                 call_id=call_id,

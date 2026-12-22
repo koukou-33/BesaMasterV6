@@ -74,6 +74,54 @@ from .stat_tools import (
     validate_where_fragment,
 )
 
+def _detect_crnti_handoff_events(
+    ts_l: Sequence[float],
+    wall_l: Sequence[str],
+    radio_l: Sequence[str],
+    crnti_l: Sequence[int | None],
+    y_l: Sequence[float],
+    *,
+    is_dbm: bool = False,
+    window: int = 5,
+) -> list[dict[str, Any]]:
+    """扫描按全局 ts_epoch_ms 排序的单终端接力序列，记录所有跨 CRNTI 切换边界及局部阶跃。"""
+    n = min(len(ts_l), len(wall_l), len(radio_l), len(crnti_l), len(y_l))
+    if n < 2:
+        return []
+    events: list[dict[str, Any]] = []
+    prev_uid: int | None = crnti_l[0]
+    for i in range(1, n):
+        cur_uid = crnti_l[i]
+        if cur_uid is None:
+            continue
+        if prev_uid is not None and cur_uid != prev_uid:
+            pre_vals = list(y_l[max(0, i - window) : i])
+            post_vals = list(y_l[i : min(n, i + window)])
+            if pre_vals and post_vals:
+                if is_dbm:
+                    pre_mean = _summarize_group(pre_vals, is_dbm=True)[0]
+                    post_mean = _summarize_group(post_vals, is_dbm=True)[0]
+                else:
+                    pre_mean = sum(pre_vals) / len(pre_vals)
+                    post_mean = sum(post_vals) / len(post_vals)
+                ts_val = float(ts_l[i])
+                events.append(
+                    {
+                        "idx": i,
+                        "from_crnti": int(prev_uid),
+                        "to_crnti": int(cur_uid),
+                        "ts_epoch_ms": ts_val,
+                        "wall_time_hms": wall_l[i] or _utc_hms_from_epoch_ms(ts_val),
+                        "sfn_slot": radio_l[i] or None,
+                        "val_before_handoff": round(pre_mean, 4),
+                        "val_after_handoff": round(post_mean, 4),
+                        "jump_delta": round(post_mean - pre_mean, 4),
+                    }
+                )
+        prev_uid = cur_uid
+    return events
+
+
 def _emit_anchor_chart(
     rt: ToolRuntime,
     *,
@@ -91,6 +139,7 @@ def _emit_anchor_chart(
     delta_val: float | None = None,
     diff_unit: str = "",
     scs_khz: int | None = None,
+    crnti_handoff_events: list[dict[str, Any]] | None = None,
 ) -> ToolArtifact | None:
     """产出带有 [W_ref | t0 | W_anom] 变点竖线的原生 ECharts 时序图（无显著突变时输出无伪造变点线的稳定性扫描图）。"""
     if (not xs_wall and not xs_ts_ms) or not ys:
@@ -219,6 +268,28 @@ def _emit_anchor_chart(
         }
         qfp_op = "anchor_anomaly_window_chart"
 
+    capped_handoffs = list(crnti_handoff_events or [])[:12]
+    for ev in capped_handoffs:
+        hx_raw = ev.get("ts_epoch_ms") if use_numeric_ts else ev.get("idx")
+        if hx_raw is None or isinstance(hx_raw, bool):
+            continue
+        try:
+            hx = float(hx_raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(hx):
+            continue
+        mark_lines.append(
+            ChartMarkLine(
+                x_slot=hx,
+                kind="feature_toggle",
+                label=f"切换 CRNTI {ev['from_crnti']}→{ev['to_crnti']}",
+                grid_index=0,
+            )
+        )
+    if capped_handoffs:
+        chart_summary["crnti_handoff_markers"] = capped_handoffs
+
     eff_scs = _resolve_scs_khz_for_probe(rt, dataset_ids=dataset_ids, explicit_scs=scs_khz)
     spec = ChartSpec(
         artifact_id="pending",
@@ -242,16 +313,17 @@ def _emit_anchor_chart(
         x_unit=x_unit,
         scs_khz=eff_scs,
     )
-    qfp = compute_query_fingerprint(
-        {
-            "tool": "render_chart",
-            "op": qfp_op,
-            "ds": sorted(dataset_ids),
-            "metric": metric_name,
-            "anchor_id": anchor.anchor_id,
-            "digest": digest,
-        }
-    )
+    qfp_payload: dict[str, Any] = {
+        "tool": "render_chart",
+        "op": qfp_op,
+        "ds": sorted(dataset_ids),
+        "metric": metric_name,
+        "anchor_id": anchor.anchor_id,
+        "digest": digest,
+    }
+    if capped_handoffs:
+        qfp_payload["crnti_handoff_count"] = len(capped_handoffs)
+    qfp = compute_query_fingerprint(qfp_payload)
     return rt.register_artifact(
         tool_name="render_chart",
         op="anchor_anomaly_window",
@@ -974,6 +1046,7 @@ def exec_anchor_anomaly_window(
     qfp: str,
     digest: str,
     t0: float,
+    treat_crntis_as_single_ue: bool | None = None,
 ) -> ToolArtifact:
     """现象定锚算子（三模检测）：自动识别单次体制阶跃变点 (SINGLE_CHANGEPOINT)、周期性帧内/时隙内结构性突变 (PERIODIC_INTRA_FRAME_MUTATION) 或全窗平稳无显著突变 (NO_SIGNIFICANT_MUTATION)。"""
     req_view = str(params.get("view") or "").strip().lower() or None
@@ -981,6 +1054,11 @@ def exec_anchor_anomaly_window(
     where_raw = str(params.get("where_sql") or "").strip()
     direction = str(params.get("direction") or "auto").strip().lower()
     min_seg = max(2, int(params.get("min_segment_rows", 5)))
+    single_ue_stitch = (
+        bool(params.get("treat_crntis_as_single_ue", False))
+        if treat_crntis_as_single_ue is None
+        else bool(treat_crntis_as_single_ue)
+    )
 
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs")
     limitations: list[str] = []
@@ -1173,15 +1251,27 @@ def exec_anchor_anomaly_window(
             norm_mag = (eff_d / ev_db) if ev_db > 0.0 else abs(va_c - vb_c)
             cand_rank = (v_tier, round(norm_mag, 6), abs(va_c - vb_c), cp_sc)
 
-            # V-72 (J4 多用户单 UE 变点防稀释): 当数据含 2..16 个独立 CRNTI 时，逐 CRNTI 执行变点扫描；
-            # 若汇总 1D 序列被平稳 UE 稀释/掩盖了单一 UE 的断崖跳变，自动提升该单 UE 变点并保留全量 per_crnti_anomalies。
+            # V-72 (J4 多用户单 UE 变点防稀释): 当数据含 2..16 个独立 CRNTI 且未开启单终端接力时，逐 CRNTI 执行变点扫描；
+            # OPT-16: 当 treat_crntis_as_single_ue=True 时，跳过按 CRNTI 拆分与 per_crnti_promoted，保留全局 ts_epoch_ms 串联时间轴并追踪跨 CRNTI 切换跳变。
             all_crntis_sorted = sorted(crnti_set)
             per_crnti_anomalies: list[dict[str, Any]] = []
             per_crnti_series: list[tuple[str, str, list[float], list[float]]] = []
             per_crnti_promoted = False
-            eff_crntis = all_crntis_sorted[:8]
+            eff_crntis = all_crntis_sorted[:16] if single_ue_stitch else all_crntis_sorted[:8]
+            crnti_handoff_events: list[dict[str, Any]] = []
+            t0_coincides_with_crnti_handoff = False
+            t0_handoff_transition: dict[str, Any] | None = None
 
-            if 2 <= len(all_crntis_sorted) <= 16:
+            if single_ue_stitch:
+                crnti_handoff_events = _detect_crnti_handoff_events(
+                    ts_l, wall_l, radio_l, crnti_l, y_l, is_dbm=is_dbm_c, window=5
+                )
+                near_ho = [ev for ev in crnti_handoff_events if abs(int(ev["idx"]) - int(cp_i)) <= 2]
+                if near_ho:
+                    near_ho.sort(key=lambda e: (abs(int(e["idx"]) - int(cp_i)), -abs(float(e["jump_delta"]))))
+                    t0_handoff_transition = dict(near_ho[0])
+                    t0_coincides_with_crnti_handoff = True
+            elif 2 <= len(all_crntis_sorted) <= 16:
                 by_ue: dict[int, tuple[list[float], list[str], list[str], list[float]]] = {}
                 for _ts, _w, _rad, _uid, _y in zip(ts_l, wall_l, radio_l, crnti_l, y_l):
                     if _uid is None:
@@ -1337,6 +1427,9 @@ def exec_anchor_anomaly_window(
                 "per_crnti_anomalies": per_crnti_anomalies,
                 "per_crnti_series": per_crnti_series,
                 "per_crnti_promoted": per_crnti_promoted,
+                "crnti_handoff_events": crnti_handoff_events,
+                "t0_coincides_with_crnti_handoff": t0_coincides_with_crnti_handoff,
+                "t0_handoff_transition": t0_handoff_transition,
             }
 
         best_bundle: dict[str, Any] | None = None
@@ -1385,6 +1478,56 @@ def exec_anchor_anomaly_window(
             anom_wall_range=(anom_w_start, anom_w_end) if (anom_w_start and anom_w_end) else None,
             trigger_metric=m_best,
         )
+
+        handoff_events: list[dict[str, Any]] = list(best_bundle.get("crnti_handoff_events") or [])
+        stitched_crntis: list[int] = list(best_bundle.get("all_crntis") or [])
+        t0_coincides_handoff = bool(best_bundle.get("t0_coincides_with_crnti_handoff"))
+        t0_handoff_trans: dict[str, Any] | None = best_bundle.get("t0_handoff_transition")
+
+        def _attach_single_ue_meta(
+            summary_obj: dict[str, Any],
+            claims_obj: dict[str, ClaimableMetric],
+            *,
+            sample_n: int,
+            coincides: bool,
+            trans: dict[str, Any] | None,
+        ) -> None:
+            if not single_ue_stitch:
+                return
+            claims_obj["$.anchor.crnti_handoff_count"] = _make_claim(
+                path="$.anchor.crnti_handoff_count",
+                value=len(handoff_events),
+                unit="次",
+                label="单终端接力跨 CRNTI 切换次数",
+                digest=digest,
+                sample_size=sample_n,
+                coverage_status=cov_status,
+            )
+            claims_obj["$.anchor.stitched_crnti_count"] = _make_claim(
+                path="$.anchor.stitched_crnti_count",
+                value=len(stitched_crntis),
+                unit="个",
+                label="单终端接力串联 CRNTI 数量",
+                digest=digest,
+                sample_size=sample_n,
+                coverage_status=cov_status,
+            )
+            summary_obj["treat_crntis_as_single_ue"] = True
+            summary_obj["stitched_crntis"] = stitched_crntis
+            summary_obj["crnti_handoff_events"] = handoff_events
+            summary_obj["t0_coincides_with_crnti_handoff"] = bool(coincides)
+            summary_obj["t0_handoff_transition"] = trans
+            if isinstance(summary_obj.get("anchor"), dict):
+                summary_obj["anchor"]["treat_crntis_as_single_ue"] = True
+            wl = summary_obj.get("queried_entity_whitelist")
+            if isinstance(wl, dict) and handoff_events:
+                existing_hms = list(wl.get("wall_time_hms") or [])
+                for ev in handoff_events:
+                    w_ev = str(ev.get("wall_time_hms") or "").strip()
+                    if w_ev and w_ev not in existing_hms:
+                        existing_hms.append(w_ev)
+                if existing_hms:
+                    wl["wall_time_hms"] = existing_hms
 
         # ── 决策3方案A：细粒度周期性帧内/时隙内结构性突变双模扫描 ────────────
         periodic_res = _scan_periodic_intra_frame_mutation(
@@ -1618,6 +1761,7 @@ def exec_anchor_anomaly_window(
                 "child_chart_artifact_ids": child_ids,
                 "chart_artifact_ids": child_ids,
             }
+            _attach_single_ue_meta(summary_p, p_claims, sample_n=p_total_rows, coincides=False, trans=None)
             return rt.register_artifact(
                 tool_name="stat_tool",
                 op="anchor_anomaly_window",
@@ -1698,6 +1842,7 @@ def exec_anchor_anomaly_window(
                 delta_val=delta,
                 diff_unit=diff_unit,
                 scs_khz=eff_scs,
+                crnti_handoff_events=handoff_events if single_ue_stitch else None,
             )
             emitted_nm_charts: list[ToolArtifact] = [chart_art] if chart_art is not None else []
             child_refs, child_ids = _pack_child_chart_refs(emitted_nm_charts)
@@ -1787,6 +1932,8 @@ def exec_anchor_anomaly_window(
                 f"W_ref={vb:.2f}{unit} (n={n_ref}) → W_anom={va:.2f}{unit} (n={n_anom})，"
                 f"Δ={delta:+.2f}{diff_unit}，Cliff's δ={best_bundle['cliffs_delta']:+.3f}，未超工程死区）。"
             )
+            if single_ue_stitch:
+                hl_nm = f"{hl_nm} 单终端接力模式已串联 {len(stitched_crntis)} 个 CRNTI（共 {len(handoff_events)} 次切换）。"
             summary_nm = {
                 "op": "anchor_anomaly_window",
                 "mutation_regime": "NO_SIGNIFICANT_MUTATION",
@@ -1809,6 +1956,7 @@ def exec_anchor_anomaly_window(
                 "child_chart_artifact_ids": child_ids,
                 "chart_artifact_ids": child_ids,
             }
+            _attach_single_ue_meta(summary_nm, nm_claims, sample_n=n_tot, coincides=False, trans=None)
             return rt.register_artifact(
                 tool_name="stat_tool",
                 op="anchor_anomaly_window",
@@ -1846,6 +1994,7 @@ def exec_anchor_anomaly_window(
             digest=digest,
             xs_ts_ms=ts_list,
             scs_khz=eff_scs,
+            crnti_handoff_events=handoff_events if single_ue_stitch else None,
         )
         emitted_charts: list[ToolArtifact] = [chart_art] if chart_art is not None else []
 
@@ -2085,7 +2234,17 @@ def exec_anchor_anomaly_window(
             f"Δ={delta:+.2f}{diff_unit}，Cliff's δ={best_bundle['cliffs_delta']:+.3f}，"
             f"极性裁决={best_bundle['shift_eval']['verdict']}。"
         )
-        if per_crnti_anoms:
+        if single_ue_stitch:
+            if t0_handoff_trans:
+                hl = (
+                    f"{hl} 单终端接力模式已串联 {len(stitched_crntis)} 个 CRNTI（共 {len(handoff_events)} 次切换），"
+                    f"变点 t0 命中 CRNTI {t0_handoff_trans['from_crnti']}→{t0_handoff_trans['to_crnti']} 切换边界"
+                    f"（局部跳变 {t0_handoff_trans['val_before_handoff']:.2f}→{t0_handoff_trans['val_after_handoff']:.2f}{unit}, "
+                    f"Δ={t0_handoff_trans['jump_delta']:+.2f}{diff_unit}）。"
+                )
+            else:
+                hl = f"{hl} 单终端接力模式已串联 {len(stitched_crntis)} 个 CRNTI（共 {len(handoff_events)} 次切换）。"
+        elif per_crnti_anoms:
             ue_brief = "；".join(
                 f"CRNTI={a['crnti']} @ t0={a.get('t0_wall_hms') or 'N/A'} "
                 f"({a['val_before']:.2f}→{a['val_after']:.2f}{unit}, Δ={a['delta']:+.2f}{diff_unit})"
@@ -2130,6 +2289,13 @@ def exec_anchor_anomaly_window(
         if req_metric is not None and m_best.lower() != real_metric.lower():
             summary["requested_metric"] = req_metric
             summary["fallback_from_requested_metric"] = True
+        _attach_single_ue_meta(
+            summary,
+            claims,
+            sample_n=n_tot,
+            coincides=t0_coincides_handoff,
+            trans=t0_handoff_trans,
+        )
         return rt.register_artifact(
             tool_name="stat_tool",
             op="anchor_anomaly_window",

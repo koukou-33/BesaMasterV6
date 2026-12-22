@@ -72,6 +72,10 @@ from ..tools.joint_analysis import run_joint_ambr_analysis  # noqa: F401
 from ..tools.registry import ToolRuntime
 from ..tools.render_chart import run_emit_chart  # noqa: F401
 from ..tools.stat_tools import run_stat_tool  # noqa: F401
+from .crnti_topology import (
+    evaluate_udt_cdt_crosscheck,
+    profile_crnti_topology,
+)
 from .critic_gate import (
     classify_boundary_mode,
     evaluate_critic_gate,
@@ -603,6 +607,7 @@ def _snapshot_workspace_metadata(
         "auto_detected_sentinels": {},
         "scaled_columns": {},
         "subentity_dispersion_signal": {},
+        "crnti_topology": {},
         "focus_cohort_recipe": None,
         "focus_cohort_rows": None,
         "focus_segment_window_rows": None,
@@ -747,6 +752,13 @@ def _snapshot_workspace_metadata(
                     except Exception:
                         ue_layer_num_values = []
 
+            crnti_topology: dict[str, Any] = {}
+            if compute_dispersion:
+                try:
+                    crnti_topology = profile_crnti_topology(con, meta, recipes)
+                except Exception:
+                    crnti_topology = {}
+
             return sanitize_json_value(
                 {
                     "active_view_columns": view_cols,
@@ -755,6 +767,7 @@ def _snapshot_workspace_metadata(
                     "auto_detected_sentinels": auto_detected_sentinels,
                     "scaled_columns": scaled_columns,
                     "subentity_dispersion_signal": dispersion_sig,
+                    "crnti_topology": crnti_topology,
                     "ue_layer_num_values": ue_layer_num_values,
                     "has_mixed_ue_layer_num": len(ue_layer_num_values) >= 2,
                     "focus_cohort_recipe": meta.get("focus_cohort_recipe"),
@@ -1116,6 +1129,7 @@ def v70_intake_node(
         "auto_detected_sentinels": {},
         "scaled_columns": {},
         "subentity_dispersion_signal": {},
+        "crnti_topology": {},
         "focus_cohort_recipe": None,
         "focus_cohort_rows": None,
         "focus_segment_window_rows": None,
@@ -1136,6 +1150,13 @@ def v70_intake_node(
     auto_detected_sentinels: dict[str, Any] = dict(ws_meta.get("auto_detected_sentinels") or {})
     scaled_columns: dict[str, Any] = dict(ws_meta.get("scaled_columns") or {})
     subentity_dispersion_signal: dict[str, Any] = dict(ws_meta.get("subentity_dispersion_signal") or {})
+    crnti_topology: dict[str, Any] = dict(ws_meta.get("crnti_topology") or {})
+    udt_cdt_crosscheck: dict[str, Any] = evaluate_udt_cdt_crosscheck(
+        question,
+        crnti_topology,
+        subject_assertion=hints.get("detected_assertion"),
+        active_facts=memory.background.active_facts(),
+    )
     cohort_warning = str(ws_meta.get("focus_cohort_warning") or "").strip()
     if cohort_warning and active_cohort_for_turn is not None:
         # Contract B with Track 3: fail-soft mount reported invalid/unmountable cohort -> auto-clear so N=N/A never leaks
@@ -1280,6 +1301,8 @@ def v70_intake_node(
         "auto_detected_sentinels": auto_detected_sentinels,
         "scaled_columns": scaled_columns,
         "subentity_dispersion_signal": subentity_dispersion_signal,
+        "crnti_topology": crnti_topology,
+        "udt_cdt_crosscheck": udt_cdt_crosscheck,
         "ue_layer_num_values": list(ws_meta.get("ue_layer_num_values") or []),
         "has_mixed_ue_layer_num": bool(ws_meta.get("has_mixed_ue_layer_num")),
         "claim_registry": tier0_reused_claim_registry,

@@ -396,6 +396,56 @@ def _extract_spf_residual_metrics(activation_per_ds: dict[str, Any]) -> tuple[fl
     return round(residual_off_ratio, 6), round(residual_eval_ratio, 6), sr_on_ratio, rc_on_ratio
 
 
+def _run_single_ue_stitched_anchor(
+    rt: ToolRuntime,
+    *,
+    dataset_ids: list[str],
+    metric_col: str,
+    where_sql: str,
+    view: str | None,
+    mounts: list[SessionDatasetMount] | None,
+    scope: ScopeFilter | None,
+    params: dict[str, Any],
+) -> ToolArtifact:
+    """OPT-16: 以全局 ts_epoch_ms 串联单物理终端时间轴执行变点与跨 CRNTI 切换边界跳变检测。"""
+    from .anchor_detector import exec_anchor_anomaly_window
+
+    sub_params: dict[str, Any] = {
+        "metric_col": metric_col,
+        "treat_crntis_as_single_ue": True,
+    }
+    if view:
+        sub_params["view"] = str(view).strip().lower()
+    if where_sql and where_sql.strip().upper() not in ("TRUE", "1=1"):
+        sub_params["where_sql"] = where_sql.strip()
+    for opt_k in ("direction", "min_segment_rows"):
+        if opt_k in params and params[opt_k] is not None:
+            sub_params[opt_k] = params[opt_k]
+    sub_qfp = compute_query_fingerprint(
+        {
+            "tool": "stat_tool",
+            "op": "anchor_anomaly_window",
+            "ds": sorted(dataset_ids),
+            "params": sub_params,
+            "scope": scope.model_dump() if scope else {},
+            "treat_crntis_as_single_ue": True,
+        }
+    )
+    if (cached := rt.get_cached(sub_qfp)) is not None:
+        return cached
+    return exec_anchor_anomaly_window(
+        rt,
+        dataset_ids=dataset_ids,
+        params=sub_params,
+        mounts=mounts,
+        scope=scope,
+        qfp=sub_qfp,
+        digest=sub_qfp[:10],
+        t0=time.perf_counter(),
+        treat_crntis_as_single_ue=True,
+    )
+
+
 def _exec_domain_workflow(
     rt: ToolRuntime,
     *,
@@ -417,6 +467,7 @@ def _exec_domain_workflow(
     where_raw = params.get("where_sql")
     is_custom_where = bool(where_raw and str(where_raw).strip().upper() not in ("TRUE", "1=1"))
     clean_where = validate_safe_where_fragment(str(where_raw), view="v_l1_srs_valid") if where_raw else "TRUE"
+    treat_crntis_as_single_ue = bool(params.get("treat_crntis_as_single_ue", False))
 
     if workflow == "spf_audit":
         flag_field = str(params.get("flag_field") or "codeUsrSpfFlag")
@@ -895,6 +946,114 @@ def _exec_domain_workflow(
                 raise
             except Exception:
                 pass
+
+        if treat_crntis_as_single_ue:
+            req_m_single = str(raw_m_param) if (raw_m_param and not isinstance(raw_m_param, (list, tuple))) else metrics_list[0]
+            anc_art = _run_single_ue_stitched_anchor(
+                rt,
+                dataset_ids=dataset_ids,
+                metric_col=req_m_single,
+                where_sql=str(where_raw or ""),
+                view=params.get("view"),
+                mounts=mounts,
+                scope=scope,
+                params=params,
+            )
+            anc_sd = anc_art.summary_dict if isinstance(anc_art.summary_dict, dict) else {}
+            cp_regime = str(anc_sd.get("mutation_regime") or "NO_SIGNIFICANT_MUTATION")
+            is_cp = cp_regime == "SINGLE_CHANGEPOINT"
+            anc_dict = anc_sd.get("anchor") if isinstance(anc_sd.get("anchor"), dict) else {}
+            m_best = str(anc_sd.get("metric") or metrics_list[0])
+            clustered_ev = (
+                [
+                    {
+                        "metric": m_best,
+                        "t0_wall_hms": anc_dict.get("changepoint_wall_hms"),
+                        "t0_ts_ms": anc_dict.get("changepoint_ts_ms"),
+                        "val_before": anc_sd.get("val_before"),
+                        "val_after": anc_sd.get("val_after"),
+                        "delta": anc_sd.get("delta"),
+                        "t0_coincides_with_crnti_handoff": bool(anc_sd.get("t0_coincides_with_crnti_handoff")),
+                        "t0_handoff_transition": anc_sd.get("t0_handoff_transition"),
+                    }
+                ]
+                if is_cp
+                else []
+            )
+            cp_claims = dict(anc_art.claimable_metrics)
+            cp_claims["$.changepoint_scan.event_cluster_count"] = _make_claim(
+                path="$.changepoint_scan.event_cluster_count",
+                value=len(clustered_ev),
+                unit="次",
+                label=f"{m_best} 单终端串联独立突变事件数",
+                digest=digest,
+                sample_size=anc_art.row_count,
+                coverage_status=anc_art.coverage_status,
+            )
+            cp_claims["$.changepoint_scan.total_samples"] = _make_claim(
+                path="$.changepoint_scan.total_samples",
+                value=anc_art.row_count,
+                unit="条",
+                label=f"{m_best} 单终端串联变点扫描有效样本数",
+                digest=digest,
+                sample_size=anc_art.row_count,
+                coverage_status=anc_art.coverage_status,
+            )
+            stitched_child_refs = list(anc_sd.get("child_chart_refs") or [])
+            stitched_child_ids = list(anc_sd.get("child_chart_artifact_ids") or [])
+            norm_summary = {
+                "op": "domain_workflow",
+                "workflow": "changepoint",
+                "metrics": metrics_list,
+                "metric": m_best,
+                "where_sql": clean_where,
+                "treat_crntis_as_single_ue": True,
+                "stitched_crntis": list(anc_sd.get("stitched_crntis") or []),
+                "crnti_handoff_events": list(anc_sd.get("crnti_handoff_events") or []),
+                "t0_coincides_with_crnti_handoff": bool(anc_sd.get("t0_coincides_with_crnti_handoff")),
+                "t0_handoff_transition": anc_sd.get("t0_handoff_transition"),
+                "mutation_regime": cp_regime,
+                "anchor": anc_dict,
+                "val_before": anc_sd.get("val_before"),
+                "val_after": anc_sd.get("val_after"),
+                "delta": anc_sd.get("delta"),
+                "cliffs_delta": anc_sd.get("cliffs_delta"),
+                "shift_eval": anc_sd.get("shift_eval"),
+                "changepoint_scan": {
+                    "metric": m_best,
+                    "event_cluster_count": len(clustered_ev),
+                    "total_samples": anc_art.row_count,
+                    "clustered_events": clustered_ev,
+                    "treat_crntis_as_single_ue": True,
+                },
+                "delegated_artifact_id": anc_art.artifact_id,
+                "child_chart_refs": stitched_child_refs,
+                "child_chart_artifact_ids": stitched_child_ids,
+                "chart_artifact_ids": stitched_child_ids,
+            }
+            return rt.register_artifact(
+                tool_name="stat_tool",
+                op="domain_workflow:changepoint",
+                evidence_type=EvidenceType.CHANGEPOINT_SCAN,
+                grain=DrillLevel.RESOURCE,
+                coverage_status=anc_art.coverage_status,
+                query_fingerprint=qfp,
+                semantic_fingerprint=compute_semantic_fingerprint(
+                    tool_name="stat_tool",
+                    op="domain_workflow:changepoint",
+                    dataset_ids=dataset_ids,
+                    metrics=metrics_list,
+                    evidence_type=EvidenceType.CHANGEPOINT_SCAN,
+                    drill_level=DrillLevel.RESOURCE,
+                    scope=scope,
+                ),
+                row_count=anc_art.row_count,
+                brief_highlights=anc_art.brief_highlights,
+                summary_dict=norm_summary,
+                claimable_metrics=cp_claims,
+                limitations=list(anc_art.limitations),
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+            )
 
         if not is_custom_where:
             delegated = run_analyze_series(
@@ -2131,19 +2290,37 @@ def _exec_domain_workflow(
     peer_cell = params.get("peer_cell")
     scan_all = bool(params.get("scan_all", True))
     eff_scope, _ = _apply_where_to_scope_best_effort(scope, clean_where)
-    delegated = run_analyze_series(
-        rt,
-        op=AnalyzeSeriesOp.COUPLING,
-        dataset_ids=dataset_ids,
-        metrics=[metric],
-        mounts=mounts,
-        scope=eff_scope,
-        event_anchor=event_anchor,
-        scan_all=scan_all,
-        peer_cell=peer_cell,
-    )
+    stitched_anc_art: ToolArtifact | None = None
+    if treat_crntis_as_single_ue:
+        stitched_anc_art = _run_single_ue_stitched_anchor(
+            rt,
+            dataset_ids=dataset_ids,
+            metric_col=metric,
+            where_sql=str(where_raw or ""),
+            view=params.get("view"),
+            mounts=mounts,
+            scope=eff_scope,
+            params=params,
+        )
+    delegated: ToolArtifact | None = None
+    try:
+        delegated = run_analyze_series(
+            rt,
+            op=AnalyzeSeriesOp.COUPLING,
+            dataset_ids=dataset_ids,
+            metrics=[metric],
+            mounts=mounts,
+            scope=eff_scope,
+            event_anchor=event_anchor,
+            scan_all=scan_all,
+            peer_cell=peer_cell,
+        )
+    except Exception:
+        if stitched_anc_art is None:
+            raise
+
     ta_charts: list[ToolArtifact] = []
-    sd_del = delegated.summary_dict if isinstance(delegated.summary_dict, dict) else {}
+    sd_del = (delegated.summary_dict if (delegated is not None and isinstance(delegated.summary_dict, dict)) else {})
     sb = sd_del.get("series_bundle") or sd_del.get("coupling_series_bundle")
     if isinstance(sb, dict) and sb.get("primary_series"):
         try:
@@ -2159,7 +2336,7 @@ def _exec_domain_workflow(
             )
         except Exception:
             pass
-    if not ta_charts:
+    if not ta_charts and stitched_anc_art is None:
         try:
             ta_charts.append(
                 run_render_chart(
@@ -2176,27 +2353,68 @@ def _exec_domain_workflow(
             pass
     child_refs, child_ids = _pack_child_chart_refs(ta_charts)
 
-    norm_summary = dict(delegated.summary_dict)
+    norm_summary = dict(sd_del)
     norm_summary["op"] = "domain_workflow"
     norm_summary["workflow"] = "ta_causal"
     norm_summary["where_sql"] = clean_where
-    norm_summary["delegated_artifact_id"] = delegated.artifact_id
-    norm_summary["child_chart_refs"] = child_refs
-    norm_summary["child_chart_artifact_ids"] = child_ids
-    norm_summary["chart_artifact_ids"] = child_ids
+    if delegated is not None:
+        norm_summary["delegated_artifact_id"] = delegated.artifact_id
     norm_claims = _select_top_claims(
-        delegated.claimable_metrics,
+        delegated.claimable_metrics if delegated is not None else {},
         digest=digest,
-        default_sample_size=delegated.row_count,
+        default_sample_size=delegated.row_count if delegated is not None else 0,
         priority_keywords=("causal", "did", "co_moving", "spearman", "lag", "flip"),
         max_claims=MAX_DOMAIN_WORKFLOW_CLAIMS,
     )
+    eff_cov = delegated.coverage_status if delegated is not None else "complete"
+    eff_rows = delegated.row_count if delegated is not None else 0
+    eff_hl = delegated.brief_highlights if delegated is not None else ""
+    eff_lims = list(delegated.limitations) if delegated is not None else []
+
+    if stitched_anc_art is not None:
+        anc_sd = stitched_anc_art.summary_dict if isinstance(stitched_anc_art.summary_dict, dict) else {}
+        anc_refs = list(anc_sd.get("child_chart_refs") or [])
+        anc_ids = list(anc_sd.get("child_chart_artifact_ids") or [])
+        seen_cids = set(anc_ids)
+        child_refs = anc_refs + [r for r in child_refs if r.get("artifact_id") not in seen_cids]
+        child_ids = anc_ids + [cid for cid in child_ids if cid not in seen_cids]
+        norm_summary.update(
+            {
+                "treat_crntis_as_single_ue": True,
+                "stitched_crntis": list(anc_sd.get("stitched_crntis") or []),
+                "crnti_handoff_events": list(anc_sd.get("crnti_handoff_events") or []),
+                "t0_coincides_with_crnti_handoff": bool(anc_sd.get("t0_coincides_with_crnti_handoff")),
+                "t0_handoff_transition": anc_sd.get("t0_handoff_transition"),
+                "anchor": anc_sd.get("anchor"),
+                "val_before": anc_sd.get("val_before"),
+                "val_after": anc_sd.get("val_after"),
+                "delta": anc_sd.get("delta"),
+                "cliffs_delta": anc_sd.get("cliffs_delta"),
+                "shift_eval": anc_sd.get("shift_eval"),
+                "stitched_anchor_artifact_id": stitched_anc_art.artifact_id,
+            }
+        )
+        merged_claims = dict(stitched_anc_art.claimable_metrics)
+        for ck, cv in norm_claims.items():
+            if len(merged_claims) >= MAX_DOMAIN_WORKFLOW_CLAIMS:
+                break
+            merged_claims.setdefault(ck, cv)
+        norm_claims = merged_claims
+        eff_rows = max(eff_rows, stitched_anc_art.row_count)
+        if stitched_anc_art.coverage_status == "partial":
+            eff_cov = "partial"
+        eff_hl = f"{stitched_anc_art.brief_highlights} | 伴随耦合：{eff_hl}" if eff_hl else stitched_anc_art.brief_highlights
+        eff_lims = list(stitched_anc_art.limitations) + [l for l in eff_lims if l not in stitched_anc_art.limitations]
+
+    norm_summary["child_chart_refs"] = child_refs
+    norm_summary["child_chart_artifact_ids"] = child_ids
+    norm_summary["chart_artifact_ids"] = child_ids
     return rt.register_artifact(
         tool_name="stat_tool",
         op="domain_workflow:ta_causal",
         evidence_type=EvidenceType.METRIC_COUPLING,
         grain=DrillLevel.RESOURCE,
-        coverage_status=delegated.coverage_status,
+        coverage_status=eff_cov,
         query_fingerprint=qfp,
         semantic_fingerprint=compute_semantic_fingerprint(
             tool_name="stat_tool",
@@ -2207,11 +2425,11 @@ def _exec_domain_workflow(
             drill_level=DrillLevel.RESOURCE,
             scope=eff_scope,
         ),
-        row_count=delegated.row_count,
-        brief_highlights=delegated.brief_highlights,
+        row_count=eff_rows,
+        brief_highlights=eff_hl,
         summary_dict=norm_summary,
         claimable_metrics=norm_claims,
-        limitations=list(delegated.limitations),
+        limitations=eff_lims,
         latency_ms=(time.perf_counter() - t0) * 1000.0,
     )
 

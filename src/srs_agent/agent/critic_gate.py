@@ -37,6 +37,10 @@ from ..schemas import (
     PremiseVerdict,
     safe_json_dumps,
 )
+from .crnti_topology import (
+    is_cdt_premise_refutation,
+    resolve_udt_cdt_crosscheck_from_state,
+)
 
 # ---------------- Constants & Compiled Patterns ----------------
 
@@ -960,11 +964,28 @@ def _check_inv6_anti_sycophancy(
                         "请在 premise_verdicts 中引用该目标分组对应的 verified_claim_id 并明确标记 verdict='REFUTED'（在首句揭示小样本边界）。"
                     )
 
+    # OPT-16: UDT/单用户前提 vs CDT 多用户并发拓扑冲突（K <= 8 非 HITL 路径）必须触发 REFUTED 裁决
+    udt_cdt_cc = resolve_udt_cdt_crosscheck_from_state(state)
+    k_cdt = int(udt_cdt_cc.get("distinct_crnti_cnt") or 0)
+    has_cdt_premise_conflict = bool(
+        str(udt_cdt_cc.get("status") or "") == "PREMISE_CONFLICT_CDT"
+        and k_cdt <= 8
+        and not bool(udt_cdt_cc.get("recommend_hitl"))
+    )
+    if has_cdt_premise_conflict:
+        if not any(str(pv.get("verdict") or "").strip().upper() in ("REFUTED", "BOTH_REFUTED") for pv in pvs):
+            return (
+                f"INV-6 UDT/CDT 拓扑前提冲突：用户按单用户/UDT 提问，但实测存在 {k_cdt} 个同时段并发重叠 CRNTI（典型多用户 CDT），"
+                "严禁强行合并为单用户序列，必须在 premise_verdicts 中明确标记 verdict='REFUTED' "
+                "并按独立 CRNTI 分组呈现（首句置顶【前提纠偏：实测为多用户并发 CDT】）。"
+            )
+
     # 中性开放提问（无用户方向/缺陷/二选一前提且非 USER_TRIGGERED_HYPOTHESIS_AUDIT）不校验 LLM 自编 premise_verdicts，避免无谓回环至 PARTIAL_BUDGET
     if (
         not has_directional_premise
         and not has_defect_premise
         and not has_simpson_rev
+        and not has_cdt_premise_conflict
         and b_mode != "USER_TRIGGERED_HYPOTHESIS_AUDIT"
         and not question_has_user_premise(user_query)
     ):
@@ -985,8 +1006,10 @@ def _check_inv6_anti_sycophancy(
             contradictions.append(f"{pid} 引用的 verified_claim_id=`{cid}` 不在已核验 claim_registry 中")
             continue
 
-        if verdict == "BOTH_REFUTED":
-            # 双证伪裁决已合法引用核验 Claim（如开关零翻转或同频资源差值），无需套用单方向正负号校验
+        if verdict == "BOTH_REFUTED" or (
+            has_cdt_premise_conflict and verdict == "REFUTED" and is_cdt_premise_refutation([pv])
+        ):
+            # 双证伪裁决或 OPT-16 UDT/CDT 并发拓扑证伪已合法引用核验 Claim，无需套用单方向正负号校验
             continue
 
         actual = claim_num if claim_num is not None else _to_float(pv.get("actual_numeric_value"))

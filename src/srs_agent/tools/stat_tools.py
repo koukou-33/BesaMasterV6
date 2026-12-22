@@ -1867,18 +1867,27 @@ def run_stat_tool(
         raise ValueError(f"未知 stat_tool 算子 {op!r}（允许值: {ALL_STAT_TOOL_OPS}）")
 
     eff_params = dict(params or {})
+    if "treat_crntis_as_single_ue" in eff_params and eff_params["treat_crntis_as_single_ue"] is not None:
+        eff_params["treat_crntis_as_single_ue"] = bool(eff_params["treat_crntis_as_single_ue"])
+    elif (
+        clean_op == "decompose_window_contrast"
+        and isinstance(eff_params.get("anchor"), dict)
+        and eff_params["anchor"].get("treat_crntis_as_single_ue")
+    ):
+        eff_params["treat_crntis_as_single_ue"] = True
     norm_mounts = _normalize_mounts(mounts)
     norm_scope = _normalize_scope(scope)
 
-    qfp = compute_query_fingerprint(
-        {
-            "tool": "stat_tool",
-            "op": clean_op,
-            "ds": sorted(dataset_ids),
-            "params": eff_params,
-            "scope": norm_scope.model_dump() if norm_scope else {},
-        }
-    )
+    qfp_payload: dict[str, Any] = {
+        "tool": "stat_tool",
+        "op": clean_op,
+        "ds": sorted(dataset_ids),
+        "params": eff_params,
+        "scope": norm_scope.model_dump() if norm_scope else {},
+    }
+    if eff_params.get("treat_crntis_as_single_ue"):
+        qfp_payload["treat_crntis_as_single_ue"] = True
+    qfp = compute_query_fingerprint(qfp_payload)
     if (cached := rt.get_cached(qfp)) is not None:
         return cached
 
