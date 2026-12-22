@@ -1486,12 +1486,14 @@
 - **核心架构裁定与规格书基线（详见 [`docs/13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md`](./13_V72_HARNESS_UNBINDING_AND_DEEP_MINING_SPEC.md)）**：
   1. **六大优化方向（`OPT-01 ~ OPT-15`）**：
      - **方向一（去考题特判化）**：清理 `OM-01/BT-01/BT-10` 合成器末端删改补丁（`OPT-01`），用通用 `population_scope` 跨层子集契约替代 `_WEAK_FIELD_SUBSET_QUERY_RE`（`OPT-02`），将 `BT-09` 小样本 `REFUTED` 精准绑定至目标分组 `verified_claim_id`（`OPT-03`）；
-     - **方向二（查思写单脑化 & Verifier 靶向减负）**：扩展 `propose_conclusion` 直出结构化因果链与报告草稿实现 1-Pass 零冗余直出（`OPT-04`），重构 `Verifier` 仅核验四类高危真值红线并以单句微修替代整篇退化保底表（`OPT-05`）；
+     - **方向二（查思写单脑化 & Verifier 靶向减负）**：在**保持现有 LangGraph 5 节点环图拓扑与连线 100% 不变**的前提下（严禁拆成“多节点分写子报告 + 末端二次 LLM 整合”的 Map-Reduce 裂脑模式），扩展 `propose_conclusion` 由唯一查数主脑 `v70_investigator` 直出结构化因果链与报告草稿，`v70_synthesizer` 退居为“主路径 0 次 LLM 调用的确定性核验与装订器”（`OPT-04`）；重构 `Verifier` 仅核验四类高危真值红线并以单句微修替代整篇退化保底表（`OPT-05`）；
      - **方向三（探索松绑 & 双档推理模型）**：移除 `inv_steps >= 2 and has_chart_now` 硬催收口（`OPT-06`），明确宏算子只做初筛雷达、自由 `run_sql` 做深度解剖（`OPT-07`），瘦身静态 Prompt 并**正式纳入 `DEEP_DIVE` 档位 `deepseek-reasoner` 双档路由支持**（明晰轮内 `last user message` 之后 `assistant(tool_calls)` 的 `reasoning_content` 保活协议与轮末瘦身契约，防止 DeepSeek Thinking Tools HTTP 400 误降级，`OPT-08`）；
      - **方向四（跨步/跨轮样本与假设接力）**：新增零拷贝会话动态焦点子集视图 `v_focus_cohort`（`OPT-09`）与结构化三元组 `HypothesisLedger`（`OPT-10`）；
      - **方向五（`v1.yaml` 双阶段补全与权威写保护）**：拍板**“研发期专家人工先行补充关键字段（`VERIFIED`）+ 投产前外部基带 CodeAgent 批量刷长尾（`CODE_VERIFIED`）”**，前置加固 `crystallizer.py` 对 `status: VERIFIED` 字段的顶层语义防覆盖硬锁并交付 `catalog-gap-report --emit-yaml-skeleton`（`OPT-11`），伴随扫描执行已核实列与 `UNMAPPED_FIELD` 置信度双层隔离输出（`OPT-12`）；
      - **方向六（模块化瘦身与黑盒盲测）**：拆分 4,000+ 行巨型文件（`OPT-13`），建立反单题特判准入守卫（`OPT-14`）与测试团队独立黑盒泛化盲测集（`OPT-15`）。
   2. **“SRS 轮发周期”角色划分基线裁定**：周期配置值（如 `srsPeriod`）归入 `physical_role: FREQ_RESOURCE`（严禁误标为 `TIME_COORD` 导致被非物理列过滤器剔除）；半静态周期/天线轮发开关归入 `FEATURE_SWITCH`（或 `TERMINAL_CAPABILITY`），运行期自适应输出标志归入 `FEATURE_FLAG`；轮发聚合批次键 `sounding_round_id` 归入 `IDENTITY`。
-- **当前状态**：架构优化规格书已定稿入库，供研发团队按 Phase 1~3 制定开发计划，专家同步启动高频关键字段手工补典。
+  3. **六维防“伪重构”交付验收门禁（`Gate A ~ Gate F`）**：建立静态去特判与单文件 `<=2,500` 行瘦身审计（`Gate A`）、单脑 `synthesizer_repair_llm_calls==0` 遥测与因果四段骨架核验（`Gate B`）、双态深挖步数与 `v_focus_cohort`/4 类字段跨层泛化核验（`Gate C`）、`deepseek-reasoner` 原生 Tools 零 HTTP 400 与轮末零 `reasoning_content` 残留核验（`Gate D`）、手工 `VERIFIED` 零篡改与未映射列零臆测核验（`Gate E`）、以及存量全绿叠加测试团队独立黑盒盲测签收线（`Gate F`）。
+- **当前状态**：架构优化规格书与六道验收门禁已定稿入库，供研发与测试团队按 Phase 1~3 同步制定开发计划与盲测验收方案。
+
 
 

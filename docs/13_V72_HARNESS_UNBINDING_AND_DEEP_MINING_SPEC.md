@@ -73,6 +73,17 @@ flowchart LR
      - `companion_leads_and_boundary`：表内伴随跳变指标佐证与当前挂载表观测终点；
      - `draft_report_markdown` & `draft_chat_summary`：一气呵成的中文诊断报告与精简摘要。
   2. **零冗余合成快路径（1-Pass Direct Finalize）**：`Critic Gate` 通过后，直接用 `Verifier` 校验 Investigator 提交的 `draft_report_markdown`；**校验通过即 `0` 次额外 LLM 调用直出终稿**，仅在格式缺失或触发靶向微修时才调用轻量修复。
+  3. **图拓扑与职责边界铁律（防“多节点分写子报告 + 二次 LLM 整合”误区）**：
+     - **保持现有 LangGraph 5 节点环图拓扑与连线 100% 不变**，**严禁**改成“每个工具执行步/节点各写一份自然语言子报告、最后再用一个整合 LLM 节点拼合”的 Map-Reduce 模式（无线排障是前后推翻/递进的剥洋葱链，分步写小报告会把已被后步排除的中间猜测固化成文本，并在二次转述中重蹈裂脑、时延翻倍与数字抄写幻觉覆辙）；
+     - 5 节点重构分工对照：
+
+       | 图节点（拓扑不变） | `V-72` 现状（查写分离） | `OPT-04` 改造后（谁查数据谁写报告） |
+       | :--- | :--- | :--- |
+       | `1. v70_intake` | 加载工作记忆、构建简报、分流快捷通道 | **不变** |
+       | `2. v70_investigator` *(唯一查数大脑)* | 多步循环查数，收口仅交几条扁平 `summary_points` | 基于完整排查记忆在 `propose_conclusion` **直接一气呵成产出结构化因果骨架 + `draft_report_markdown` 终稿草稿** |
+       | `3. v70_tool_executor` *(确定性沙箱)* | 跑 SQL/探针/画图，提取 `ClaimableMetric` 与 `ArtifactRef` | **不变**（**绝不写自然语言分报告**，仅向 `Investigator` 返回结构化数据回执与真值账本） |
+       | `4. v70_critic_gate` *(反偏差门禁)* | 校验 `INV-1~7`，缺证据打回 `Investigator` | **不变**（打回补查后由 `Investigator` 同步刷新草稿） |
+       | `5. v70_synthesizer` *(退化为终审装订器)* | 每次必调 1~2 轮 LLM 对着 140 条扁平账本重写整篇报告 | **主路径 `0` 次 LLM 调用**：跑靶向 `Verifier` 核验草稿 → 装订图表/溯源条/落盘直出；仅保留两类旁路兜底（① `route_after_v70_intake` 跳过 `Investigator` 的一键 5 步看板/散点回查等确定性快捷通道；② `Verifier` 命中单句微修或硬熔断未产出草稿时的兜底生成） |
 - **优化目的**：① 让最终报告真正具备无线专家“剥洋葱式”的因果严密感；② 单轮减少 `1~2` 次 LLM 调用，实网端到端耗时降低 **`25% ~ 35%`**。
 
 #### `OPT-05`：重构 `Verifier 3.0` 为“核心度量断言靶向核验”，停止对普通自然语言抠数字与整篇降级
@@ -215,6 +226,22 @@ flowchart LR
 | **Phase 1（P0 核心突破 + 人工补典底座）：<br>查思写单脑化 + Verifier 靶向减负 + 去单题正则 + `VERIFIED` 写保护** | `OPT-01`、`OPT-03`、`OPT-04`、`OPT-05`、`OPT-06`、`OPT-11a`（`VERIFIED` 写保护 + `catalog-gap-report` 骨架工具）、`OPT-12`、`OPT-14` | • 打通 Investigator 因果草稿直出，单轮减少 1~2 次 LLM 调用，P50 耗时下降 `25%+`；<br>• 清理 `OM-01/BT-01/BT-09/BT-10` 特判隐患与第 2 步硬催收口紧箍咒；`Verify-Repair` 返工率压至 `< 5%`，消灭非离线整篇跌落机械表；<br>• 落地 `crystallizer.py` 对手工 `VERIFIED` 字段的防覆盖硬锁与活跃列缺口导出工具，支撑专家同步手工补典及未映射列双层安全输出；存量 421 单测与 30 Holdout 全绿。 |
 | **Phase 2（P1 深度推理与跨轮接力）：<br>`deepseek-reasoner` 双档路由 + `v_focus_cohort` 动态子集 + 跨层通用作用域** | `OPT-02`、`OPT-07`、`OPT-08`、`OPT-09`、`OPT-10`、`OPT-13` | • 提纯静态 System Prompt，正式打通 `DEEP_DIVE` 档位 `deepseek-reasoner` 轮内 `reasoning_content` 保活与原生多步 Tools 路由；<br>• 上线 `v_focus_cohort` 零拷贝会话子集视图与结构化 `HypothesisLedger`，打通 `preSinr/taValue/usrRsrp` 全通用跨层子集分析，并完成超大模块解耦拆分。 |
 | **Phase 3（投产前知识全量灌装 & 终验）：<br>外部基带 CodeAgent 批量刷典 + 开放黑盒盲测** | `OPT-11b`（投产前外部 CodeAgent 批量补全 `CODE_VERIFIED`）、`OPT-15` | • 投产前由外部基带源码 CodeAgent 消费 `catalog-gap-report` 分批刷满剩余活跃 `UNMAPPED_FIELD`（零破坏已手工录入的 `VERIFIED` 字段）；<br>• 通过测试团队独立维护的“非标未知故障 × 可变口语 × `STANDARD`/`DEEP_DIVE` 双档”黑盒盲测签收。 |
+
+---
+
+## 四、重构架构合规与交付验收标准（如何确保重构结果 100% 符合设计预期）
+
+> [!WARNING]
+> **防“伪重构”总要求**：不能仅看“存量测试没挂”，因为存量测试即便保留老的硬编码特判也能全绿。验收必须同时通过**“代码静态去特判审计 + 运行时单脑遥测计数器 + 跨字段/跨轮泛化验证 + 研发不可见题面的黑盒盲测”**六道硬门禁（`Gate A ~ Gate F`），缺一不可签收。
+
+| 验收门禁 | 检验的核心设计目标 | 具体核查手段（自动化脚本 / 遥测断言 / 盲测） | 硬性通过红线（Pass Criteria） |
+| :--- | :--- | :--- | :--- |
+| **Gate A：<br>静态去特判与净瘦身审计**<br>*(防暗留考题补丁)* | 确认单题打地鼠正则已被通用数据契约彻底替换，超大文件完成真解耦 | 1. AST / `rg` 静态扫描 `src/srs_agent/`；<br>2. 单测断言合法 `P50`、小样本切片值、未对齐全量值不进入 `forbidden_tainted_values`；<br>3. 统计核心文件行数与 `agent/ + verifier.py` 净代码量。 | • `_collect_om01_excluded_crntis`、`_filter_unrequested_bimodal_power_median`、`_extract_bt10_forbidden_coord_cols`、`_WEAK_FIELD_SUBSET_QUERY_RE` 及 `inv_steps_now >= 2 and has_chart_now` 硬催收口分支 **100% 清零**；<br>• `ForbiddenTaintedValues` 100% 仅含真物理哨兵污染值与裸算术 `AVG(dBm)`；<br>• 解耦后主干单文件上限 **`<= 2,500` 行**，上层控制与合成层实现代码净减重。 |
+| **Gate B：<br>“查思写一体”单脑遥测与因果结构验收**<br>*(防隐式二次 LLM 重写与机械表退化)* | 确认 5 节点拓扑未变、真正由 `Investigator` 直出终稿且消除无故跌落保底表 | 1. 检查 `graph.py` 编译节点集；<br>2. 在 `turn_metrics` 拆分统计 `investigator_llm_calls` 与 `synthesizer_repair_llm_calls`；<br>3. 校验因果诊断报告四段骨架非空。 | • 维持 5 节点环图，**0 新增**分步子报告节点或二次整合 LLM 节点；<br>• `Investigator` 正常提交 `propose_conclusion` 时，末端合成节点首轮重写 LLM 调用次数 **`== 0`**；<br>• 实网 `Verify-Repair` 触发率 **`<= 5%`**（首轮直通率 **`>= 95%`**），非 LLM 离线/硬熔断下整篇退化 5 列机械保底表比例 **`== 0%`**；<br>• 同题集 `STANDARD` 档单轮平均少调 `>= 1` 次 LLM，端到端 P50 时延较 `V-72` 下降 **`>= 25%`**；<br>• 因果诊断报告 100% 完整包含 **现象范围 → 逐级实证链 → 已定量排除项 → 伴随线索与观测边界**。 |
+| **Gate C：<br>弹性深挖与跨层/跨轮状态接力验收**<br>*(防浅尝辄止与口径漂移)* | 确认简单问题快收口、未知复杂问题敢写多步 SQL 追击、跨轮跨层样本零漂移 | 1. 对比平稳单维题与非标多跳异常题的 `investigator_steps` 轨迹；<br>2. 跑 `>= 3` 轮非时间窗条件递进会话核对 `v_focus_cohort` 行数 `N`；<br>3. 用 4 类不同物理列测试跨层条件提问。 | • **双态节奏**：平稳无突变/单维盘点 **`<= 2` 步**收口；初筛仅露局部线索的非标复合异常自主执行 **`3 ~ 6` 步** `discover_workspace / run_sql` 锁定细分子维真因；<br>• **跨轮零漂移**：T2/T3 自动命中 `v_focus_cohort` / `v_focus_segment_window`，样本数 `N` 与过滤口径 **100% 一致**，`HypothesisLedger` 已排除分支后续轮次 **0 重复无效重查**；<br>• **跨层真泛化**：分别以 `preSinr < X`、`usrRsrp < Y`、`taValue > Z`、`srsUeNiDb > W` 跨层问 L2 指标，无需改代码 **4/4 一致**触发跨层对齐或诚实作用域定界。 |
+| **Gate D：<br>`DEEP_DIVE` 推理模型协议验收**<br>*(防 HTTP 400 误降级与存储膨胀)* | 确认 `deepseek-reasoner` 原生多步 Tools 与 `Critic` 回环全链路跑通 | 配置 `SRS_LLM_REASONING_MODEL=deepseek-reasoner` 实跑 `>= 3` 步工具调用及 `Critic Gate` 打回补证用例，并检查 SQLite 检查点库。 | • 全程 `protocol_used == "native_tools"`（**0 次 HTTP 400、0 次误降级 `json_codeact`**）；<br>• 轮末落盘后 `langgraph_checkpoints.sqlite` 已完结轮次中 `reasoning_content` 残留字节数 **`== 0`**。 |
+| **Gate E：<br>双阶段字典保护与未映射列边界验收**<br>*(防冲掉人工成果与防瞎猜缩写)* | 确认手工 `VERIFIED` 字段绝对安全，未入典伴随跳变列诚实上报不臆测 | 1. 模拟 `actor="CODE_AGENT"` 向手工 `VERIFIED` 字段提交冲突属性/降级补丁；<br>2. 注入 `UNMAPPED_FIELD` 在 $t_0$ 剧烈跳变的数据测伴随归因。 | • 手工 `VERIFIED` 字段的 `status / physical_role / data_level / scale / unit / zh_name` 及 `HUMAN` 哨兵 **100% 零篡改**，冲突项准确落入 `conflict_report`；`srs-agent validate` 100% 通过；<br>• 未映射跳变列 100% 归入 `unmapped_raw_leads` 仅报原始列名与跳变值，正文对其英文缩写的物理含义猜测 **`0` 处**。 |
+| **Gate F：<br>零幻觉底线回归 + 测试独立黑盒盲测**<br>*(防针对已知题面过拟合)* | 确认存量能力零退化，且真正具备现网未知复合故障识别与口语泛化能力 | 1. 全量自动化离线 + 在线存量门禁；<br>2. **由测试团队独立构造并执行研发事前不可见题面的黑盒盲测集**（含可变口语同源异问 + 宏算子未预设的非标复合故障）。 | • **存量底线 100% 全绿**：`pytest`（421+ 单测）PASS、`run_eval` 30/30、`eval-multiturn`（严格 msgpack）7/7（0 B stderr）、30 题 Holdout 实网**核心度量零幻觉率 `100%`** 且辛普森/前提纠偏零退化；<br>• **独立黑盒盲测签收线**：① 同一故障换 3 种无列名提示口语问法的核心结论与数值一致率 **`100%`**；② 宏算子未预设的非标复合故障自主 SQL 真因锁定率 **`>= 85%`**；③ 默认模式表外无据越界定论率 **`0%`**。 |
 
 ---
 
