@@ -455,8 +455,9 @@ class ChartSeriesSpec(BaseModel):
     large: bool = True
     data: list[Any] = Field(default_factory=list)
     pointers: list[list[int]] = Field(default_factory=list)  # [record_id, file_idx, file_row_id, radio_slot, sym_idx]
+    csv_times: list[Any] = Field(default_factory=list)  # [uwDate, uwTime, frmNum, subFrmNum, slotVal, slotCol, symVal, symCol]
 
-    @field_validator("data", mode="before")
+    @field_validator("data", "csv_times", mode="before")
     @classmethod
     def _sanitize_series_data(cls, v: Any) -> Any:
         return sanitize_json_value(v)

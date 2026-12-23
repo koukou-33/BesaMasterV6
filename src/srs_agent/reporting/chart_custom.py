@@ -40,6 +40,7 @@ from .chart_bar_scales import (  # noqa: F401
     _detect_col_is_numeric,
     _downsample_category_indices,
     _downsample_xy_minmax,
+    _downsample_xy_minmax_indices,
     _extract_category_units,
     _fmt_compact_bar_val,
     _is_integer_axis_metric,
@@ -338,6 +339,64 @@ def _series_pts_identical(pts_a: list[list[Any]], pts_b: list[list[Any]], *, x_i
     return pts_a == pts_b
 
 
+def _extract_row_csv_time(row: dict[str, Any]) -> list[Any] | None:
+    """提取逐行原始 CSV 时间八元组 `[uwDate, uwTime, frmNum, subFrmNum, slotVal, slotCol, symVal, symCol]`。"""
+    raw_date = _resolve_row_col(row, "uwDate")
+    date_s = str(raw_date).strip() if raw_date is not None and str(raw_date).strip() else None
+    raw_time = _resolve_row_col(row, "uwTime")
+    time_s = str(raw_time).strip() if raw_time is not None and str(raw_time).strip() else None
+
+    frm_f, _ = _parse_finite_number(_resolve_row_col(row, "frmNum"))
+    frm_i = int(round(frm_f)) if frm_f is not None else None
+
+    subf_f, _ = _parse_finite_number(_resolve_row_col(row, "subFrmNum"))
+    subf_i = int(round(subf_f)) if subf_f is not None else None
+
+    slot_val: int | None = None
+    slot_col: str | None = None
+    for sc in ("slotId", "slotNo", "slotIdx"):
+        sf, _ = _parse_finite_number(_resolve_row_col(row, sc))
+        if sf is not None:
+            slot_val = int(round(sf))
+            slot_col = sc
+            break
+
+    sym_val: int | None = None
+    sym_col: str | None = None
+    for syc in ("ueSymPos", "symIdx"):
+        syf, _ = _parse_finite_number(_resolve_row_col(row, syc))
+        if syf is not None:
+            sym_val = int(round(syf))
+            sym_col = syc
+            break
+
+    if all(v is None for v in (date_s, time_s, frm_i, subf_i, slot_val)):
+        return None
+    return [date_s, time_s, frm_i, subf_i, slot_val, slot_col, sym_val, sym_col]
+
+
+def _extract_row_pointer(
+    row: dict[str, Any],
+    file_idx_map: dict[str, int],
+    *,
+    fallback_slot: float | None,
+    fallback_sym: int | None,
+) -> list[int] | None:
+    rec_f, _ = _parse_finite_number(_resolve_row_col(row, "record_id"))
+    rid_f, _ = _parse_finite_number(_resolve_row_col(row, "file_row_id"))
+    if rec_f is None and rid_f is None:
+        return None
+    rec_i = int(round(rec_f)) if rec_f is not None else -1
+    rid_i = int(round(rid_f)) if rid_f is not None else -1
+    raw_fid = _resolve_row_col(row, "file_id")
+    fid_s = str(raw_fid).strip() if raw_fid is not None and str(raw_fid).strip() else ""
+    f_idx = file_idx_map.setdefault(fid_s, len(file_idx_map)) if fid_s else 0
+    rs_f, _ = _parse_finite_number(_resolve_row_col(row, "radio_slot"))
+    r_slot = int(round(rs_f)) if rs_f is not None else (int(round(fallback_slot)) if fallback_slot is not None else 0)
+    sym_i = fallback_sym if fallback_sym is not None else 0
+    return [rec_i, f_idx, rid_i, r_slot, sym_i]
+
+
 def _collect_scatter_panel_series(
     state: _CustomChartState,
     *,
@@ -348,8 +407,8 @@ def _collect_scatter_panel_series(
     x_cat_index: dict[str, int],
     can_encode_slot: bool,
     can_encode_sym: bool,
-) -> tuple[list[tuple[int, str, str, list[list[Any]], list[list[Any]]]], list[str]]:
-    """按分面与指标列组装散点面板序列，并自动去重恒等分面（W1-BUG-05）。"""
+) -> tuple[list[tuple[int, str, str, list[list[Any]], list[list[Any]], list[Any], list[list[int]]]], list[str]]:
+    """按分面与指标列组装散点面板序列，并自动去重恒等分面（W1-BUG-05），同时保留逐点原始 CSV 时间与行溯源指针。"""
     use_f = bool(panel_facet and _column_has_any_value(state.clean_rows, panel_facet))
     grps: dict[str, list[dict[str, Any]]] = {}
     f_vals: list[str] = []
@@ -373,13 +432,17 @@ def _collect_scatter_panel_series(
     else:
         grps["__all__"] = state.clean_rows
 
-    by_facet_y: dict[tuple[str, str], tuple[list[list[Any]], list[list[Any]]]] = {}
+    by_facet_y: dict[tuple[str, str], tuple[list[list[Any]], list[list[Any]], list[Any], list[list[int]]]] = {}
     g_order = f_vals if use_f else ["__all__"]
     for g_key in g_order:
         g_rows = grps.get(g_key, [])
         for yc in panel_y_cols:
             pts: list[list[Any]] = []
             s_pts: list[list[Any]] = []
+            csv_ts: list[Any] = []
+            ptrs: list[list[int]] = []
+            any_ct = False
+            any_ptr = False
             for r in g_rows:
                 yv, bad_y = _parse_finite_number(_resolve_row_col(r, yc))
                 if bad_y:
@@ -387,6 +450,8 @@ def _collect_scatter_panel_series(
                 if yv is None:
                     continue
                 y_round = round(yv, 6)
+                slot_num: float | None = None
+                sym_num: int | None = None
                 if x_is_numeric:
                     xv, bad_x = _parse_finite_number(_resolve_row_col(r, state.x_col))
                     if bad_x:
@@ -419,8 +484,27 @@ def _collect_scatter_panel_series(
                         continue
                     pts.append([xc, y_round])
                     s_pts.append([x_cat_index.get(xc, 0), y_round])
+                ct_item = _extract_row_csv_time(r)
+                if ct_item is not None:
+                    any_ct = True
+                    state.has_csv_time = True
+                csv_ts.append(ct_item)
+                ptr_item = _extract_row_pointer(
+                    r,
+                    state.file_idx_map,
+                    fallback_slot=slot_num,
+                    fallback_sym=ct_item[6] if (ct_item is not None and ct_item[6] is not None) else sym_num,
+                )
+                if ptr_item is not None:
+                    any_ptr = True
+                ptrs.append(ptr_item if ptr_item is not None else [-1, 0, -1, 0, 0])
             if pts:
-                by_facet_y[(g_key, yc)] = (pts, s_pts)
+                by_facet_y[(g_key, yc)] = (
+                    pts,
+                    s_pts,
+                    csv_ts if any_ct else [],
+                    ptrs if any_ptr else [],
+                )
 
     if use_f and panel_facet and len(f_vals) >= 2 and len(panel_y_cols) > 1:
         all_yc_identical = True
@@ -435,11 +519,13 @@ def _collect_scatter_panel_series(
                 all_yc_identical = False
                 break
         if any_non_empty and all_yc_identical:
-            dedup_collected: list[tuple[int, str, str, list[list[Any]], list[list[Any]]]] = []
+            dedup_collected: list[tuple[int, str, str, list[list[Any]], list[list[Any]], list[Any], list[list[int]]]] = []
             for yc in panel_y_cols:
-                first_pair = next((by_facet_y[(gk, yc)] for gk in f_vals if (gk, yc) in by_facet_y), None)
-                if first_pair is not None:
-                    dedup_collected.append((grid_idx, yc, yc, first_pair[0], first_pair[1]))
+                first_quad = next((by_facet_y[(gk, yc)] for gk in f_vals if (gk, yc) in by_facet_y), None)
+                if first_quad is not None:
+                    dedup_collected.append(
+                        (grid_idx, yc, yc, first_quad[0], first_quad[1], first_quad[2], first_quad[3])
+                    )
             state.deduped_identical_facets.append(
                 {
                     "grid_index": grid_idx,
@@ -450,18 +536,18 @@ def _collect_scatter_panel_series(
             )
             return dedup_collected, []
 
-    collected: list[tuple[int, str, str, list[list[Any]], list[list[Any]]]] = []
+    collected: list[tuple[int, str, str, list[list[Any]], list[list[Any]], list[Any], list[list[int]]]] = []
     for g_key in g_order:
         for yc in panel_y_cols:
-            pair = by_facet_y.get((g_key, yc))
-            if pair is None:
+            quad = by_facet_y.get((g_key, yc))
+            if quad is None:
                 continue
-            pts, s_pts = pair
+            pts, s_pts, csv_ts, ptrs = quad
             if use_f:
                 s_name = f"{g_key} · {yc}" if len(panel_y_cols) > 1 else str(g_key)
             else:
                 s_name = yc
-            collected.append((grid_idx, yc, s_name, pts, s_pts))
+            collected.append((grid_idx, yc, s_name, pts, s_pts, csv_ts, ptrs))
     return collected, f_vals
 
 
@@ -540,7 +626,7 @@ def _build_custom_scatter_dual_panel(
     assert state.dual_panels is not None
     state.is_dual_panel = True
     state.panel_count_eff = 2
-    raw_series_all: list[tuple[int, str, str, list[list[Any]], list[list[Any]]]] = []
+    raw_series_all: list[tuple[int, str, str, list[list[Any]], list[list[Any]], list[Any], list[list[int]]]] = []
     for p_idx, p_cfg in enumerate(state.dual_panels):
         p_col, p_fv = _collect_scatter_panel_series(
             state,
@@ -559,7 +645,7 @@ def _build_custom_scatter_dual_panel(
             state.facet_values = p_fv
 
     seen_ren: set[str] = set()
-    for _gi, yc, _sn, _pts, _spts in raw_series_all:
+    for _gi, yc, _sn, _pts, _spts, _ct, _ptrs in raw_series_all:
         if yc.lower() not in seen_ren:
             seen_ren.add(yc.lower())
             state.rendered_y_cols.append(yc)
@@ -574,14 +660,20 @@ def _build_custom_scatter_dual_panel(
     seen_leg: set[str] = set()
     all_num_xs: list[float] = []
 
-    for g_idx, yc, s_name, pts, s_pts in raw_series_all:
+    for g_idx, yc, s_name, pts, s_pts, csv_ts, ptrs in raw_series_all:
         state.points_before += len(pts)
-        ds_pts, did_ds = _downsample_xy_minmax(pts, eff_cap, y_idx=1)
+        sel_idxs, did_ds = _downsample_xy_minmax_indices(pts, eff_cap, y_idx=1)
         if did_ds:
             state.any_downsampled = True
-            ds_spec_pts, _ = _downsample_xy_minmax(s_pts, eff_cap, y_idx=1)
+            ds_pts = [pts[i] for i in sel_idxs]
+            ds_spec_pts = [s_pts[i] for i in sel_idxs]
+            ds_csv_ts = [csv_ts[i] for i in sel_idxs] if csv_ts else []
+            ds_ptrs = [ptrs[i] for i in sel_idxs] if ptrs else []
         else:
+            ds_pts = pts
             ds_spec_pts = s_pts
+            ds_csv_ts = csv_ts
+            ds_ptrs = ptrs
         state.points_after += len(ds_pts)
         if x_is_numeric:
             for p in ds_pts:
@@ -614,6 +706,8 @@ def _build_custom_scatter_dual_panel(
                 symbol="circle",
                 large=is_large,
                 data=ds_spec_pts,
+                pointers=ds_ptrs,
+                csv_times=ds_csv_ts,
             ).model_dump()
         )
 
@@ -718,7 +812,7 @@ def _build_custom_scatter_single_panel(
         can_encode_sym=can_encode_sym,
     )
     seen_ren: set[str] = set()
-    for _gi, yc, _sn, _pts, _spts in raw_series_all:
+    for _gi, yc, _sn, _pts, _spts, _ct, _ptrs in raw_series_all:
         if yc.lower() not in seen_ren:
             seen_ren.add(yc.lower())
             state.rendered_y_cols.append(yc)
@@ -730,14 +824,20 @@ def _build_custom_scatter_single_panel(
 
     ec_series: list[dict[str, Any]] = []
     legend_names: list[str] = []
-    for _g_idx, yc, s_name, pts, s_pts in raw_series_all:
+    for _g_idx, yc, s_name, pts, s_pts, csv_ts, ptrs in raw_series_all:
         state.points_before += len(pts)
-        ds_pts, did_ds = _downsample_xy_minmax(pts, eff_cap, y_idx=1)
+        sel_idxs, did_ds = _downsample_xy_minmax_indices(pts, eff_cap, y_idx=1)
         if did_ds:
             state.any_downsampled = True
-            ds_spec_pts, _ = _downsample_xy_minmax(s_pts, eff_cap, y_idx=1)
+            ds_pts = [pts[i] for i in sel_idxs]
+            ds_spec_pts = [s_pts[i] for i in sel_idxs]
+            ds_csv_ts = [csv_ts[i] for i in sel_idxs] if csv_ts else []
+            ds_ptrs = [ptrs[i] for i in sel_idxs] if ptrs else []
         else:
+            ds_pts = pts
             ds_spec_pts = s_pts
+            ds_csv_ts = csv_ts
+            ds_ptrs = ptrs
         state.points_after += len(ds_pts)
         state.series_point_counts[s_name] = {"before": len(pts), "after": len(ds_pts)}
         legend_names.append(s_name)
@@ -761,6 +861,8 @@ def _build_custom_scatter_single_panel(
                 symbol="circle",
                 large=is_large,
                 data=ds_spec_pts,
+                pointers=ds_ptrs,
+                csv_times=ds_csv_ts,
             ).model_dump()
         )
 
@@ -1614,6 +1716,7 @@ def build_custom_chart_spec(
         "x_span_ms": round(state.x_span_ms, 3) if state.x_span_ms is not None else None,
         "has_slot_dim": state.has_slot_dim,
         "has_sym_dim": state.has_sym_dim,
+        "has_csv_time": state.has_csv_time,
         "scs_khz": eff_scs,
     }
 
@@ -1632,6 +1735,7 @@ def build_custom_chart_spec(
         "scs_khz": eff_scs,
         "coverage_status": "partial" if is_empty else "complete",
         "x_unit": "epoch_ms" if state.x_is_epoch_ms else "slot",
+        "file_map": {v: k for k, v in state.file_idx_map.items()},
         "x_axis_name": state.x_axis_name,
         "y_axes": sanitize_json_value(state.spec_y_axes),
         "facet_cells": state.spec_facet_cells or [title_str],

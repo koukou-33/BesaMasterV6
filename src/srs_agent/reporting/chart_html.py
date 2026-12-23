@@ -99,8 +99,11 @@ __ECHARTS_SHARED_JS__
     (SPEC.children_breakdown && SPEC.children_breakdown.mode === "custom_echarts" && SPEC.children_breakdown.echarts_option)
   );
   chart.setOption(buildEChartsOption(SPEC, el), true);
+  const hasAnyTrace = Array.isArray(SPEC.series) && SPEC.series.some(s => (Array.isArray(s?.pointers) && s.pointers.length > 0) || (Array.isArray(s?.csv_times) && s.csv_times.length > 0));
   if (isCustomEcharts) {{
-    traceEl.textContent = "支持离线 ECharts 5 悬停查看精确时间 / SFN 坐标与滚轮缩放";
+    traceEl.textContent = hasAnyTrace
+      ? "悬停/点击数据点可查看 CSV 原始时间、帧隙符号与原始行号，支持滚轮缩放"
+      : "支持离线 ECharts 5 悬停查看精确时间 / SFN 坐标与滚轮缩放";
   }} else if (SPEC.chart_type === "scatter") {{
     chart.dispatchAction({{ type: "takeGlobalCursor", key: "brush", brushOption: {{ brushType: "lineX", brushMode: "single" }} }});
     chart.on("brushEnd", (params) => {{
@@ -110,11 +113,26 @@ __ECHARTS_SHARED_JS__
       const s0 = Math.floor(Math.min(a, b)), s1 = Math.ceil(Math.max(a, b));
       traceEl.textContent = `已框选区间：${{formatSlotTime(s0, SPEC, false)}} ~ ${{formatSlotTime(s1, SPEC, false)}} (radio_slot ${{s0}} ~ ${{s1}})`;
     }});
+  }}
+  if (hasAnyTrace) {{
     chart.on("click", (params) => {{
-      const s = SPEC.series[params.seriesIndex];
-      const ptr = s?.pointers?.[params.dataIndex];
-      if (!ptr) return;
-      traceEl.textContent = `溯源坐标：file=${{SPEC.file_map?.[ptr[1]] || ptr[1]}} ｜ record_id=${{ptr[0]}} ｜ file_row_id=${{ptr[2]}} ｜ 时间=${{formatSlotTime(ptr[3], SPEC, true)}} ｜ symIdx=${{ptr[4]}}`;
+      const {{ csvTime, ptr }} = getSeriesCsvTimeAndPtr(SPEC, params.seriesIndex, params.dataIndex);
+      if (!ptr && !csvTime) return;
+      const csvSum = formatCsvTimeSummary(csvTime);
+      const parts = [];
+      if (ptr) {{
+        const fileLbl = SPEC.file_map?.[ptr[1]] ?? ptr[1];
+        if (fileLbl !== "" && fileLbl != null) parts.push(`file=${{fileLbl}}`);
+        if (ptr[0] >= 0) parts.push(`record_id=${{ptr[0]}}`);
+        if (ptr[2] >= 0) parts.push(`原始行=#${{ptr[2]}}`);
+      }}
+      if (csvSum) {{
+        parts.push(`CSV时间=${{csvSum.fullText}}`);
+      }} else if (ptr) {{
+        parts.push(`时间=${{formatSlotTime(ptr[3], SPEC, true)}}`);
+        parts.push(`ueSymPos=${{ptr[4]}}`);
+      }}
+      traceEl.textContent = `溯源坐标：${{parts.join(" ｜ ")}}`;
     }});
   }}
   window.addEventListener("resize", () => chart.resize());

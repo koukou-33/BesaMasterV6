@@ -109,6 +109,63 @@ function formatSfnSlotLabel(slotVal, spec, verbose) {
   return `SFN ${sfnMod}, Subframe ${subFrm} / Slot ${slotInFrame}${cycleNo > 0 ? `, Cycle #${cycleNo}` : ""}`;
 }
 
+function getSeriesCsvTimeAndPtr(spec, seriesIndex, dataIndex) {
+  const s = (spec && Array.isArray(spec.series) && typeof seriesIndex === "number")
+    ? spec.series[seriesIndex]
+    : null;
+  if (!s || typeof dataIndex !== "number" || dataIndex < 0) {
+    return { csvTime: null, ptr: null };
+  }
+  const csvTime = (Array.isArray(s.csv_times) && s.csv_times[dataIndex]) ? s.csv_times[dataIndex] : null;
+  const rawPtr = (Array.isArray(s.pointers) && s.pointers[dataIndex]) ? s.pointers[dataIndex] : null;
+  const ptr = (Array.isArray(rawPtr) && rawPtr.length >= 3 && (rawPtr[0] >= 0 || rawPtr[2] >= 0)) ? rawPtr : null;
+  return { csvTime, ptr };
+}
+
+function formatCsvTimeSummary(csvTime) {
+  if (!Array.isArray(csvTime) || !csvTime.length) return null;
+  const [uwDate, uwTime, frmNum, subFrmNum, slotVal, slotCol, symVal, symCol] = csvTime;
+  const wallParts = [];
+  if (uwDate != null && String(uwDate).trim()) wallParts.push(String(uwDate).trim());
+  if (uwTime != null && String(uwTime).trim()) wallParts.push(String(uwTime).trim());
+  const wallPart = wallParts.join(" ");
+
+  const airParts = [];
+  if (frmNum != null) airParts.push(`frmNum=${frmNum}`);
+  if (subFrmNum != null) airParts.push(`subFrmNum=${subFrmNum}`);
+  if (slotVal != null) airParts.push(`${slotCol || "slotId"}=${slotVal}`);
+  if (symVal != null) airParts.push(`${symCol || "ueSymPos"}=${symVal}`);
+  const airPart = airParts.join(" · ");
+
+  if (!wallPart && !airPart) return null;
+  const fullText = [wallPart, airPart].filter(Boolean).join(" · ");
+  return { wallPart, airPart, fullText };
+}
+
+function formatCsvTimeHeaderHtml(csvTime, hdrColor, esc) {
+  const sum = formatCsvTimeSummary(csvTime);
+  if (!sum) return "";
+  const lines = [];
+  if (sum.wallPart) {
+    lines.push(`<div style="font-weight:600;color:${hdrColor};">CSV 时间: ${esc(sum.wallPart)}</div>`);
+  }
+  if (sum.airPart) {
+    lines.push(`<div style="font-weight:600;margin-bottom:4px;color:${hdrColor};">${esc(sum.airPart)}</div>`);
+  } else if (lines.length) {
+    lines[0] = `<div style="font-weight:600;margin-bottom:4px;color:${hdrColor};">CSV 时间: ${esc(sum.wallPart)}</div>`;
+  }
+  return lines.join("");
+}
+
+function formatCsvTraceFooterHtml(ptr, spec, workbench, esc) {
+  if (!Array.isArray(ptr) || ptr.length < 3 || (ptr[0] < 0 && ptr[2] < 0)) return "";
+  const fileLabel = (spec && spec.file_map && spec.file_map[ptr[1]] != null) ? String(spec.file_map[ptr[1]]) : "";
+  const rowText = ptr[2] >= 0 ? `原始行 #${ptr[2]}` : `record_id=${ptr[0]}`;
+  const prefix = fileLabel ? `${fileLabel} · ` : "";
+  const clickHint = (workbench && ptr[0] >= 0) ? " · 点击回查原始 CSV 行" : "";
+  return `<div style="margin-top:4px;font-size:11px;opacity:0.78;">${esc(prefix + rowText + clickHint)}</div>`;
+}
+
 function _resolveTheme(opts) {
   const light = Boolean(opts && opts.light);
   const workbench = Boolean(opts && opts.workbench);
@@ -413,14 +470,20 @@ function buildCausalCouplingOption(spec, containerEl, opts) {
       formatter: (params) => {
         const list = Array.isArray(params) ? params : [params];
         if (!list.length) return "";
-        const xVal = Array.isArray(list[0].value) ? list[0].value[0] : list[0].axisValue;
-        const lines = [`<div style="font-weight:600;margin-bottom:4px;color:#7dd3fc;">${esc(formatSlotTime(xVal, spec, true))}</div>`];
+        const first = list[0] || {};
+        const xVal = Array.isArray(first.value) ? first.value[0] : first.axisValue;
+        const { csvTime: firstCt, ptr: firstPtr } = getSeriesCsvTimeAndPtr(spec, first.seriesIndex, first.dataIndex);
+        const csvHdr = formatCsvTimeHeaderHtml(firstCt, "#7dd3fc", esc);
+        const lines = [
+          csvHdr || `<div style="font-weight:600;margin-bottom:4px;color:#7dd3fc;">${esc(formatSlotTime(xVal, spec, true))}</div>`
+        ];
         list.forEach(p => {
           const yVal = Array.isArray(p.value) ? p.value[1] : p.value;
           if (yVal == null) return;
           lines.push(`${p.marker} ${esc(p.seriesName)}: <b>${esc(String(yVal))}</b>`);
         });
-        return lines.join("<br/>");
+        const traceFooter = formatCsvTraceFooterHtml(firstPtr, spec, Boolean(opts && opts.workbench), esc);
+        return lines.join("<br/>") + traceFooter;
       }
     },
     toolbox: {
@@ -580,28 +643,40 @@ function buildCustomEChartsOption(rawOpt, spec, opts) {
       if (!list.length) return "";
       const first = list[0] || {};
       const fVal = Array.isArray(first.value) ? first.value : [first.axisValue ?? first.value];
-      const xNum = Number(fVal[0]);
-      const timeStr = Number.isFinite(xNum) ? formatUtcMs(xNum, true) : String(fVal[0] ?? "");
-      let sfnSuffix = "";
-      if (hasSlotDim && fVal.length >= 3 && typeof fVal[2] === "number" && Number.isFinite(fVal[2])) {
-        sfnSuffix = ` (${formatSfnSlotLabel(fVal[2], spec, true)}`;
-        if (hasSymDim && fVal.length >= 4 && typeof fVal[3] === "number" && Number.isFinite(fVal[3])) {
-          sfnSuffix += `, sym ${Math.round(fVal[3])}`;
+      const { csvTime: firstCt, ptr: firstPtr } = getSeriesCsvTimeAndPtr(spec, first.seriesIndex, first.dataIndex);
+      const firstCsvSum = formatCsvTimeSummary(firstCt);
+      let header = formatCsvTimeHeaderHtml(firstCt, th.hdrColor, esc);
+      if (!header) {
+        const xNum = Number(fVal[0]);
+        const timeStr = Number.isFinite(xNum) ? formatUtcMs(xNum, true) : String(fVal[0] ?? "");
+        let sfnSuffix = "";
+        if (hasSlotDim && fVal.length >= 3 && typeof fVal[2] === "number" && Number.isFinite(fVal[2])) {
+          sfnSuffix = ` (${formatSfnSlotLabel(fVal[2], spec, true)}`;
+          if (hasSymDim && fVal.length >= 4 && typeof fVal[3] === "number" && Number.isFinite(fVal[3])) {
+            sfnSuffix += `, sym ${Math.round(fVal[3])}`;
+          }
+          sfnSuffix += ")";
         }
-        sfnSuffix += ")";
+        header = `<div style="font-weight:600;margin-bottom:4px;color:${th.hdrColor};">时间: ${esc(timeStr + sfnSuffix)}</div>`;
       }
-      const header = `<div style="font-weight:600;margin-bottom:4px;color:${th.hdrColor};">时间: ${esc(timeStr + sfnSuffix)}</div>`;
       const lines = list.map(p => {
         const v = Array.isArray(p.value) ? p.value : [p.axisValue, p.value];
         const yv = v.length >= 2 ? v[1] : p.value;
         if (yv == null) return "";
         let extra = "";
-        if (list.length > 1 && hasSlotDim && v.length >= 3 && typeof v[2] === "number" && Number.isFinite(v[2]) && v[2] !== fVal[2]) {
-          extra = ` <span style="opacity:0.75">(${esc(formatSfnSlotLabel(v[2], spec, false))})</span>`;
+        if (list.length > 1) {
+          const { csvTime: pCt } = getSeriesCsvTimeAndPtr(spec, p.seriesIndex, p.dataIndex);
+          const pSum = formatCsvTimeSummary(pCt);
+          if (pSum && firstCsvSum && pSum.airPart && pSum.airPart !== firstCsvSum.airPart) {
+            extra = ` <span style="opacity:0.75">(${esc(pSum.airPart)})</span>`;
+          } else if (!pSum && hasSlotDim && v.length >= 3 && typeof v[2] === "number" && Number.isFinite(v[2]) && v[2] !== fVal[2]) {
+            extra = ` <span style="opacity:0.75">(${esc(formatSfnSlotLabel(v[2], spec, false))})</span>`;
+          }
         }
         return `${p.marker || ""}${esc(p.seriesName || "")}: <b>${esc(String(yv))}</b>${extra}`;
       }).filter(Boolean);
-      return header + lines.join("<br/>");
+      const traceFooter = formatCsvTraceFooterHtml(firstPtr, spec, th.workbench, esc);
+      return header + lines.join("<br/>") + traceFooter;
     };
   } else if (hasRadioSlotX) {
     xAxes.forEach(ax => {
@@ -630,16 +705,21 @@ function buildCustomEChartsOption(rawOpt, spec, opts) {
       if (!list.length) return "";
       const first = list[0] || {};
       const fVal = Array.isArray(first.value) ? first.value : [first.axisValue ?? first.value];
-      const xNum = Number(fVal[0]);
-      const slotStr = Number.isFinite(xNum) ? `${formatSfnSlotLabel(xNum, spec, true)} (radio_slot ${Math.floor(xNum)})` : String(fVal[0] ?? "");
-      const header = `<div style="font-weight:600;margin-bottom:4px;color:${th.hdrColor};">空口时刻: ${esc(slotStr)}</div>`;
+      const { csvTime: firstCt, ptr: firstPtr } = getSeriesCsvTimeAndPtr(spec, first.seriesIndex, first.dataIndex);
+      let header = formatCsvTimeHeaderHtml(firstCt, th.hdrColor, esc);
+      if (!header) {
+        const xNum = Number(fVal[0]);
+        const slotStr = Number.isFinite(xNum) ? `${formatSfnSlotLabel(xNum, spec, true)} (radio_slot ${Math.floor(xNum)})` : String(fVal[0] ?? "");
+        header = `<div style="font-weight:600;margin-bottom:4px;color:${th.hdrColor};">空口时刻: ${esc(slotStr)}</div>`;
+      }
       const lines = list.map(p => {
         const v = Array.isArray(p.value) ? p.value : [p.axisValue, p.value];
         const yv = v.length >= 2 ? v[1] : p.value;
         if (yv == null) return "";
         return `${p.marker || ""}${esc(p.seriesName || "")}: <b>${esc(String(yv))}</b>`;
       }).filter(Boolean);
-      return header + lines.join("<br/>");
+      const traceFooter = formatCsvTraceFooterHtml(firstPtr, spec, th.workbench, esc);
+      return header + lines.join("<br/>") + traceFooter;
     };
   } else if (
     cbMeta.scale_protection_mode === "normalized_with_raw_labels" ||
@@ -668,6 +748,35 @@ function buildCustomEChartsOption(rawOpt, spec, opts) {
         return `${p.marker || ""}${esc(p.seriesName || "")}: <b>${esc(String(p.value))}</b>`;
       }).filter(Boolean);
       return header + lines.join("<br/>");
+    };
+  } else if (
+    cbMeta.has_csv_time ||
+    (spec && Array.isArray(spec.series) && spec.series.some(s => Array.isArray(s && s.csv_times) && s.csv_times.length > 0))
+  ) {
+    opt.tooltip = opt.tooltip || {
+      trigger: "item",
+      backgroundColor: th.customTooltipBg,
+      borderColor: th.customTooltipBorder,
+      textStyle: { color: th.titleColor, fontSize: 12 }
+    };
+    opt.tooltip.formatter = (params) => {
+      const list = Array.isArray(params) ? params : [params];
+      if (!list.length) return "";
+      const first = list[0] || {};
+      const fVal = Array.isArray(first.value) ? first.value : [first.axisValue ?? first.value];
+      const { csvTime: firstCt, ptr: firstPtr } = getSeriesCsvTimeAndPtr(spec, first.seriesIndex, first.dataIndex);
+      const header = formatCsvTimeHeaderHtml(firstCt, th.hdrColor, esc)
+        || `<div style="font-weight:600;margin-bottom:4px;color:${th.hdrColor};">${esc(cbMeta.x_col || "X")}: ${esc(String(fVal[0] ?? ""))}</div>`;
+      const xLbl = cbMeta.x_col ? `${cbMeta.x_col}: <b>${esc(String(fVal[0] ?? ""))}</b>` : "";
+      const lines = list.map(p => {
+        const v = Array.isArray(p.value) ? p.value : [p.axisValue, p.value];
+        const yv = v.length >= 2 ? v[1] : p.value;
+        if (yv == null) return "";
+        return `${p.marker || ""}${esc(p.seriesName || "")}: <b>${esc(String(yv))}</b>`;
+      }).filter(Boolean);
+      if (xLbl && formatCsvTimeSummary(firstCt)) lines.unshift(xLbl);
+      const traceFooter = formatCsvTraceFooterHtml(firstPtr, spec, th.workbench, esc);
+      return header + lines.join("<br/>") + traceFooter;
     };
   }
   return opt;
@@ -775,13 +884,16 @@ function buildEChartsOption(spec, containerEl) {
       textStyle: { color: th.titleColor, fontSize: 12 },
       formatter: (p) => {
         const val = Array.isArray(p.value) ? p.value : [p.value];
-        const tStr = formatSlotTime(val[0], spec, true);
+        const { csvTime, ptr } = getSeriesCsvTimeAndPtr(spec, p.seriesIndex, p.dataIndex);
+        const csvHdr = formatCsvTimeHeaderHtml(csvTime, th.hdrColor, esc);
+        const tFallback = `<br/>时间: ${esc(formatSlotTime(val[0], spec, true))}`;
+        const traceFooter = formatCsvTraceFooterHtml(ptr, spec, th.workbench, esc);
         if (String(p.seriesName || "").includes("哨兵")) {
           const rawSent = val.length >= 3 ? val[2] : val[1];
-          const clickHint = th.workbench ? '<br/><span style="opacity:0.75">点击回查原始 CSV 行</span>' : "";
-          return `${esc(p.seriesName)}<br/>时间: ${esc(tStr)}<br/>列级哨兵原始值: <b>${esc(String(rawSent))}</b>${clickHint}`;
+          const clickHint = (!traceFooter && th.workbench) ? '<br/><span style="opacity:0.75">点击回查原始 CSV 行</span>' : "";
+          return `${csvHdr}${esc(p.seriesName)}${csvHdr ? "" : tFallback}<br/>列级哨兵原始值: <b>${esc(String(rawSent))}</b>${traceFooter || clickHint}`;
         }
-        return `${esc(p.seriesName)}<br/>时间: ${esc(tStr)}<br/>数值: <b>${esc(String(val[1]))}</b>`;
+        return `${csvHdr}${esc(p.seriesName)}${csvHdr ? "" : tFallback}<br/>数值: <b>${esc(String(val[1]))}</b>${traceFooter}`;
       }
     };
     option.grid = th.workbench
@@ -1660,6 +1772,10 @@ if (typeof window !== "undefined") {
     formatSlotTime,
     formatUtcMs,
     formatSfnSlotLabel,
+    getSeriesCsvTimeAndPtr,
+    formatCsvTimeSummary,
+    formatCsvTimeHeaderHtml,
+    formatCsvTraceFooterHtml,
     buildCausalCouplingOption,
     buildCustomEChartsOption,
     buildEChartsOption,

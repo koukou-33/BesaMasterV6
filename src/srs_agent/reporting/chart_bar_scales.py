@@ -177,19 +177,18 @@ def _sort_axis_categories(keys: list[str], *, numeric_sort: bool = True, is_ambr
     return sorted(keys)
 
 
-def _downsample_xy_minmax(
+def _downsample_xy_minmax_indices(
     points: list[list[Any]],
     max_points: int,
     *,
     y_idx: int = 1,
-) -> tuple[list[list[Any]], bool]:
-    """确定性四元组保极值包络降采样（per-slice `(first, min, max, last)`），严格保证输出长度 <= max_points。"""
+) -> tuple[list[int], bool]:
+    """确定性四元组保极值包络降采样索引，保证主序列与平行 `csv_times`/`pointers` 严格 1:1 对齐。"""
     n = len(points)
     if n <= max_points:
-        return points, False
+        return list(range(n)), False
     if max_points <= 2:
-        picked = [points[0]] if max_points == 1 else [points[0], points[-1]]
-        return picked, True
+        return ([0] if max_points == 1 else [0, n - 1]), True
     if max_points == 3:
         min_i = 0
         max_i = 0
@@ -204,8 +203,7 @@ def _downsample_xy_minmax(
                 if max_v is None or fv > max_v:
                     max_v, max_i = fv, idx
         mid_i = max_i if max_i not in (0, n - 1) else (min_i if min_i not in (0, n - 1) else n // 2)
-        idxs = sorted({0, mid_i, n - 1})
-        return [points[i] for i in idxs], True
+        return sorted({0, mid_i, n - 1}), True
 
     n_slices = max(1, max_points // 4)
     selected_indices: list[int] = []
@@ -239,7 +237,20 @@ def _downsample_xy_minmax(
 
     if len(selected_indices) > max_points:
         selected_indices = selected_indices[: max_points - 1] + [n - 1]
-    return [points[i] for i in selected_indices], True
+    return selected_indices, True
+
+
+def _downsample_xy_minmax(
+    points: list[list[Any]],
+    max_points: int,
+    *,
+    y_idx: int = 1,
+) -> tuple[list[list[Any]], bool]:
+    """确定性四元组保极值包络降采样（per-slice `(first, min, max, last)`），严格保证输出长度 <= max_points。"""
+    idxs, did_ds = _downsample_xy_minmax_indices(points, max_points, y_idx=y_idx)
+    if not did_ds:
+        return points, False
+    return [points[i] for i in idxs], True
 
 
 def _downsample_category_indices(
@@ -512,6 +523,8 @@ class _CustomChartState:
     x_span_ms: float | None = None
     has_slot_dim: bool = False
     has_sym_dim: bool = False
+    has_csv_time: bool = False
+    file_idx_map: dict[str, int] = field(default_factory=dict)
 
 
 def _append_subtitle_note(subtitle: str, note: str) -> str:

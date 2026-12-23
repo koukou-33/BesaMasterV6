@@ -220,18 +220,30 @@ def build_scatter_chart_spec(
     mq = sql_ident(metric)
     if "ueSymPos" in available_cols and "symIdx" in available_cols:
         sym_expr = "COALESCE(ueSymPos, symIdx, 0)"
+        sym_col_name: str | None = "ueSymPos"
     elif "ueSymPos" in available_cols:
         sym_expr = "COALESCE(ueSymPos, 0)"
+        sym_col_name = "ueSymPos"
     elif "symIdx" in available_cols:
         sym_expr = "COALESCE(symIdx, 0)"
+        sym_col_name = "symIdx"
     else:
         sym_expr = "0"
+        sym_col_name = None
     bwp_expr = "bwpId" if "bwpId" in available_cols else "NULL"
     rb_expr = "freqUserRbNum" if "freqUserRbNum" in available_cols else "NULL"
     res_expr = "COALESCE(resourceId, 0)" if "resourceId" in available_cols else "0"
     cell_expr, is_ambr_facet, facet_lbl = _resolve_facet_dim(facet_col, available_cols)
     date_expr = "uwDate" if "uwDate" in available_cols else "NULL"
     time_expr = "uwTime" if "uwTime" in available_cols else "NULL"
+    frm_expr = "frmNum" if "frmNum" in available_cols else "NULL"
+    subf_expr = "subFrmNum" if "subFrmNum" in available_cols else "NULL"
+    if "slotId" in available_cols:
+        slot_expr, slot_col_name = "slotId", "slotId"
+    elif "slotNo" in available_cols:
+        slot_expr, slot_col_name = "slotNo", "slotNo"
+    else:
+        slot_expr, slot_col_name = "NULL", None
 
     base_where = f"flow_status = 'VALID_FLOW' AND radio_slot IS NOT NULL AND {mq} IS NOT NULL"
     cnt_row = con.execute(f"SELECT COUNT(*) FROM v_l1_srs_raw WHERE {base_where}").fetchone()
@@ -244,11 +256,12 @@ def build_scatter_chart_spec(
                 SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr} AS _sym, {mq} AS _val,
                        {res_expr} AS _res, {bwp_expr} AS _bwp, {rb_expr} AS _rb, {cell_expr} AS _ck,
                        {date_expr} AS _wd, {time_expr} AS _wt,
+                       {frm_expr} AS _frm, {subf_expr} AS _subf, {slot_expr} AS _sl,
                        ROW_NUMBER() OVER (PARTITION BY {cell_expr} ORDER BY radio_slot, file_row_id) - 1 AS _rn
                 FROM v_l1_srs_raw
                 WHERE {base_where}
             )
-            SELECT record_id, file_id, file_row_id, radio_slot, _sym, _val, _res, _bwp, _rb, _ck, _wd, _wt
+            SELECT record_id, file_id, file_row_id, radio_slot, _sym, _val, _res, _bwp, _rb, _ck, _wd, _wt, _frm, _subf, _sl
             FROM numbered
             WHERE (_rn % {stride}) = 0
             ORDER BY radio_slot, file_row_id
@@ -258,7 +271,7 @@ def build_scatter_chart_spec(
     else:
         rows = con.execute(
             f"""
-            SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}, {cell_expr}, {date_expr}, {time_expr}
+            SELECT record_id, file_id, file_row_id, radio_slot, {sym_expr}, {mq}, {res_expr}, {bwp_expr}, {rb_expr}, {cell_expr}, {date_expr}, {time_expr}, {frm_expr}, {subf_expr}, {slot_expr}
             FROM v_l1_srs_raw
             WHERE {base_where}
             ORDER BY radio_slot, file_row_id
@@ -271,10 +284,13 @@ def build_scatter_chart_spec(
 
     normal_buckets: dict[tuple[str, int], list[list[float]]] = {}
     normal_ptrs: dict[tuple[str, int], list[list[int]]] = {}
+    normal_csv_times: dict[tuple[str, int], list[Any]] = {}
     extreme_by_cell: dict[str, list[list[float]]] = {}
     extreme_ptrs: dict[str, list[list[int]]] = {}
+    extreme_csv_times: dict[str, list[Any]] = {}
     sentinel_by_cell: dict[str, list[list[float]]] = {}
     sentinel_ptrs: dict[str, list[list[int]]] = {}
+    sentinel_csv_times: dict[str, list[Any]] = {}
     mark_lines: list[ChartMarkLine] = []
 
     file_idx_map: dict[str, int] = {}
@@ -286,7 +302,7 @@ def build_scatter_chart_spec(
     max_x_val: float | None = None
     wall_samples: list[tuple[float, int, str]] = []  # (x_slot_with_sym, epoch_ms, date_str)
 
-    for rec_id, fid, row_id, r_slot, sym_idx, val, res_id, bwp, rb_num, cell_k, uw_date, uw_time in rows:
+    for rec_id, fid, row_id, r_slot, sym_idx, val, res_id, bwp, rb_num, cell_k, uw_date, uw_time, frm_v, subf_v, sl_v in rows:
         ck = str(cell_k)
         g_idx = cell_to_grid[ck]
         rs = int(r_slot)
@@ -299,6 +315,16 @@ def build_scatter_chart_spec(
         min_x_val = x_val if min_x_val is None else min(min_x_val, x_val)
         max_x_val = x_val if max_x_val is None else max(max_x_val, x_val)
         ptr = [int(rec_id), f_idx, int(row_id), rs, sym_pos]
+        csv_t = [
+            str(uw_date).strip() if uw_date is not None and str(uw_date).strip() else None,
+            str(uw_time).strip() if uw_time is not None and str(uw_time).strip() else None,
+            int(frm_v) if frm_v is not None else None,
+            int(subf_v) if subf_v is not None else None,
+            int(sl_v) if sl_v is not None else None,
+            slot_col_name if sl_v is not None else None,
+            sym_pos if sym_col_name is not None else None,
+            sym_col_name,
+        ]
         fv = float(val)
 
         w_ms = _parse_wall_utc_ms(uw_date, uw_time)
@@ -329,13 +355,16 @@ def build_scatter_chart_spec(
         if fv in sent_set:
             sentinel_by_cell.setdefault(ck, []).append([x_val, 0.0, fv])
             sentinel_ptrs.setdefault(ck, []).append(ptr)
+            sentinel_csv_times.setdefault(ck, []).append(csv_t)
         elif extreme_bounds and (fv < extreme_bounds[0] or fv > extreme_bounds[1]):
             extreme_by_cell.setdefault(ck, []).append([x_val, round(fv, 4)])
             extreme_ptrs.setdefault(ck, []).append(ptr)
+            extreme_csv_times.setdefault(ck, []).append(csv_t)
         else:
             key = (ck, int(res_id))
             normal_buckets.setdefault(key, []).append([x_val, round(fv, 4)])
             normal_ptrs.setdefault(key, []).append(ptr)
+            normal_csv_times.setdefault(key, []).append(csv_t)
 
     # 计算帧级对齐的共享 X 轴边界 + 决策1方案A 全域整秒边界精确标定墙钟锚点（30 kHz 下 1 slot = 0.5 ms，每帧 20 slot = 10 ms；15 kHz 下 1 slot = 1.0 ms，每帧 10 slot = 10 ms）
     slots_per_subframe = max(1, eff_scs // 15)
@@ -432,6 +461,7 @@ def build_scatter_chart_spec(
                     large=True,
                     data=normal_buckets[(ck, rk)],
                     pointers=normal_ptrs[(ck, rk)],
+                    csv_times=normal_csv_times[(ck, rk)],
                 )
             )
         if ck in extreme_by_cell:
@@ -445,6 +475,7 @@ def build_scatter_chart_spec(
                     large=False,
                     data=extreme_by_cell[ck],
                     pointers=extreme_ptrs[ck],
+                    csv_times=extreme_csv_times[ck],
                 )
             )
         if ck in sentinel_by_cell:
@@ -458,6 +489,7 @@ def build_scatter_chart_spec(
                     large=False,
                     data=sentinel_by_cell[ck],
                     pointers=sentinel_ptrs[ck],
+                    csv_times=sentinel_csv_times[ck],
                 )
             )
 
@@ -1809,6 +1841,8 @@ def build_causal_coupling_chart_spec(
         # Target cell 曲线（高亮异常线）
         t_sid = f"causal_g{gi}_target_{m_name}"
         t_name = f"{m_name} · {target_cell} (异常小区)" if is_primary else f"{m_name} · {target_cell}"
+        t_csv_times = p_cfg.get("target_csv_times") or p_cfg.get("csv_times") or bundle.get("csv_times")
+        t_ptrs = p_cfg.get("target_pointers") or p_cfg.get("pointers") or bundle.get("pointers")
         all_series.append(
             ChartSeriesSpec(
                 series_id=t_sid,
@@ -1818,6 +1852,8 @@ def build_causal_coupling_chart_spec(
                 symbol="circle" if len(t_pts) <= 45 else "none",
                 large=False,
                 data=t_pts,
+                pointers=list(t_ptrs) if isinstance(t_ptrs, list) and len(t_ptrs) == len(t_pts) else [],
+                csv_times=list(t_csv_times) if isinstance(t_csv_times, list) and len(t_csv_times) == len(t_pts) else [],
             )
         )
         series_meta[t_sid] = {
@@ -1832,6 +1868,8 @@ def build_causal_coupling_chart_spec(
         if peer_cell and p_pts:
             p_sid = f"causal_g{gi}_peer_{m_name}"
             p_name = f"{m_name} · {peer_cell} (对照小区)" if is_primary else f"{m_name} · {peer_cell} (对照)"
+            p_csv_times = p_cfg.get("peer_csv_times") or (bundle.get("csv_times") if isinstance(bundle.get("csv_times"), list) and len(bundle.get("csv_times")) == len(p_pts) else None)
+            p_ptrs = p_cfg.get("peer_pointers")
             all_series.append(
                 ChartSeriesSpec(
                     series_id=p_sid,
@@ -1841,6 +1879,8 @@ def build_causal_coupling_chart_spec(
                     symbol="none",
                     large=False,
                     data=p_pts,
+                    pointers=list(p_ptrs) if isinstance(p_ptrs, list) and len(p_ptrs) == len(p_pts) else [],
+                    csv_times=list(p_csv_times) if isinstance(p_csv_times, list) and len(p_csv_times) == len(p_pts) else [],
                 )
             )
             series_meta[p_sid] = {

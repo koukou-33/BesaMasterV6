@@ -931,15 +931,19 @@ def _build_l1_sounding_round_sql(
         ("domain_id", "CAST(NULL AS VARCHAR)"),
         ("radio_slot", "CAST(NULL AS BIGINT)"),
         ("frmNum", "CAST(NULL AS BIGINT)"),
+        ("subFrmNum", "CAST(NULL AS BIGINT)"),
         ("slotId", "CAST(NULL AS BIGINT)"),
+        ("ueSymPos", "CAST(NULL AS BIGINT)"),
+        ("symIdx", "CAST(NULL AS BIGINT)"),
+        ("record_id", "CAST(NULL AS BIGINT)"),
+        ("file_id", "CAST(NULL AS VARCHAR)"),
+        ("file_row_id", "CAST(NULL AS BIGINT)"),
     ]
     cols_ci = {c.lower(): c for c in cols}
+    uwdate_src_c = cols_ci.get("uwdate") or cols_ci.get("date")
+    uwdate_src_expr = f"CAST(src.{sql_ident(uwdate_src_c)} AS VARCHAR) AS {sql_ident('uwDate')}" if uwdate_src_c else f"CAST(NULL AS VARCHAR) AS {sql_ident('uwDate')}"
     uwtime_src_c = cols_ci.get("uwtime") or cols_ci.get("time") or cols_ci.get("timestamp")
-    uwtime_src_expr = (
-        f"CAST(src.{sql_ident(uwtime_src_c)} AS VARCHAR) AS {sql_ident('uwTime')}"
-        if uwtime_src_c
-        else f"CAST(NULL AS VARCHAR) AS {sql_ident('uwTime')}"
-    )
+    uwtime_src_expr = f"CAST(src.{sql_ident(uwtime_src_c)} AS VARCHAR) AS {sql_ident('uwTime')}" if uwtime_src_c else f"CAST(NULL AS VARCHAR) AS {sql_ident('uwTime')}"
     optional_state_specs: list[tuple[str, str]] = [
         ("codeUsrSpfFlag", "CAST(NULL AS BIGINT)"),
         ("srsSpfSwitch", "CAST(NULL AS BIGINT)"),
@@ -1000,6 +1004,7 @@ def _build_l1_sounding_round_sql(
         "__sr_tq.ts_rel_sec",
         "__sr_tq.wall_time_hms",
         "__sr_tq.radio_time_label",
+        uwdate_src_expr,
         uwtime_src_expr,
     ]
     if has_presinr_curr:
@@ -1011,7 +1016,11 @@ def _build_l1_sounding_round_sql(
     for col_e in optional_env_p50_cols:
         base_selects.append(f"TRY_CAST({_clean(col_e, 'CAST(NULL AS DOUBLE)')} AS DOUBLE) AS {sql_ident(col_e)}")
 
-    first_time_cols = ("domain_id", "radio_slot", "frmNum", "slotId", "uwTime", "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label")
+    first_time_cols = (
+        "domain_id", "radio_slot", "uwDate", "uwTime", "frmNum", "subFrmNum", "slotId",
+        "ueSymPos", "symIdx", "record_id", "file_id", "file_row_id",
+        "ts_epoch_ms", "ts_rel_sec", "wall_time_hms", "radio_time_label",
+    )
     state_nonnull_cols = ["role_arm", "alias_label", *present_optional_state_names, "ambr"]
     ue_recalc_state_cols = {"codeUsrSpfFlag", "codeUsrSpfSw", "isAiranActInd", "ueLayerNum"}
     recalc_ord_expr = "CASE WHEN __bf_recalc_flag = 1 THEN 1e18 + COALESCE(ts_epoch_ms, 0.0) ELSE COALESCE(ts_epoch_ms, 0.0) END"
@@ -1078,20 +1087,7 @@ def _build_l1_sounding_round_sql(
         final_select_exprs.append(f"a.{sql_ident(c)}")
     for col_e in optional_env_p50_cols:
         final_select_exprs.append(f"a.{sql_ident(col_e)}")
-    final_select_exprs.extend(
-        [
-            "a.ambr",
-            "a.domain_id",
-            "a.radio_slot",
-            "a.frmNum",
-            "a.slotId",
-            "a.uwTime",
-            "a.ts_epoch_ms",
-            "a.ts_rel_sec",
-            "a.wall_time_hms",
-            "a.radio_time_label",
-        ]
-    )
+    final_select_exprs.extend(["a.ambr", *(f"a.{sql_ident(c)}" for c in first_time_cols)])
 
     full_sql = f"""
     WITH {tq_cte},
@@ -1183,15 +1179,7 @@ def _build_l1_sounding_round_sql(
         *present_optional_state_names,
         *optional_env_p50_cols,
         "ambr",
-        "domain_id",
-        "radio_slot",
-        "frmNum",
-        "slotId",
-        "uwTime",
-        "ts_epoch_ms",
-        "ts_rel_sec",
-        "wall_time_hms",
-        "radio_time_label",
+        *first_time_cols,
     ]
     return full_sql, out_cols
 

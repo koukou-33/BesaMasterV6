@@ -918,6 +918,238 @@ def _expand_sql_vector_wildcards(
     return _replace_outside_quotes(sql_text)
 
 
+_CSV_TIME_PROV_CANDIDATES: tuple[str, ...] = (
+    "uwDate",
+    "uwTime",
+    "frmNum",
+    "subFrmNum",
+    "slotId",
+    "slotNo",
+    "ueSymPos",
+    "symIdx",
+    "radio_slot",
+    "record_id",
+    "file_id",
+    "file_row_id",
+)
+
+_AGG_FUNC_NAMES_LOWER: frozenset[str] = frozenset(
+    {
+        "count",
+        "avg",
+        "sum",
+        "min",
+        "max",
+        "median",
+        "stddev",
+        "stddev_samp",
+        "stddev_pop",
+        "var_samp",
+        "var_pop",
+        "arg_min",
+        "arg_max",
+        "percentile_cont",
+        "percentile_disc",
+        "quantile",
+        "quantile_cont",
+        "quantile_disc",
+        "string_agg",
+        "list",
+        "array_agg",
+        "rf_p50",
+        "rf_dbm_mean",
+        "rf_linear_mean_dbm",
+    }
+)
+
+
+_SQL_CLAUSE_KW_UPPER: frozenset[str] = frozenset(
+    {"WHERE", "ORDER", "LIMIT", "OFFSET", "FETCH", "GROUP", "HAVING", "QUALIFY", "WINDOW", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "ON", "USING"}
+)
+
+_SQL_BLOCK_REST_KW_UPPER: frozenset[str] = frozenset(
+    {"JOIN", "GROUP", "HAVING", "UNION", "INTERSECT", "EXCEPT"}
+)
+
+
+def _strip_sql_literals_and_comments(sql_text: str) -> str:
+    """将引号字面量与注释替换为空格（保持字符索引 1:1 对齐），用于安全扫描顶层 SQL 结构。"""
+    out = list(sql_text)
+    n = len(sql_text)
+    i = 0
+    while i < n:
+        ch = sql_text[i]
+        if ch in ("'", '"'):
+            q = ch
+            out[i] = " "
+            i += 1
+            while i < n:
+                if sql_text[i] == q:
+                    out[i] = " "
+                    i += 1
+                    if i < n and sql_text[i] == q:
+                        out[i] = " "
+                        i += 1
+                        continue
+                    break
+                out[i] = " "
+                i += 1
+        elif ch == "-" and i + 1 < n and sql_text[i + 1] == "-":
+            while i < n and sql_text[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif ch == "/" and i + 1 < n and sql_text[i + 1] == "*":
+            out[i] = " "
+            out[i + 1] = " "
+            i += 2
+            while i < n:
+                if sql_text[i] == "*" and i + 1 < n and sql_text[i + 1] == "/":
+                    out[i] = " "
+                    out[i + 1] = " "
+                    i += 2
+                    break
+                out[i] = " "
+                i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _top_level_tokens(masked_sql: str) -> list[tuple[str, int, int]]:
+    """提取括号深度为 0 的顶层词法单元 `(token, start, end)`。"""
+    toks: list[tuple[str, int, int]] = []
+    depth = 0
+    n = len(masked_sql)
+    i = 0
+    while i < n:
+        ch = masked_sql[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+        elif depth == 0:
+            if ch.isalnum() or ch == "_":
+                j = i + 1
+                while j < n and (masked_sql[j].isalnum() or masked_sql[j] == "_"):
+                    j += 1
+                toks.append((masked_sql[i:j], i, j))
+                i = j
+            elif ch in (",", "*"):
+                toks.append((ch, i, i + 1))
+                i += 1
+            else:
+                i += 1
+        else:
+            i += 1
+    return toks
+
+
+def _try_inject_csv_time_columns(
+    sql_text: str,
+    view_cols_map: dict[str, list[str]],
+) -> tuple[str, set[str]]:
+    """对单视图、无聚合的明细绘图 SQL 自动补齐原始 CSV 时间与行溯源列，确保用户可见时间与 CSV 严格对齐。
+
+    若 SQL 包含 WITH / GROUP BY / DISTINCT / JOIN / 集合运算 / 聚合函数 / SELECT *，则原样返回不做改写。
+    """
+    clean = str(sql_text or "").strip().rstrip(";").strip()
+    if not clean:
+        return sql_text, set()
+
+    masked = _strip_sql_literals_and_comments(clean)
+    toks = _top_level_tokens(masked)
+    if len(toks) < 3 or toks[0][0].upper() != "SELECT":
+        return sql_text, set()
+    if toks[1][0].upper() == "DISTINCT":
+        return sql_text, set()
+
+    from_idx = next((idx for idx, (t, _, _) in enumerate(toks) if t.upper() == "FROM"), None)
+    if from_idx is None or from_idx <= 1:
+        return sql_text, set()
+
+    _, sel_end = toks[0][1], toks[0][2]
+    from_start, from_end = toks[from_idx][1], toks[from_idx][2]
+
+    # 拒绝 SELECT *（顶层星号）
+    if any(t == "*" for t, _, _ in toks[1:from_idx]):
+        return sql_text, set()
+
+    # 拒绝 JOIN / GROUP BY / HAVING / UNION / INTERSECT / EXCEPT
+    rest_toks = toks[from_idx + 1 :]
+    if any(t.upper() in _SQL_BLOCK_REST_KW_UPPER for t, _, _ in rest_toks):
+        return sql_text, set()
+
+    # 拒绝 SELECT 子句中出现任意聚合函数
+    masked_sel = masked[sel_end:from_start]
+    for m_fn in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", masked_sel):
+        if m_fn.group(1).lower() in _AGG_FUNC_NAMES_LOWER:
+            return sql_text, set()
+
+    # 拒绝 FROM 子句中的逗号隐式 JOIN（FROM 后到首个子句关键字之间出现顶层逗号）
+    for t, _, _ in rest_toks:
+        tu = t.upper()
+        if tu in _SQL_CLAUSE_KW_UPPER:
+            break
+        if t == ",":
+            return sql_text, set()
+
+    # 解析单视图名与可选别名
+    rest_raw = clean[from_end:]
+    m_tbl = re.match(
+        r'^\s*(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))(?:\s+(?:AS\s+)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*)))?',
+        rest_raw,
+        flags=re.IGNORECASE,
+    )
+    if not m_tbl:
+        return sql_text, set()
+    vname = (m_tbl.group(1) or m_tbl.group(2) or "").strip()
+    avail = view_cols_map.get(vname)
+    if not avail:
+        return sql_text, set()
+
+    raw_alias = (m_tbl.group(3) or m_tbl.group(4) or "").strip()
+    tbl_alias = "" if (not raw_alias or raw_alias.upper() in _SQL_CLAUSE_KW_UPPER) else raw_alias
+
+    # 提取 SELECT 已有输出列名/别名集合，避免重复列
+    comma_pos = [st for t, st, _ in toks[1:from_idx] if t == ","]
+    seg_bounds = [sel_end, *comma_pos, from_start]
+    existing_out_lower: set[str] = set()
+    for b_idx in range(len(seg_bounds) - 1):
+        seg = clean[seg_bounds[b_idx] : seg_bounds[b_idx + 1]].lstrip(", ").strip()
+        if not seg:
+            continue
+        m_as = re.search(r'\bAS\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_\[\]]*))\s*$', seg, flags=re.IGNORECASE)
+        if m_as:
+            existing_out_lower.add((m_as.group(1) or m_as.group(2) or "").strip().lower())
+            continue
+        m_col = re.match(
+            r'^(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))\s*$',
+            seg,
+        )
+        if m_col:
+            existing_out_lower.add((m_col.group(1) or m_col.group(2) or "").strip().lower())
+
+    actual_by_lower = {c.lower(): c for c in avail}
+    injected: set[str] = set()
+    inject_exprs: list[str] = []
+    for cand in _CSV_TIME_PROV_CANDIDATES:
+        real_c = actual_by_lower.get(cand.lower())
+        if real_c is None or real_c.lower() in existing_out_lower:
+            continue
+        q_col = sql_ident(real_c)
+        inject_exprs.append(f"{sql_ident(tbl_alias)}.{q_col}" if tbl_alias else q_col)
+        existing_out_lower.add(real_c.lower())
+        injected.add(real_c)
+
+    if not injected:
+        return sql_text, set()
+
+    enriched = clean[:from_start].rstrip() + ", " + ", ".join(inject_exprs) + " " + clean[from_start:]
+    return enriched, injected
+
+
 def _execute_chart_sql_direct(
     rt: ToolRuntime,
     *,
@@ -926,6 +1158,7 @@ def _execute_chart_sql_direct(
     mounts: list[SessionDatasetMount] | None = None,
     scope: ScopeFilter | None = None,
     max_rows: int = _EMIT_CHART_SQL_MAX_ROWS,
+    enrich_csv_time: bool = False,
 ) -> tuple[list[dict[str, Any]], str, int, dict[str, int], list[str]]:
     """Channel A 直连只读 DuckDB 执行绘图 SQL（经 safe_sql AST 校验与按需列裁剪物化，彻底绕开 50/500 行截断）。"""
     sentinels_map = rt.catalog.get_sentinels_map("l1_srs") if getattr(rt, "catalog", None) is not None else {}
@@ -1001,12 +1234,12 @@ def _execute_chart_sql_direct(
 
         narrow_builder = getattr(_ds_mod, "build_narrow_recipe_select_sql", None)
 
-        # 按需列裁剪物化，确保 lock_external_access=True 下可读、保留 scale/时间四元组/派生列且宽表零 OOM
+        # 先探查每个引用视图的实际列集合，以便按需注入原始 CSV 时间与行溯源列
+        view_actual_cols: dict[str, tuple[list[str], bool]] = {}
         for vname in sorted(plan.referenced_views):
             recipe = recipes.get(vname)
             if vname in existing_views:
                 actual_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {vname}").fetchall()]
-                # 若 duckdb_session 提供新版 build_narrow_recipe_select_sql 则走零视图绑定配方；否则直接裁剪投影已建视图
                 use_recipe = bool(recipe is not None and callable(narrow_builder))
             elif recipe is not None:
                 actual_cols = list(recipe.get("columns") or [])
@@ -1014,14 +1247,25 @@ def _execute_chart_sql_direct(
             else:
                 actual_cols = [str(r[0]) for r in con.execute(f"DESCRIBE {vname}").fetchall()]
                 use_recipe = False
-
-            eff_builder = narrow_builder if callable(narrow_builder) else _build_narrow_recipe_select_sql
-
+            view_actual_cols[vname] = (actual_cols, use_recipe)
             for cn in actual_cols:
                 if cn not in seen_c:
                     seen_c.add(cn)
                     all_avail_cols.append(cn)
 
+        exec_sql = plan.clean_sql
+        injected_cols: set[str] = set()
+        if enrich_csv_time and len(plan.referenced_views) == 1:
+            exec_sql, injected_cols = _try_inject_csv_time_columns(
+                plan.clean_sql,
+                {vn: vc[0] for vn, vc in view_actual_cols.items()},
+            )
+
+        # 按需列裁剪物化，确保 lock_external_access=True 下可读、保留 scale/时间四元组/派生列且宽表零 OOM
+        for vname in sorted(plan.referenced_views):
+            recipe = recipes.get(vname)
+            actual_cols, use_recipe = view_actual_cols[vname]
+            eff_builder = narrow_builder if callable(narrow_builder) else _build_narrow_recipe_select_sql
             actual_by_lower = {c.lower(): c for c in actual_cols}
             view_has_star = vname in plan.star_views
 
@@ -1049,7 +1293,7 @@ def _execute_chart_sql_direct(
             else:
                 needed_cols: list[str] = []
                 seen_low: set[str] = set()
-                for rc in sorted(plan.referenced_columns):
+                for rc in sorted(set(plan.referenced_columns) | injected_cols):
                     rc_low = rc.lower()
                     real_c = actual_by_lower.get(rc_low)
                     if real_c is not None and rc_low not in seen_low:
@@ -1077,7 +1321,7 @@ def _execute_chart_sql_direct(
 
         rows = run_sandboxed_sql(
             con,
-            plan.clean_sql,
+            exec_sql,
             timeout_seconds=timeout_s,
             max_rows=max_rows,
             lock_external_access=True,
@@ -1502,7 +1746,7 @@ def _build_inline_sql_claims(
                 if isinstance(val, bool) or not isinstance(val, (int, float)):
                     continue
                 col_low = str(col_k).lower()
-                if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER:
+                if col_low in _AUTO_CLAIM_SKIP_COLS_LOWER or col_low == "slotno":
                     continue
                 fval = float(val)
                 if not math.isfinite(fval):
@@ -1812,6 +2056,7 @@ def run_emit_chart(
                             sql=src_sql,
                             mounts=mounts,
                             scope=scope,
+                            enrich_csv_time=(ct_norm == "scatter"),
                         )
                     )
                     source_mode = "source_artifact_sql"
@@ -1839,6 +2084,7 @@ def run_emit_chart(
             sql=str(inline_sql),
             mounts=mounts,
             scope=scope,
+            enrich_csv_time=(ct_norm == "scatter"),
         )
         if audit_row_cnt > 0:
             inherited_coverage = "partial"

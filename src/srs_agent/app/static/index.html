@@ -4278,7 +4278,11 @@ function renderChartFromSpec(spec) {
   });
   chart.setOption(opt, true);
 
-  if (spec.chart_type === "scatter") {
+  const isCustomChart = Boolean(
+    (spec.echarts_option && typeof spec.echarts_option === "object") ||
+    (spec.children_breakdown && spec.children_breakdown.mode === "custom_echarts" && spec.children_breakdown.echarts_option)
+  );
+  if (spec.chart_type === "scatter" && !isCustomChart) {
     if (brushModeOn) {
       chart.dispatchAction({
         type: "takeGlobalCursor",
@@ -4302,16 +4306,20 @@ function renderChartFromSpec(spec) {
       document.getElementById("brushInfo").textContent = `框选区间：${t0} ~ ${t1} (slot ${s0} ~ ${s1})`;
       document.getElementById("brushBar").style.display = "flex";
     });
+  }
 
+  const hasAnyPointers = Array.isArray(spec.series) && spec.series.some(s => Array.isArray(s?.pointers) && s.pointers.length > 0);
+  if (hasAnyPointers) {
     chart.on("click", async (params) => {
-      const s = spec.series[params.seriesIndex];
-      const ptr = s?.pointers?.[params.dataIndex];
+      const { csvTime, ptr } = getSeriesCsvTimeAndPtr(spec, params.seriesIndex, params.dataIndex);
       const did = Object.keys(spec.dataset_labels || {})[0];
-      if (!ptr || !did) return;
-      const [recordId, fileIdx, fileRowId, rSlot, symIdx] = ptr;
+      if (!ptr || ptr[0] < 0 || !did) return;
+      const [recordId, fileIdx, fileRowId, rSlot, symVal] = ptr;
       const fileLabel = spec.file_map?.[fileIdx] || fileIdx;
-      const timeLabel = formatSlotTime(rSlot, spec, true);
-      const hdr = `单点溯源 · ${fileLabel} · 原始行 ${fileRowId} · ${timeLabel} · symIdx=${symIdx}`;
+      const csvSum = formatCsvTimeSummary(csvTime);
+      const timeDetail = csvSum ? csvSum.fullText : `${formatSlotTime(rSlot, spec, true)} · ueSymPos=${symVal}`;
+      const rowTag = fileRowId >= 0 ? `原始行 #${fileRowId}` : `record_id=${recordId}`;
+      const hdr = `单点溯源 · ${fileLabel} · ${rowTag} · ${timeDetail}`;
       renderDrillBoxMessage(hdr, `正在直连 DuckDB 回查 record_id=${recordId}...`);
       try {
         const res = await api(`/api/drilldown?dataset_id=${encodeURIComponent(did)}&record_id=${recordId}&limit=5`);
