@@ -486,7 +486,7 @@ def _metric_periodic_threshold(rt: ToolRuntime, metric_col: str) -> float:
     ml = metric_col.lower()
     if "rho" in ml or "ratio" in ml or "rate" in ml:
         return max(db * 2.0, 0.15)
-    if ml == "ta" or ml.startswith("ta_") or "timingadvance" in ml:
+    if ml == "ta" or ml.startswith("ta_") or "tavalue" in ml or "timingadvance" in ml:
         return max(db * 2.0, 2.0)
     return max(db * 2.0, 3.0)
 
@@ -505,6 +505,7 @@ def _scan_periodic_intra_frame_mutation(
     source_view: str,
     dataset_ids: Sequence[str] | None = None,
     scs_khz: int | None = None,
+    explicit_metric_locked: bool = False,
 ) -> dict[str, Any] | None:
     """决策3方案A：在细粒度 v_l1_srs_valid 上扫描周期性帧内/时隙内结构性突变。
 
@@ -573,14 +574,44 @@ def _scan_periodic_intra_frame_mutation(
     ktc_expr = f"TRY_CAST({sql_ident(ktc_col)} AS BIGINT)" if ktc_col else "NULL"
     wall_expr = f"CAST({sql_ident(wall_col)} AS VARCHAR)" if wall_col else "''"
 
-    # 构建候选扫描指标（优先保留请求指标映射，再纳入关键 L1 伴随指标）
-    req_base = re.sub(r"_(mean|min|max|p50|p10|p90|std)$", "", requested_metric, flags=re.IGNORECASE)
-    scan_cands_raw: list[str] = []
-    if req_base:
-        scan_cands_raw.append(req_base)
-    if "bfgain" in requested_metric.lower() or "instbfsinrgain" in requested_metric.lower():
-        scan_cands_raw.extend(["instBfSinrGain[0]", "instBfSinrGain[1]", "instBfSinrGain[2]", "instBfSinrGain[3]"])
-    scan_cands_raw.extend(["srsUeNiDb", "preSinr", "instBfSinrGain[0]", "postSinrPerUe[0]", "usrRsrp", "cheReliaRho[0]", "cheReliaRho"])
+    # 构建候选扫描指标（规范剥离轮发/资源/聚合后缀，保留请求目标指标族，再纳入关键 L1 伴随指标）
+    req_clean = re.sub(r"\[\*\]$", "", str(requested_metric or "").strip())
+    req_base = re.sub(
+        r"_(?:round_dbm|round_p50|res_max_dbm|res_min_dbm|res_spread_db|res_min|stream_spread_db|min_stream_val|mean|min|max|p50|p10|p90|std)$",
+        "",
+        req_clean,
+        flags=re.IGNORECASE,
+    )
+    req_low = req_clean.lower()
+    req_target_raw: list[str] = []
+    if re.search(r"\[\d+\]$", req_clean):
+        req_target_raw.append(req_clean)
+    elif req_low in ("bfgain", "bf_gain", "instbfsinrgain", "bfgain_stream_spread_db", "bfgain_min_stream_val"):
+        req_target_raw.extend(["instBfSinrGain[0]", "instBfSinrGain[1]", "instBfSinrGain[2]", "instBfSinrGain[3]"])
+    else:
+        if req_base:
+            req_target_raw.append(req_base)
+            # 若请求未锁流号的数组族基名（如 postSinrPerUe / cheReliaRho），展开该族成员
+            if not _resolve_col_name(req_base, fine_cols):
+                for idx_i in range(4):
+                    req_target_raw.append(f"{req_base}[{idx_i}]")
+
+    req_target_metrics: list[str] = []
+    seen_rt: set[str] = set()
+    for mc in req_target_raw:
+        real_mc = _resolve_col_name(mc, fine_cols)
+        if real_mc and real_mc.lower() not in seen_rt:
+            seen_rt.add(real_mc.lower())
+            req_target_metrics.append(real_mc)
+    req_target_lower: set[str] = {m.lower() for m in req_target_metrics}
+
+    # 若调用方显式锁定了标量/单指标（如 taValue），但该指标在细粒度视图中完全不存在，严禁越权改扫无关伴随指标
+    if explicit_metric_locked and not req_target_metrics:
+        return None
+
+    scan_cands_raw: list[str] = list(req_target_metrics)
+    if not explicit_metric_locked or req_target_metrics:
+        scan_cands_raw.extend(["srsUeNiDb", "preSinr", "instBfSinrGain[0]", "postSinrPerUe[0]", "usrRsrp", "cheReliaRho[0]", "cheReliaRho"])
 
     scan_metrics: list[str] = []
     seen_sm: set[str] = set()
@@ -781,31 +812,58 @@ def _scan_periodic_intra_frame_mutation(
     if not dim_hits:
         return None
 
-    # 选择主突变维度（综合命中指标数、归一化强度、时域精细度优先级）
+    # 显式锁定目标指标（如 taValue / usrRsrp）时，仅当目标指标自身存在周期性帧内/时隙内分裂才允许触发
+    # PERIODIC_INTRA_FRAME_MUTATION，严禁被无关伴随指标（如 ktcIdx 上的 srsUeNiDb 差异）越权劫持！
+    if explicit_metric_locked and req_target_lower:
+        eligible_dims = {
+            dname: hits
+            for dname, hits in dim_hits.items()
+            if any(h["metric"].lower() in req_target_lower for h in hits)
+        }
+        if not eligible_dims:
+            return None
+    else:
+        eligible_dims = dim_hits
+
+    # 选择主突变维度（显式锁指标时按目标指标自身归一化强度主导，兼顾命中数与时域精细度优先级）
     def _dim_rank(dname: str) -> tuple[float, int, int]:
-        hits = dim_hits[dname]
-        best_ns = max(h["norm_score"] for h in hits)
+        hits = eligible_dims[dname]
+        if explicit_metric_locked and req_target_lower:
+            req_hits = [h for h in hits if h["metric"].lower() in req_target_lower]
+            best_ns = max(h["norm_score"] for h in req_hits)
+        else:
+            best_ns = max(h["norm_score"] for h in hits)
         prio = dim_meta[dname][2]
         # 若最佳强度相近（如 S2B 中 ueSymPos 与 resourceId 完全 1-to-1 共变），通过四舍五入分桶让时域优先级胜出
         return (round(best_ns, 2), len(hits), prio)
 
-    dominant_dim = max(dim_hits.keys(), key=_dim_rank)
+    dominant_dim = max(eligible_dims.keys(), key=_dim_rank)
     dom_row_key, dom_dim_label, _ = dim_meta[dominant_dim]
-    dom_hits = dim_hits[dominant_dim]
-    dom_best_score = max(h["norm_score"] for h in dom_hits)
+    dom_hits = eligible_dims[dominant_dim]
+    if explicit_metric_locked and req_target_lower:
+        dom_req_hits = [h for h in dom_hits if h["metric"].lower() in req_target_lower]
+        dom_best_score = max(h["norm_score"] for h in dom_req_hits)
+    else:
+        dom_best_score = max(h["norm_score"] for h in dom_hits)
 
     # 检测共变维度（例如 S2B 中 ueSymPos=12/13 与 resourceId=0/1 100% 同步分裂）
     co_splitting_dims: list[str] = []
-    for other_d, ohits in dim_hits.items():
+    for other_d, ohits in eligible_dims.items():
         if other_d == dominant_dim:
             continue
-        o_best = max(h["norm_score"] for h in ohits)
+        if explicit_metric_locked and req_target_lower:
+            o_req_hits = [h for h in ohits if h["metric"].lower() in req_target_lower]
+            o_best = max(h["norm_score"] for h in o_req_hits)
+        else:
+            o_best = max(h["norm_score"] for h in ohits)
         if o_best >= 0.85 * dom_best_score:
             co_splitting_dims.append(other_d)
 
-    # 选取主展示指标：若请求指标（或其基础列）在命中列表中优先用它，否则选 norm_score 最大指标
-    primary_hit = next((h for h in dom_hits if h["metric"].lower() == req_base.lower()), None)
-    if primary_hit is None:
+    # 选取主展示指标：优先用请求目标指标族中强度最高者，未锁定时选 norm_score 最大指标
+    req_dom_hits = [h for h in dom_hits if h["metric"].lower() in req_target_lower] if req_target_lower else []
+    if req_dom_hits:
+        primary_hit = max(req_dom_hits, key=lambda h: h["norm_score"])
+    else:
         primary_hit = max(dom_hits, key=lambda h: h["norm_score"])
 
     # 最终防劫持守卫：若原单变点本身在细粒度视图上已非常均衡且强于周期跳变，不覆盖单变点
@@ -815,7 +873,7 @@ def _scan_periodic_intra_frame_mutation(
     if (
         not from_diluted_view
         and not is_edge_split
-        and primary_hit["metric"].lower() == req_base.lower()
+        and (primary_hit["metric"].lower() in req_target_lower or primary_hit["metric"].lower() == req_base.lower())
         and abs(pooled_delta) >= 0.55 * primary_hit["paired_jump"]
         and abs(pooled_cliffs_delta) >= 0.50
     ):
@@ -1097,6 +1155,7 @@ def exec_anchor_anomaly_window(
 
         primary_candidates: list[str] = [real_metric]
         fallback_candidates: list[str] = []
+        secondary_fallback_candidates: list[str] = []
         if req_metric is None:
             if st == "l1_srs":
                 bf_cols = _sorted_array_family("instBfSinrGain")
@@ -1146,19 +1205,24 @@ def exec_anchor_anomaly_window(
                     if len(arr_cols) >= 2:
                         primary_candidates = arr_cols
 
-                # 仅当显式请求跨流聚合/BFGain 指标时才回退扫描 instBfSinrGain[0..K-1]/postSinrPerUe[0..K-1]，
+                # 仅当显式请求跨流聚合/BFGain 指标时才回退扫描 instBfSinrGain[0..K-1]（同族优先），
+                # 仅当全部 instBfSinrGain 流仍平稳时再兜底 postSinrPerUe[0..K-1]；
                 # 严禁劫持任意平稳标量 L1 指标（如 taValue / usrRsrp / srsUeNiDb / kFactor）！
                 if st == "l1_srs" and is_bfgain_agg_or_family:
                     seen_fb = {c.lower() for c in primary_candidates}
                     for c_raw in (
                         *_sorted_array_family("instBfSinrGain"),
                         "bfgain_min_stream_val",
-                        *_sorted_array_family("postSinrPerUe"),
                     ):
                         rc = _resolve_col_name(c_raw, col_types)
                         if rc and rc.lower() not in seen_fb:
                             seen_fb.add(rc.lower())
                             fallback_candidates.append(rc)
+                    for c_raw in _sorted_array_family("postSinrPerUe"):
+                        rc = _resolve_col_name(c_raw, col_types)
+                        if rc and rc.lower() not in seen_fb:
+                            seen_fb.add(rc.lower())
+                            secondary_fallback_candidates.append(rc)
 
         ts_col = "ts_epoch_ms" if "ts_epoch_ms" in col_types else ("radio_slot" if "radio_slot" in col_types else "file_row_id")
         wall_expr = "CAST(wall_time_hms AS VARCHAR)" if "wall_time_hms" in col_types else (
@@ -1438,15 +1502,16 @@ def exec_anchor_anomaly_window(
             if b is not None and (best_bundle is None or b["rank"] > best_bundle["rank"]):
                 best_bundle = b
 
-        if fallback_candidates and (best_bundle is None or best_bundle["shift_eval"]["verdict"] == "NEGLIGIBLE_DRIFT"):
-            for cand_m in fallback_candidates:
-                b = _evaluate_candidate_metric(cand_m)
-                if b is None:
-                    continue
-                if best_bundle is None:
-                    best_bundle = b
-                elif b["shift_eval"]["verdict"] != "NEGLIGIBLE_DRIFT" and b["rank"] > best_bundle["rank"]:
-                    best_bundle = b
+        for fb_tier in (fallback_candidates, secondary_fallback_candidates):
+            if fb_tier and (best_bundle is None or best_bundle["shift_eval"]["verdict"] == "NEGLIGIBLE_DRIFT"):
+                for cand_m in fb_tier:
+                    b = _evaluate_candidate_metric(cand_m)
+                    if b is None:
+                        continue
+                    if best_bundle is None:
+                        best_bundle = b
+                    elif b["shift_eval"]["verdict"] != "NEGLIGIBLE_DRIFT" and b["rank"] > best_bundle["rank"]:
+                        best_bundle = b
 
         if best_bundle is None:
             raise ValueError(f"anchor_anomaly_window 在视图 {view} 中未找到足够有效样本（metric={real_metric}）")
@@ -1543,6 +1608,7 @@ def exec_anchor_anomaly_window(
             source_view=view,
             dataset_ids=dataset_ids,
             scs_khz=eff_scs,
+            explicit_metric_locked=(req_metric is not None),
         )
         if periodic_res is not None:
             dom_dim = periodic_res["dominant_dim"]

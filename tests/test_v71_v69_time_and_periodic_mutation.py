@@ -610,3 +610,104 @@ def test_v69_verifier_accepts_ueSymPos_and_slot_in_frame() -> None:
         },
     )
     assert res["is_valid"] is True, f"Unexpected verifier diagnostics: {res.get('diagnostics')}"
+
+
+def test_explicit_taValue_not_hijacked_by_ktcIdx_srsUeNiDb_periodic_split(tmp_path: Path) -> None:
+    """数据集存在 ktcIdx 周期性帧内底噪 (srsUeNiDb) 差异时，显式查 taValue 严禁被劫持成 srsUeNiDb 周期散点图。"""
+    header = [
+        "uwDate",
+        "uwTime",
+        "frmNum",
+        "subFrmNum",
+        "slotId",
+        "ueSymPos",
+        "ktcIdx",
+        "logicCellId",
+        "crnti",
+        "resourceId",
+        "taValue",
+        "srsUeNiDb",
+        "preSinr",
+        "usrRsrp",
+    ]
+    base_dt = dt.datetime(2026, 3, 25, 1, 34, 52, tzinfo=dt.timezone.utc)
+    base_ms = int(base_dt.timestamp() * 1000)
+
+    def _build_rows(*, ta_jump: bool) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        # 80 帧 (~8s: 01:34:52 ~ 01:35:00)，每帧内 ktcIdx=0 与 ktcIdx=2 存在 20 dB srsUeNiDb 周期性帧内差异
+        for i in range(80):
+            t_ms = base_ms + i * 100
+            t_dt = dt.datetime.fromtimestamp(t_ms / 1000.0, tz=dt.timezone.utc)
+            sfn = (100 + i * 10) % 1024
+            is_after = i >= 40  # ~01:34:56
+            ta_val = (36.0 if is_after else 12.0) if ta_jump else 12.0
+            for ktc, ni_v, sinr_v in ((0, -94.0, 2.0), (2, -114.0, 20.0)):
+                rows.append(
+                    [
+                        t_dt.strftime("%Y/%m/%d"),
+                        t_dt.strftime("%H:%M:%S"),
+                        sfn,
+                        3 if ktc == 0 else 8,
+                        1,
+                        12,
+                        ktc,
+                        101,
+                        50001,
+                        0,
+                        ta_val,
+                        ni_v,
+                        sinr_v,
+                        -85.0,
+                    ]
+                )
+        return rows
+
+    # 场景 A：taValue 在 01:34:56 附近发生真实阶跃突变 -> 必须保持 SINGLE_CHANGEPOINT 且输出 taValue 图
+    rt_a, ds_a = _ingest_l1(tmp_path / "case_a", "ta_jump_ktc_ni", header, _build_rows(ta_jump=True))
+    art_ta_jump = run_stat_tool(
+        rt_a,
+        op="anchor_anomaly_window",
+        dataset_ids=[ds_a],
+        params={"view": "v_l1_srs_valid", "metric_col": "taValue"},
+    )
+    sd_a = art_ta_jump.summary_dict
+    assert sd_a["mutation_regime"] == "SINGLE_CHANGEPOINT"
+    assert sd_a["metric"] == "taValue"
+    assert sd_a["anchor"]["trigger_metric"] == "taValue"
+    assert abs(float(sd_a["delta"]) - 24.0) < 1.0
+    assert sd_a["child_chart_artifact_ids"]
+    cs_a = rt_a.load_chart_spec(sd_a["child_chart_artifact_ids"][0])
+    assert cs_a is not None
+    assert "taValue" in cs_a["title"] or any("taValue" in s["name"] for s in cs_a["series"])
+    assert "srsUeNiDb" not in cs_a["title"]
+
+    # 场景 B：taValue 全窗平稳，但 srsUeNiDb 仍有 20 dB ktcIdx 周期分裂 -> 必须判 NO_SIGNIFICANT_MUTATION 且输出 taValue 图
+    rt_b, ds_b = _ingest_l1(tmp_path / "case_b", "ta_flat_ktc_ni", header, _build_rows(ta_jump=False))
+    art_ta_flat = run_stat_tool(
+        rt_b,
+        op="anchor_anomaly_window",
+        dataset_ids=[ds_b],
+        params={"view": "v_l1_srs_valid", "metric_col": "taValue"},
+    )
+    sd_b = art_ta_flat.summary_dict
+    assert sd_b["mutation_regime"] == "NO_SIGNIFICANT_MUTATION"
+    assert sd_b["metric"] == "taValue"
+    assert sd_b["anchor"]["trigger_metric"] == "taValue"
+    assert sd_b["child_chart_artifact_ids"]
+    cs_b = rt_b.load_chart_spec(sd_b["child_chart_artifact_ids"][0])
+    assert cs_b is not None
+    assert "srsUeNiDb" not in cs_b["title"]
+
+    # 对照场景 C：显式查 srsUeNiDb 时仍能精准检出 ktcIdx 周期性帧内结构突变
+    art_ni = run_stat_tool(
+        rt_b,
+        op="anchor_anomaly_window",
+        dataset_ids=[ds_b],
+        params={"view": "v_l1_srs_valid", "metric_col": "srsUeNiDb"},
+    )
+    sd_c = art_ni.summary_dict
+    assert sd_c["mutation_regime"] == "PERIODIC_INTRA_FRAME_MUTATION"
+    assert sd_c["metric"] == "srsUeNiDb"
+    assert sd_c["periodic_mutation"]["dominant_dim"] in ("ktcIdx", "slot_in_frame")
+
