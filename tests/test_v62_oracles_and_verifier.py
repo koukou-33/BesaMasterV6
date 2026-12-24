@@ -504,26 +504,38 @@ def test_contextvars_llm_usage_tracker_and_internal_llm_client(monkeypatch: pyte
     ]
     call_idx = 0
 
-    class _FakeHTTPResp:
+    import ssl
+    import httpx
+
+    captured_kwargs: list[dict] = []
+
+    class _FakeHttpxResp:
         def __init__(self, payload: dict) -> None:
-            self._buf = io.BytesIO(json.dumps(payload).encode("utf-8"))
+            self._payload = payload
 
-        def read(self) -> bytes:
-            return self._buf.read()
+        def raise_for_status(self) -> None:
+            return None
 
-        def __enter__(self) -> _FakeHTTPResp:
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeHttpxClient:
+        def __init__(self, **kwargs: object) -> None:
+            captured_kwargs.append(dict(kwargs))
+
+        def __enter__(self) -> _FakeHttpxClient:
             return self
 
         def __exit__(self, *args: object) -> None:
             return None
 
-    def _fake_urlopen(req: urllib.request.Request, timeout: float = 30.0) -> _FakeHTTPResp:
-        nonlocal call_idx
-        payload = responses[call_idx]
-        call_idx += 1
-        return _FakeHTTPResp(payload)
+        def post(self, url: str, *, headers: dict | None = None, content: bytes | None = None) -> _FakeHttpxResp:
+            nonlocal call_idx
+            payload = responses[call_idx]
+            call_idx += 1
+            return _FakeHttpxResp(payload)
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(httpx, "Client", _FakeHttpxClient)
     live_client = InternalLLMClient(
         AppSettings(llm_base_url="http://mock-llm.internal/v1", llm_api_key="sk-test-token")
     )
@@ -537,6 +549,8 @@ def test_contextvars_llm_usage_tracker_and_internal_llm_client(monkeypatch: pyte
         )
         assert out1 == {"primary_intent": "METRIC_COUPLING"}
         assert out2 == {"ok": True}
+        assert len(captured_kwargs) == 2
+        assert all(kw.get("trust_env") is False and isinstance(kw.get("verify"), ssl.SSLContext) for kw in captured_kwargs)
         assert get_turn_llm_usage() == {
             "llm_calls": 2,
             "llm_tokens_in": 420,

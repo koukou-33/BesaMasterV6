@@ -6,12 +6,15 @@ import copy
 import inspect
 import json
 import re
+import ssl
 import time
 import urllib.error
-import urllib.request
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
+
+import httpx
 
 from ..cancel import OperationCancelledError, get_active_cancel_token
 from ..config import AppSettings, is_reasoning_model
@@ -193,7 +196,46 @@ def _strip_reasoning_unsupported_params(payload: dict[str, Any]) -> None:
         payload.pop(key, None)
 
 
-def _read_http_error_body(exc: urllib.error.HTTPError) -> str:
+def _build_llm_ssl_context(ca_bundle: str | None) -> ssl.SSLContext:
+    """使用 ssl.create_default_context 构建发往企业内网 LLM 的 SSLContext。
+
+    支持：
+    - 留空：使用系统默认信任库 `ssl.create_default_context()`；
+    - PEM/CRT 文件路径：`ssl.create_default_context(cafile=...)`；
+    - 证书目录路径：`ssl.create_default_context(capath=...)`。
+    """
+    raw = (ca_bundle or "").strip()
+    if not raw:
+        return ssl.create_default_context()
+    ca_path = Path(raw).expanduser()
+    if not ca_path.exists():
+        raise FileNotFoundError(f"LLM_CA_BUNDLE 指定的企业根证书路径不存在: {ca_path}")
+    if ca_path.is_dir():
+        return ssl.create_default_context(capath=str(ca_path))
+    return ssl.create_default_context(cafile=str(ca_path))
+
+
+def _http_error_status_code(exc: httpx.HTTPStatusError | urllib.error.HTTPError) -> int:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return int(exc.response.status_code)
+    return int(getattr(exc, "code", 0) or 0)
+
+
+def _http_error_reason(exc: httpx.HTTPStatusError | urllib.error.HTTPError) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return str(getattr(exc.response, "reason_phrase", "") or "")
+    return str(getattr(exc, "reason", "") or "")
+
+
+def _read_http_error_body(exc: httpx.HTTPStatusError | urllib.error.HTTPError) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        try:
+            return str(exc.response.text or "")
+        except Exception:
+            try:
+                return exc.response.content.decode("utf-8", errors="replace")
+            except Exception:
+                return ""
     try:
         raw = exc.read()
         if isinstance(raw, bytes):
@@ -219,23 +261,24 @@ def _is_reasoning_protocol_error(err_text: str) -> bool:
 
 
 def _is_unsupported_tools_http_error(
-    exc: urllib.error.HTTPError,
+    exc: httpx.HTTPStatusError | urllib.error.HTTPError,
     err_body: str,
     *,
     has_tools: bool,
 ) -> bool:
     if not has_tools:
         return False
-    combined = f"{getattr(exc, 'reason', '')} {err_body}".lower()
+    status_code = _http_error_status_code(exc)
+    combined = f"{_http_error_reason(exc)} {err_body}".lower()
     # OPT-08 / Gate D: NEVER misclassify reasoning_content protocol errors (e.g. HTTP 400
     # "Missing reasoning_content field in the assistant message") as unsupported native tools!
     if _is_reasoning_protocol_error(combined):
         return False
-    if exc.code in (400, 422):
+    if status_code in (400, 422):
         if _is_temperature_only_error(combined):
             return False
         return True
-    if exc.code == 501:
+    if status_code == 501:
         return True
     if any(k in combined for k in _UNSUPPORTED_TOOLS_KEYWORDS):
         if any(k in combined for k in ("tool", "function_call", "function calling", "function-calling")):
@@ -626,6 +669,15 @@ class InternalLLMClient:
         }
         return url, headers
 
+    def _create_http_client(self, *, timeout_s: float) -> httpx.Client:
+        """构建发往内网 LLM 的 httpx.Client：显式绑定 SSLContext 且强制 trust_env=False 禁用系统代理。"""
+        ssl_ctx = _build_llm_ssl_context(self.settings.llm_ca_bundle)
+        return httpx.Client(
+            verify=ssl_ctx,
+            trust_env=False,
+            timeout=timeout_s,
+        )
+
     def _post_json(
         self,
         url: str,
@@ -636,14 +688,11 @@ class InternalLLMClient:
     ) -> dict[str, Any]:
         _check_cancelled()
         eff_timeout = float(timeout_s) if (timeout_s is not None and timeout_s > 0) else float(self.settings.llm_timeout_s)
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        with self._create_http_client(timeout_s=eff_timeout) as client:
+            resp = client.post(url, headers=headers, content=body_bytes)
+            resp.raise_for_status()
+            return resp.json()
 
     def _invoke_post_json(
         self,
@@ -713,7 +762,7 @@ class InternalLLMClient:
                 _record_usage_safe(tokens_in, tokens_out, cache_hit)
                 content = body["choices"][0]["message"]["content"]
                 return _extract_json_dict(content)
-            except OperationCancelledError:
+            except (OperationCancelledError, FileNotFoundError):
                 raise
             except Exception as exc:
                 last_err = exc
@@ -887,13 +936,14 @@ class InternalLLMClient:
                     tokens_out=tokens_out,
                     prompt_cache_hit_tokens=cache_hit,
                 )
-            except (OperationCancelledError, _UnsupportedToolsProtocolError):
+            except (OperationCancelledError, _UnsupportedToolsProtocolError, FileNotFoundError):
                 raise
-            except urllib.error.HTTPError as exc:
+            except (httpx.HTTPStatusError, urllib.error.HTTPError) as exc:
+                status_code = _http_error_status_code(exc)
                 err_body = _read_http_error_body(exc)
                 if allow_downgrade and _is_unsupported_tools_http_error(exc, err_body, has_tools=has_tools):
-                    raise _UnsupportedToolsProtocolError(f"HTTP {exc.code}: {err_body or exc.reason}") from exc
-                if exc.code in (400, 422) and "temperature" in payload and _is_temperature_only_error(err_body):
+                    raise _UnsupportedToolsProtocolError(f"HTTP {status_code}: {err_body or _http_error_reason(exc)}") from exc
+                if status_code in (400, 422) and "temperature" in payload and _is_temperature_only_error(err_body):
                     _strip_reasoning_unsupported_params(payload)
                 last_err = exc
                 if attempt < max_retries:
@@ -980,11 +1030,12 @@ class InternalLLMClient:
                     tokens_out=tokens_out,
                     prompt_cache_hit_tokens=cache_hit,
                 )
-            except OperationCancelledError:
+            except (OperationCancelledError, FileNotFoundError):
                 raise
-            except urllib.error.HTTPError as exc:
+            except (httpx.HTTPStatusError, urllib.error.HTTPError) as exc:
+                status_code = _http_error_status_code(exc)
                 err_body = _read_http_error_body(exc)
-                if exc.code in (400, 422) and "temperature" in payload and _is_temperature_only_error(err_body):
+                if status_code in (400, 422) and "temperature" in payload and _is_temperature_only_error(err_body):
                     _strip_reasoning_unsupported_params(payload)
                 last_err = exc
                 if attempt < max_retries:

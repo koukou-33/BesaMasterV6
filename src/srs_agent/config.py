@@ -72,6 +72,56 @@ def _env_float(*names: str, default: float) -> float:
     return default
 
 
+def _env_str(*names: str, default: str = "") -> str:
+    for name in names:
+        raw = os.getenv(name)
+        if raw is not None and raw.strip() != "":
+            return raw.strip()
+    return default
+
+
+def _load_dotenv_file(dotenv_path: Path) -> None:
+    """轻量零依赖加载 .env（仅补缺，绝不覆盖已有进程环境变量）。"""
+    if not dotenv_path.is_file():
+        return
+    try:
+        text = dotenv_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not key or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        os.environ.setdefault(key, val)
+
+
+def _load_dotenv_if_present(search_dirs: tuple[Path, ...] | None = None) -> None:
+    dirs = search_dirs if search_dirs is not None else (Path.cwd(), _default_repo_root())
+    seen: set[Path] = set()
+    for base in dirs:
+        try:
+            cand = (base / ".env").resolve()
+        except OSError:
+            continue
+        if cand in seen:
+            continue
+        seen.add(cand)
+        _load_dotenv_file(cand)
+
+
 def _default_effort_tier() -> str:
     raw = (
         os.getenv("SRS_AGENT_DEFAULT_EFFORT_TIER")
@@ -86,6 +136,9 @@ class AppSettings(BaseModel):
     llm_api_key: str = Field(default_factory=lambda: os.getenv("SRS_LLM_API_KEY", ""))
     llm_model: str = Field(default_factory=lambda: os.getenv("SRS_LLM_MODEL", "offline-deterministic"))
     llm_timeout_s: float = Field(default_factory=lambda: _env_float("SRS_LLM_TIMEOUT_S", default=60.0))
+    llm_ca_bundle: str = Field(
+        default_factory=lambda: _env_str("LLM_CA_BUNDLE", "SRS_LLM_CA_BUNDLE", default="")
+    )
     llm_reasoning_model: str = Field(default_factory=lambda: os.getenv("SRS_LLM_REASONING_MODEL", "").strip())
     llm_reasoning_timeout_s: float = Field(
         default_factory=lambda: _env_float("SRS_LLM_REASONING_TIMEOUT_S", default=120.0)
@@ -177,6 +230,7 @@ class AppSettings(BaseModel):
 
 
 def load_settings(**overrides: object) -> AppSettings:
+    _load_dotenv_if_present()
     settings = AppSettings(**overrides)  # type: ignore[arg-type]
     settings.ensure_dirs()
     return settings
