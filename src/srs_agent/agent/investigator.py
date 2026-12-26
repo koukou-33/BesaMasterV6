@@ -36,7 +36,7 @@ from ..schemas import (
 from .crnti_topology import format_crnti_topology_brief
 from .critic_gate import evaluate_dispersion_signal_flags, is_query_in_dispersion_scope
 
-DEFAULT_MAX_TOOL_RESULT_CHARS: int = 1800
+DEFAULT_MAX_TOOL_RESULT_CHARS: int = 2800
 DEFAULT_SQL_ERROR_CIRCUIT_BREAKER: int = 3
 DEFAULT_INVESTIGATOR_MAX_TOKENS: int = 4096
 
@@ -536,7 +536,8 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "3. **Sub-Dimension SQL Drilldown**: Drill into unresolved entity splits (`resourceId`, "
         "`instBfSinrGain[*]`, `slotIdx`/`ueSymPos`/`symIdx`/`ktcIdx`, `crnti`, `bwpId`, `ambr`) via "
         "`GROUP BY` SQL. Enforce `HAVING COUNT(*) >= K` + `LIMIT N` for thresholded Top-N queries and "
-        "report only qualifying entities. Name `0~100` percentages `*_pct` and `0~1` proportions `*_ratio`.\n"
+        "report only qualifying entities. Name `0~100` percentages `*_pct` and `0~1` proportions `*_ratio`; "
+        "for discrete `GROUP BY` distributions (`schRank`, `weightTypeDlsch`), also project `share_pct` (`COUNT(*)*100.0/SUM(COUNT(*)) OVER ()`).\n"
         "4. **Confounder & Premise Audit**: Before `AB_EVALUATION`, `CAUSAL_ATTRIBUTION`, or "
         "`FEATURE_GAIN_VERDICT`, run `audit_confounders` (on L1 `v_l1_srs_valid` for dual-layer A/B to "
         "check `preSinr` Simpson reversal). If `spf_audit` shows `residual_off_ratio > 0.05`, run "
@@ -556,10 +557,10 @@ def build_static_system_prompt(skill_index: list[dict[str, str]] | None = None) 
         "## Multi-Grain View Selection Table\n"
         "| View | Grain & Primary Use |\n"
         "| --- | --- |\n"
-        "| `v_l1_ue_sounding_round` | 1 row per `(dataset_id, cell_key, crnti, sounding_round_id)`: fair `1T4R`/`2T4R` dedup, UE ratios, cross-resource spread (`usrRsrp_res_spread_db`, `preSinr_res_min`) |\n"
-        "| `v_l1_srs_resource` (`v_l1_srs_valid`) | Per-`resourceId` & active spatial streams `[0..K-1]` (`bfgain_stream_spread_db`, `bfgain_min_stream_val`): resource power tearing & stream collapse |\n"
+        "| `v_l1_ue_sounding_round` | 1 row per `(dataset_id, cell_key, crnti, sounding_round_id)`: fair `1T4R`/`2T4R` dedup, UE ratios, cross-resource spread (`usrRsrp_res_spread_db`, `preSinr_res_min`, `dtx_resource_cnt`, `dtx_resource_ids`) |\n"
+        "| `v_l1_srs_resource` (`v_l1_srs_valid`) | Per-`resourceId` & streams `[0..K-1]` (`bfgain_stream_spread_db`, `bfgain_min_stream_val`). **1T4R**: `instBfSinrGain[*]` populates only on recalc row (`resourceId=3`); query co-mutating resources via `v_l1_ue_sounding_round.dtx_resource_ids` or join `sounding_round_id` (NEVER `WHERE \"instBfSinrGain[k]\" IS NOT NULL`) |\n"
         "| `v_l1_timefreq_ni` | Time-frequency interference (`slotIdx`, `symIdx`, `ktcIdx`, `freqUserRbStart`, `freqUserRbNum`, `srsUeNiDb`) |\n"
-        "| `v_l2_537_tti` (`v_l2_537_valid`) | L2 TTI scheduling (`tb_total_bytes`, `se_byte_per_rb`, `bler_pct`, `suRank`, MCS) |\n"
+        "| `v_l2_537_tti` (`v_l2_537_valid`) | L2 TTI scheduling (`tb_total_bytes`, `se_byte_per_rb`, `bler_pct`, `is_nack`, `suRank`, MCS) |\n"
         "| `v_segment_window` | Time-aligned cross-layer L1+L2 segment window |\n"
         "| `v_focus_cohort` | Active session focus cohort view (saved filtered subset) — query directly for follow-up subset analysis |\n"
         "| `v_focus_segment_window` | Time-aligned cross-layer L1+L2 window restricted to `v_focus_cohort` — query directly for cross-layer follow-up alignment |\n"
@@ -1061,6 +1062,15 @@ def is_carried_confounder_audit_applicable(
             for k in ("where_sql", "group_a_where", "group_b_where", "subset_filter", "question")
         )
         prior_low = re.sub(r"\s+", "", prior_filter_blob).lower()
+        explicit_reaudit_req = bool(
+            re.search(r"(?:混杂|分层|辛普森|simpson|confounder|stratify|重跑审计|重新审计)", q, re.IGNORECASE)
+        )
+        # D7: 纯描述性同指标族符号切片追问（如 overall -> symIdx=10 -> symIdx=13），
+        # 当首轮为全局挂载级混杂审计（无其他子集锁死）且用户未显式要求重新混杂审计时，直接复用首轮混杂审计！
+        subset_kinds = {kind for kind, _ in q_subsets}
+        prior_has_sym_lock = any(k in prior_low for k in ("symidx", "uesympos", "符号"))
+        if subset_kinds == {"sym_slice"} and not explicit_reaudit_req and not prior_has_sym_lock:
+            return True
         for kind, sig_norm in q_subsets:
             nums_in_sig = re.findall(r"\d+(?:_\d+)?", sig_norm)
             if kind == "presinr_slice":
@@ -1075,7 +1085,7 @@ def is_carried_confounder_audit_applicable(
                 if "bwp" not in prior_low or (nums_in_sig and not all(n in prior_low for n in nums_in_sig)):
                     return False
             elif kind == "sym_slice":
-                if not any(k in prior_low for k in ("symidx", "uesympos", "符号")) or (
+                if not prior_has_sym_lock or (
                     nums_in_sig and not all(n in prior_low for n in nums_in_sig)
                 ):
                     return False
@@ -1277,134 +1287,259 @@ def build_turn_user_context(state: dict[str, Any]) -> str:
     return "\n\n".join(b for b in blocks if b)
 
 
-def _compact_tool_payload(payload_dict: Any, max_chars: int) -> str:
-    """Serialize tool payload cleanly within `max_chars` without dropping critical metadata or `active_claims_digest`."""
-    raw_str = (
-        payload_dict
-        if isinstance(payload_dict, str)
-        else safe_json_dumps(payload_dict)
+_CAUSAL_PROBE_OPS_SET: frozenset[str] = frozenset(
+    {"anchor_anomaly_window", "decompose_window_contrast", "scan_t0_switches_and_comutations"}
+)
+
+
+def _extract_inline_probe_digest(compact: dict[str, Any]) -> dict[str, Any] | None:
+    """Return existing `probe_digest` or derive a compact one for causal probes."""
+    if isinstance(compact.get("probe_digest"), dict) and compact["probe_digest"]:
+        return compact["probe_digest"]
+    sd = compact.get("stat_summary") if isinstance(compact.get("stat_summary"), dict) else compact
+    op = str(compact.get("op") or sd.get("op") or "").strip().lower()
+    if op not in _CAUSAL_PROBE_OPS_SET and "physics_audit" not in sd:
+        return None
+    pd: dict[str, Any] = {"op": op or "causal_probe"}
+    if isinstance(sd.get("physics_audit"), dict):
+        pd["physics_audit"] = sd["physics_audit"]
+    l1_dec = sd.get("l1_decomposition") if isinstance(sd.get("l1_decomposition"), dict) else {}
+    dtx_ids = sd.get("dtx_driven_resource_ids")
+    if dtx_ids is None:
+        dtx_ids = l1_dec.get("dtx_driven_resource_ids")
+    if dtx_ids is None and isinstance(sd.get("physics_audit"), dict):
+        dtx_ids = (sd["physics_audit"].get("INV-PHY-1_partial_resource_split") or {}).get("dtx_driven_resource_ids")
+    if dtx_ids is not None:
+        pd["dtx_driven_resource_ids"] = list(dtx_ids)
+    if "active_switch_flips_total" in sd or "changed_static_switches" in sd:
+        pd["active_switch_flips"] = {
+            "total": sd.get("active_switch_flips_total"),
+            "changed_static_switches": list(sd.get("changed_static_switches") or []),
+        }
+    if "changed_static_configs" in sd:
+        pd["changed_static_configs"] = list(sd.get("changed_static_configs") or [])[:8]
+    rc = l1_dec.get("resource_contrasts") if isinstance(l1_dec.get("resource_contrasts"), list) else sd.get("resource_contrasts")
+    if isinstance(rc, list) and rc:
+        pd["resource_contrasts"] = [
+            {
+                k: it.get(k)
+                for k in ("resourceId", "usrRsrp_ref_mean_dbm", "usrRsrp_anom_mean_dbm", "usrRsrp_delta_db", "resourceDtxStatus_anom_pct", "dtx_driven_low_rsrp")
+                if k in it and it.get(k) is not None
+            }
+            for it in rc[:12]
+            if isinstance(it, dict)
+        ]
+    sc = l1_dec.get("stream_contrasts") if isinstance(l1_dec.get("stream_contrasts"), dict) else sd.get("stream_contrasts")
+    if isinstance(sc, dict) and sc:
+        pd["stream_contrasts"] = {
+            str(fam): [
+                {k: it.get(k) for k in ("column", "p50_ref", "p50_anom", "delta", "verdict") if k in it and it.get(k) is not None}
+                for it in items[:8]
+                if isinstance(it, dict)
+            ]
+            for fam, items in sc.items()
+            if isinstance(items, list)
+        }
+    return pd
+
+
+def _compact_tool_payload(payload_dict: Any, max_chars: int = DEFAULT_MAX_TOOL_RESULT_CHARS) -> str:
+    """D2 Section 2.1 immutable `role='tool'` payload serializer (ceiling 2,800 chars):
+    - Strips `active_claims_digest` and bulky `registered_claims` dicts from persisted `role='tool'` JSON;
+    - Hard-protects aggregated SQL `rows` with `len(rows) <= 20` (preserving `min_wall`/`max_wall`/`cell_key`);
+    - Hard-protects causal probe `probe_digest` (`physics_audit`, `dtx_driven_resource_ids`, `active_switch_flips`,
+      `changed_static_configs`, `resource_contrasts`, `stream_contrasts`).
+    """
+    if not isinstance(payload_dict, dict):
+        raw_str = payload_dict if isinstance(payload_dict, str) else safe_json_dumps(payload_dict)
+        if len(raw_str) <= max_chars:
+            return raw_str
+        suffix = "... [truncated]"
+        return raw_str[: max(0, max_chars - len(suffix))] + suffix
+
+    compact = copy.deepcopy(sanitize_json_value(payload_dict))
+    # D2: Never persist `active_claims_digest` or bulky `registered_claims` details inside `role="tool"` JSON!
+    compact.pop("active_claims_digest", None)
+    reg_claims = compact.pop("registered_claims", None)
+    if isinstance(reg_claims, dict) and reg_claims and "registered_claims_count" not in compact:
+        compact["registered_claims_count"] = len(reg_claims)
+
+    probe_digest = _extract_inline_probe_digest(compact)
+    if probe_digest is not None:
+        compact["probe_digest"] = probe_digest
+
+    rows_val = compact.get("rows")
+    total_rows_meta = compact.get("total_rows")
+    is_protected_small_rows = (
+        isinstance(rows_val, list)
+        and 0 < len(rows_val) <= 20
+        and (total_rows_meta is None or (isinstance(total_rows_meta, int) and total_rows_meta <= 20))
     )
-    if len(raw_str) <= max_chars:
-        return raw_str
 
-    if isinstance(payload_dict, dict):
-        compact = copy.deepcopy(sanitize_json_value(payload_dict))
-        has_digest = "active_claims_digest" in compact and compact.get("active_claims_digest") not in (None, "", [], {})
-        digest_val = compact.get("active_claims_digest") if has_digest else None
+    candidate = safe_json_dumps(compact)
+    if len(candidate) <= max_chars:
+        return candidate
 
-        # Step 1: Trim bulky row lists first while preserving headers, hints, and active_claims_digest.
-        for list_key in ("rows", "sample_rows", "matched_columns", "top_rules"):
-            val = compact.get(list_key)
-            if isinstance(val, list) and len(val) > 6:
-                total_len = len(val)
-                compact[list_key] = val[:6]
-                compact[f"{list_key}_truncated_from"] = total_len
+    # Step 1: Trim non-protected bulky lists & bulky stat_summary (when probe_digest is protected)
+    if probe_digest is not None and "stat_summary" in compact:
+        compact.pop("stat_summary", None)
         candidate = safe_json_dumps(compact)
         if len(candidate) <= max_chars:
             return candidate
 
-        # Step 2: Trim further to 3 rows & compact claimable_metrics values.
-        for list_key in ("rows", "sample_rows", "matched_columns"):
-            val = compact.get(list_key)
-            if isinstance(val, list) and len(val) > 3:
-                compact[list_key] = val[:3]
-        for claims_key in ("claimable_metrics", "registered_claims"):
-            claims = compact.get(claims_key)
-            if isinstance(claims, dict) and len(claims) > 8:
-                keys = list(claims.keys())[:8]
-                compact[claims_key] = {k: claims[k] for k in keys}
-                compact[f"{claims_key}_truncated_from"] = len(claims)
-        candidate = safe_json_dumps(compact)
-        if len(candidate) <= max_chars:
-            return candidate
+    for list_key in ("rows", "sample_rows", "matched_columns", "top_rules"):
+        if list_key == "rows" and is_protected_small_rows:
+            continue
+        val = compact.get(list_key)
+        if isinstance(val, list) and len(val) > 6:
+            total_len = len(val)
+            compact[list_key] = val[:6]
+            compact[f"{list_key}_truncated_from"] = total_len
+    candidate = safe_json_dumps(compact)
+    if len(candidate) <= max_chars:
+        return candidate
 
-        # Step 3 (V-76 Constraint 1): If `active_claims_digest` is present, trim non-digest bulky fields
-        # instead of raw-slicing the JSON tail and losing `active_claims_digest`!
-        if has_digest:
-            for list_key in ("rows", "sample_rows", "matched_columns", "top_rules"):
-                val = compact.get(list_key)
-                if isinstance(val, list) and len(val) > 1:
-                    compact[list_key] = val[:1]
-            for claims_key in ("claimable_metrics", "registered_claims"):
-                claims = compact.get(claims_key)
-                if isinstance(claims, dict) and len(claims) > 4:
-                    keys = list(claims.keys())[:4]
-                    compact[claims_key] = {k: claims[k] for k in keys}
-            for str_key in list(compact.keys()):
-                if str_key == "active_claims_digest":
-                    continue
-                sv = compact.get(str_key)
-                if isinstance(sv, str) and len(sv) > 240:
-                    compact[str_key] = sv[:220] + "... [truncated]"
-            compact["active_claims_digest"] = digest_val
-            candidate = safe_json_dumps(compact)
-            if len(candidate) <= max_chars:
-                return candidate
-            # Still over budget (e.g. digest itself is large): return compact JSON preserving active_claims_digest intact
-            minimal: dict[str, Any] = {}
-            for keep_k in (
-                "status",
-                "artifact_id",
-                "row_count",
-                "brief_highlights",
-                "error",
-                "budget_hint",
-                "udt_cdt_guard_warning",
-                "anti_dilution_warning",
-                "focus_cohort_status",
-            ):
-                if keep_k in compact:
-                    kv = compact[keep_k]
-                    minimal[keep_k] = (kv[:220] + "...") if isinstance(kv, str) and len(kv) > 220 else kv
-            minimal["truncated"] = True
-            minimal["active_claims_digest"] = digest_val
-            return safe_json_dumps(minimal)
+    # Step 2: Trim non-protected lists to 3 items and drop claimable_metrics detail
+    for list_key in ("rows", "sample_rows", "matched_columns"):
+        if list_key == "rows" and is_protected_small_rows:
+            continue
+        val = compact.get(list_key)
+        if isinstance(val, list) and len(val) > 3:
+            compact[list_key] = val[:3]
+    compact.pop("claimable_metrics", None)
+    candidate = safe_json_dumps(compact)
+    if len(candidate) <= max_chars:
+        return candidate
 
-        raw_str = candidate
+    # Step 3: Trim long non-protected strings & bulky stat_summary while strictly protecting small `rows` & `probe_digest`
+    for str_key in list(compact.keys()):
+        if str_key in ("rows", "probe_digest", "missing_y_cols", "available_columns", "warnings", "error"):
+            continue
+        sv = compact.get(str_key)
+        if isinstance(sv, str) and len(sv) > 280:
+            compact[str_key] = sv[:260] + "... [truncated]"
+    candidate = safe_json_dumps(compact)
+    if len(candidate) <= max_chars:
+        return candidate
+
+    if is_protected_small_rows or probe_digest is not None:
+        minimal: dict[str, Any] = {}
+        for keep_k in (
+            "status", "artifact_id", "tool_name", "op", "row_count", "total_rows",
+            "coverage_status", "brief_highlights", "registered_claims_count",
+            "error", "missing_y_cols", "available_columns", "warnings",
+            "budget_hint", "udt_cdt_guard_warning", "anti_dilution_warning", "focus_cohort_status",
+        ):
+            if keep_k in compact:
+                kv = compact[keep_k]
+                minimal[keep_k] = (kv[:260] + "...") if isinstance(kv, str) and len(kv) > 260 else kv
+        if is_protected_small_rows:
+            minimal["rows"] = rows_val
+        if probe_digest is not None:
+            minimal["probe_digest"] = probe_digest
+        minimal["truncated"] = True
+        return safe_json_dumps(minimal)
 
     suffix = "... [truncated]"
     keep = max(0, max_chars - len(suffix))
-    return raw_str[:keep] + suffix
+    return candidate[:keep] + suffix
 
 
 def _apply_sliding_active_claims_digest(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """V-76 Constraint 1: Keep `active_claims_digest` ONLY on the latest `role='tool'` message
-    that carries it, and strip `active_claims_digest` cleanly from all earlier historical `role='tool'`
-    messages without mutating caller input or `messages[0]`."""
-    if not messages:
-        return []
+    """D2 Prefix KV Cache Immutability: historical `role='tool'` messages are NEVER mutated in place.
+
+    Retained as a pure shallow-copy no-op for backward import compatibility.
+    """
+    return list(messages or [])
+
+
+def _prepare_llm_request_messages(
+    messages: list[dict[str, Any]],
+    state: dict[str, Any],
+    *,
+    reasoning_routing_active: bool = False,
+) -> list[dict[str, Any]]:
+    """Build transient LLM request messages WITHOUT mutating persisted `investigator_messages`:
+    1. Only for historical `role='tool'` messages older than 3 steps whose raw `rows > 20` (large raw sampling),
+       fold `rows` in the request copy to first 3 rows + `artifact_id`; aggregated `<= 20` row tables stay intact.
+    2. Inject the transient 3-bucket `_build_stratified_claims_digest` block at the tail of the current request
+       (never persisted into `role='tool'`), preserving Prefix KV Cache on `[0 .. N-1]`.
+    """
     import json as _json
 
-    parsed_tool_payloads: dict[int, dict[str, Any]] = {}
-    last_digest_idx = -1
-    for idx, msg in enumerate(messages):
-        if not isinstance(msg, dict) or msg.get("role") != "tool":
-            continue
-        raw_content = msg.get("content")
-        if not isinstance(raw_content, str) or "active_claims_digest" not in raw_content:
-            continue
-        try:
-            obj = _json.loads(raw_content)
-        except Exception:
-            continue
-        if isinstance(obj, dict) and "active_claims_digest" in obj:
-            parsed_tool_payloads[idx] = obj
-            last_digest_idx = idx
+    req_msgs: list[dict[str, Any]] = [dict(m) if isinstance(m, dict) else m for m in (messages or [])]
+    if not req_msgs:
+        return req_msgs
 
-    if len(parsed_tool_payloads) <= 1:
-        return list(messages)
-
-    out: list[dict[str, Any]] = []
-    for idx, msg in enumerate(messages):
-        if idx in parsed_tool_payloads and idx < last_digest_idx:
-            trimmed_obj = dict(parsed_tool_payloads[idx])
-            trimmed_obj.pop("active_claims_digest", None)
-            new_msg = dict(msg)
-            new_msg["content"] = safe_json_dumps(trimmed_obj)
-            out.append(new_msg)
+    # Step 1: Identify tool-step age (counted by assistant(tool_calls) groups from the end)
+    tool_step_of_idx: dict[int, int] = {}
+    step_num = 0
+    in_tool_run = False
+    for idx, msg in enumerate(req_msgs):
+        if isinstance(msg, dict) and msg.get("role") == "tool":
+            if not in_tool_run:
+                step_num += 1
+                in_tool_run = True
+            tool_step_of_idx[idx] = step_num
         else:
-            out.append(msg)
-    return out
+            in_tool_run = False
+    latest_tool_step = step_num
+
+    if latest_tool_step > 3:
+        for idx, st_no in tool_step_of_idx.items():
+            if (latest_tool_step - st_no) <= 3:
+                continue
+            raw_c = req_msgs[idx].get("content")
+            if not isinstance(raw_c, str) or '"rows"' not in raw_c:
+                continue
+            try:
+                obj = _json.loads(raw_c)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            rows_v = obj.get("rows")
+            tot_r = obj.get("total_rows") or obj.get("row_count") or (len(rows_v) if isinstance(rows_v, list) else 0)
+            if isinstance(rows_v, list) and len(rows_v) > 3 and (len(rows_v) > 20 or (isinstance(tot_r, int) and tot_r > 20)):
+                folded = dict(obj)
+                folded["rows"] = rows_v[:3]
+                folded["rows_folded_from_history"] = True
+                req_msgs[idx] = dict(req_msgs[idx])
+                req_msgs[idx]["content"] = safe_json_dumps(folded)
+
+    # Step 2: Inject transient 3-bucket claims digest ONLY into current request tail (never persisted!)
+    asm = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    claim_reg = asm.get("claim_registry") if isinstance(asm.get("claim_registry"), dict) else (
+        state.get("claim_registry") if isinstance(state.get("claim_registry"), dict) else {}
+    )
+    auto_deltas = asm.get("auto_derived_deltas") if isinstance(asm.get("auto_derived_deltas"), list) else (
+        state.get("auto_derived_deltas") if isinstance(state.get("auto_derived_deltas"), list) else []
+    )
+    recent_deltas = asm.get("recent_step_auto_deltas") if isinstance(asm.get("recent_step_auto_deltas"), list) else None
+    last_cids = asm.get("last_step_registered_claim_ids") if isinstance(asm.get("last_step_registered_claim_ids"), list) else []
+
+    if claim_reg or auto_deltas:
+        from .v70_executor_node import _build_stratified_claims_digest
+
+        strat = _build_stratified_claims_digest(
+            claim_reg,
+            auto_deltas,
+            registered_claims={cid: claim_reg[cid] for cid in last_cids if cid in claim_reg},
+            recent_step_deltas=recent_deltas,
+        )
+        if any(strat.values()):
+            transient_block = (
+                "[TRANSIENT_STRATIFIED_CLAIMS_DIGEST | 瞬态三桶核验账本（仅本步参考，引用数值与单位请严格对齐）]\n"
+                + safe_json_dumps(strat)
+            )
+            if reasoning_routing_active:
+                last_m = dict(req_msgs[-1])
+                last_m["content"] = f"{str(last_m.get('content') or '')}\n\n{transient_block}"
+                req_msgs[-1] = last_m
+            else:
+                req_msgs.append({"role": "user", "content": transient_block})
+
+    return req_msgs
 
 
 def append_tool_result_message(
@@ -1416,7 +1551,7 @@ def append_tool_result_message(
     max_chars: int = DEFAULT_MAX_TOOL_RESULT_CHARS,
     budget_footer: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Append a bounded, valid-JSON `role='tool'` message without mutating input messages or `messages[0]`."""
+    """Append an immutable, bounded, valid-JSON `role='tool'` message without mutating any prior message."""
     out = list(messages or [])
     hint_text = budget_footer.strip() if isinstance(budget_footer, str) and budget_footer.strip() else ""
     if hint_text and isinstance(payload_dict, dict):
@@ -1437,7 +1572,7 @@ def append_tool_result_message(
             "content": content,
         }
     )
-    return _apply_sliding_active_claims_digest(out)
+    return out
 
 
 def record_sql_error_state(
@@ -1977,9 +2112,6 @@ def run_investigator_step(
             }
         )
 
-    # V-76 Constraint 1: Keep only the single latest `active_claims_digest` snapshot across tool messages.
-    msgs = _apply_sliding_active_claims_digest(msgs)
-
     steps_done = int(state.get("investigator_steps") or 0)
     llm_calls_done = int(state.get("llm_calls_count") or 0)
     asm_ctx_in = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
@@ -2041,9 +2173,17 @@ def run_investigator_step(
             "v70_effective_max_steps": max_steps,
         }
 
+    # D2: Keep persisted `msgs` byte-immutable for Prefix KV Cache; build a transient request copy
+    # folding only >3-step large raw tables (>20 rows) and appending the transient 3-bucket claims digest.
+    request_msgs = _prepare_llm_request_messages(
+        msgs,
+        state,
+        reasoning_routing_active=reasoning_routing_active,
+    )
+
     response = _call_chat_messages_compat(
         llm_client,
-        msgs,
+        request_msgs,
         tools=V70_TOOL_SCHEMAS,
         temperature=0.0,
         protocol="auto",

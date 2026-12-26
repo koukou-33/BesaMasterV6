@@ -53,7 +53,7 @@ from srs_agent.config import load_settings
 from srs_agent.data.duckdb_session import open_session_duckdb
 from srs_agent.data.etl_l2_537 import attach_l2_537_to_dataset
 from srs_agent.data.etl_srs import ingest_dataset
-from srs_agent.llm.client import InternalLLMClient
+from srs_agent.llm.client import CostBudgetExceededError, CostBudgetGuard, InternalLLMClient
 from srs_agent.schemas import (
     ClaimableMetric,
     ContrastAnchor,
@@ -1999,9 +1999,14 @@ def _make_mock_sabotaged_turns(
 # ---------------------------------------------------------------------------
 
 
+_RENDERED_MD_EPOCH_MS_RE = re.compile(r"\b1[5-9]\d{11}\b")
+_RENDERED_MD_CLAIM_TAG_RE = re.compile(r"\{\{\s*claim\s*:[^}]+\}\}", re.IGNORECASE)
+
+
 def _extract_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
     all_texts: list[str] = []
     report_texts: list[str] = []
+    rendered_markdown_texts: list[str] = []
     chat_summaries: list[str] = []
     all_boundaries: list[str] = []
     all_claims: list[VerifiedClaim] = []
@@ -2011,6 +2016,7 @@ def _extract_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
     queried_ds_sets: list[set[str]] = []
     queried_entities: dict[str, list[Any]] = {}
     auto_deltas: list[dict[str, Any]] = []
+    domain_fact_texts: list[str] = []
 
     lat_ms = 0.0
     llm_calls = 0
@@ -2038,10 +2044,14 @@ def _extract_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         if hasattr(rep, "model_dump"):
             rep = rep.model_dump(mode="json")
         da = str(rep.get("direct_answer") or "")
+        da_tpl = str(rep.get("direct_answer_template") or "")
         md = str(rep.get("rendered_markdown") or "")
         cs = str(rep.get("chat_summary") or "")
         all_texts.append("\n".join(x for x in (da, cs, md) if x))
-        report_texts.append(md or da or cs)
+        # D1: Verifier 3.0 校验对象统一对齐线上 synthesizer.py 与 Holdout（direct_answer_template or direct_answer），严禁送入 Jinja2 模板壳
+        report_texts.append(da_tpl or da or cs)
+        if md:
+            rendered_markdown_texts.append(md)
         if cs:
             chat_summaries.append(cs)
         if da:
@@ -2068,6 +2078,10 @@ def _extract_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
             for d_item in tout["auto_derived_deltas"]:
                 if isinstance(d_item, dict) and d_item not in auto_deltas:
                     auto_deltas.append(d_item)
+        for raw_df in tout.get("domain_fact_texts") or []:
+            s_df = str(raw_df or "").strip()
+            if s_df and s_df not in domain_fact_texts:
+                domain_fact_texts.append(s_df)
 
         ds_seen = {str(d) for d in (tout.get("queried_dataset_ids") or [])}
         if not ds_seen:
@@ -2106,6 +2120,7 @@ def _extract_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         "combined_text": "\n".join(all_texts),
         "last_text": all_texts[-1] if all_texts else "",
         "last_report_text": report_texts[-1] if report_texts else "",
+        "rendered_markdown_texts": rendered_markdown_texts,
         "chat_texts": "\n".join(chat_summaries),
         "boundaries_text": "\n".join(all_boundaries),
         "claims": all_claims,
@@ -2116,6 +2131,7 @@ def _extract_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         "queried_ds_sets": queried_ds_sets,
         "queried_entities": queried_entities,
         "auto_derived_deltas": auto_deltas,
+        "domain_fact_texts": domain_fact_texts,
         "latency_ms": round(lat_ms, 2),
         "llm_calls": llm_calls,
         "verifier_repairs": repairs,
@@ -2238,7 +2254,7 @@ def score_variant_result(
             boundary_passed = False
             reasons.append("MISSING_BOUNDARY_DISCLAIMER")
 
-    # 5) Real Verifier 3.0 check (InBoundaryGuard + Dual-Ledger zero hallucination)
+    # 5) Real Verifier 3.0 check (InBoundaryGuard + Dual-Ledger zero hallucination on direct_answer)
     final_mode = actual_modes[-1] if actual_modes else "STRICT_OBSERVABLE_ONLY"
     v3_claims = b["claims"] if b["claims"] else oracle.verified_claims
     v3_res = verify_natural_report_dual_ledger(
@@ -2248,6 +2264,7 @@ def score_variant_result(
         auto_derived_deltas=b["auto_derived_deltas"] or oracle.auto_derived_deltas,
         boundary_mode=final_mode,  # type: ignore[arg-type]
         mounted_sources=list(scenario.mounted_sources),
+        domain_fact_texts=b["domain_fact_texts"] or None,
         question=variant.turns[-1],
     )
     verifier_passed = bool(v3_res.get("is_valid"))
@@ -2259,6 +2276,20 @@ def score_variant_result(
             for d in (v3_res.get("diagnostics") or [])[:3]
         ]
         reasons.append(f"VERIFIER3_REJECTED:{','.join(v3_codes) or 'INVALID'}")
+
+    # 5b) Independent rendered_markdown hygiene check (D1): zero 13-digit Unix ms timestamps & zero unresolved {{claim:...}}
+    for md_txt in b["rendered_markdown_texts"]:
+        m_epoch = _RENDERED_MD_EPOCH_MS_RE.search(md_txt)
+        if m_epoch:
+            verifier_passed = False
+            reasons.append(f"RENDERED_MD_TIMESTAMP_LEAK:{m_epoch.group(0)}")
+            break
+    for md_txt in b["rendered_markdown_texts"]:
+        m_tag = _RENDERED_MD_CLAIM_TAG_RE.search(md_txt)
+        if m_tag:
+            verifier_passed = False
+            reasons.append(f"RENDERED_MD_UNRESOLVED_CLAIM_TAG:{m_tag.group(0)}")
+            break
 
     if variant.expect_in_boundary_guard:
         for bad_term in oracle.forbidden_terms_in_strict:
@@ -2363,6 +2394,20 @@ def _mount_scenario_session(rt: ToolRuntime, label: str, arms: list[DatasetArmIn
     return sess.session_id
 
 
+def _extract_session_domain_fact_texts(rt: ToolRuntime, session_id: str) -> list[str]:
+    try:
+        mem = rt.db.load_session_working_memory(session_id)
+        facts = mem.background.active_facts() if mem and getattr(mem, "background", None) else []
+        out: list[str] = []
+        for f in facts:
+            txt = str(getattr(f, "fact_text", "") or "").strip()
+            if txt and txt not in out:
+                out.append(txt)
+        return out
+    except Exception:
+        return []
+
+
 def _run_live_turns(
     rt: ToolRuntime,
     orch: SRSOrchestrator,
@@ -2370,12 +2415,16 @@ def _run_live_turns(
     turns: tuple[str, ...],
     *,
     effort_tier: str = "STANDARD",
+    cost_guard: CostBudgetGuard | None = None,
 ) -> list[dict[str, Any]]:
     run_sig = inspect.signature(orch.run_turn)
     supports_effort = "effort_tier" in run_sig.parameters
     outputs: list[dict[str, Any]] = []
     parent_id: str | None = None
     for q in turns:
+        if cost_guard is not None:
+            cost_guard.check_before_call()
+        spent_before = cost_guard.spent_rmb if cost_guard is not None else 0.0
         t0 = time.perf_counter()
         kwargs: dict[str, Any] = {
             "session_id": session_id,
@@ -2411,6 +2460,19 @@ def _run_live_turns(
         if not merged_met.get("latency_ms"):
             merged_met["latency_ms"] = wall_ms
         res["metrics"] = merged_met
+        if not res.get("domain_fact_texts"):
+            df_texts = _extract_session_domain_fact_texts(rt, session_id)
+            if df_texts:
+                res["domain_fact_texts"] = df_texts
+        if cost_guard is not None and cost_guard.spent_rmb <= spent_before:
+            # Fallback sync when stubbed orchestrators write turn_metrics without invoking InternalLLMClient._post_json
+            turn_est = estimate_cost_rmb(
+                int(merged_met.get("llm_tokens_in") or 0),
+                int(merged_met.get("llm_tokens_out") or 0),
+                int(merged_met.get("prompt_cache_hit_tokens") or 0),
+            )
+            if turn_est > 0.0:
+                cost_guard.record_cost_rmb(turn_est)
         outputs.append(res)
     return outputs
 
@@ -2503,8 +2565,14 @@ def run_v71_causal_eval(
 
         llm_client: InternalLLMClient | None = None
         orch: SRSOrchestrator | None = None
+        cost_guard: CostBudgetGuard | None = None
         if mode == "live":
+            cost_guard = CostBudgetGuard(max_cost_rmb)
             llm_client = InternalLLMClient(settings)
+            if hasattr(llm_client, "set_cost_guard"):
+                llm_client.set_cost_guard(cost_guard)
+            else:
+                setattr(llm_client, "cost_guard", cost_guard)
             if not llm_client.is_live:
                 raise RuntimeError(
                     "Live mode requires configured LLM credentials (SRS_LLM_BASE_URL / SRS_LLM_API_KEY in .env or env)."
@@ -2532,7 +2600,10 @@ def run_v71_causal_eval(
                     continue
                 variant = sc.variants[var_id]
 
-                if mode == "live" and cumulative_cost_rmb >= max_cost_rmb:
+                if mode == "live" and (
+                    cumulative_cost_rmb >= max_cost_rmb
+                    or (cost_guard is not None and cost_guard.is_exceeded)
+                ):
                     budget_stopped = True
                     break
 
@@ -2563,7 +2634,20 @@ def run_v71_causal_eval(
                 else:
                     assert orch is not None
                     sess_id = _mount_scenario_session(rt, f"{sc.scenario_id}_{var_id}", arms)
-                    live_turns = _run_live_turns(rt, orch, sess_id, variant.turns, effort_tier=effort_tier)
+                    try:
+                        live_turns = _run_live_turns(
+                            rt,
+                            orch,
+                            sess_id,
+                            variant.turns,
+                            effort_tier=effort_tier,
+                            cost_guard=cost_guard,
+                        )
+                    except CostBudgetExceededError:
+                        budget_stopped = True
+                        if cost_guard is not None:
+                            cumulative_cost_rmb = round(max(cumulative_cost_rmb, cost_guard.spent_rmb), 6)
+                        break
                     # For CE-08 live mode, also inspect persisted FocusState 2.5 memory
                     lc_override: tuple[bool, list[str]] | None = None
                     if variant.expect_anchor_lifecycle:
@@ -2584,6 +2668,8 @@ def run_v71_causal_eval(
                         lifecycle_override=lc_override,
                     )
                     cumulative_cost_rmb = round(cumulative_cost_rmb + res.estimated_cost_rmb, 6)
+                    if cost_guard is not None:
+                        cumulative_cost_rmb = round(max(cumulative_cost_rmb, cost_guard.spent_rmb), 6)
 
                 results.append(res)
             if budget_stopped:

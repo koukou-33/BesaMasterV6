@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import uuid
@@ -19,6 +20,136 @@ import httpx
 from ..cancel import OperationCancelledError, get_active_cancel_token
 from ..config import AppSettings, is_reasoning_model
 from ..logging_ctx import record_llm_call_usage
+
+# Conservative DeepSeek RMB pricing (RMB per 1M tokens)
+DEFAULT_PRICE_INPUT_MISS_RMB_PER_1M: float = 2.0
+DEFAULT_PRICE_INPUT_HIT_RMB_PER_1M: float = 0.5
+DEFAULT_PRICE_OUTPUT_RMB_PER_1M: float = 8.0
+
+
+def estimate_llm_cost_rmb(
+    tokens_in: int,
+    tokens_out: int,
+    cache_hit_tokens: int = 0,
+    *,
+    price_input_miss_rmb_per_1m: float = DEFAULT_PRICE_INPUT_MISS_RMB_PER_1M,
+    price_input_hit_rmb_per_1m: float = DEFAULT_PRICE_INPUT_HIT_RMB_PER_1M,
+    price_output_rmb_per_1m: float = DEFAULT_PRICE_OUTPUT_RMB_PER_1M,
+) -> float:
+    """Estimate conservative RMB spend from token counts and prompt cache hits."""
+    hit = max(0, min(int(cache_hit_tokens), int(tokens_in)))
+    miss = max(0, int(tokens_in) - hit)
+    out = max(0, int(tokens_out))
+    cost = (
+        (miss / 1_000_000.0) * float(price_input_miss_rmb_per_1m)
+        + (hit / 1_000_000.0) * float(price_input_hit_rmb_per_1m)
+        + (out / 1_000_000.0) * float(price_output_rmb_per_1m)
+    )
+    return round(cost, 6)
+
+
+class CostBudgetExceededError(RuntimeError):
+    """Raised pre-call when accumulated LLM RMB spend reaches or exceeds max_cost_rmb."""
+
+    def __init__(self, spent_rmb: float, max_cost_rmb: float, message: str | None = None) -> None:
+        self.spent_rmb = float(spent_rmb)
+        self.max_cost_rmb = float(max_cost_rmb)
+        super().__init__(
+            message or f"LLM cost budget exceeded: ¥{self.spent_rmb:.6f} >= ¥{self.max_cost_rmb:.6f}"
+        )
+
+
+class CostBudgetGuard:
+    """Thread-safe RMB spend tracker and pre-call circuit breaker shared across LLM calls and eval turns."""
+
+    def __init__(
+        self,
+        max_cost_rmb: float,
+        *,
+        price_input_miss_rmb_per_1m: float = DEFAULT_PRICE_INPUT_MISS_RMB_PER_1M,
+        price_input_hit_rmb_per_1m: float = DEFAULT_PRICE_INPUT_HIT_RMB_PER_1M,
+        price_output_rmb_per_1m: float = DEFAULT_PRICE_OUTPUT_RMB_PER_1M,
+    ) -> None:
+        self.max_cost_rmb = max(0.0, float(max_cost_rmb))
+        self._price_in_miss = float(price_input_miss_rmb_per_1m)
+        self._price_in_hit = float(price_input_hit_rmb_per_1m)
+        self._price_out = float(price_output_rmb_per_1m)
+        self._lock = threading.Lock()
+        self._spent_rmb: float = 0.0
+        self._tokens_in: int = 0
+        self._tokens_out: int = 0
+        self._cache_hit_tokens: int = 0
+        self._calls: int = 0
+
+    @property
+    def spent_rmb(self) -> float:
+        with self._lock:
+            return round(self._spent_rmb, 6)
+
+    @property
+    def remaining_rmb(self) -> float:
+        with self._lock:
+            return round(max(0.0, self.max_cost_rmb - self._spent_rmb), 6)
+
+    @property
+    def is_exceeded(self) -> bool:
+        with self._lock:
+            return self._spent_rmb >= self.max_cost_rmb - 1e-9
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "max_cost_rmb": self.max_cost_rmb,
+                "spent_rmb": round(self._spent_rmb, 6),
+                "remaining_rmb": round(max(0.0, self.max_cost_rmb - self._spent_rmb), 6),
+                "tokens_in": self._tokens_in,
+                "tokens_out": self._tokens_out,
+                "prompt_cache_hit_tokens": self._cache_hit_tokens,
+                "calls": self._calls,
+                "exceeded": self._spent_rmb >= self.max_cost_rmb - 1e-9,
+            }
+
+    def check_before_call(self, estimated_next_cost_rmb: float = 0.0) -> None:
+        """Raise CostBudgetExceededError before issuing a call if budget is already exhausted or would overshoot."""
+        est = max(0.0, float(estimated_next_cost_rmb))
+        with self._lock:
+            if self._spent_rmb >= self.max_cost_rmb - 1e-9:
+                raise CostBudgetExceededError(self._spent_rmb, self.max_cost_rmb)
+            if est > 0.0 and (self._spent_rmb + est) > self.max_cost_rmb + 1e-9:
+                raise CostBudgetExceededError(self._spent_rmb, self.max_cost_rmb)
+
+    def record_usage(
+        self,
+        tokens_in: int,
+        tokens_out: int,
+        prompt_cache_hit_tokens: int = 0,
+    ) -> float:
+        """Record completed call token usage thread-safely and return updated cumulative RMB spend."""
+        t_in = _safe_nonneg_int(tokens_in)
+        t_out = _safe_nonneg_int(tokens_out)
+        t_hit = min(t_in, _safe_nonneg_int(prompt_cache_hit_tokens))
+        delta = estimate_llm_cost_rmb(
+            t_in,
+            t_out,
+            t_hit,
+            price_input_miss_rmb_per_1m=self._price_in_miss,
+            price_input_hit_rmb_per_1m=self._price_in_hit,
+            price_output_rmb_per_1m=self._price_out,
+        )
+        with self._lock:
+            self._tokens_in += t_in
+            self._tokens_out += t_out
+            self._cache_hit_tokens += t_hit
+            self._calls += 1
+            self._spent_rmb = round(self._spent_rmb + delta, 6)
+            return self._spent_rmb
+
+    def record_cost_rmb(self, delta_rmb: float) -> float:
+        """Record external/observed RMB delta (e.g. from persisted turn_metrics when stubbed in tests)."""
+        d = max(0.0, float(delta_rmb))
+        with self._lock:
+            self._spent_rmb = round(self._spent_rmb + d, 6)
+            return self._spent_rmb
 
 
 @dataclass(frozen=True)
@@ -653,9 +784,29 @@ def _parse_json_codeact_response(
 class InternalLLMClient:
     """零重依赖 OpenAI 兼容 HTTP 客户端；未配置 API Key 时自动工作于离线确定性模式。"""
 
-    def __init__(self, settings: AppSettings) -> None:
+    def __init__(
+        self,
+        settings: AppSettings,
+        *,
+        cost_guard: CostBudgetGuard | None = None,
+    ) -> None:
         self.settings = settings
         self._preferred_protocol: Literal["native_tools", "json_codeact"] = "native_tools"
+        self.cost_guard: CostBudgetGuard | None = cost_guard
+
+    def set_cost_guard(self, cost_guard: CostBudgetGuard | None) -> None:
+        """Attach or detach a thread-safe CostBudgetGuard on this client instance."""
+        self.cost_guard = cost_guard
+
+    def _check_cost_budget(self) -> None:
+        guard = getattr(self, "cost_guard", None)
+        if guard is not None:
+            guard.check_before_call()
+
+    def _record_cost_usage(self, tokens_in: int, tokens_out: int, cache_hit: int = 0) -> None:
+        guard = getattr(self, "cost_guard", None)
+        if guard is not None:
+            guard.record_usage(tokens_in, tokens_out, prompt_cache_hit_tokens=cache_hit)
 
     @property
     def is_live(self) -> bool:
@@ -687,6 +838,7 @@ class InternalLLMClient:
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         _check_cancelled()
+        self._check_cost_budget()
         eff_timeout = float(timeout_s) if (timeout_s is not None and timeout_s > 0) else float(self.settings.llm_timeout_s)
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         with self._create_http_client(timeout_s=eff_timeout) as client:
@@ -703,6 +855,7 @@ class InternalLLMClient:
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Invoke `self._post_json`, passing `timeout_s` only if supported (keeps 3-arg test stubs compatible)."""
+        self._check_cost_budget()
         if timeout_s is None:
             return self._post_json(url, headers, payload)
         accepts_timeout = False
@@ -756,13 +909,15 @@ class InternalLLMClient:
         last_err: Exception | None = None
         for attempt in range(max_retries + 1):
             _check_cancelled()
+            self._check_cost_budget()
             try:
                 body = self._invoke_post_json(url, headers, payload, timeout_s=eff_timeout)
                 tokens_in, tokens_out, cache_hit = _extract_usage_details(body)
                 _record_usage_safe(tokens_in, tokens_out, cache_hit)
+                self._record_cost_usage(tokens_in, tokens_out, cache_hit)
                 content = body["choices"][0]["message"]["content"]
                 return _extract_json_dict(content)
-            except (OperationCancelledError, FileNotFoundError):
+            except (OperationCancelledError, CostBudgetExceededError, FileNotFoundError):
                 raise
             except Exception as exc:
                 last_err = exc
@@ -906,6 +1061,7 @@ class InternalLLMClient:
         last_err: Exception | None = None
         for attempt in range(max_retries + 1):
             _check_cancelled()
+            self._check_cost_budget()
             try:
                 body = self._invoke_post_json(url, headers, payload, timeout_s=timeout_s)
                 if allow_downgrade and _is_unsupported_tools_gateway_body(body, has_tools=has_tools):
@@ -915,6 +1071,7 @@ class InternalLLMClient:
 
                 tokens_in, tokens_out, cache_hit = _extract_usage_details(body)
                 _record_usage_safe(tokens_in, tokens_out, cache_hit)
+                self._record_cost_usage(tokens_in, tokens_out, cache_hit)
 
                 choice0 = body["choices"][0]
                 msg = choice0.get("message") if isinstance(choice0, dict) else {}
@@ -936,7 +1093,7 @@ class InternalLLMClient:
                     tokens_out=tokens_out,
                     prompt_cache_hit_tokens=cache_hit,
                 )
-            except (OperationCancelledError, _UnsupportedToolsProtocolError, FileNotFoundError):
+            except (OperationCancelledError, CostBudgetExceededError, _UnsupportedToolsProtocolError, FileNotFoundError):
                 raise
             except (httpx.HTTPStatusError, urllib.error.HTTPError) as exc:
                 status_code = _http_error_status_code(exc)
@@ -997,6 +1154,7 @@ class InternalLLMClient:
         last_err: Exception | None = None
         for attempt in range(max_retries + 1):
             _check_cancelled()
+            self._check_cost_budget()
             try:
                 body = self._invoke_post_json(url, headers, payload, timeout_s=timeout_s)
                 if not isinstance(body, dict) or not body.get("choices"):
@@ -1004,6 +1162,7 @@ class InternalLLMClient:
 
                 tokens_in, tokens_out, cache_hit = _extract_usage_details(body)
                 _record_usage_safe(tokens_in, tokens_out, cache_hit)
+                self._record_cost_usage(tokens_in, tokens_out, cache_hit)
 
                 choice0 = body["choices"][0]
                 msg = choice0.get("message") if isinstance(choice0, dict) else {}
@@ -1030,7 +1189,7 @@ class InternalLLMClient:
                     tokens_out=tokens_out,
                     prompt_cache_hit_tokens=cache_hit,
                 )
-            except (OperationCancelledError, FileNotFoundError):
+            except (OperationCancelledError, CostBudgetExceededError, FileNotFoundError):
                 raise
             except (httpx.HTTPStatusError, urllib.error.HTTPError) as exc:
                 status_code = _http_error_status_code(exc)

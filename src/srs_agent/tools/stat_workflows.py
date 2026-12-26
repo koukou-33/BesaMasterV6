@@ -19,6 +19,14 @@ from ..data.metrics import (
     compute_activation_ratios_three_tier,
 )
 from ..data.waveform import scan_changepoints
+from ..reporting.chart_provenance import (
+    PROVENANCE_COLS,
+    build_provenance_select_exprs,
+    downsample_xy_with_provenance,
+    extract_provenance_from_tuple,
+    normalize_series_provenance,
+    resolve_chart_file_map,
+)
 from ..reporting.chart_spec import (
     build_heatmap_chart_spec,
     build_pie_or_bar_chart_spec,
@@ -1850,9 +1858,10 @@ def _exec_domain_workflow(
                     arr_expr_map[c] if c in arr_expr_map else f"TRY_CAST(m.{sql_ident(c)} AS DOUBLE)"
                     for c in all_needed_cols
                 )
+                prov_sel = ", ".join(build_provenance_select_exprs(col_types.keys(), table_alias="m"))
                 rows_wf = con.execute(
                     f"""
-                    SELECT TRY_CAST(m.{tsq} AS DOUBLE), {wall_expr}, {cell_expr}, {m_selects}
+                    SELECT TRY_CAST(m.{tsq} AS DOUBLE), {wall_expr}, {cell_expr}, {m_selects}, {prov_sel}
                     FROM (SELECT * FROM {wf_view} WHERE ({wf_where}) AND {tsq} IS NOT NULL) AS m
                     LEFT JOIN v_l1_srs_arrays AS a ON {join_cond_wf}
                     ORDER BY TRY_CAST(m.{tsq} AS DOUBLE) ASC
@@ -1862,9 +1871,10 @@ def _exec_domain_workflow(
                 wall_expr = f"CAST({sql_ident(wall_col)} AS VARCHAR)" if wall_col else "''"
                 cell_expr = f"COALESCE(NULLIF(TRIM(CAST({sql_ident(cell_col)} AS VARCHAR)), ''), 'default_cell')" if cell_col else "'default_cell'"
                 m_selects = ", ".join(f"TRY_CAST({sql_ident(c)} AS DOUBLE)" for c in all_needed_cols)
+                prov_sel = ", ".join(build_provenance_select_exprs(col_types.keys()))
                 rows_wf = con.execute(
                     f"""
-                    SELECT TRY_CAST({tsq} AS DOUBLE), {wall_expr}, {cell_expr}, {m_selects}
+                    SELECT TRY_CAST({tsq} AS DOUBLE), {wall_expr}, {cell_expr}, {m_selects}, {prov_sel}
                     FROM {wf_view}
                     WHERE ({wf_where}) AND {tsq} IS NOT NULL
                     ORDER BY TRY_CAST({tsq} AS DOUBLE) ASC
@@ -1875,6 +1885,9 @@ def _exec_domain_workflow(
                 raise ValueError(f"waveform_suite 在视图 {wf_view} (where={wf_where}) 中无有效数据行")
 
             col_idx_map = {c: 3 + idx_c for idx_c, c in enumerate(all_needed_cols)}
+            prov_start = 3 + len(all_needed_cols)
+            prov_end = prov_start + len(PROVENANCE_COLS)
+            wf_file_idx_map: dict[str, int] = {}
             is_dbm_map = {c: _detect_is_dbm(rt, c, wf_view, None) for c in all_needed_cols}
             sent_map_c = {c: _get_sentinels_set(rt, c, wf_view) for c in all_needed_cols}
             unit_map_c = {
@@ -1882,8 +1895,9 @@ def _exec_domain_workflow(
                 for c in all_needed_cols
             }
 
-            # 按 cell_key 聚拢高精时间序列，确保每个小区、每条流享有独立保极值配额
+            # 按 cell_key 聚拢高精时间序列与平行溯源数组，确保每个小区、每条流享有独立保极值配额
             by_cell_col: dict[str, dict[str, list[list[float]]]] = {}
+            by_cell_prov: dict[str, dict[str, tuple[list[Any], list[Any]]]] = {}
             by_stream_all: dict[str, list[float]] = {c: [] for c in all_needed_cols}
             cell_order: list[str] = []
             seen_cells: set[str] = set()
@@ -1908,6 +1922,7 @@ def _exec_domain_workflow(
                     seen_cells.add(ck)
                     cell_order.append(ck)
                     by_cell_col[ck] = {c: [] for c in all_needed_cols}
+                    by_cell_prov[ck] = {c: ([], []) for c in all_needed_cols}
                 if global_min_x is None or fx < global_min_x:
                     global_min_x = fx
                 if global_max_x is None or fx > global_max_x:
@@ -1922,7 +1937,13 @@ def _exec_domain_workflow(
                         seen_walls.add(w_core)
                         wall_samples.append(w_core)
 
+                row_ct, row_ptr = (
+                    extract_provenance_from_tuple(row[prov_start:prov_end], wf_file_idx_map)
+                    if len(row) >= prov_end
+                    else (None, None)
+                )
                 cell_map = by_cell_col[ck]
+                cell_pmap = by_cell_prov[ck]
                 for c in all_needed_cols:
                     rv = row[col_idx_map[c]]
                     if rv is None or isinstance(rv, bool):
@@ -1935,8 +1956,11 @@ def _exec_domain_workflow(
                     if is_dbm_map[c] and not (LINEAR_POWER_MIN_DBM <= fy <= LINEAR_POWER_MAX_DBM):
                         continue
                     cell_map[c].append([fx, round(fy, 4)])
+                    cell_pmap[c][0].append(row_ct)
+                    cell_pmap[c][1].append(row_ptr)
                     by_stream_all[c].append(fy)
 
+            wf_chart_file_map = resolve_chart_file_map(meta, file_idx_map=wf_file_idx_map)
             per_cell_summary: dict[str, dict[str, Any]] = {}
             per_stream_summary: dict[str, dict[str, Any]] = {}
             total_plotted_pts = 0
@@ -1979,7 +2003,16 @@ def _exec_domain_workflow(
                         ys_sorted = sorted(ys_cell)
                         is_dbm_c = is_dbm_map[c]
                         mean_cell = rf_linear_power_mean(ys_cell) if is_dbm_c else (sum(ys_cell) / len(ys_cell))
-                        dec_pts = _extrema_preserving_xy_decimate(raw_pts, max_pts_per_series)
+                        raw_cts, raw_ptrs = by_cell_prov[ck][c]
+                        xs_ds, ys_ds, cts_ds, ptrs_ds = downsample_xy_with_provenance(
+                            [p[0] for p in raw_pts],
+                            ys_cell,
+                            raw_cts,
+                            raw_ptrs,
+                            max_points=max_pts_per_series,
+                        )
+                        dec_pts = [[x, y] for x, y in zip(xs_ds, ys_ds)]
+                        norm_cts, norm_ptrs = normalize_series_provenance(len(dec_pts), cts_ds, ptrs_ds)
                         is_ds = len(dec_pts) < raw_n
                         if is_ds:
                             panel_downsampled = True
@@ -2005,6 +2038,8 @@ def _exec_domain_workflow(
                                 name=s_name,
                                 channel_role="normal",
                                 data=dec_pts,
+                                pointers=norm_ptrs,
+                                csv_times=norm_cts,
                             )
                         )
 
@@ -2047,6 +2082,7 @@ def _exec_domain_workflow(
                     series=series_specs,
                     mark_lines=[],
                     dataset_labels=labels,
+                    file_map=wf_chart_file_map,
                     drill_level=DrillLevel.RESOURCE,
                     coverage_status=cov_status,
                     x_unit=x_unit,

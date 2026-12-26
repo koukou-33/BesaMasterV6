@@ -6,6 +6,7 @@ import re
 import time
 from typing import Any
 
+from ..agent.redlines import classify_session_mount_topology
 from ..data.duckdb_session import open_session_duckdb, resolve_session_scs_khz
 from ..data.joint_l1_l2 import (
     _natural_ambr_sort_key,
@@ -18,6 +19,7 @@ from ..data.joint_l1_l2 import (
     extract_l2_537_batch_series,
     extract_l2_537_user_series,
 )
+from ..reporting.chart_provenance import resolve_chart_file_map
 from ..reporting.chart_spec import (
     build_joint_ambr_activation_chart_spec,
     build_joint_group_metric_compare_chart_spec,
@@ -711,6 +713,145 @@ def _emit_joint_claims(
     return budgeted, True, priority_ambrs
 
 
+def _resolve_joint_logical_arms(
+    rt: ToolRuntime,
+    con: Any,
+    dataset_ids: list[str],
+    mounts: list[SessionDatasetMount] | None,
+    labels: dict[str, str],
+    *,
+    has_l1: bool,
+    has_l2: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """用统一挂载拓扑分类器将数据集归组为逻辑分析臂，避免双独立 SINGLE (L1+L2) 误入 A/B 对比。"""
+    db_l1_dids: set[str] = set()
+    db_l2_dids: set[str] = set()
+    if has_l1:
+        try:
+            db_l1_dids = {
+                str(r[0]) for r in con.execute("SELECT DISTINCT dataset_id FROM v_l1_srs_valid WHERE dataset_id IS NOT NULL").fetchall()
+            }
+        except Exception:
+            db_l1_dids = set()
+    if has_l2:
+        try:
+            db_l2_dids = {
+                str(r[0]) for r in con.execute("SELECT DISTINCT dataset_id FROM v_l2_537_valid WHERE dataset_id IS NOT NULL").fetchall()
+            }
+        except Exception:
+            db_l2_dids = set()
+
+    mount_arm_by_did: dict[str, str] = {}
+    for m in mounts or []:
+        if not getattr(m, "enabled", True):
+            continue
+        did_m = str(getattr(m, "dataset_id", "") or "").strip()
+        arm_m = str(getattr(m, "role_arm", "") or "").strip().upper()
+        if did_m:
+            mount_arm_by_did[did_m] = arm_m
+
+    topo_datasets: list[dict[str, Any]] = []
+    for did in dataset_ids:
+        sts: list[str] = []
+        if did in db_l1_dids:
+            sts.append("l1_srs")
+        if did in db_l2_dids:
+            sts.append("l2_537")
+        if not sts and getattr(rt, "db", None) is not None and hasattr(rt.db, "get_dataset"):
+            try:
+                ds_obj = rt.db.get_dataset(did)
+                for st in (getattr(ds_obj, "source_types", None) or []):
+                    st_s = str(st or "").strip().lower()
+                    if st_s and st_s not in sts:
+                        sts.append(st_s)
+            except Exception:
+                pass
+        topo_datasets.append(
+            {
+                "dataset_id": did,
+                "role_arm": mount_arm_by_did.get(did, ""),
+                "source_types": sts,
+                "enabled": True,
+            }
+        )
+
+    mount_topo = classify_session_mount_topology(topo_datasets, mounts=mounts)
+    topo_kind = str(mount_topo.get("topology") or "SINGLE")
+
+    if topo_kind == "SINGLE_COUPLED_L1_L2":
+        l1_dids = [d for d in (mount_topo.get("l1_dataset_ids") or []) if d in dataset_ids] or [
+            d for d in dataset_ids if d in db_l1_dids
+        ]
+        l2_dids = [d for d in (mount_topo.get("l2_dataset_ids") or []) if d in dataset_ids] or [
+            d for d in dataset_ids if d in db_l2_dids
+        ]
+        all_dids = list(dict.fromkeys([*l1_dids, *l2_dids])) or list(dataset_ids)
+        arm_id = l2_dids[0] if l2_dids else dataset_ids[0]
+        arm_lbl = " + ".join(labels.get(d, d) for d in all_dids)
+        return mount_topo, [
+            {
+                "arm_id": arm_id,
+                "label": arm_lbl,
+                "l1_dids": l1_dids or [arm_id],
+                "l2_dids": l2_dids or [arm_id],
+                "all_dids": all_dids,
+            }
+        ]
+
+    if topo_kind == "AB_DUAL_ARM":
+        dids_by_arm: dict[str, list[str]] = {}
+        for d in dataset_ids:
+            a_tag = mount_arm_by_did.get(d, "")
+            if a_tag in ("A", "B"):
+                dids_by_arm.setdefault(a_tag, []).append(d)
+        if len(dids_by_arm.get("A", [])) + len(dids_by_arm.get("B", [])) == len(dataset_ids) and (
+            len(dids_by_arm.get("A", [])) > 1 or len(dids_by_arm.get("B", [])) > 1
+        ):
+            grouped_arms: list[dict[str, Any]] = []
+            for a_tag in ("A", "B"):
+                a_dids = dids_by_arm.get(a_tag) or []
+                if not a_dids:
+                    continue
+                a_l1 = [d for d in a_dids if d in db_l1_dids] or list(a_dids)
+                a_l2 = [d for d in a_dids if d in db_l2_dids] or list(a_dids)
+                arm_id = a_l2[0]
+                arm_lbl = " + ".join(labels.get(d, d) for d in a_dids)
+                grouped_arms.append(
+                    {
+                        "arm_id": arm_id,
+                        "label": arm_lbl,
+                        "l1_dids": a_l1,
+                        "l2_dids": a_l2,
+                        "all_dids": list(a_dids),
+                    }
+                )
+            if len(grouped_arms) >= 2:
+                return mount_topo, grouped_arms
+
+        return mount_topo, [
+            {
+                "arm_id": d,
+                "label": labels.get(d, d),
+                "l1_dids": [d],
+                "l2_dids": [d],
+                "all_dids": [d],
+            }
+            for d in dataset_ids
+        ]
+
+    # SINGLE（单数据集或非双臂默认路径）
+    return mount_topo, [
+        {
+            "arm_id": d,
+            "label": labels.get(d, d),
+            "l1_dids": [d],
+            "l2_dids": [d],
+            "all_dids": [d],
+        }
+        for d in dataset_ids[:1]
+    ]
+
+
 def run_joint_ambr_analysis(
     rt: ToolRuntime,
     *,
@@ -820,10 +961,28 @@ def run_joint_ambr_analysis(
         overlap_bounds_by_ds: dict[str, tuple[int, int, str] | None] = {}
         cropped_l2_ambrs_by_ds: dict[str, set[str]] = {}
         ds_scs_by_ds: dict[str, int] = {}
+        joint_file_idx_map: dict[str, int] = {}
 
-        # 针对每份数据集执行步骤 1 ~ 4（O(D) 批处理 SQL，消除 O(K*D) N+1 查询）
-        for did in dataset_ids:
-            ds_scs_khz = resolve_session_scs_khz(rt.db, con, [did], meta)
+        mount_topo, logical_arms = _resolve_joint_logical_arms(
+            rt,
+            con,
+            dataset_ids,
+            mounts,
+            labels,
+            has_l1=has_l1,
+            has_l2=has_l2,
+        )
+        arm_by_id: dict[str, dict[str, Any]] = {arm["arm_id"]: arm for arm in logical_arms}
+        active_arm_ids: list[str] = [arm["arm_id"] for arm in logical_arms]
+        arm_labels: dict[str, str] = {**labels, **{arm["arm_id"]: arm["label"] for arm in logical_arms}}
+
+        # 针对每个逻辑分析臂执行步骤 1 ~ 4（O(D) 批处理 SQL；支持 SINGLE_COUPLED_L1_L2 跨数据集 L1+L2 关联）
+        for arm in logical_arms:
+            did = arm["arm_id"]
+            arm_l1_dids = arm["l1_dids"]
+            arm_l2_dids = arm["l2_dids"]
+            arm_all_dids = arm["all_dids"]
+            ds_scs_khz = resolve_session_scs_khz(rt.db, con, arm_all_dids, meta)
             ds_scs_by_ds[did] = ds_scs_khz
             ov_info = compute_l1_l2_overlap_window(
                 con,
@@ -833,6 +992,8 @@ def run_joint_ambr_analysis(
                 has_l1=has_l1,
                 has_l2=has_l2,
                 scs_khz=ds_scs_khz,
+                l1_dataset_ids=arm_l1_dids,
+                l2_dataset_ids=arm_l2_dids,
             )
             overlap_win = ov_info["overlap_window"]
             l1_full_rng = ov_info["l1_full_range"]
@@ -854,11 +1015,11 @@ def run_joint_ambr_analysis(
             overlap_bounds_by_ds[did] = overlap_bounds
 
             # 步骤 1 保留全量 L2 扫描，确保不丢弃无 L1 匹配的 AMBR（如 only_in_a / coverage_audit）
-            mapping = extract_ambr_crnti_mapping(con, did, l2_cols, scs_khz=ds_scs_khz)
+            mapping = extract_ambr_crnti_mapping(con, arm_l2_dids, l2_cols, scs_khz=ds_scs_khz)
             # 步骤 2 对重叠 L1∩L2 执行严格交集窗裁剪（若仅单层或无墙钟则全量）
             kpis = compute_l2_537_user_kpis(
                 con,
-                did,
+                arm_l2_dids,
                 l2_cols,
                 overlap_bounds_ms=overlap_bounds,
                 scs_khz=ds_scs_khz,
@@ -884,9 +1045,10 @@ def run_joint_ambr_analysis(
 
             if has_l1 and sel_ambrs:
                 sel_entries = {ak: ambrs_dict[ak] for ak in sel_ambrs}
+                arm_audit_cnt = sum(audit_cnt_by_ds.get(d, 0) for d in arm_all_dids)
                 l1_per_ambr = compute_l1_srs_batch_summary_and_series(
                     con,
-                    did,
+                    arm_l1_dids,
                     sel_entries,
                     l1_cols,
                     feature_flag_field=feature_flag_field,
@@ -894,8 +1056,9 @@ def run_joint_ambr_analysis(
                     time_window_tol_ms=0,
                     overlap_bounds_ms=overlap_bounds,
                     scs_khz=ds_scs_khz,
-                    audit_cnt=audit_cnt_by_ds.get(did, 0),
+                    audit_cnt=arm_audit_cnt,
                     build_series=(eff_focus != "feature_activation"),
+                    file_idx_map=joint_file_idx_map,
                 )
 
             for ak in sel_ambrs:
@@ -933,7 +1096,7 @@ def run_joint_ambr_analysis(
             if l2_only_unmatched_ambrs:
                 full_kpis = compute_l2_537_user_kpis(
                     con,
-                    did,
+                    arm_l2_dids,
                     l2_cols,
                     overlap_bounds_ms=None,
                     scs_khz=ds_scs_khz,
@@ -964,7 +1127,7 @@ def run_joint_ambr_analysis(
                 "per_ambr_unmatched_reasons": unmatched_reasons,
             }
 
-            d_lbl = labels.get(did, did)
+            d_lbl = arm_labels.get(did, did)
             if has_l1 and overlap_win.get("available"):
                 if not overlap_win.get("has_overlap"):
                     limitations.append(
@@ -995,6 +1158,8 @@ def run_joint_ambr_analysis(
             per_ds_results[did] = {
                 "dataset_id": did,
                 "label": d_lbl,
+                "l1_dataset_ids": list(arm_l1_dids),
+                "l2_dataset_ids": list(arm_l2_dids),
                 "scs_khz": ds_scs_khz,
                 "overlap_window": overlap_win,
                 "l1_full_range": l1_full_rng,
@@ -1153,16 +1318,16 @@ def run_joint_ambr_analysis(
                 f"检测到 v_audit_rows 存在 {session_audit_cnt} 条流控截断或结构异常行，联合分析产物已标记 coverage_status='partial'。"
             )
 
-        # 步骤 5：双数据集时按相同 AMBR 拉齐 A/B 两组细化对比
+        # 步骤 5：仅在真正 A/B 双臂拓扑下按相同 AMBR 拉齐 A/B 两组细化对比（SINGLE_COUPLED_L1_L2 走单臂耦合路径）
         ab_comparison: dict[str, Any] | None = None
-        is_ab_mode = len(dataset_ids) >= 2
+        is_ab_mode = len(active_arm_ids) >= 2
         if is_ab_mode:
-            did_a, did_b = dataset_ids[0], dataset_ids[1]
+            did_a, did_b = active_arm_ids[0], active_arm_ids[1]
             ab_comparison = compare_joint_ambr_ab(
                 per_ds_results[did_a],
                 per_ds_results[did_b],
-                label_a=labels.get(did_a, did_a),
-                label_b=labels.get(did_b, did_b),
+                label_a=arm_labels.get(did_a, did_a),
+                label_b=arm_labels.get(did_b, did_b),
             )
             ab_comparison["common_ambrs"] = _sort_ambr_keys(ab_comparison.get("common_ambrs") or [])
             ab_comparison["only_in_a"] = _sort_ambr_keys(ab_comparison.get("only_in_a") or [])
@@ -1170,8 +1335,8 @@ def run_joint_ambr_analysis(
             ab_comparison["common_ambr_count"] = len(ab_comparison["common_ambrs"])
             if not ab_comparison["common_ambrs"]:
                 limitations.append(
-                    f"两组数据集未找到相同 AMBR（{labels.get(did_a, did_a)} 独有: {ab_comparison['only_in_a']}；"
-                    f"{labels.get(did_b, did_b)} 独有: {ab_comparison['only_in_b']}），严禁跨不同用户强行拉齐。"
+                    f"两组数据集未找到相同 AMBR（{arm_labels.get(did_a, did_a)} 独有: {ab_comparison['only_in_a']}；"
+                    f"{arm_labels.get(did_b, did_b)} 独有: {ab_comparison['only_in_b']}），严禁跨不同用户强行拉齐。"
                 )
             for ak in ab_comparison["common_ambrs"]:
                 cmp_item = ab_comparison["per_ambr"][ak]
@@ -1180,7 +1345,7 @@ def run_joint_ambr_analysis(
                     env_confounder_warnings.append(ew_msg)
                     limitations.append(ew_msg)
 
-        # 步骤 3（O(D) 批处理）：仅对真正选中出图的 AMBR 执行单次数据集级 L2 时序批量扫描
+        # 步骤 3（O(D) 批处理）：仅对真正选中出图的 AMBR 执行单次逻辑臂级 L2 时序批量扫描
         selected_chart_ambrs: list[str] = []
         selected_chart_dids: list[str] = []
         if eff_focus != "feature_activation":
@@ -1190,9 +1355,9 @@ def run_joint_ambr_analysis(
                     t_set = {str(x).strip() for x in target_ambrs}
                     cand_chart_ambrs = [a for a in cand_chart_ambrs if a in t_set]
                 selected_chart_ambrs = cand_chart_ambrs[:max_ambr_charts]
-                selected_chart_dids = list(dataset_ids[:2])
+                selected_chart_dids = list(active_arm_ids[:2])
             else:
-                did0 = dataset_ids[0]
+                did0 = active_arm_ids[0]
                 cand_chart_ambrs = list(sel_ambrs_by_ds.get(did0) or [])
                 selected_chart_ambrs = cand_chart_ambrs[:max_ambr_charts]
                 selected_chart_dids = [did0]
@@ -1202,15 +1367,17 @@ def run_joint_ambr_analysis(
             for c_did in selected_chart_dids:
                 ds_sel_ambrs = sel_ambrs_by_ds.get(c_did) or []
                 c_ambrs_in_ds = [ak for ak in selected_chart_ambrs if ak in set(ds_sel_ambrs)]
+                c_l2_dids = (arm_by_id.get(c_did) or {}).get("l2_dids") or [c_did]
                 if c_ambrs_in_ds:
                     batched_l2 = extract_l2_537_batch_series(
                         con,
-                        c_did,
+                        c_l2_dids,
                         c_ambrs_in_ds,
                         l2_cols,
                         scs_khz=ds_scs_by_ds.get(c_did, session_scs_khz),
                         overlap_bounds_ms=overlap_bounds_by_ds.get(c_did),
                         cropped_ambrs=cropped_l2_ambrs_by_ds.get(c_did),
+                        file_idx_map=joint_file_idx_map,
                     )
                     per_ds_results[c_did]["l2_series_per_ambr"] = batched_l2
                     for ak in c_ambrs_in_ds:
@@ -1219,15 +1386,17 @@ def run_joint_ambr_analysis(
                 for ak in ds_sel_ambrs:
                     if ak not in selected_chart_set:
                         row_count += int((k_map.get(ak) or {}).get("valid_drb_rows") or 0)
-            for other_did in dataset_ids:
+            for other_did in active_arm_ids:
                 if other_did not in charted_dids_set:
                     k_map = (per_ds_results[other_did].get("l2_kpis") or {}).get("per_ambr") or {}
                     for ak in sel_ambrs_by_ds.get(other_did) or []:
                         row_count += int((k_map.get(ak) or {}).get("valid_drb_rows") or 0)
 
+        chart_file_map = resolve_chart_file_map(meta, file_idx_map=joint_file_idx_map)
+
         claims, claim_budget_applied, priority_ambrs = _emit_joint_claims(
-            dataset_ids=dataset_ids,
-            labels=labels,
+            dataset_ids=active_arm_ids,
+            labels=arm_labels,
             per_ds_results=per_ds_results,
             sel_ambrs_by_ds=sel_ambrs_by_ds,
             ab_comparison=ab_comparison,
@@ -1259,6 +1428,7 @@ def run_joint_ambr_analysis(
             dataset_labels=labels,
             drill_level=DrillLevel.SEGMENT,
             coverage_status=eff_cov,
+            file_map=chart_file_map,
         )
         spec.scs_khz = session_scs_khz
         pts_cnt = sum(len(s.data) for s in spec.series)
@@ -1298,7 +1468,16 @@ def run_joint_ambr_analysis(
     def _build_5_charts_for_ambr(ambr_key: str, ds_pair: list[str]) -> None:
         is_pair = len(ds_pair) >= 2
         tag_suffix = "ab" if is_pair else "single"
-        arm_desc = " vs ".join(labels.get(d, d) for d in ds_pair[:2])
+        arm_desc = " vs ".join(arm_labels.get(d, d) for d in ds_pair[:2])
+
+        def _s_entry(name: str, data: list[Any], role: str, prov: dict[str, Any] | None = None) -> dict[str, Any]:
+            ent: dict[str, Any] = {"name": name, "data": data or [], "role": role}
+            if isinstance(prov, dict):
+                if prov.get("csv_times"):
+                    ent["csv_times"] = prov["csv_times"]
+                if prov.get("pointers"):
+                    ent["pointers"] = prov["pointers"]
+            return ent
 
         # 1) 步骤 3 图1：L2 suRank & schRank
         facets_rank: list[dict[str, Any]] = []
@@ -1308,16 +1487,20 @@ def run_joint_ambr_analysis(
         facets_port: list[dict[str, Any]] = []
 
         for d_id in ds_pair[:2]:
-            d_lbl = labels.get(d_id, d_id)
+            d_lbl = arm_labels.get(d_id, d_id)
             ds_obj = per_ds_results[d_id]
             l2s = (ds_obj.get("l2_series_per_ambr") or {}).get(ambr_key) or {}
             l2_cells = [c for c in (l2s.get("cells") or []) if c]
             l2_rank_by_cell = l2s.get("rank_series_by_cell") or {}
             l2_mcs_by_cell = l2s.get("mcs_series_by_cell") or {}
+            l2_rank_by_cell_p = l2s.get("rank_series_by_cell_prov") or {}
+            l2_mcs_by_cell_p = l2s.get("mcs_series_by_cell_prov") or {}
             if len(l2_cells) > 1:
                 for ck in l2_cells[:4]:
                     rs_c = l2_rank_by_cell.get(ck) or {}
                     ms_c = l2_mcs_by_cell.get(ck) or {}
+                    rs_cp = l2_rank_by_cell_p.get(ck) or {}
+                    ms_cp = l2_mcs_by_cell_p.get(ck) or {}
                     f_lbl = f"{d_lbl} · 小区 {ck} · AMBR {ambr_key}"
                     s_sfx = f" ({d_lbl}/小区{ck})" if is_pair else f" (小区{ck})"
                     facets_rank.append(
@@ -1325,8 +1508,8 @@ def run_joint_ambr_analysis(
                             "facet_label": f_lbl,
                             "y_axis_name": f"Rank (小区{ck})",
                             "series": [
-                                {"name": f"suRank{s_sfx}", "data": rs_c.get("suRank") or [], "role": "normal"},
-                                {"name": f"schRank{s_sfx}", "data": rs_c.get("schRank") or [], "role": "normal"},
+                                _s_entry(f"suRank{s_sfx}", rs_c.get("suRank") or [], "normal", rs_cp.get("suRank")),
+                                _s_entry(f"schRank{s_sfx}", rs_c.get("schRank") or [], "normal", rs_cp.get("schRank")),
                             ],
                             "mark_lines": [],
                         }
@@ -1336,8 +1519,8 @@ def run_joint_ambr_analysis(
                             "facet_label": f_lbl,
                             "y_axis_name": f"MCS (小区{ck})",
                             "series": [
-                                {"name": f"cw0SuMcs{s_sfx}", "data": ms_c.get("cw0SuMcs") or [], "role": "normal"},
-                                {"name": f"tb0SchMcs{s_sfx}", "data": ms_c.get("tb0SchMcs") or [], "role": "normal"},
+                                _s_entry(f"cw0SuMcs{s_sfx}", ms_c.get("cw0SuMcs") or [], "normal", ms_cp.get("cw0SuMcs")),
+                                _s_entry(f"tb0SchMcs{s_sfx}", ms_c.get("tb0SchMcs") or [], "normal", ms_cp.get("tb0SchMcs")),
                             ],
                             "mark_lines": [],
                         }
@@ -1345,14 +1528,16 @@ def run_joint_ambr_analysis(
             else:
                 rs = l2s.get("rank_series") or {}
                 ms = l2s.get("mcs_series") or {}
+                rs_p = l2s.get("rank_series_prov") or {}
+                ms_p = l2s.get("mcs_series_prov") or {}
                 c_tag = f" · 小区 {l2_cells[0]}" if (len(l2_cells) == 1 and l2_cells[0] != "default_cell") else ""
                 facets_rank.append(
                     {
                         "facet_label": f"{d_lbl}{c_tag} · AMBR {ambr_key}",
                         "y_axis_name": f"Rank ({d_lbl})",
                         "series": [
-                            {"name": f"suRank ({d_lbl})" if is_pair else "suRank", "data": rs.get("suRank") or [], "role": "normal"},
-                            {"name": f"schRank ({d_lbl})" if is_pair else "schRank", "data": rs.get("schRank") or [], "role": "normal"},
+                            _s_entry(f"suRank ({d_lbl})" if is_pair else "suRank", rs.get("suRank") or [], "normal", rs_p.get("suRank")),
+                            _s_entry(f"schRank ({d_lbl})" if is_pair else "schRank", rs.get("schRank") or [], "normal", rs_p.get("schRank")),
                         ],
                         "mark_lines": [],
                     }
@@ -1362,8 +1547,8 @@ def run_joint_ambr_analysis(
                         "facet_label": f"{d_lbl}{c_tag} · AMBR {ambr_key}",
                         "y_axis_name": f"MCS ({d_lbl})",
                         "series": [
-                            {"name": f"cw0SuMcs ({d_lbl})" if is_pair else "cw0SuMcs", "data": ms.get("cw0SuMcs") or [], "role": "normal"},
-                            {"name": f"tb0SchMcs ({d_lbl})" if is_pair else "tb0SchMcs", "data": ms.get("tb0SchMcs") or [], "role": "normal"},
+                            _s_entry(f"cw0SuMcs ({d_lbl})" if is_pair else "cw0SuMcs", ms.get("cw0SuMcs") or [], "normal", ms_p.get("cw0SuMcs")),
+                            _s_entry(f"tb0SchMcs ({d_lbl})" if is_pair else "tb0SchMcs", ms.get("tb0SchMcs") or [], "normal", ms_p.get("tb0SchMcs")),
                         ],
                         "mark_lines": [],
                     }
@@ -1372,15 +1557,25 @@ def run_joint_ambr_analysis(
             l1_obj = (ds_obj.get("l1_per_ambr") or {}).get(ambr_key) or {}
             l1_cells = [c for c in (l1_obj.get("cells") or []) if c]
             l1_by_cell = l1_obj.get("series_by_cell") or {}
+            l1_by_cell_p = l1_obj.get("series_by_cell_prov") or {}
             bwp_by_cell = l1_obj.get("bwp_mark_lines_by_cell") or {}
             flag_name = (l1_obj.get("summary") or {}).get("feature_flag_field") or feature_flag_field
 
             max_rho_k = 2
             max_bf_k = 2
 
-            def _append_l1_facets(f_lbl: str, y_sfx: str, s_sfx: str, l1s_map: dict[str, Any], mls: list[dict[str, Any]]) -> None:
+            def _append_l1_facets(
+                f_lbl: str,
+                y_sfx: str,
+                s_sfx: str,
+                l1s_map: dict[str, Any],
+                mls: list[dict[str, Any]],
+                l1p_map: dict[str, Any] | None = None,
+            ) -> None:
                 nonlocal max_rho_k, max_bf_k
+                p_root = l1p_map or {}
                 rho_s = l1s_map.get("cheReliaRho_norm") or {}
+                rho_p = p_root.get("cheReliaRho_norm") or {}
                 rho_keys = [
                     k for k in sorted(rho_s.keys())
                     if k != "feature_flag" and (rho_s.get(k) or k in ("cheReliaRho[0]", "cheReliaRho[1]"))
@@ -1389,15 +1584,11 @@ def run_joint_ambr_analysis(
                     rho_keys = ["cheReliaRho[0]", "cheReliaRho[1]"]
                 max_rho_k = max(max_rho_k, len(rho_keys))
                 rho_list = [
-                    {
-                        "name": f"{rk.replace('/32767', '')}{s_sfx}",
-                        "data": rho_s.get(rk) or [],
-                        "role": "normal",
-                    }
+                    _s_entry(f"{rk.replace('/32767', '')}{s_sfx}", rho_s.get(rk) or [], "normal", rho_p.get(rk))
                     for rk in rho_keys
                 ]
                 if rho_s.get("feature_flag"):
-                    rho_list.append({"name": f"{flag_name}{s_sfx}", "data": rho_s["feature_flag"], "role": "flag_overlay"})
+                    rho_list.append(_s_entry(f"{flag_name}{s_sfx}", rho_s["feature_flag"], "flag_overlay", rho_p.get("feature_flag")))
                 facets_rho.append(
                     {
                         "facet_label": f_lbl,
@@ -1408,6 +1599,7 @@ def run_joint_ambr_analysis(
                 )
 
                 bf_s = l1s_map.get("instBfSinrGain") or {}
+                bf_p = p_root.get("instBfSinrGain") or {}
                 bf_keys = [
                     k for k in sorted(bf_s.keys())
                     if k != "feature_flag" and (bf_s.get(k) or k in ("instBfSinrGain[0]", "instBfSinrGain[1]"))
@@ -1416,15 +1608,11 @@ def run_joint_ambr_analysis(
                     bf_keys = ["instBfSinrGain[0]", "instBfSinrGain[1]"]
                 max_bf_k = max(max_bf_k, len(bf_keys))
                 bf_list = [
-                    {
-                        "name": f"{bk}{s_sfx}",
-                        "data": bf_s.get(bk) or [],
-                        "role": "normal",
-                    }
+                    _s_entry(f"{bk}{s_sfx}", bf_s.get(bk) or [], "normal", bf_p.get(bk))
                     for bk in bf_keys
                 ]
                 if bf_s.get("feature_flag"):
-                    bf_list.append({"name": f"{flag_name}{s_sfx}", "data": bf_s["feature_flag"], "role": "flag_overlay"})
+                    bf_list.append(_s_entry(f"{flag_name}{s_sfx}", bf_s["feature_flag"], "flag_overlay", bf_p.get("feature_flag")))
                 facets_bf.append(
                     {
                         "facet_label": f_lbl,
@@ -1435,16 +1623,18 @@ def run_joint_ambr_analysis(
                 )
 
                 pt_s = l1s_map.get("portFreqRsrpUser") or {}
+                pt_p = p_root.get("portFreqRsrpUser") or {}
                 pt_list = [
-                    {
-                        "name": f"portFreqRsrpUser[{i}]{s_sfx}",
-                        "data": pt_s.get(f"portFreqRsrpUser[{i}]") or [],
-                        "role": "normal",
-                    }
+                    _s_entry(
+                        f"portFreqRsrpUser[{i}]{s_sfx}",
+                        pt_s.get(f"portFreqRsrpUser[{i}]") or [],
+                        "normal",
+                        pt_p.get(f"portFreqRsrpUser[{i}]"),
+                    )
                     for i in range(4)
                 ]
                 if pt_s.get("feature_flag"):
-                    pt_list.append({"name": f"{flag_name}{s_sfx}", "data": pt_s["feature_flag"], "role": "flag_overlay"})
+                    pt_list.append(_s_entry(f"{flag_name}{s_sfx}", pt_s["feature_flag"], "flag_overlay", pt_p.get("feature_flag")))
                 facets_port.append(
                     {
                         "facet_label": f_lbl,
@@ -1464,6 +1654,7 @@ def run_joint_ambr_analysis(
                         f" ({d_lbl}/小区{ck})" if is_pair else f" (小区{ck})",
                         c_map,
                         c_mls,
+                        l1_by_cell_p.get(ck) or {},
                     )
             else:
                 l1s = l1_obj.get("series") or {}
@@ -1475,6 +1666,7 @@ def run_joint_ambr_analysis(
                     f" ({d_lbl})" if is_pair else "",
                     l1s,
                     bwp_mls,
+                    l1_obj.get("series_prov") or {},
                 )
 
         rho_rng = f"0..{max(1, max_rho_k - 1)}"
@@ -1581,8 +1773,8 @@ def run_joint_ambr_analysis(
 
     if eff_focus == "feature_activation":
         # V-42：专向生成全量 AMBR 特性生效比例柱状图（覆盖全部 AMBR，显式呈现非空生效比例、NULL 占比与无 SRS 匹配状态）
-        active_dids = dataset_ids[:2] if is_ab_mode else [dataset_ids[0]]
-        arm_lbls = [labels.get(d, d) for d in active_dids]
+        active_dids = active_arm_ids[:2] if is_ab_mode else [active_arm_ids[0]]
+        arm_lbls = [arm_labels.get(d, d) for d in active_dids]
         all_ambr_union: set[str] = set()
         for d in active_dids:
             all_ambr_union.update(((per_ds_results[d].get("ambr_mapping") or {}).get("ambrs") or {}).keys())
@@ -1699,9 +1891,9 @@ def run_joint_ambr_analysis(
             ]
     elif is_ab_mode and ab_comparison:
         for ak in selected_chart_ambrs:
-            _build_5_charts_for_ambr(ak, dataset_ids[:2])
+            _build_5_charts_for_ambr(ak, active_arm_ids[:2])
     else:
-        did0 = dataset_ids[0]
+        did0 = active_arm_ids[0]
         for ak in selected_chart_ambrs:
             _build_5_charts_for_ambr(ak, [did0])
 
@@ -1711,6 +1903,8 @@ def run_joint_ambr_analysis(
         compact_datasets[did] = {
             "dataset_id": did,
             "label": obj["label"],
+            "l1_dataset_ids": list(obj.get("l1_dataset_ids") or []),
+            "l2_dataset_ids": list(obj.get("l2_dataset_ids") or []),
             "scs_khz": obj.get("scs_khz", session_scs_khz),
             "overlap_window": obj.get("overlap_window") or {},
             "l1_full_range": obj.get("l1_full_range") or {},
@@ -1723,7 +1917,7 @@ def run_joint_ambr_analysis(
             "bwp_mark_counts": {ak: len(v.get("bwp_mark_lines") or []) for ak, v in (obj.get("l1_per_ambr") or {}).items()},
         }
 
-    primary_did = dataset_ids[0]
+    primary_did = active_arm_ids[0]
     primary_ov = (per_ds_results.get(primary_did) or {}).get("overlap_window") or {}
     primary_l1_rng = (per_ds_results.get(primary_did) or {}).get("l1_full_range") or {}
     primary_l2_rng = (per_ds_results.get(primary_did) or {}).get("l2_full_range") or {}
@@ -1744,10 +1938,15 @@ def run_joint_ambr_analysis(
             f"产出 {len(chart_artifacts)} 张标准时序对比图（含 BWP 切换/重配竖虚线）"
         )
     else:
-        did0 = dataset_ids[0]
+        did0 = active_arm_ids[0]
         n_ambr = int(((per_ds_results[did0].get("ambr_mapping") or {}).get("ambr_count")) or 0)
+        coupled_tag = (
+            "单臂双源耦合（SINGLE_COUPLED_L1_L2）"
+            if str(mount_topo.get("topology") or "") == "SINGLE_COUPLED_L1_L2"
+            else "单数据集"
+        )
         hl = (
-            f"已完成单数据集 L2 537 + L1 SRS 联合分析（步骤 1~4）："
+            f"已完成{coupled_tag} L2 537 + L1 SRS 联合分析（步骤 1~4）："
             f"识别 {n_ambr} 个 AMBR 用户，产出 {len(chart_artifacts)} 张标准时序图（含 BWP 切换/重配竖虚线）"
         )
 
@@ -1789,6 +1988,9 @@ def run_joint_ambr_analysis(
             "available": True,
             "focus_mode": eff_focus,
             "mode": "ab_aligned" if is_ab_mode else "single_dataset",
+            "mount_topology": str(mount_topo.get("topology") or "SINGLE"),
+            "coupled_l1_dataset_ids": list(mount_topo.get("l1_dataset_ids") or []),
+            "coupled_l2_dataset_ids": list(mount_topo.get("l2_dataset_ids") or []),
             "scs_khz": session_scs_khz,
             "premise": "对比测试中用户 AMBR 保持不变；单次测试内一个 AMBR 可能对应多个 CRNTI",
             "l2_filter": "schErrCode==0x0 AND schType==DRB",

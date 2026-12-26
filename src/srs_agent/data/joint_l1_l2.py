@@ -16,11 +16,34 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+from collections.abc import Sequence
 from typing import Any
 
 import duckdb
 
+from ..reporting.chart_provenance import (
+    PROVENANCE_COLS,
+    build_provenance_select_exprs,
+    downsample_xy_with_provenance,
+    extract_provenance_from_tuple,
+)
 from .header_norm import sql_ident
+from .l2_harq_exprs import build_l2_harq_agg_exprs
+
+
+def _ds_in_sql(dataset_id: str | Sequence[str]) -> str:
+    """将单个或一组 dataset_id 编译为 DuckDB WHERE 等值/IN 谓词（支持 SINGLE_COUPLED_L1_L2 跨数据集单臂关联）。"""
+    if isinstance(dataset_id, str):
+        lit = dataset_id.replace("'", "''")
+        return f"dataset_id = '{lit}'"
+    dids = [str(d).strip() for d in dataset_id if str(d or "").strip()]
+    if not dids:
+        return "FALSE"
+    if len(dids) == 1:
+        lit = dids[0].replace("'", "''")
+        return f"dataset_id = '{lit}'"
+    in_lits = ", ".join("'" + d.replace("'", "''") + "'" for d in dids)
+    return f"dataset_id IN ({in_lits})"
 
 _EPOCH_BASE_MS = 0  # 1970-01-01T00:00:00Z
 _WALL_EPOCH_MIN_MS = 100_000_000_000
@@ -219,18 +242,21 @@ def _overlap_sql_where(
 
 def compute_l1_l2_overlap_window(
     con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
+    dataset_id: str | Sequence[str],
     l1_cols: set[str],
     l2_cols: set[str],
     *,
     has_l1: bool = True,
     has_l2: bool = True,
     scs_khz: int = 30,
+    l1_dataset_ids: str | Sequence[str] | None = None,
+    l2_dataset_ids: str | Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """V-72 Decision 2: 计算单数据集 L1/L2 各自全量时间范围及严格交集窗 [max(L1_start, L2_start), min(L1_end, L2_end)]。"""
-    ds_lit = dataset_id.replace("'", "''")
+    """V-72 Decision 2: 计算单臂（同数据集或跨数据集 SINGLE_COUPLED_L1_L2）L1/L2 各自全量时间范围及严格交集窗。"""
+    l1_ds_cond = _ds_in_sql(l1_dataset_ids if l1_dataset_ids is not None else dataset_id)
+    l2_ds_cond = _ds_in_sql(l2_dataset_ids if l2_dataset_ids is not None else dataset_id)
 
-    def _query_layer_range(view_name: str, cols: set[str], enabled: bool) -> dict[str, Any]:
+    def _query_layer_range(view_name: str, cols: set[str], enabled: bool, ds_cond: str) -> dict[str, Any]:
         if not enabled or not cols:
             return {"available": False, "row_count": 0}
         date_c = _ci_col(cols, "uwDate", "date")
@@ -251,7 +277,7 @@ def compute_l1_l2_overlap_window(
                     MIN({tti_expr}) AS min_tti,
                     MAX({tti_expr}) AS max_tti
                 FROM {view_name}
-                WHERE dataset_id = '{ds_lit}' AND ({ms_expr}) IS NOT NULL
+                WHERE {ds_cond} AND ({ms_expr}) IS NOT NULL
             """
         else:
             sql = f"""
@@ -264,7 +290,7 @@ def compute_l1_l2_overlap_window(
                     MIN({tti_expr}) AS min_tti,
                     MAX({tti_expr}) AS max_tti
                 FROM {view_name}
-                WHERE dataset_id = '{ds_lit}'
+                WHERE {ds_cond}
             """
         try:
             row = con.execute(sql).fetchone()
@@ -295,8 +321,8 @@ def compute_l1_l2_overlap_window(
             "time_scale": scale,
         }
 
-    l1_rng = _query_layer_range("v_l1_srs_valid", l1_cols, has_l1)
-    l2_rng = _query_layer_range("v_l2_537_valid", l2_cols, has_l2)
+    l1_rng = _query_layer_range("v_l1_srs_valid", l1_cols, has_l1, l1_ds_cond)
+    l2_rng = _query_layer_range("v_l2_537_valid", l2_cols, has_l2, l2_ds_cond)
 
     overlap: dict[str, Any] = {
         "available": False,
@@ -410,7 +436,7 @@ def _stride_downsample(points: list[list[Any]], max_points: int) -> list[list[An
 
 def extract_ambr_crnti_mapping(
     con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
+    dataset_id: str | Sequence[str],
     l2_cols: set[str],
     *,
     scs_khz: int = 30,
@@ -425,7 +451,7 @@ def extract_ambr_crnti_mapping(
     tti_c = _ci_col(l2_cols, "tti", "uwTtiCnt1", "radio_slot")
     date_c = _ci_col(l2_cols, "uwDate", "date")
     time_c = _ci_col(l2_cols, "uwTime", "time", "timestamp")
-    ds_lit = dataset_id.replace("'", "''")
+    ds_cond = _ds_in_sql(dataset_id)
     drb_cond = _drb_valid_where_sql(l2_cols)
 
     aq = sql_ident(ambr_c)
@@ -448,7 +474,7 @@ def extract_ambr_crnti_mapping(
             COUNT(*) AS total_rows,
             SUM(CASE WHEN ({drb_cond}) THEN 1 ELSE 0 END) AS valid_drb_rows
         FROM v_l2_537_valid
-        WHERE dataset_id = '{ds_lit}'
+        WHERE {ds_cond}
           AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
           AND {cq} IS NOT NULL AND TRIM(CAST({cq} AS VARCHAR)) != ''
         GROUP BY ambr_key, crnti_key
@@ -532,7 +558,7 @@ def extract_ambr_crnti_mapping(
 
 def compute_l2_537_user_kpis(
     con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
+    dataset_id: str | Sequence[str],
     l2_cols: set[str],
     *,
     overlap_bounds_ms: tuple[int, int, str] | None = None,
@@ -541,7 +567,7 @@ def compute_l2_537_user_kpis(
     """步骤 2（V-72 双口径）：
     - 兼容口径（valid DRB, schErrCode==0x0 & schType==DRB）：保留 valid_drb_rows、spectral_efficiency、权值占比、SU/MU 占比及均值 Rank/MCS；
     - 全量 DRB 口径（all DRB, schType==DRB 不过滤 schErrCode）：新增 all_drb_rows、bler_pct、harq_nack_ratio_pct、
-      sch_err_ratio_pct、all_drb_mean_schRank、all_drb_mean_tb0SchMcs、all_drb_spectral_efficiency；
+      harq_dtx_or_invalid_cnt、sch_err_ratio_pct、all_drb_mean_schRank、all_drb_mean_tb0SchMcs、all_drb_spectral_efficiency；
     - 同步计算 per_crnti 细粒度拆分（含 suRank - schRank 剪刀差 mean_rank_gap 与 rank_scissors_flag）。
     """
     _ = scs_khz
@@ -561,9 +587,8 @@ def compute_l2_537_user_kpis(
     sum_c = _ci_col(l2_cols, "cw0SuMcs")
     shm_c = _ci_col(l2_cols, "tb0SchMcs", "dlMcs")
     bler_c = _ci_col(l2_cols, "bler", "dlBler", "tb0Bler", "ulBler", "ibler")
-    harq_c = _ci_col(l2_cols, "harqNackFlag", "tb0AckNack", "ackNack", "harqAckNack")
 
-    ds_lit = dataset_id.replace("'", "''")
+    ds_cond = _ds_in_sql(dataset_id)
     drb_valid_cond = _drb_valid_where_sql(l2_cols)
     drb_all_cond = _drb_all_where_sql(l2_cols)
     ov_where = _overlap_sql_where(l2_cols, overlap_bounds_ms)
@@ -647,13 +672,9 @@ def compute_l2_537_user_kpis(
         avg_bler_expr = "NULL"
         max_bler_expr = "NULL"
 
-    if harq_c:
-        hq = f"UPPER(TRIM(CAST({sql_ident(harq_c)} AS VARCHAR)))"
-        harq_nack_expr = f"SUM(CASE WHEN {hq} IN ('1', '1.0', 'NACK', 'TRUE') THEN 1 ELSE 0 END)"
-        harq_eval_expr = f"SUM(CASE WHEN {hq} IN ('0', '0.0', '1', '1.0', 'ACK', 'NACK', 'TRUE', 'FALSE') THEN 1 ELSE 0 END)"
-    else:
-        harq_nack_expr = "0"
-        harq_eval_expr = "0"
+    harq_nack_expr, harq_eval_expr, harq_dtx_invalid_expr, _harq_c, _harq_family = build_l2_harq_agg_exprs(
+        l2_cols, src_alias=None
+    )
 
     agg_select_tail = f"""
             {v_cnt} AS valid_drb_rows,
@@ -682,7 +703,8 @@ def compute_l2_537_user_kpis(
             {avg_bler_expr} AS raw_avg_bler,
             {max_bler_expr} AS raw_max_bler,
             {harq_nack_expr} AS harq_nack_cnt,
-            {harq_eval_expr} AS harq_eval_cnt
+            {harq_eval_expr} AS harq_eval_cnt,
+            {harq_dtx_invalid_expr} AS harq_dtx_or_invalid_cnt
     """
 
     def _unpack_kpi_row(offset: int, r: tuple[Any, ...]) -> dict[str, Any]:
@@ -720,6 +742,7 @@ def compute_l2_537_user_kpis(
         raw_max_bler = float(r[offset + 24]) if r[offset + 24] is not None else None
         nack_cnt = int(r[offset + 25] or 0)
         eval_cnt = int(r[offset + 26] or 0)
+        dtx_invalid_cnt = int(r[offset + 27] or 0)
         harq_nack_pct = round(nack_cnt / eval_cnt * 100.0, 2) if eval_cnt > 0 else None
 
         if raw_avg_bler is not None:
@@ -743,6 +766,7 @@ def compute_l2_537_user_kpis(
             "harq_nack_ratio_pct": harq_nack_pct,
             "harq_nack_cnt": nack_cnt,
             "harq_eval_cnt": eval_cnt,
+            "harq_dtx_or_invalid_cnt": dtx_invalid_cnt,
             "total_tb_bytes": round(tb_b, 2) if tb_b is not None else None,
             "total_alloc_rb": round(rb_n, 2) if rb_n is not None else None,
             "spectral_efficiency": se,
@@ -786,7 +810,7 @@ def compute_l2_537_user_kpis(
                     TRIM(CAST({aq} AS VARCHAR)) AS __joint_ambr_key,
                     NULLIF(TRIM(CAST({cq} AS VARCHAR)), '') AS __joint_crnti_key
                 FROM v_l2_537_valid
-                WHERE dataset_id = '{ds_lit}'
+                WHERE {ds_cond}
                   AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
                   AND ({drb_all_cond})
                   AND ({ov_where})
@@ -820,7 +844,7 @@ def compute_l2_537_user_kpis(
                 TRIM(CAST({aq} AS VARCHAR)) AS ambr_key,
                 {agg_select_tail}
             FROM v_l2_537_valid
-            WHERE dataset_id = '{ds_lit}'
+            WHERE {ds_cond}
               AND {aq} IS NOT NULL AND TRIM(CAST({aq} AS VARCHAR)) != ''
               AND ({drb_all_cond})
               AND ({ov_where})
@@ -859,6 +883,24 @@ def _sort_and_downsample(points: list[list[Any]], max_points: int) -> list[list[
     return _stride_downsample(pts_sorted, max_points)
 
 
+def _sort_and_downsample_with_prov(
+    points: list[list[Any]],
+    csv_times: list[Any],
+    pointers: list[Any],
+    max_points: int,
+) -> tuple[list[list[Any]], dict[str, list[Any]]]:
+    if not points:
+        return [], {"csv_times": [], "pointers": []}
+    n = len(points)
+    order = sorted(range(n), key=lambda i: points[i][0])
+    xs = [points[i][0] for i in order]
+    ys = [float(points[i][1]) for i in order]
+    cts = [csv_times[i] for i in order] if len(csv_times) == n else None
+    ptrs = [pointers[i] for i in order] if len(pointers) == n else None
+    xs_ds, ys_ds, cts_ds, ptrs_ds = downsample_xy_with_provenance(xs, ys, cts, ptrs, max_points=max_points)
+    return [[x, y] for x, y in zip(xs_ds, ys_ds)], {"csv_times": cts_ds, "pointers": ptrs_ds}
+
+
 def _l2_series_select_exprs(l2_cols: set[str]) -> str:
     tti_c = _ci_col(l2_cols, "tti", "uwTtiCnt1", "radio_slot")
     date_c = _ci_col(l2_cols, "uwDate", "date")
@@ -881,6 +923,7 @@ def _l2_series_select_exprs(l2_cols: set[str]) -> str:
     shr_expr = f"TRY_CAST({sql_ident(shr_c)} AS DOUBLE)" if shr_c else "NULL"
     sum_expr = f"TRY_CAST({sql_ident(sum_c)} AS DOUBLE)" if sum_c else "NULL"
     shm_expr = f"TRY_CAST({sql_ident(shm_c)} AS DOUBLE)" if shm_c else "NULL"
+    prov_exprs = ", ".join(build_provenance_select_exprs(l2_cols))
 
     return f"""
             {tti_expr} AS tti_ord,
@@ -892,7 +935,8 @@ def _l2_series_select_exprs(l2_cols: set[str]) -> str:
             {shm_expr} AS tb0_sch_mcs,
             {cell_expr} AS cell_k,
             {ts_ms_expr} AS ts_ms,
-            {wall_hms_expr} AS wall_hms
+            {wall_hms_expr} AS wall_hms,
+            {prov_exprs}
     """
 
 
@@ -901,7 +945,9 @@ def _build_l2_series_from_rows(
     *,
     scs_khz: int = 30,
     max_points: int = 4000,
+    file_idx_map: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    fidx_map: dict[str, int] = file_idx_map if file_idx_map is not None else {}
     parsed_rows: list[tuple[int, str, str, int, Any]] = []
     for idx_r, r in enumerate(rows):
         ts_raw = r[8]
@@ -918,85 +964,103 @@ def _build_l2_series_from_rows(
     parsed_rows = _filter_epoch_consistency(parsed_rows)
     parsed_rows.sort(key=lambda item: (item[0], item[3]))
 
-    su_rank_pts: list[list[Any]] = []
-    sch_rank_pts: list[list[Any]] = []
-    su_mcs_pts: list[list[Any]] = []
-    sch_mcs_pts: list[list[Any]] = []
-    by_cell_rank: dict[str, dict[str, list[list[Any]]]] = {}
-    by_cell_mcs: dict[str, dict[str, list[list[Any]]]] = {}
+    def _new_bucket() -> dict[str, tuple[list[list[Any]], list[Any], list[Any]]]:
+        return {
+            "suRank": ([], [], []),
+            "schRank": ([], [], []),
+            "cw0SuMcs": ([], [], []),
+            "tb0SchMcs": ([], [], []),
+        }
+
+    g_bkt = _new_bucket()
+    by_cell: dict[str, dict[str, tuple[list[list[Any]], list[Any], list[Any]]]] = {}
     time_bounds: list[str] = []
+    prov_end = 10 + len(PROVENANCE_COLS)
 
     for x_ms, hms, cell_k, _, r in parsed_rows:
         if not time_bounds:
             time_bounds = [hms, hms]
         else:
             time_bounds[1] = hms
-        c_rk = by_cell_rank.setdefault(cell_k, {"suRank": [], "schRank": []})
-        c_mc = by_cell_mcs.setdefault(cell_k, {"cw0SuMcs": [], "tb0SchMcs": []})
-        if r[3] is not None:
-            pt = [x_ms, round(float(r[3]), 4)]
-            su_rank_pts.append(pt)
-            c_rk["suRank"].append(pt)
-        if r[4] is not None:
-            pt = [x_ms, round(float(r[4]), 4)]
-            sch_rank_pts.append(pt)
-            c_rk["schRank"].append(pt)
-        if r[5] is not None:
-            pt = [x_ms, round(float(r[5]), 4)]
-            su_mcs_pts.append(pt)
-            c_mc["cw0SuMcs"].append(pt)
-        if r[6] is not None:
-            pt = [x_ms, round(float(r[6]), 4)]
-            sch_mcs_pts.append(pt)
-            c_mc["tb0SchMcs"].append(pt)
+        c_bkt = by_cell.setdefault(cell_k, _new_bucket())
+        ct, ptr = (
+            extract_provenance_from_tuple(r[10:prov_end], fidx_map)
+            if len(r) >= prov_end
+            else (None, None)
+        )
+        for col_idx, k_name in ((3, "suRank"), (4, "schRank"), (5, "cw0SuMcs"), (6, "tb0SchMcs")):
+            if r[col_idx] is not None:
+                pt = [x_ms, round(float(r[col_idx]), 4)]
+                for bkt in (g_bkt, c_bkt):
+                    pts_l, cts_l, ptrs_l = bkt[k_name]
+                    pts_l.append(pt)
+                    cts_l.append(ct)
+                    ptrs_l.append(ptr)
 
-    cells_sorted = sorted(by_cell_rank.keys())
+    cells_sorted = sorted(by_cell.keys())
+    g_rank_s: dict[str, list[list[Any]]] = {}
+    g_rank_p: dict[str, dict[str, list[Any]]] = {}
+    for k_name in ("suRank", "schRank"):
+        pts_d, prov_d = _sort_and_downsample_with_prov(*g_bkt[k_name], max_points)
+        g_rank_s[k_name] = pts_d
+        g_rank_p[k_name] = prov_d
+    g_mcs_s: dict[str, list[list[Any]]] = {}
+    g_mcs_p: dict[str, dict[str, list[Any]]] = {}
+    for k_name in ("cw0SuMcs", "tb0SchMcs"):
+        pts_d, prov_d = _sort_and_downsample_with_prov(*g_bkt[k_name], max_points)
+        g_mcs_s[k_name] = pts_d
+        g_mcs_p[k_name] = prov_d
+
+    rank_by_cell: dict[str, dict[str, list[list[Any]]]] = {}
+    rank_by_cell_p: dict[str, dict[str, dict[str, list[Any]]]] = {}
+    mcs_by_cell: dict[str, dict[str, list[list[Any]]]] = {}
+    mcs_by_cell_p: dict[str, dict[str, dict[str, list[Any]]]] = {}
+    for ck in cells_sorted:
+        rank_by_cell[ck], rank_by_cell_p[ck] = {}, {}
+        for k_name in ("suRank", "schRank"):
+            pts_d, prov_d = _sort_and_downsample_with_prov(*by_cell[ck][k_name], max_points)
+            rank_by_cell[ck][k_name] = pts_d
+            rank_by_cell_p[ck][k_name] = prov_d
+        mcs_by_cell[ck], mcs_by_cell_p[ck] = {}, {}
+        for k_name in ("cw0SuMcs", "tb0SchMcs"):
+            pts_d, prov_d = _sort_and_downsample_with_prov(*by_cell[ck][k_name], max_points)
+            mcs_by_cell[ck][k_name] = pts_d
+            mcs_by_cell_p[ck][k_name] = prov_d
+
     return {
         "available": True,
         "sample_count": len(parsed_rows),
         "time_bounds": time_bounds,
         "cells": cells_sorted,
-        "rank_series": {
-            "suRank": _sort_and_downsample(su_rank_pts, max_points),
-            "schRank": _sort_and_downsample(sch_rank_pts, max_points),
-        },
-        "mcs_series": {
-            "cw0SuMcs": _sort_and_downsample(su_mcs_pts, max_points),
-            "tb0SchMcs": _sort_and_downsample(sch_mcs_pts, max_points),
-        },
-        "rank_series_by_cell": {
-            ck: {
-                "suRank": _sort_and_downsample(by_cell_rank[ck]["suRank"], max_points),
-                "schRank": _sort_and_downsample(by_cell_rank[ck]["schRank"], max_points),
-            }
-            for ck in cells_sorted
-        },
-        "mcs_series_by_cell": {
-            ck: {
-                "cw0SuMcs": _sort_and_downsample(by_cell_mcs[ck]["cw0SuMcs"], max_points),
-                "tb0SchMcs": _sort_and_downsample(by_cell_mcs[ck]["tb0SchMcs"], max_points),
-            }
-            for ck in cells_sorted
-        },
+        "rank_series": g_rank_s,
+        "mcs_series": g_mcs_s,
+        "rank_series_by_cell": rank_by_cell,
+        "mcs_series_by_cell": mcs_by_cell,
+        "rank_series_prov": g_rank_p,
+        "mcs_series_prov": g_mcs_p,
+        "rank_series_by_cell_prov": rank_by_cell_p,
+        "mcs_series_by_cell_prov": mcs_by_cell_p,
+        "file_idx_map": dict(fidx_map),
     }
 
 
 def extract_l2_537_user_series(
     con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
+    dataset_id: str | Sequence[str],
     ambr: str,
     l2_cols: set[str],
     *,
     scs_khz: int = 30,
     max_points: int = 4000,
     overlap_bounds_ms: tuple[int, int, str] | None = None,
+    file_idx_map: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """步骤 3：按时间/tti 升序提取指定 AMBR 的有效 DRB 时序数据（图1: suRank/schRank；图2: cw0SuMcs/tb0SchMcs），并支持按小区区分与严格交集裁切。"""
     ambr_c = _ci_col(l2_cols, "ambr", "ueAmbr", "dlAmbr")
     if not ambr_c:
         return {"available": False, "cells": [], "rank_series": {}, "mcs_series": {}, "rank_series_by_cell": {}, "mcs_series_by_cell": {}}
 
-    ds_lit = dataset_id.replace("'", "''")
+    ds_cond = _ds_in_sql(dataset_id)
     ambr_lit = str(ambr).strip().replace("'", "''")
     drb_cond = _drb_valid_where_sql(l2_cols)
     ov_where = _overlap_sql_where(l2_cols, overlap_bounds_ms)
@@ -1007,19 +1071,19 @@ def extract_l2_537_user_series(
         SELECT
             {_l2_series_select_exprs(l2_cols)}
         FROM v_l2_537_valid
-        WHERE dataset_id = '{ds_lit}'
+        WHERE {ds_cond}
           AND TRIM(CAST({aq} AS VARCHAR)) = '{ambr_lit}'
           AND ({drb_cond})
           AND ({ov_where})
         ORDER BY tti_ord ASC, file_row_id ASC
         """
     ).fetchall()
-    return _build_l2_series_from_rows(rows, scs_khz=scs_khz, max_points=max_points)
+    return _build_l2_series_from_rows(rows, scs_khz=scs_khz, max_points=max_points, file_idx_map=file_idx_map)
 
 
 def extract_l2_537_batch_series(
     con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
+    dataset_id: str | Sequence[str],
     ambr_list: list[str],
     l2_cols: set[str],
     *,
@@ -1027,6 +1091,7 @@ def extract_l2_537_batch_series(
     max_points: int = 4000,
     overlap_bounds_ms: tuple[int, int, str] | None = None,
     cropped_ambrs: set[str] | None = None,
+    file_idx_map: dict[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """步骤 3（O(D) 批处理版）：单次 SQL 扫描批量提取指定出图 AMBR 集合的 L2 537 时序数据，
     支持同数据集内混合交集窗裁切（有 L1 匹配的 AMBR 严格裁切，无 L1 匹配的纯 L2 AMBR 保留全量）。"""
@@ -1045,7 +1110,7 @@ def extract_l2_537_batch_series(
         }
         return {ak: dict(empty_obj) for ak in clean_ambrs}
 
-    ds_lit = dataset_id.replace("'", "''")
+    ds_cond = _ds_in_sql(dataset_id)
     drb_cond = _drb_valid_where_sql(l2_cols)
     ov_where = _overlap_sql_where(l2_cols, overlap_bounds_ms)
     aq = sql_ident(ambr_c)
@@ -1071,7 +1136,7 @@ def extract_l2_537_batch_series(
             {_l2_series_select_exprs(l2_cols)},
             TRIM(CAST({aq} AS VARCHAR)) AS ambr_key
         FROM v_l2_537_valid
-        WHERE dataset_id = '{ds_lit}'
+        WHERE {ds_cond}
           AND TRIM(CAST({aq} AS VARCHAR)) IN ({ambr_in_sql})
           AND ({drb_cond})
           AND ({ov_clause})
@@ -1081,13 +1146,16 @@ def extract_l2_537_batch_series(
 
     rows_by_ambr: dict[str, list[tuple[Any, ...]]] = {ak: [] for ak in clean_ambrs}
     for r in rows:
-        ak = str(r[10])
+        ak = str(r[-1])
         bucket = rows_by_ambr.get(ak)
         if bucket is not None:
-            bucket.append(r[:10])
+            bucket.append(r[:-1])
 
+    fidx_map = file_idx_map if file_idx_map is not None else {}
     return {
-        ak: _build_l2_series_from_rows(rows_by_ambr[ak], scs_khz=scs_khz, max_points=max_points)
+        ak: _build_l2_series_from_rows(
+            rows_by_ambr[ak], scs_khz=scs_khz, max_points=max_points, file_idx_map=fidx_map
+        )
         for ak in clean_ambrs
     }
 
@@ -1203,6 +1271,7 @@ def _build_l1_srs_select_sql(
     else:
         cell_expr = "'default_cell'"
 
+    prov_exprs = ", ".join(build_provenance_select_exprs(l1_cols))
     select_sql = f"""
             TRIM(CAST({cq} AS VARCHAR)) AS crnti_v,
             radio_slot,
@@ -1230,7 +1299,8 @@ def _build_l1_srs_select_sql(
             {_num(bf_cs[2])} AS bf2,
             {_num(bf_cs[3])} AS bf3,
             {_num(ts_ms_c)} AS ts_ms,
-            {_str(wall_hms_c)} AS wall_hms
+            {_str(wall_hms_c)} AS wall_hms,
+            {prov_exprs}
     """
     return select_sql, flag_c
 
@@ -1248,7 +1318,9 @@ def _aggregate_l1_rows_for_ambr(
     max_points: int = 4000,
     cov_status: str = "complete",
     build_series: bool = True,
+    file_idx_map: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    fidx_map: dict[str, int] = file_idx_map if file_idx_map is not None else {}
     crnti_entries = ambr_entry.get("crntis") or []
     crnti_list = [str(c["crnti"]) for c in crnti_entries]
 
@@ -1335,11 +1407,14 @@ def _aggregate_l1_rows_for_ambr(
     flag_null = 0
     dtx_excl = 0
 
-    # 全局与分小区时序点容器
-    rho_pts: list[list[list[Any]]] = [[], [], [], []]
-    bf_pts: list[list[list[Any]]] = [[], [], [], []]
-    port_pts: list[list[list[Any]]] = [[], [], [], []]
-    flag_pts: list[list[Any]] = []
+    # 全局与分小区时序点容器（每条序列同步维护 (pts, csv_times, pointers) 三元组）
+    def _new_triple() -> tuple[list[list[Any]], list[Any], list[Any]]:
+        return ([], [], [])
+
+    rho_pts = [_new_triple() for _ in range(4)]
+    bf_pts = [_new_triple() for _ in range(4)]
+    port_pts = [_new_triple() for _ in range(4)]
+    flag_pts = _new_triple()
 
     cell_buckets: dict[str, dict[str, Any]] = {}
 
@@ -1347,10 +1422,10 @@ def _aggregate_l1_rows_for_ambr(
         b = cell_buckets.get(cell_k)
         if b is None:
             b = {
-                "rhos": [[], [], [], []],
-                "bfs": [[], [], [], []],
-                "ports": [[], [], [], []],
-                "flag": [],
+                "rhos": [_new_triple() for _ in range(4)],
+                "bfs": [_new_triple() for _ in range(4)],
+                "ports": [_new_triple() for _ in range(4)],
+                "flag": _new_triple(),
                 "bwp_marks": [],
                 "seen_marks": set(),
             }
@@ -1364,6 +1439,8 @@ def _aggregate_l1_rows_for_ambr(
     bwp_switch_cnt = 0
     bwp_reconfig_cnt = 0
     matched_rows = 0
+    prov_start = 27
+    prov_end = prov_start + len(PROVENANCE_COLS)
 
     for x_ms, hms, cell_k, _, r in parsed_l1:
         ck = str(r[0])
@@ -1371,6 +1448,11 @@ def _aggregate_l1_rows_for_ambr(
         ub = _crnti_bucket(ck)
         matched_rows += 1
         ub["matched_srs_rows"] += 1
+        ct, ptr = (
+            extract_provenance_from_tuple(r[prov_start:prov_end], fidx_map)
+            if len(r) >= prov_end
+            else (None, None)
+        )
 
         # 1) 按 (cell_k, crnti) 独立检测 bwpId 切换与 bwpReConfigFlag==1 竖虚线，杜绝跨小区误判
         bwp_v = int(round(float(r[4]))) if r[4] is not None else None
@@ -1437,8 +1519,10 @@ def _aggregate_l1_rows_for_ambr(
 
         if flag_c and r[7] is not None:
             fpt = [x_ms, round(float(r[7]), 3)]
-            flag_pts.append(fpt)
-            cb["flag"].append(fpt)
+            for tr in (flag_pts, cb["flag"]):
+                tr[0].append(fpt)
+                tr[1].append(ct)
+                tr[2].append(ptr)
 
         # 3) 4.1 核心均值统计（usrRsrp, preSinr, srsUeNiDb）
         if r[8] is not None:
@@ -1463,8 +1547,10 @@ def _aggregate_l1_rows_for_ambr(
                 if s_idx == 0:
                     ub["rho0"].append(v_norm)
                 pt = [x_ms, v_norm]
-                rho_pts[s_idx].append(pt)
-                cb["rhos"][s_idx].append(pt)
+                for tr in (rho_pts[s_idx], cb["rhos"][s_idx]):
+                    tr[0].append(pt)
+                    tr[1].append(ct)
+                    tr[2].append(ptr)
 
         # 5) 4.3 instBfSinrGain[0..3]
         for s_idx, raw_bf in ((0, r[13]), (1, r[14]), (2, r[23]), (3, r[24])):
@@ -1474,8 +1560,10 @@ def _aggregate_l1_rows_for_ambr(
                 if s_idx == 0:
                     ub["bf0"].append(g_v)
                 pt = [x_ms, g_v]
-                bf_pts[s_idx].append(pt)
-                cb["bfs"][s_idx].append(pt)
+                for tr in (bf_pts[s_idx], cb["bfs"][s_idx]):
+                    tr[0].append(pt)
+                    tr[1].append(ct)
+                    tr[2].append(ptr)
 
         # 6) 4.4 portFreqRsrpUser[0..3]
         for p_idx in range(4):
@@ -1484,8 +1572,10 @@ def _aggregate_l1_rows_for_ambr(
                 fp = round(float(pv), 4)
                 port_vals[p_idx].append(fp)
                 pt = [x_ms, fp]
-                port_pts[p_idx].append(pt)
-                cb["ports"][p_idx].append(pt)
+                for tr in (port_pts[p_idx], cb["ports"][p_idx]):
+                    tr[0].append(pt)
+                    tr[1].append(ct)
+                    tr[2].append(ptr)
 
     def _mean(arr: list[float]) -> float | None:
         return round(sum(arr) / len(arr), 4) if arr else None
@@ -1621,43 +1711,79 @@ def _aggregate_l1_rows_for_ambr(
             "series_by_cell": {},
         }
 
-    flag_ds = _sort_and_downsample(flag_pts, max_points) if flag_pts else []
+    def _ds_triple(tr: tuple[list[list[Any]], list[Any], list[Any]]) -> tuple[list[list[Any]], dict[str, list[Any]]]:
+        return _sort_and_downsample_with_prov(tr[0], tr[1], tr[2], max_points)
+
+    flag_ds, flag_prov = _ds_triple(flag_pts) if flag_pts[0] else ([], {"csv_times": [], "pointers": []})
     series_by_cell: dict[str, Any] = {}
+    series_by_cell_prov: dict[str, Any] = {}
     for cell_k in cells_sorted:
         cb = cell_buckets[cell_k]
-        c_flag_ds = _sort_and_downsample(cb["flag"], max_points) if cb["flag"] else []
-        c_rho_map: dict[str, Any] = {
-            f"cheReliaRho[{i}]": _sort_and_downsample(cb["rhos"][i], max_points)
-            for i in range(rho_active_k)
-        }
+        c_flag_ds, c_flag_prov = _ds_triple(cb["flag"]) if cb["flag"][0] else ([], {"csv_times": [], "pointers": []})
+        c_rho_map: dict[str, Any] = {}
+        c_rho_prov: dict[str, Any] = {}
+        for i in range(rho_active_k):
+            pts_d, prov_d = _ds_triple(cb["rhos"][i])
+            c_rho_map[f"cheReliaRho[{i}]"] = pts_d
+            c_rho_prov[f"cheReliaRho[{i}]"] = prov_d
         c_rho_map["feature_flag"] = c_flag_ds
-        c_bf_map: dict[str, Any] = {
-            f"instBfSinrGain[{i}]": _sort_and_downsample(cb["bfs"][i], max_points)
-            for i in range(bf_active_k)
-        }
+        c_rho_prov["feature_flag"] = c_flag_prov
+
+        c_bf_map: dict[str, Any] = {}
+        c_bf_prov: dict[str, Any] = {}
+        for i in range(bf_active_k):
+            pts_d, prov_d = _ds_triple(cb["bfs"][i])
+            c_bf_map[f"instBfSinrGain[{i}]"] = pts_d
+            c_bf_prov[f"instBfSinrGain[{i}]"] = prov_d
         c_bf_map["feature_flag"] = c_flag_ds
+        c_bf_prov["feature_flag"] = c_flag_prov
+
+        c_port_map: dict[str, Any] = {}
+        c_port_prov: dict[str, Any] = {}
+        for i in range(4):
+            pts_d, prov_d = _ds_triple(cb["ports"][i])
+            c_port_map[f"portFreqRsrpUser[{i}]"] = pts_d
+            c_port_prov[f"portFreqRsrpUser[{i}]"] = prov_d
+        c_port_map["feature_flag"] = c_flag_ds
+        c_port_prov["feature_flag"] = c_flag_prov
+
         series_by_cell[cell_k] = {
             "cheReliaRho_norm": c_rho_map,
             "instBfSinrGain": c_bf_map,
-            "portFreqRsrpUser": {
-                "portFreqRsrpUser[0]": _sort_and_downsample(cb["ports"][0], max_points),
-                "portFreqRsrpUser[1]": _sort_and_downsample(cb["ports"][1], max_points),
-                "portFreqRsrpUser[2]": _sort_and_downsample(cb["ports"][2], max_points),
-                "portFreqRsrpUser[3]": _sort_and_downsample(cb["ports"][3], max_points),
-                "feature_flag": c_flag_ds,
-            },
+            "portFreqRsrpUser": c_port_map,
+        }
+        series_by_cell_prov[cell_k] = {
+            "cheReliaRho_norm": c_rho_prov,
+            "instBfSinrGain": c_bf_prov,
+            "portFreqRsrpUser": c_port_prov,
         }
 
-    g_rho_map: dict[str, Any] = {
-        f"cheReliaRho[{i}]": _sort_and_downsample(rho_pts[i], max_points)
-        for i in range(rho_active_k)
-    }
+    g_rho_map: dict[str, Any] = {}
+    g_rho_prov: dict[str, Any] = {}
+    for i in range(rho_active_k):
+        pts_d, prov_d = _ds_triple(rho_pts[i])
+        g_rho_map[f"cheReliaRho[{i}]"] = pts_d
+        g_rho_prov[f"cheReliaRho[{i}]"] = prov_d
     g_rho_map["feature_flag"] = flag_ds
-    g_bf_map: dict[str, Any] = {
-        f"instBfSinrGain[{i}]": _sort_and_downsample(bf_pts[i], max_points)
-        for i in range(bf_active_k)
-    }
+    g_rho_prov["feature_flag"] = flag_prov
+
+    g_bf_map: dict[str, Any] = {}
+    g_bf_prov: dict[str, Any] = {}
+    for i in range(bf_active_k):
+        pts_d, prov_d = _ds_triple(bf_pts[i])
+        g_bf_map[f"instBfSinrGain[{i}]"] = pts_d
+        g_bf_prov[f"instBfSinrGain[{i}]"] = prov_d
     g_bf_map["feature_flag"] = flag_ds
+    g_bf_prov["feature_flag"] = flag_prov
+
+    g_port_map: dict[str, Any] = {}
+    g_port_prov: dict[str, Any] = {}
+    for i in range(4):
+        pts_d, prov_d = _ds_triple(port_pts[i])
+        g_port_map[f"portFreqRsrpUser[{i}]"] = pts_d
+        g_port_prov[f"portFreqRsrpUser[{i}]"] = prov_d
+    g_port_map["feature_flag"] = flag_ds
+    g_port_prov["feature_flag"] = flag_prov
 
     return {
         "available": True,
@@ -1668,21 +1794,22 @@ def _aggregate_l1_rows_for_ambr(
         "series": {
             "cheReliaRho_norm": g_rho_map,
             "instBfSinrGain": g_bf_map,
-            "portFreqRsrpUser": {
-                "portFreqRsrpUser[0]": _sort_and_downsample(port_pts[0], max_points),
-                "portFreqRsrpUser[1]": _sort_and_downsample(port_pts[1], max_points),
-                "portFreqRsrpUser[2]": _sort_and_downsample(port_pts[2], max_points),
-                "portFreqRsrpUser[3]": _sort_and_downsample(port_pts[3], max_points),
-                "feature_flag": flag_ds,
-            },
+            "portFreqRsrpUser": g_port_map,
         },
         "series_by_cell": series_by_cell,
+        "series_prov": {
+            "cheReliaRho_norm": g_rho_prov,
+            "instBfSinrGain": g_bf_prov,
+            "portFreqRsrpUser": g_port_prov,
+        },
+        "series_by_cell_prov": series_by_cell_prov,
+        "file_idx_map": dict(fidx_map),
     }
 
 
 def compute_l1_srs_user_summary_and_series(
     con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
+    dataset_id: str | Sequence[str],
     ambr_entry: dict[str, Any],
     l1_cols: set[str],
     *,
@@ -1693,6 +1820,7 @@ def compute_l1_srs_user_summary_and_series(
     scs_khz: int = 30,
     max_points: int = 4000,
     audit_cnt: int | None = None,
+    file_idx_map: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """步骤 4：根据 AMBR 对应的全部 CRNTI（及严格交集活跃时间段）统计 L1 SRS 汇总指标（含 per_crnti 拆分）
     与 3 组按小区区分、按墙钟升序对齐的纯散点时序数据，并按 (小区, CRNTI) 独立检测 bwpId 切换点或 bwpReConfigFlag==1。
@@ -1714,7 +1842,7 @@ def compute_l1_srs_user_summary_and_series(
             feature_flag_field,
         )
 
-    ds_lit = dataset_id.replace("'", "''")
+    ds_cond = _ds_in_sql(dataset_id)
     cq = sql_ident(crnti_c)
     crnti_in_sql = ", ".join("'" + c.replace("'", "''") + "'" for c in crnti_list)
     select_sql, flag_c = _build_l1_srs_select_sql(l1_cols, crnti_c, feature_flag_field)
@@ -1724,7 +1852,7 @@ def compute_l1_srs_user_summary_and_series(
         SELECT
             {select_sql}
         FROM v_l1_srs_valid
-        WHERE dataset_id = '{ds_lit}'
+        WHERE {ds_cond}
           AND TRIM(CAST({cq} AS VARCHAR)) IN ({crnti_in_sql})
         ORDER BY radio_slot ASC, file_row_id ASC
         """
@@ -1732,7 +1860,7 @@ def compute_l1_srs_user_summary_and_series(
 
     if audit_cnt is None:
         try:
-            eff_aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{ds_lit}'").fetchone()[0])
+            eff_aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE {ds_cond}").fetchone()[0])
         except Exception:
             eff_aud_cnt = 0
     else:
@@ -1751,12 +1879,13 @@ def compute_l1_srs_user_summary_and_series(
         max_points=max_points,
         cov_status=cov_status,
         build_series=True,
+        file_idx_map=file_idx_map,
     )
 
 
 def compute_l1_srs_batch_summary_and_series(
     con: duckdb.DuckDBPyConnection,
-    dataset_id: str,
+    dataset_id: str | Sequence[str],
     ambr_entries: dict[str, dict[str, Any]],
     l1_cols: set[str],
     *,
@@ -1769,6 +1898,7 @@ def compute_l1_srs_batch_summary_and_series(
     audit_cnt: int | None = None,
     build_series: bool = True,
     series_ambrs: set[str] | None = None,
+    file_idx_map: dict[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """步骤 4（O(D) 批处理版）：单次 SQL 扫描整份数据集的 L1 SRS 行，并在内存中按 AMBR 关联全部 CRNTI
     完成精确聚合与时序提取，消除 O(K*D) N+1 SQL 与重复 v_audit_rows 查询，数值口径与单 AMBR 入口 100% 一致。"""
@@ -1803,7 +1933,7 @@ def compute_l1_srs_batch_summary_and_series(
             for ak in ambr_entries
         }
 
-    ds_lit = dataset_id.replace("'", "''")
+    ds_cond = _ds_in_sql(dataset_id)
     cq = sql_ident(crnti_c)
     select_sql, flag_c = _build_l1_srs_select_sql(l1_cols, crnti_c, feature_flag_field)
 
@@ -1819,7 +1949,7 @@ def compute_l1_srs_batch_summary_and_series(
         SELECT
             {select_sql}
         FROM v_l1_srs_valid
-        WHERE dataset_id = '{ds_lit}'
+        WHERE {ds_cond}
           {crnti_where}
         ORDER BY radio_slot ASC, file_row_id ASC
         """
@@ -1827,7 +1957,7 @@ def compute_l1_srs_batch_summary_and_series(
 
     if audit_cnt is None:
         try:
-            eff_aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE dataset_id = '{ds_lit}'").fetchone()[0])
+            eff_aud_cnt = int(con.execute(f"SELECT COUNT(*) FROM v_audit_rows WHERE {ds_cond}").fetchone()[0])
         except Exception:
             eff_aud_cnt = 0
     else:
@@ -1840,6 +1970,7 @@ def compute_l1_srs_batch_summary_and_series(
         if ck in all_crntis_set:
             rows_by_crnti.setdefault(ck, []).append(r)
 
+    fidx_map = file_idx_map if file_idx_map is not None else {}
     results: dict[str, dict[str, Any]] = {}
     for ak, entry in ambr_entries.items():
         crnti_entries = entry.get("crntis") or []
@@ -1873,6 +2004,7 @@ def compute_l1_srs_batch_summary_and_series(
             max_points=max_points,
             cov_status=cov_status,
             build_series=want_series,
+            file_idx_map=fidx_map,
         )
     return results
 

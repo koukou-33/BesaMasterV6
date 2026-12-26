@@ -39,6 +39,18 @@ from ..schemas import (
     sanitize_json_value,
 )
 from .registry import ToolRuntime, compute_query_fingerprint, compute_semantic_fingerprint
+from .sql_ast_helpers import (
+    _AFTER_LABEL_RE,
+    _BEFORE_LABEL_RE,
+    _DELTA_PAIR_ENTITY_KEYS,
+    _ORDER_TIME_COL_HINTS,
+    _extract_row_entity_signature,
+    _resolve_ordered_pair,
+    build_coaxial_small_group_auto_deltas,
+    extract_where_entity_literals_from_sql,
+    merge_entity_whitelist_buckets,
+    redact_epoch_ms_in_text,
+)
 
 _UWTIME_GUARD_GUIDANCE: str = (
     "视图已预置后台连续数值轴 ts_epoch_ms、相对秒 ts_rel_sec 与原生整秒墙钟列 wall_time_hms ('HH:MM:SS')，"
@@ -260,7 +272,12 @@ _ENTITY_BUCKET_COL_MAP: dict[str, tuple[str, ...]] = {
     "bwpId": ("bwpid", "bwp_id", "bwp"),
     "symIdx": ("symidx", "sym_idx", "uesympos"),
     "ktcIdx": ("ktcidx", "ktc_idx", "ktctype", "combidx"),
-    "wall_time_hms": ("wall_time_hms", "uwtime", "wall_time", "start_time", "end_time", "switch_time", "jump_time"),
+    "wall_time_hms": (
+        "wall_time_hms", "uwtime", "wall_time", "start_time", "end_time",
+        "switch_time", "jump_time", "min_time", "max_time", "t_start", "t_end",
+        "min_wall", "max_wall", "min_wall_time", "max_wall_time",
+        "start_wall", "end_wall", "first_wall", "last_wall", "first_time", "last_time",
+    ),
     "frmNum": ("frmnum", "sfn", "frame_num"),
     "slot_in_frame": ("slot_in_frame",),
     "radio_slot": ("radio_slot", "slotid", "slotidx", "slot", "subfrmnum"),
@@ -485,6 +502,8 @@ def _extract_chinese_group_tag(row: dict[str, Any]) -> str:
         ("crnti", "CRNTI="),
         ("resourceId", "资源"),
         ("bwpId", "BWP "),
+        ("symIdx", "符号"),
+        ("ueSymPos", "符号"),
         ("rank_group", ""),
         ("group_label", ""),
         ("bucket", ""),
@@ -580,11 +599,16 @@ def extract_queried_entity_whitelist(
                 continue
             bname = col_to_bucket.get(str(ck).lower())
             if not bname:
-                # 兼容别名列如 start_wall_time / jump_sfn / top_crnti / uesympos / slot_in_frame
+                # 兼容别名列如 start_wall_time / min_wall / max_wall / t_start / t_end / jump_sfn / top_crnti / uesympos
                 ck_low = str(ck).lower()
                 if "crnti" in ck_low:
                     bname = "crnti"
-                elif "wall_time" in ck_low or "uwtime" in ck_low or ck_low.endswith("_hms"):
+                elif (
+                    "wall_time" in ck_low
+                    or "uwtime" in ck_low
+                    or ck_low.endswith(("_hms", "_wall", "_time"))
+                    or ck_low in ("min_wall", "max_wall", "min_time", "max_time", "t_start", "t_end")
+                ):
                     bname = "wall_time_hms"
                 elif "frmnum" in ck_low or "sfn" in ck_low:
                     bname = "frmNum"
@@ -607,6 +631,8 @@ def extract_queried_entity_whitelist(
             if bname == "wall_time_hms":
                 s_raw = str(raw_v).strip()
                 mh = _HMS_EXTRACT_RE.search(s_raw)
+                if not mh and str(ck).lower() not in ("wall_time_hms", "uwtime", "wall_time"):
+                    continue
                 val_norm: Any = mh.group(1) if mh else s_raw
             elif isinstance(raw_v, float) and raw_v.is_integer():
                 val_norm = int(raw_v)
@@ -635,52 +661,6 @@ def extract_queried_entity_whitelist(
     return buckets
 
 
-_BEFORE_LABEL_RE = re.compile(
-    r"(?:^|[\s_\-\[（(·])"
-    r"(?:before|pre|w_ref|ref|baseline|arm\s*a|a组|a臂|"
-    r"正常窗|正常基线窗|基线窗|正常|基线|"
-    r"劣化前|异常前|突变前|变点前|跳变前|t0\s*前|t0\s*之前|前段|前半|前窗|之前|阶段1|第1段)"
-    r"(?:$|[\s_\-\]）)·])",
-    re.IGNORECASE,
-)
-_AFTER_LABEL_RE = re.compile(
-    r"(?:^|[\s_\-\[（(·])"
-    r"(?:after|post|w_anom|anom|anomaly|arm\s*b|b组|b臂|"
-    r"异常窗|异常劣化窗|劣化窗|异常|劣化|"
-    r"劣化后|异常后|突变后|变点后|跳变后|t0\s*后|t0\s*之后|后段|后半|后窗|之后|阶段2|第2段)"
-    r"(?:$|[\s_\-\]）)·])",
-    re.IGNORECASE,
-)
-_ORDER_TIME_COL_HINTS: tuple[str, ...] = (
-    "min_ts", "start_ts", "first_ts", "ts_epoch_ms", "min_time", "start_time",
-    "first_time", "wall_time_hms", "min_wall_time", "min_sfn", "frmnum", "sfn",
-)
-
-_DELTA_PAIR_ENTITY_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("resourceId", ("resourceid", "res_id")),
-    ("cell_key", ("cell_key", "logiccellid", "cellid", "cell_id")),
-    ("crnti", ("crnti", "ue_crnti", "user_crnti")),
-    ("ambr", ("ambr", "ueambr", "dlambr")),
-    ("bwpId", ("bwpid", "bwp_id")),
-    ("ueSymPos", ("uesympos", "ue_sym_pos", "symidx", "sym_idx")),
-    ("slot_in_frame", ("slot_in_frame", "slotinframe")),
-)
-
-
-def _extract_row_entity_signature(row: dict[str, Any]) -> tuple[tuple[str, str], ...]:
-    """提取行内关键实体键签名 (resourceId / cell_key / crnti)，用于时间窗对比时严格限定同实体配对。"""
-    sig: list[tuple[str, str]] = []
-    row_ci = {str(rk).lower(): rv for rk, rv in row.items()}
-    for canon, aliases in _DELTA_PAIR_ENTITY_KEYS:
-        for al in aliases:
-            if al in row_ci and row_ci[al] is not None and str(row_ci[al]).strip():
-                v = row_ci[al]
-                sv = str(int(v)) if (isinstance(v, float) and v.is_integer()) else str(v).strip()
-                sig.append((canon, sv))
-                break
-    return tuple(sig)
-
-
 def _extract_row_order_label(row: dict[str, Any], idx: int) -> str:
     tw = _extract_time_window_val(row)
     if tw:
@@ -694,152 +674,25 @@ def _extract_row_order_label(row: dict[str, Any], idx: int) -> str:
     return f"组{idx + 1}"
 
 
-def _resolve_ordered_pair(
-    row_a: dict[str, Any],
-    lbl_a: str,
-    row_b: dict[str, Any],
-    lbl_b: str,
-) -> tuple[bool, bool]:
-    """返回 (is_ordered, should_swap)：
-    - 若两行存在明确时序/对照先后（before->after、Arm A->Arm B、或行内起始时间/SFN 递增），返回 (True, should_swap)；
-    - 若两行属于无向平行实体对比（如 101_1 小区 vs 302_2 小区），返回 (False, False)，严禁误用于 Pass 3a 方向反转否决！
-    """
-    a_is_before = bool(_BEFORE_LABEL_RE.search(lbl_a)) or lbl_a.strip().upper() == "A"
-    a_is_after = bool(_AFTER_LABEL_RE.search(lbl_a)) or lbl_a.strip().upper() == "B"
-    b_is_before = bool(_BEFORE_LABEL_RE.search(lbl_b)) or lbl_b.strip().upper() == "A"
-    b_is_after = bool(_AFTER_LABEL_RE.search(lbl_b)) or lbl_b.strip().upper() == "B"
-    if a_is_before and b_is_after and not a_is_after and not b_is_before:
-        return True, False
-    if a_is_after and b_is_before and not a_is_before and not b_is_after:
-        return True, True
-
-    # 兜底检查行内是否存在可比时间/SFN 起始列
-    for hint in _ORDER_TIME_COL_HINTS:
-        va_t = None
-        vb_t = None
-        for rk, rv in row_a.items():
-            if str(rk).lower() == hint and rv is not None:
-                va_t = rv
-                break
-        for rk, rv in row_b.items():
-            if str(rk).lower() == hint and rv is not None:
-                vb_t = rv
-                break
-        if va_t is not None and vb_t is not None and va_t != vb_t:
-            try:
-                if isinstance(va_t, (int, float)) and isinstance(vb_t, (int, float)):
-                    return True, float(va_t) > float(vb_t)
-                sa, sb = str(va_t).strip(), str(vb_t).strip()
-                if sa and sb and sa != sb:
-                    return True, sa > sb
-            except Exception:
-                pass
-    return False, False
-
-
 def build_small_group_auto_deltas(
     rows: list[dict[str, Any]],
     *,
     catalog: Any | None = None,
     max_group_rows: int = 12,
 ) -> list[dict[str, Any]]:
-    """小分组（2..12 行）同列成对差值自动预注册（Verifier 3.0 Pass 3）：
-    严格在同一数值指标列的不同分组行间计算 `b - a` 与 `|b - a|`（严禁跨列相减），
-    原列量纲为 `dBm` 时差值量纲自动转为 `dB`，`%` 转为 `pp`；
-    自动按 `before->after` / `Arm A->Arm B` / 行内时间戳正向定向，避免 SQL 字典序 `'after' < 'before'` 颠倒极性；
-    当结果同时包含实体键（resourceId/cell_key/crnti）与多时间窗标签时，严格仅在同实体行间计算有序差值。
-    """
-    if not isinstance(rows, list) or not (2 <= len(rows) <= max_group_rows):
-        return []
-    clean_rows = [r for r in rows if isinstance(r, dict)]
-    if len(clean_rows) < 2:
-        return []
-
+    """小分组（2..12 行）同轴同列成对差值自动预注册（委托给 `sql_ast_helpers.build_coaxial_small_group_auto_deltas`）。"""
     entity_cols_lower = {al.lower() for als in _ENTITY_BUCKET_COL_MAP.values() for al in als}
     skip_lower = _AUTO_CLAIM_SKIP_COLS_LOWER | entity_cols_lower | _SAMPLE_SIZE_COL_NAMES
-
-    row_labels = [_extract_row_order_label(r, idx) for idx, r in enumerate(clean_rows)]
-    row_display_labels = [
-        _extract_chinese_group_tag(r).strip("[] ") or row_labels[idx]
-        for idx, r in enumerate(clean_rows)
-    ]
-    row_tw_vals = [_extract_time_window_val(r) for r in clean_rows]
-    distinct_tw_vals = {tw.lower() for tw in row_tw_vals if tw}
-    row_entity_sigs = [_extract_row_entity_signature(r) for r in clean_rows]
-    enforce_same_entity = len(distinct_tw_vals) >= 2 and any(bool(es) for es in row_entity_sigs)
-
-    all_cols: list[str] = []
-    seen_c: set[str] = set()
-    for r in clean_rows:
-        for k in r.keys():
-            ks = str(k)
-            if ks not in seen_c:
-                seen_c.add(ks)
-                all_cols.append(ks)
-
-    deltas: list[dict[str, Any]] = []
-    for col_k in all_cols:
-        col_low = col_k.lower()
-        if col_low in skip_lower or col_low.endswith(("_cnt", "_count", "_id", "_idx")) or is_internal_time_align_col(col_k):
-            continue
-        col_vals: list[tuple[int, float]] = []
-        sample_raw: Any = None
-        for idx, r in enumerate(clean_rows):
-            v = r.get(col_k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                fv = float(v)
-                if fv == fv and abs(fv) < 1e15 and not is_internal_time_align_col(col_k, v):  # finite guard
-                    col_vals.append((idx, fv))
-                    if sample_raw is None:
-                        sample_raw = v
-        if len(col_vals) < 2:
-            continue
-
-        orig_unit = _infer_sql_column_unit(col_k, sample_raw, catalog=catalog)
-        if orig_unit.lower() == "dbm":
-            delta_unit = "dB"
-        elif orig_unit == "%":
-            delta_unit = "pp"
-        else:
-            delta_unit = orig_unit
-
-        for pos_a in range(len(col_vals)):
-            idx_a, va = col_vals[pos_a]
-            for pos_b in range(pos_a + 1, len(col_vals)):
-                idx_b, vb = col_vals[pos_b]
-                if enforce_same_entity:
-                    if row_entity_sigs[idx_a] != row_entity_sigs[idx_b]:
-                        continue
-                    if (
-                        row_tw_vals[idx_a] is not None
-                        and row_tw_vals[idx_b] is not None
-                        and row_tw_vals[idx_a].lower() == row_tw_vals[idx_b].lower()
-                    ):
-                        continue
-                is_ordered, should_swap = _resolve_ordered_pair(
-                    clean_rows[idx_a], row_labels[idx_a], clean_rows[idx_b], row_labels[idx_b]
-                )
-                if should_swap:
-                    idx_a_eff, va_eff, idx_b_eff, vb_eff = idx_b, vb, idx_a, va
-                else:
-                    idx_a_eff, va_eff, idx_b_eff, vb_eff = idx_a, va, idx_b, vb
-                signed = round(vb_eff - va_eff, 4)
-                abs_d = round(abs(vb_eff - va_eff), 4)
-                deltas.append(
-                    {
-                        "column": col_k,
-                        "group_a": row_display_labels[idx_a_eff],
-                        "group_b": row_display_labels[idx_b_eff],
-                        "val_a": round(va_eff, 4),
-                        "val_b": round(vb_eff, 4),
-                        "signed_delta": signed,
-                        "abs_delta": abs_d,
-                        "unit": delta_unit,
-                        "source_unit": orig_unit,
-                        "is_ordered_transition": is_ordered,
-                    }
-                )
-    return deltas
+    return build_coaxial_small_group_auto_deltas(
+        rows,
+        skip_lower=skip_lower,
+        is_internal_time_fn=is_internal_time_align_col,
+        infer_unit_fn=_infer_sql_column_unit,
+        extract_tw_fn=_extract_time_window_val,
+        extract_group_tag_fn=_extract_chinese_group_tag,
+        catalog=catalog,
+        max_group_rows=max_group_rows,
+    )
 
 
 class SqlColumnNotFoundError(ValueError):
@@ -1163,12 +1016,14 @@ def extract_sql_scope_from_ast(
 
     tag_parts: list[str] = []
     if where_expr:
-        tag_parts.append(f"WHERE({where_expr[:120]})")
+        clean_where_disp = redact_epoch_ms_in_text(where_expr)
+        tag_parts.append(f"WHERE({clean_where_disp[:120]})")
     if having_expr:
-        tag_parts.append(f"HAVING({having_expr[:120]})")
+        clean_having_disp = redact_epoch_ms_in_text(having_expr)
+        tag_parts.append(f"HAVING({clean_having_disp[:120]})")
     if limit_n is not None:
         tag_parts.append(f"LIMIT({limit_n})")
-    scope_tag = " | ".join(tag_parts)
+    scope_tag = redact_epoch_ms_in_text(" | ".join(tag_parts))
 
     return {
         "has_where": bool(where_expr),
@@ -2210,6 +2065,10 @@ def run_safe_sql_tool(
     )
 
     queried_entity_whitelist = extract_queried_entity_whitelist(rows)
+    if len(rows) > 0:
+        where_entities = extract_where_entity_literals_from_sql(plan.clean_sql)
+        if where_entities:
+            queried_entity_whitelist = merge_entity_whitelist_buckets(queried_entity_whitelist, where_entities)
     auto_derived_deltas = build_small_group_auto_deltas(sql_rows_for_summary, catalog=rt.catalog)
     if len(sql_rows_for_summary) == 1 and isinstance(sql_rows_for_summary[0], dict):
         row0 = sql_rows_for_summary[0]
@@ -2236,6 +2095,7 @@ def run_safe_sql_tool(
                         }
                     )
 
+    clean_scope_tag = redact_epoch_ms_in_text(scope_tag) if scope_tag else ""
     for i, row in enumerate(sql_rows_for_summary):
         if not isinstance(row, dict):
             continue
@@ -2257,8 +2117,9 @@ def run_safe_sql_tool(
             rval = round(fval, 4) if isinstance(val, float) else int(val)
             is_partial_ratio = bool(audit_row_cnt > 0 and _RATIO_COL_RE.search(col_k))
             zh_label = format_chinese_sql_claim_label(col_k, grp_lbl=grp_lbl, catalog=rt.catalog)
-            if is_scoped_filtered_query and scope_tag:
-                zh_label = f"{zh_label} [{scope_tag}]"
+            if is_scoped_filtered_query and clean_scope_tag:
+                zh_label = f"{zh_label} [{clean_scope_tag}]"
+            zh_label = redact_epoch_ms_in_text(zh_label)
             is_suspect_tainted = bool(
                 is_unfiltered_raw_query
                 and not (col_low.endswith("_cnt") or col_low.endswith("_count") or col_low in _SAMPLE_SIZE_COL_NAMES)
@@ -2284,8 +2145,8 @@ def run_safe_sql_tool(
             if has_pop_scope_fields:
                 cm_kwargs["population_scope"] = population_scope
                 cm_kwargs["scope_source_layer"] = scope_source_layer
-            if "notes" in cm_fields and scope_tag:
-                cm_kwargs["notes"] = f"sql_scope: {scope_tag}"
+            if "notes" in cm_fields and clean_scope_tag:
+                cm_kwargs["notes"] = f"sql_scope: {clean_scope_tag}"
             if "sql_scope" in cm_fields:
                 cm_kwargs["sql_scope"] = sql_scope
             claims[f"$.sql_rows[{i}].{col_k}"] = ClaimableMetric(**cm_kwargs)
@@ -2313,11 +2174,13 @@ def run_safe_sql_tool(
             f"检测到 v_audit_rows 存在 {audit_row_cnt} 条流控截断或结构异常行，比率/占比类衍生指标已自动标记 coverage_status='partial'。"
         )
 
-    hl = f"受控只读 SQL 返回 {len(rows)} 行" + (f" ({purpose})" if purpose else "")
-    if is_scoped_filtered_query and scope_tag:
-        hl = f"{hl} [作用域: {scope_tag}]"
+    clean_purpose = redact_epoch_ms_in_text(purpose) if purpose else ""
+    hl = f"受控只读 SQL 返回 {len(rows)} 行" + (f" ({clean_purpose})" if clean_purpose else "")
+    if is_scoped_filtered_query and clean_scope_tag:
+        hl = f"{hl} [作用域: {clean_scope_tag}]"
     if truncation_hint:
         hl = f"{truncation_hint} | {hl}"
+    hl = redact_epoch_ms_in_text(hl)
 
     summary_dict: dict[str, Any] = {
         "purpose": purpose,

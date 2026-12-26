@@ -12,6 +12,12 @@ from typing import Any
 import duckdb
 
 from ..cancel import OperationCancelledError, get_active_cancel_token
+from ..reporting.chart_provenance import (
+    PROVENANCE_COLS,
+    build_provenance_select_exprs,
+    extract_provenance_from_tuple,
+    resolve_chart_file_map,
+)
 from .header_norm import sql_ident
 
 
@@ -1472,11 +1478,12 @@ def extract_causal_coupling_series(
     date_expr = "CAST(uwDate AS VARCHAR)" if "uwDate" in avail_set else "NULL"
     time_expr = "CAST(uwTime AS VARCHAR)" if "uwTime" in avail_set else "NULL"
     m_exprs = [f"TRY_CAST({sql_ident(m)} AS DOUBLE) AS {sql_ident('__m_' + str(i))}" for i, m in enumerate(all_metrics)]
+    prov_exprs = ", ".join(build_provenance_select_exprs(avail_set))
 
     rows = con.execute(
         f"""
         SELECT {cell_expr} AS ck, radio_slot, {date_expr} AS wd, {time_expr} AS wt
-               {(', ' + ', '.join(m_exprs)) if m_exprs else ''}
+               {(', ' + ', '.join(m_exprs)) if m_exprs else ''}, {prov_exprs}
         FROM v_l1_srs_valid
         WHERE {win_where}
         ORDER BY radio_slot, file_row_id
@@ -1484,12 +1491,16 @@ def extract_causal_coupling_series(
         """
     ).fetchall()
 
-    # 提取墙钟锚点 + 按 (cell_key, frame_seq) 聚合中位数
+    # 提取墙钟锚点 + 按 (cell_key, frame_seq) 聚合中位数并同步保留对应原行 csv_times/pointers 溯源
+    prov_start = 4 + len(all_metrics)
+    prov_end = prov_start + len(PROVENANCE_COLS)
+    cc_file_idx_map: dict[str, int] = {}
     min_slot: int | None = None
     first_wall_ref: tuple[int, int] | None = None
     sec_first_slot: dict[tuple[str, str], int] = {}
     frame_wall_rec: dict[int, tuple[int, str, str]] = {}
-    buckets: dict[tuple[str, int, str], list[float]] = {}
+    buckets: dict[tuple[str, int, str], list[tuple[float, Any, Any]]] = {}
+    frame_cell_prov: dict[tuple[str, int], tuple[Any, Any]] = {}
     all_frames_set: set[int] = set()
 
     for r in rows:
@@ -1511,13 +1522,21 @@ def extract_causal_coupling_series(
         if f_seq not in frame_wall_rec or (not frame_wall_rec[f_seq][2] and wt):
             frame_wall_rec[f_seq] = (rs, wd, wt)
 
+        row_ct, row_ptr = (
+            extract_provenance_from_tuple(r[prov_start:prov_end], cc_file_idx_map, fallback_slot=rs)
+            if len(r) >= prov_end
+            else (None, None)
+        )
+        if (ck, f_seq) not in frame_cell_prov:
+            frame_cell_prov[(ck, f_seq)] = (row_ct, row_ptr)
+
         for i, m in enumerate(all_metrics):
             v = r[4 + i]
             if v is None:
                 continue
             fv = float(v)
             if math.isfinite(fv):
-                buckets.setdefault((ck, f_seq, m), []).append(fv)
+                buckets.setdefault((ck, f_seq, m), []).append((fv, row_ct, row_ptr))
 
     slot_ms = 1.0 / slots_per_subframe
     anchor_slot = (min_slot // slots_per_frame) * slots_per_frame if min_slot is not None else None
@@ -1572,29 +1591,53 @@ def extract_causal_coupling_series(
     eff_target_cell = target_cell or (str(rows[0][0]) if rows else None)
     eff_peer_cell = peer_cell if (peer_cell and peer_cell != eff_target_cell) else None
 
-    def _med_series(ck: str | None, m: str) -> list[float | None]:
+    def _med_series_with_prov(ck: str | None, m: str) -> tuple[list[float | None], list[Any], list[Any]]:
         if ck is None:
-            return []
-        out: list[float | None] = []
+            return [], [], []
+        vals_out: list[float | None] = []
+        cts_out: list[Any] = []
+        ptrs_out: list[Any] = []
         for f_seq in sorted_frames:
-            vs = buckets.get((ck, f_seq, m))
-            out.append(round(float(statistics.median(vs)), 4) if vs else None)
-        return out
+            recs = buckets.get((ck, f_seq, m))
+            if not recs:
+                vals_out.append(None)
+                cts_out.append(None)
+                ptrs_out.append(None)
+            else:
+                ordered = sorted(recs, key=lambda item: item[0])
+                med_val = round(float(statistics.median([it[0] for it in ordered])), 4)
+                rep = ordered[len(ordered) // 2]
+                vals_out.append(med_val)
+                cts_out.append(rep[1])
+                ptrs_out.append(rep[2])
+        return vals_out, cts_out, ptrs_out
 
     radio_slots_out = [int(f * slots_per_frame) for f in sorted_frames]
     time_labels_out = [_frame_time_label(f) for f in sorted_frames]
+    bundle_t_cts = [frame_cell_prov.get((eff_target_cell, f), (None, None))[0] if eff_target_cell else None for f in sorted_frames]
+    bundle_t_ptrs = [frame_cell_prov.get((eff_target_cell, f), (None, None))[1] if eff_target_cell else None for f in sorted_frames]
+    bundle_p_cts = [frame_cell_prov.get((eff_peer_cell, f), (None, None))[0] for f in sorted_frames] if eff_peer_cell else []
+    bundle_p_ptrs = [frame_cell_prov.get((eff_peer_cell, f), (None, None))[1] for f in sorted_frames] if eff_peer_cell else []
 
     def _nearest_idx(f_target: int | None) -> int | None:
         if f_target is None or not sorted_frames:
             return None
         return min(range(len(sorted_frames)), key=lambda i: abs(sorted_frames[i] - f_target))
 
+    prim_t_vals, prim_t_cts, prim_t_ptrs = _med_series_with_prov(eff_target_cell, primary_metric)
+    prim_p_vals, prim_p_cts, prim_p_ptrs = (
+        _med_series_with_prov(eff_peer_cell, primary_metric) if eff_peer_cell else ([], [], [])
+    )
     primary_series = {
         "metric": primary_metric,
         "target_cell": eff_target_cell,
         "peer_cell": eff_peer_cell,
-        "target_values": _med_series(eff_target_cell, primary_metric),
-        "peer_values": _med_series(eff_peer_cell, primary_metric) if eff_peer_cell else [],
+        "target_values": prim_t_vals,
+        "peer_values": prim_p_vals,
+        "target_csv_times": prim_t_cts,
+        "target_pointers": prim_t_ptrs,
+        "peer_csv_times": prim_p_cts,
+        "peer_pointers": prim_p_ptrs,
     }
 
     coupled_series: list[dict[str, Any]] = []
@@ -1665,13 +1708,21 @@ def extract_causal_coupling_series(
                 )
                 lead_marker_added = True
 
+        m_t_vals, m_t_cts, m_t_ptrs = _med_series_with_prov(eff_target_cell, m)
+        m_p_vals, m_p_cts, m_p_ptrs = (
+            _med_series_with_prov(eff_peer_cell, m) if eff_peer_cell else ([], [], [])
+        )
         coupled_series.append(
             {
                 "metric": m,
                 "target_cell": eff_target_cell,
                 "peer_cell": eff_peer_cell,
-                "target_values": _med_series(eff_target_cell, m),
-                "peer_values": _med_series(eff_peer_cell, m) if eff_peer_cell else [],
+                "target_values": m_t_vals,
+                "peer_values": m_p_vals,
+                "target_csv_times": m_t_cts,
+                "target_pointers": m_t_ptrs,
+                "peer_csv_times": m_p_cts,
+                "peer_pointers": m_p_ptrs,
                 "temporal_role": ll.get("temporal_role"),
                 "onset_lead_frames": ll.get("onset_lead_frames"),
                 "did_pattern": dd.get("did_pattern"),
@@ -1717,6 +1768,12 @@ def extract_causal_coupling_series(
         "frame_seq": sorted_frames,
         "radio_slot": radio_slots_out,
         "time_labels": time_labels_out,
+        "csv_times": bundle_t_cts,
+        "pointers": bundle_t_ptrs,
+        "peer_csv_times": bundle_p_cts,
+        "peer_pointers": bundle_p_ptrs,
+        "file_idx_map": dict(cc_file_idx_map),
+        "file_map": resolve_chart_file_map(None, file_idx_map=cc_file_idx_map),
         "primary_series": primary_series,
         "coupled_series": coupled_series,
         "markers": markers,

@@ -16,12 +16,20 @@ import datetime as dt
 import math
 import re
 import time
+from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import duckdb
 
 from ..data.header_norm import sql_ident
 from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM
+from ..reporting.chart_provenance import (
+    build_provenance_select_exprs,
+    downsample_xy_with_provenance,
+    extract_provenance_from_tuple,
+    normalize_series_provenance,
+    resolve_chart_file_map,
+)
 from ..schemas import (
     CHART_TYPE_TO_EVIDENCE,
     ChartMarkLine,
@@ -506,6 +514,35 @@ def _extrema_preserving_xy_points(pts: list[list[float]], max_pts: int) -> list[
 
 
 
+def _resolve_probe_file_map(
+    rt: ToolRuntime,
+    dataset_ids: Sequence[str],
+    meta: dict[str, Any] | None,
+    file_idx_map: dict[str, int] | None,
+) -> dict[int, str]:
+    """统一解析探针自动子图的 `ChartSpec.file_map: dict[int, str]`（缺 `meta` 时回退查 `rt.db.list_source_files`）。"""
+    extra_fid_labels: dict[str, str] = {}
+    if not (isinstance(meta, dict) and isinstance(meta.get("file_map"), dict) and meta.get("file_map")):
+        for did in dataset_ids or ():
+            try:
+                for sf in rt.db.list_source_files(str(did)) or []:
+                    if isinstance(sf, dict):
+                        fid = str(sf.get("file_id") or "").strip()
+                        uri = str(sf.get("original_uri") or sf.get("display_name") or "").strip()
+                    else:
+                        fid = str(getattr(sf, "file_id", "") or "").strip()
+                        uri = str(getattr(sf, "original_uri", "") or getattr(sf, "display_name", "") or "").strip()
+                    if fid and uri:
+                        extra_fid_labels[fid] = Path(uri).name
+            except Exception:
+                continue
+    return resolve_chart_file_map(
+        meta,
+        extra_file_map=extra_fid_labels if extra_fid_labels else None,
+        file_idx_map=file_idx_map,
+    )
+
+
 def _emit_multi_series_anchor_chart(
     rt: ToolRuntime,
     *,
@@ -516,7 +553,7 @@ def _emit_multi_series_anchor_chart(
     title: str,
     y_axis_name: str,
     unit: str,
-    series_entries: Sequence[tuple[str, str, list[float], list[float]]],
+    series_entries: Sequence[tuple[Any, ...]],
     anchor: ContrastAnchor,
     digest: str,
     metrics: list[str],
@@ -524,16 +561,29 @@ def _emit_multi_series_anchor_chart(
     fallback_t0_x: float | None = None,
     drill_level: DrillLevel = DrillLevel.CELL,
     scs_khz: int | None = None,
+    file_map: dict[int, str] | None = None,
 ) -> ToolArtifact | None:
-    """产出带有 t0 变点竖线的原生 ECharts 多曲线时序散点图（无单变点时自动切换全窗时序图且不画伪造 t0 竖线）。"""
+    """产出带有 t0 变点竖线的原生 ECharts 多曲线时序散点图（含点级 csv_times/pointers/file_map 溯源；无单变点时自动切换全窗时序图且不画伪造 t0 竖线）。"""
     max_pts_per_series = 1000
     series_specs: list[ChartSeriesSpec] = []
     all_xs: list[float] = []
     total_pts = 0
 
-    for sid, sname, xs_raw, ys_raw in series_entries:
-        pts: list[list[float]] = []
-        for xv, yv in zip(xs_raw, ys_raw):
+    for entry in series_entries:
+        sid = str(entry[0])
+        sname = str(entry[1])
+        xs_raw = entry[2]
+        ys_raw = entry[3]
+        ct_raw = entry[4] if len(entry) >= 5 else None
+        ptr_raw = entry[5] if len(entry) >= 6 else None
+        has_ct_in = ct_raw is not None and len(ct_raw) == len(xs_raw)
+        has_ptr_in = ptr_raw is not None and len(ptr_raw) == len(xs_raw)
+
+        xs_clean: list[float] = []
+        ys_clean: list[float] = []
+        ct_clean: list[Any] = []
+        ptr_clean: list[Any] = []
+        for idx_pt, (xv, yv) in enumerate(zip(xs_raw, ys_raw)):
             if isinstance(xv, bool) or isinstance(yv, bool):
                 continue
             try:
@@ -543,11 +593,23 @@ def _emit_multi_series_anchor_chart(
                 continue
             if not (math.isfinite(fx) and math.isfinite(fy)):
                 continue
-            pts.append([fx, round(fy, 4)])
-        if not pts:
+            xs_clean.append(fx)
+            ys_clean.append(round(fy, 4))
+            if has_ct_in:
+                ct_clean.append(ct_raw[idx_pt])
+            if has_ptr_in:
+                ptr_clean.append(ptr_raw[idx_pt])
+        if not xs_clean:
             continue
-        if len(pts) > max_pts_per_series:
-            pts = _extrema_preserving_xy_points(pts, max_pts_per_series)
+        xs_ds, ys_ds, ct_ds, ptr_ds = downsample_xy_with_provenance(
+            xs_clean,
+            ys_clean,
+            ct_clean if has_ct_in else None,
+            ptr_clean if has_ptr_in else None,
+            max_points=max_pts_per_series,
+        )
+        pts = [[float(x), round(float(y), 4)] for x, y in zip(xs_ds, ys_ds)]
+        out_ct, out_ptr = normalize_series_provenance(len(pts), ct_ds if has_ct_in else None, ptr_ds if has_ptr_in else None)
         all_xs.extend(p[0] for p in pts)
         total_pts += len(pts)
         series_specs.append(
@@ -556,6 +618,8 @@ def _emit_multi_series_anchor_chart(
                 name=sname,
                 channel_role="normal",
                 data=pts,
+                csv_times=out_ct,
+                pointers=out_ptr,
             )
         )
 
@@ -635,6 +699,7 @@ def _emit_multi_series_anchor_chart(
         coverage_status="complete",
         x_unit=x_unit,
         scs_khz=eff_scs,
+        file_map=dict(file_map or {}),
     )
     qfp = compute_query_fingerprint(
         {
@@ -693,24 +758,81 @@ def _resolve_compatible_where_for_view(
     target_view: str,
     target_cols: dict[str, str],
     anchor: ContrastAnchor,
+    apply_anchor_scope: bool = True,
 ) -> str:
-    """将用户 WHERE 条件适配到目标视图；若跨视图引用了不存在列则安全回退到 anchor 实体过滤或 TRUE。"""
+    """将用户 WHERE 条件适配到目标视图，并在未显式限定 crnti/cell_key 时默认拼入 anchor.crntis 与 anchor.cell_keys 过滤。
+
+    彻底杜绝多用户小区场景下异常 UE（如 crnti=1001, -120.5 dBm）与同小区正常 peer UE（如 crnti=1002, -83.0 dBm）
+    在 where_raw=='' 时被混池稀释；跨层视图若锚点实体无交集则安全回退。显式全小区 peer 审计可传 `apply_anchor_scope=False`。
+    """
+    base_where = ""
     if where_raw:
         try:
             cand = validate_where_fragment(where_raw, view=target_view)
             con.execute(f"SELECT 1 FROM {target_view} WHERE ({cand}) LIMIT 0")
-            return cand
+            base_where = cand
         except Exception:
-            parts: list[str] = []
-            if anchor.crntis and "crnti" in target_cols:
-                in_u = ", ".join(str(int(u)) for u in anchor.crntis[:16])
-                parts.append(f"TRY_CAST(crnti AS BIGINT) IN ({in_u})")
-            if anchor.cell_keys and "cell_key" in target_cols:
-                in_c = ", ".join("'" + str(c).replace("'", "''") + "'" for c in anchor.cell_keys[:8])
-                parts.append(f"CAST(cell_key AS VARCHAR) IN ({in_c})")
-            if parts:
-                return " AND ".join(parts)
-    return "TRUE"
+            base_where = ""
+
+    if not apply_anchor_scope:
+        return base_where or "TRUE"
+
+    has_crnti_pred = bool(re.search(r"(?<![A-Za-z0-9_])crnti(?![A-Za-z0-9_])", base_where, re.IGNORECASE))
+    has_cell_pred = bool(re.search(r"(?<![A-Za-z0-9_])cell_key(?![A-Za-z0-9_])", base_where, re.IGNORECASE))
+
+    crnti_col = _resolve_col_name("crnti", target_cols)
+    cell_col = _resolve_col_name("cell_key", target_cols)
+    is_stitched_single_ue = bool(getattr(anchor, "treat_crntis_as_single_ue", False))
+
+    crnti_clause: str | None = None
+    if not has_crnti_pred and anchor.crntis and crnti_col and not (is_stitched_single_ue and len(anchor.crntis) >= 16):
+        in_u = ", ".join(str(int(u)) for u in anchor.crntis[:16])
+        crnti_clause = f"TRY_CAST({sql_ident(crnti_col)} AS BIGINT) IN ({in_u})"
+
+    cell_clause: str | None = None
+    if not has_cell_pred and anchor.cell_keys and cell_col:
+        in_c = ", ".join("'" + str(c).replace("'", "''") + "'" for c in anchor.cell_keys[:8])
+        cell_clause = f"CAST({sql_ident(cell_col)} AS VARCHAR) IN ({in_c})"
+
+    anchor_parts = [p for p in (crnti_clause, cell_clause) if p]
+    if not anchor_parts:
+        return base_where or "TRUE"
+
+    def _join_where(b: str, extras: list[str]) -> str:
+        if b and extras:
+            return f"({b}) AND " + " AND ".join(extras)
+        if b:
+            return b
+        if extras:
+            return " AND ".join(extras)
+        return "TRUE"
+
+    combined = _join_where(base_where, anchor_parts)
+    try:
+        hit = con.execute(f"SELECT 1 FROM {target_view} WHERE ({combined}) LIMIT 1").fetchone()
+        if hit is not None:
+            return combined
+    except Exception:
+        pass
+
+    # 若跨层视图（如 L1 锚点切到 L2 视图）同时加 cell_key+crnti 无命中，尝试仅保留 crnti 过滤，仍无命中再回退 base_where / TRUE
+    if crnti_clause and cell_clause:
+        crnti_only = _join_where(base_where, [crnti_clause])
+        try:
+            hit2 = con.execute(f"SELECT 1 FROM {target_view} WHERE ({crnti_only}) LIMIT 1").fetchone()
+            if hit2 is not None:
+                return crnti_only
+        except Exception:
+            pass
+        cell_only = _join_where(base_where, [cell_clause])
+        try:
+            hit3 = con.execute(f"SELECT 1 FROM {target_view} WHERE ({cell_only}) LIMIT 1").fetchone()
+            if hit3 is not None:
+                return cell_only
+        except Exception:
+            pass
+
+    return base_where or "TRUE"
 
 
 def _query_and_emit_bfgain_streams_chart(
@@ -728,8 +850,9 @@ def _query_and_emit_bfgain_streams_chart(
     op_tag: str,
     fallback_t0_x: float | None = None,
     scs_khz: int | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> ToolArtifact | None:
-    """查询并产出 instBfSinrGain[0..K-1] 多流时序散点图（带 t0 变点竖线；无单变点时输出全窗时序图）。"""
+    """查询并产出 instBfSinrGain[0..K-1] 多流时序散点图（带 t0 变点竖线与点级溯源；无单变点时输出全窗时序图）。"""
     bf_cols = sorted(
         (c for c in col_types if re.fullmatch(r"instBfSinrGain\[\d+\]", c, re.IGNORECASE)),
         key=lambda x: int(re.search(r"\[(\d+)\]", x).group(1)),  # type: ignore[union-attr]
@@ -740,9 +863,11 @@ def _query_and_emit_bfgain_streams_chart(
     x_unit: Literal["slot", "epoch_ms"] = "epoch_ms" if ts_col == "ts_epoch_ms" else "slot"
     tsq = sql_ident(ts_col)
     sel_cols = ", ".join(f"TRY_CAST({sql_ident(c)} AS DOUBLE)" for c in bf_cols)
+    prov_exprs = build_provenance_select_exprs(col_types.keys())
+    prov_sel = ", ".join(prov_exprs)
     rows = con.execute(
         f"""
-        SELECT TRY_CAST({tsq} AS DOUBLE), {sel_cols}
+        SELECT TRY_CAST({tsq} AS DOUBLE), {sel_cols}, {prov_sel}
         FROM {view}
         WHERE ({where_sql}) AND {tsq} IS NOT NULL
         ORDER BY TRY_CAST({tsq} AS DOUBLE) ASC
@@ -754,6 +879,10 @@ def _query_and_emit_bfgain_streams_chart(
     sent_sets = [_get_sentinels_set(rt, c, view) for c in bf_cols]
     per_xs: list[list[float]] = [[] for _ in bf_cols]
     per_ys: list[list[float]] = [[] for _ in bf_cols]
+    per_ct: list[list[Any]] = [[] for _ in bf_cols]
+    per_ptr: list[list[Any]] = [[] for _ in bf_cols]
+    file_idx_map: dict[str, int] = {}
+    prov_offset = 1 + len(bf_cols)
     for row in rows:
         r_ts = row[0]
         if r_ts is None or isinstance(r_ts, bool):
@@ -761,6 +890,7 @@ def _query_and_emit_bfgain_streams_chart(
         fts = float(r_ts)
         if not math.isfinite(fts):
             continue
+        ct_row, ptr_row = extract_provenance_from_tuple(row[prov_offset:], file_idx_map)
         for j, s_set in enumerate(sent_sets):
             yv = row[j + 1]
             if yv is None or isinstance(yv, bool):
@@ -770,13 +900,15 @@ def _query_and_emit_bfgain_streams_chart(
                 continue
             per_xs[j].append(fts)
             per_ys[j].append(fy)
+            per_ct[j].append(ct_row)
+            per_ptr[j].append(ptr_row)
 
-    series_entries: list[tuple[str, str, list[float], list[float]]] = []
+    series_entries: list[tuple[str, str, list[float], list[float], list[Any], list[Any]]] = []
     for j, col in enumerate(bf_cols):
         if not per_ys[j]:
             continue
         s_idx = int(re.search(r"\[(\d+)\]", col).group(1))  # type: ignore[union-attr]
-        series_entries.append((f"stream_{s_idx}_{col}", f"流 {s_idx} ({col})", per_xs[j], per_ys[j]))
+        series_entries.append((f"stream_{s_idx}_{col}", f"流 {s_idx} ({col})", per_xs[j], per_ys[j], per_ct[j], per_ptr[j]))
     if len(series_entries) < 2:
         return None
 
@@ -794,6 +926,7 @@ def _query_and_emit_bfgain_streams_chart(
     eff_scs = _resolve_scs_khz_for_probe(
         rt, con, dataset_ids=dataset_ids, view=view, col_types=col_types, explicit_scs=scs_khz
     )
+    chart_file_map = _resolve_probe_file_map(rt, dataset_ids, meta, file_idx_map)
     return _emit_multi_series_anchor_chart(
         rt,
         dataset_ids=dataset_ids,
@@ -811,6 +944,7 @@ def _query_and_emit_bfgain_streams_chart(
         fallback_t0_x=eff_fb_t0,
         drill_level=DrillLevel.CELL,
         scs_khz=eff_scs,
+        file_map=chart_file_map,
     )
 
 
@@ -830,8 +964,9 @@ def _query_and_emit_resource_metric_chart(
     op_tag: str,
     fallback_t0_x: float | None = None,
     scs_khz: int | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> ToolArtifact | None:
-    """查询并产出按 resourceId 分组着色的多曲线时序散点图（带 t0 变点竖线；无单变点时输出全窗时序图）。"""
+    """查询并产出按 resourceId 分组着色的多曲线时序散点图（带 t0 变点竖线与点级溯源；无单变点时输出全窗时序图）。"""
     res_col = _resolve_col_name("resourceId", col_types)
     real_m = _resolve_col_name(metric_col, col_types)
     if not res_col or not real_m:
@@ -841,9 +976,11 @@ def _query_and_emit_resource_metric_chart(
     tsq = sql_ident(ts_col)
     rq = sql_ident(res_col)
     mq = sql_ident(real_m)
+    prov_exprs = build_provenance_select_exprs(col_types.keys())
+    prov_sel = ", ".join(prov_exprs)
     rows = con.execute(
         f"""
-        SELECT TRY_CAST({tsq} AS DOUBLE), CAST({rq} AS INTEGER), TRY_CAST({mq} AS DOUBLE)
+        SELECT TRY_CAST({tsq} AS DOUBLE), CAST({rq} AS INTEGER), TRY_CAST({mq} AS DOUBLE), {prov_sel}
         FROM {view}
         WHERE ({where_sql}) AND {tsq} IS NOT NULL AND {rq} IS NOT NULL AND {mq} IS NOT NULL
         ORDER BY TRY_CAST({tsq} AS DOUBLE) ASC
@@ -854,8 +991,10 @@ def _query_and_emit_resource_metric_chart(
 
     is_dbm = _detect_is_dbm(rt, real_m, view, None)
     sent_s = _get_sentinels_set(rt, real_m, view)
-    by_rid: dict[int, tuple[list[float], list[float]]] = {}
-    for r_ts, r_rid, r_val in rows:
+    by_rid: dict[int, tuple[list[float], list[float], list[Any], list[Any]]] = {}
+    file_idx_map: dict[str, int] = {}
+    for row in rows:
+        r_ts, r_rid, r_val = row[0], row[1], row[2]
         if r_ts is None or r_rid is None or r_val is None:
             continue
         if isinstance(r_ts, bool) or isinstance(r_val, bool):
@@ -869,19 +1008,22 @@ def _query_and_emit_resource_metric_chart(
         if is_dbm and not (LINEAR_POWER_MIN_DBM <= fy <= LINEAR_POWER_MAX_DBM):
             continue
         rid = int(r_rid)
+        ct_row, ptr_row = extract_provenance_from_tuple(row[3:], file_idx_map)
         if rid not in by_rid:
-            by_rid[rid] = ([], [])
+            by_rid[rid] = ([], [], [], [])
         by_rid[rid][0].append(fts)
         by_rid[rid][1].append(fy)
+        by_rid[rid][2].append(ct_row)
+        by_rid[rid][3].append(ptr_row)
 
     if len(by_rid) < 2:
         return None
 
-    series_entries: list[tuple[str, str, list[float], list[float]]] = []
+    series_entries: list[tuple[str, str, list[float], list[float], list[Any], list[Any]]] = []
     for rid in sorted(by_rid.keys())[:8]:
-        xs_r, ys_r = by_rid[rid]
+        xs_r, ys_r, ct_r, ptr_r = by_rid[rid]
         if xs_r:
-            series_entries.append((f"res_{rid}_{real_m}", f"resourceId={rid}", xs_r, ys_r))
+            series_entries.append((f"res_{rid}_{real_m}", f"resourceId={rid}", xs_r, ys_r, ct_r, ptr_r))
     if len(series_entries) < 2:
         return None
 
@@ -900,6 +1042,7 @@ def _query_and_emit_resource_metric_chart(
     eff_scs = _resolve_scs_khz_for_probe(
         rt, con, dataset_ids=dataset_ids, view=view, col_types=col_types, explicit_scs=scs_khz
     )
+    chart_file_map = _resolve_probe_file_map(rt, dataset_ids, meta, file_idx_map)
     return _emit_multi_series_anchor_chart(
         rt,
         dataset_ids=dataset_ids,
@@ -917,6 +1060,7 @@ def _query_and_emit_resource_metric_chart(
         fallback_t0_x=eff_fb_t0,
         drill_level=DrillLevel.RESOURCE,
         scs_khz=eff_scs,
+        file_map=chart_file_map,
     )
 
 

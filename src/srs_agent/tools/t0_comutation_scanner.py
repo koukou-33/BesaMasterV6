@@ -261,6 +261,7 @@ def exec_scan_t0_switches_and_comutations(
                 "passive_flags_audit": [],
                 "active_switch_flips_total": None,
                 "changed_static_switches": [],
+                "changed_static_configs": [],
                 "changed_passive_flags": [],
                 "metadata_pruning_stats": {},
                 "top_comutations": [],
@@ -282,6 +283,7 @@ def exec_scan_t0_switches_and_comutations(
                         "triggered": False,
                         "active_switch_flips_total": None,
                         "changed_static_switches": [],
+                        "changed_static_configs": [],
                         "changed_passive_flags": [],
                         "refutes_switch_change": False,
                     },
@@ -358,11 +360,34 @@ def exec_scan_t0_switches_and_comutations(
             elif crole == "RUNTIME_PASSIVE_FLAG":
                 passive_flag_cols.append(cname)
 
+        part_cols = [c for c in ("dataset_id", "role_arm", "cell_key") if c in all_cols]
+        arm_col_idx = part_cols.index("role_arm") if "role_arm" in part_cols else (
+            part_cols.index("dataset_id") if "dataset_id" in part_cols else -1
+        )
+        n_part = len(part_cols)
+
+        def _norm_mode_str(val: Any) -> str:
+            if isinstance(val, float) and val.is_integer():
+                return str(int(val))
+            return str(val).strip()
+
+        def _parse_num_if_possible(raw_s: str | None) -> int | float | None:
+            if raw_s is None:
+                return None
+            try:
+                fv = float(raw_s)
+                if not math.isfinite(fv):
+                    return None
+                return int(fv) if fv.is_integer() else round(fv, 4)
+            except (TypeError, ValueError):
+                return None
+
         def _audit_discrete_cols(cols_to_check: list[str], role_label: str) -> list[dict[str, Any]]:
             if not cols_to_check:
                 return []
             tsq = sql_ident(ts_col)
-            sel = ", ".join(sql_ident(c) for c in cols_to_check)
+            sel_parts = [sql_ident(c) for c in part_cols] + [sql_ident(c) for c in cols_to_check]
+            sel = ", ".join(sel_parts)
             ref_rows = con.execute(
                 f"SELECT {sel} FROM {view} WHERE ({clean_where}) AND ({w_ref}) ORDER BY {tsq} ASC"
             ).fetchall()
@@ -371,24 +396,82 @@ def exec_scan_t0_switches_and_comutations(
             ).fetchall()
             results: list[dict[str, Any]] = []
             for idx_c, col in enumerate(cols_to_check):
-                rv = [r[idx_c] for r in ref_rows if r[idx_c] is not None]
-                av = [r[idx_c] for r in anom_rows if r[idx_c] is not None]
+                col_pos = n_part + idx_c
+                rv: list[str] = []
+                av: list[str] = []
+                part_ref: dict[tuple[str, ...], list[str]] = collections.defaultdict(list)
+                part_anom: dict[tuple[str, ...], list[str]] = collections.defaultdict(list)
+                arm_vals: dict[str, list[str]] = collections.defaultdict(list)
+
+                for r in ref_rows:
+                    raw_v = r[col_pos]
+                    if raw_v is None:
+                        continue
+                    sv = _norm_mode_str(raw_v)
+                    rv.append(sv)
+                    pkey = tuple(str(r[pi] or "") for pi in range(n_part)) if n_part > 0 else ("__all__",)
+                    part_ref[pkey].append(sv)
+                    if arm_col_idx >= 0 and r[arm_col_idx] is not None and str(r[arm_col_idx]).strip():
+                        arm_vals[str(r[arm_col_idx]).strip()].append(sv)
+                for r in anom_rows:
+                    raw_v = r[col_pos]
+                    if raw_v is None:
+                        continue
+                    sv = _norm_mode_str(raw_v)
+                    av.append(sv)
+                    pkey = tuple(str(r[pi] or "") for pi in range(n_part)) if n_part > 0 else ("__all__",)
+                    part_anom[pkey].append(sv)
+                    if arm_col_idx >= 0 and r[arm_col_idx] is not None and str(r[arm_col_idx]).strip():
+                        arm_vals[str(r[arm_col_idx]).strip()].append(sv)
+
                 if not rv and not av:
                     continue
-                ref_cnt = collections.Counter(str(x) for x in rv)
-                anom_cnt = collections.Counter(str(x) for x in av)
+                ref_cnt = collections.Counter(rv)
+                anom_cnt = collections.Counter(av)
                 ref_mode = ref_cnt.most_common(1)[0][0] if ref_cnt else None
                 anom_mode = anom_cnt.most_common(1)[0][0] if anom_cnt else None
-                # 统计跨窗口与时间序列内部翻转次数
-                seq_all = [str(x) for x in rv] + [str(x) for x in av]
-                flips = sum(1 for i in range(1, len(seq_all)) if seq_all[i] != seq_all[i - 1])
-                changed_at_t0 = bool(ref_mode is not None and anom_mode is not None and ref_mode != anom_mode)
-                # 若 ref/anom 占比分布发生显著跃迁也视为 changed_at_t0
-                if not changed_at_t0 and rv and av:
-                    all_k = set(ref_cnt.keys()) | set(anom_cnt.keys())
-                    tvd = 0.5 * sum(abs(anom_cnt[k] / len(av) - ref_cnt[k] / len(rv)) for k in all_k)
-                    if tvd >= 0.25:
-                        changed_at_t0 = True
+
+                # 按 (dataset_id, role_arm, cell_key) 分区统计严格同臂同小区时间序列内部翻转次数，杜绝跨臂混排伪翻转
+                all_pkeys = sorted(set(part_ref.keys()) | set(part_anom.keys()))
+                flips = 0
+                changed_within_part = False
+                for pkey in all_pkeys:
+                    p_rv = part_ref.get(pkey) or []
+                    p_av = part_anom.get(pkey) or []
+                    p_seq = p_rv + p_av
+                    flips += sum(1 for i in range(1, len(p_seq)) if p_seq[i] != p_seq[i - 1])
+                    if p_rv and p_av:
+                        p_rc = collections.Counter(p_rv)
+                        p_ac = collections.Counter(p_av)
+                        p_rm = p_rc.most_common(1)[0][0]
+                        p_am = p_ac.most_common(1)[0][0]
+                        if p_rm != p_am:
+                            changed_within_part = True
+                        else:
+                            all_pk = set(p_rc.keys()) | set(p_ac.keys())
+                            tvd_p = 0.5 * sum(abs(p_ac[k] / len(p_av) - p_rc[k] / len(p_rv)) for k in all_pk)
+                            if tvd_p >= 0.25:
+                                changed_within_part = True
+
+                arm_modes: dict[str, str] = {}
+                for arm_k, vals_a in sorted(arm_vals.items()):
+                    if vals_a:
+                        arm_modes[arm_k] = collections.Counter(vals_a).most_common(1)[0][0]
+                is_dual_arm_data = len(arm_modes) >= 2
+                inter_arm_diff = bool(is_dual_arm_data and len(set(arm_modes.values())) >= 2)
+
+                if is_dual_arm_data:
+                    changed_at_t0 = changed_within_part
+                else:
+                    changed_at_t0 = changed_within_part or bool(
+                        ref_mode is not None and anom_mode is not None and ref_mode != anom_mode
+                    )
+                    if not changed_at_t0 and rv and av:
+                        all_k = set(ref_cnt.keys()) | set(anom_cnt.keys())
+                        tvd = 0.5 * sum(abs(anom_cnt[k] / len(av) - ref_cnt[k] / len(rv)) for k in all_k)
+                        if tvd >= 0.25:
+                            changed_at_t0 = True
+
                 card = rt.catalog.get_semantic_card(col, st)
                 results.append(
                     {
@@ -396,8 +479,11 @@ def exec_scan_t0_switches_and_comutations(
                         "zh_name": card["zh_name"],
                         "causal_role": role_label,
                         "physical_role": card["physical_role"],
+                        "unit": _clean_display_unit(card.get("unit")),
                         "ref_mode": ref_mode,
                         "anom_mode": anom_mode,
+                        "arm_modes": arm_modes if is_dual_arm_data else {},
+                        "inter_arm_diff": inter_arm_diff,
                         "ref_distinct": sorted(ref_cnt.keys())[:8],
                         "anom_distinct": sorted(anom_cnt.keys())[:8],
                         "flips_count": flips,
@@ -406,7 +492,14 @@ def exec_scan_t0_switches_and_comutations(
                         "n_anom": len(av),
                     }
                 )
-            results.sort(key=lambda x: (1 if x["changed_at_t0"] else 0, x["flips_count"]), reverse=True)
+            results.sort(
+                key=lambda x: (
+                    1 if x["changed_at_t0"] else 0,
+                    1 if x.get("inter_arm_diff") else 0,
+                    x["flips_count"],
+                ),
+                reverse=True,
+            )
             return results
 
         static_switches_audit = _audit_discrete_cols(static_switch_cols, "STATIC_CONFIG_SWITCH")
@@ -417,6 +510,78 @@ def exec_scan_t0_switches_and_comutations(
         )
         changed_static_switches = [x["column"] for x in static_switches_audit if x["changed_at_t0"]]
         changed_passive_flags = [x["column"] for x in passive_flags_audit if x["changed_at_t0"]]
+
+        # 正式收集静态配置参数变动（t0 前后变更或双臂 A/B 静态配置差异，如 bwpId: 1->2, freqUserRbNum: 16->128）
+        changed_static_configs: list[dict[str, Any]] = []
+        for x in static_switches_audit:
+            if not (x.get("changed_at_t0") or x.get("inter_arm_diff")):
+                continue
+            col = str(x["column"])
+            zh = str(x.get("zh_name") or col)
+            unit_c = str(x.get("unit") or "")
+            if x.get("changed_at_t0") and x.get("ref_mode") is not None and x.get("anom_mode") is not None:
+                before_s = str(x["ref_mode"])
+                after_s = str(x["anom_mode"])
+                cfg_scope = "t0_transition"
+            else:
+                am = x.get("arm_modes") or {}
+                if "A" in am and "B" in am:
+                    before_s, after_s = str(am["A"]), str(am["B"])
+                else:
+                    am_items = sorted(am.items())
+                    before_s = str(am_items[0][1]) if len(am_items) >= 1 else str(x.get("ref_mode") or "")
+                    after_s = str(am_items[-1][1]) if len(am_items) >= 2 else str(x.get("anom_mode") or "")
+                cfg_scope = "inter_arm"
+            if not before_s or not after_s or before_s == after_s:
+                continue
+            changed_static_configs.append(
+                {
+                    "column": col,
+                    "zh_name": zh,
+                    "before": before_s,
+                    "after": after_s,
+                    "transition": f"{before_s}->{after_s}",
+                    "unit": unit_c,
+                    "flips_count": int(x.get("flips_count") or 0),
+                    "scope": cfg_scope,
+                }
+            )
+            num_b = _parse_num_if_possible(before_s)
+            num_a = _parse_num_if_possible(after_s)
+            if len(changed_static_configs) <= 8:
+                before_tag = "正常窗/Arm A" if cfg_scope == "inter_arm" else "变点前"
+                after_tag = "对比窗/Arm B" if cfg_scope == "inter_arm" else "变点后"
+                if num_b is not None:
+                    claims[f"switches.config.{col}.before"] = _make_claim(
+                        path=f"switches.config.{col}.before",
+                        value=num_b,
+                        unit=unit_c,
+                        label=f"静态配置 {zh}({col}) {before_tag}值",
+                        digest=digest,
+                        sample_size=int(x.get("n_ref") or 0) or None,
+                        coverage_status=cov_status,
+                    )
+                if num_a is not None:
+                    claims[f"switches.config.{col}.after"] = _make_claim(
+                        path=f"switches.config.{col}.after",
+                        value=num_a,
+                        unit=unit_c,
+                        label=f"静态配置 {zh}({col}) {after_tag}值",
+                        digest=digest,
+                        sample_size=int(x.get("n_anom") or 0) or None,
+                        coverage_status=cov_status,
+                    )
+                if num_b is not None and num_a is not None and num_b != num_a:
+                    diff_v = num_a - num_b
+                    claims[f"switches.config.{col}.delta"] = _make_claim(
+                        path=f"switches.config.{col}.delta",
+                        value=int(diff_v) if (isinstance(num_a, int) and isinstance(num_b, int)) else round(float(diff_v), 4),
+                        unit=unit_c,
+                        label=f"静态配置 {zh}({col}) 配置变化量",
+                        digest=digest,
+                        sample_size=(int(x.get("n_ref") or 0) + int(x.get("n_anom") or 0)) or None,
+                        coverage_status=cov_status,
+                    )
 
         claims["switches.active_flips_total"] = _make_claim(
             path="switches.active_flips_total",
@@ -703,6 +868,7 @@ def exec_scan_t0_switches_and_comutations(
                 "triggered": refutes_switch,
                 "active_switch_flips_total": active_switch_flips_total,
                 "changed_static_switches": changed_static_switches,
+                "changed_static_configs": changed_static_configs,
                 "changed_passive_flags": changed_passive_flags,
                 "refutes_switch_change": refutes_switch,
             },
@@ -872,13 +1038,23 @@ def exec_scan_t0_switches_and_comutations(
             )
         )
 
-    hl_parts = [
-        f"t0={anchor.changepoint_wall_hms or 'N/A'} 开关与全表伴随审计：",
-        f"主动配置开关翻转={active_switch_flips_total}次"
-        + (f"（变动={changed_static_switches}）" if changed_static_switches else "（零翻转）"),
-        f"元数据预裁剪 {pruning_stats['total_columns']}→{pruning_stats['scanned_active_columns']} 活跃列（剪除全空/常数 {pruning_stats['pruned_empty_or_constant']} 列，耗时 {pruning_stats['metadata_prune_ms']}ms）",
-        f"检出真实伴随跳变 {len(top_comutations)} 项（已核实物理列 verified_comutations={len(verified_comutations)} 项 / 未入典原始线索 unmapped_raw_leads={len(unmapped_raw_leads)} 项）",
-    ]
+    hl_parts: list[str] = []
+    if both_refuted:
+        hl_parts.append(
+            "[MANDATORY BOTH_REFUTED] 物理一致性已同时证伪两项候选假设（开关零翻转且同频局部资源完好+底噪平稳）；"
+            "调用 propose_conclusion 时务必在 premise_verdicts 中填写 verdict='BOTH_REFUTED' 并引用本产物 switches.active_flips_total 对应 claim_id，即可立即收口！"
+        )
+    cfg_preview = ", ".join(f"{c['column']}: {c['transition']}" for c in changed_static_configs[:5])
+    hl_parts.extend(
+        [
+            f"t0={anchor.changepoint_wall_hms or 'N/A'} 开关与全表伴随审计：",
+            f"主动配置开关翻转={active_switch_flips_total}次"
+            + (f"（变动={changed_static_switches}）" if changed_static_switches else "（零翻转）")
+            + (f"，静态配置差异=[{cfg_preview}]" if cfg_preview else ""),
+            f"元数据预裁剪 {pruning_stats['total_columns']}→{pruning_stats['scanned_active_columns']} 活跃列（剪除全空/常数 {pruning_stats['pruned_empty_or_constant']} 列，耗时 {pruning_stats['metadata_prune_ms']}ms）",
+            f"检出真实伴随跳变 {len(top_comutations)} 项（已核实物理列 verified_comutations={len(verified_comutations)} 项 / 未入典原始线索 unmapped_raw_leads={len(unmapped_raw_leads)} 项）",
+        ]
+    )
     if unmapped_raw_leads:
         unmapped_preview = ", ".join(
             f"{x['column']}({x['before_to_after']})" for x in unmapped_raw_leads[:5]
@@ -890,11 +1066,6 @@ def exec_scan_t0_switches_and_comutations(
             f"检出 {len(unmapped_raw_leads)} 个未入典伴随跳变列（unmapped_raw_leads: "
             f"{', '.join(x['column'] for x in unmapped_raw_leads[:8])}），{_UNMAPPED_COMUTATION_NOTICE}；"
             "物理机理归因请严格限定在 verified_comutations 范围内。"
-        )
-    if both_refuted:
-        hl_parts.append(
-            "[MANDATORY BOTH_REFUTED] 物理一致性已同时证伪两项候选假设（开关零翻转且同频局部资源完好+底噪平稳）；"
-            "调用 propose_conclusion 时务必在 premise_verdicts 中填写 verdict='BOTH_REFUTED' 并引用本产物 switches.active_flips_total 对应 claim_id，即可立即收口！"
         )
     dd_hl = format_drilldown_highlights(drilldown_candidates, max_items=3)
     if dd_hl:
@@ -913,6 +1084,7 @@ def exec_scan_t0_switches_and_comutations(
         "passive_flags_audit": passive_flags_audit,
         "active_switch_flips_total": active_switch_flips_total,
         "changed_static_switches": changed_static_switches,
+        "changed_static_configs": changed_static_configs,
         "changed_passive_flags": changed_passive_flags,
         "metadata_pruning_stats": pruning_stats,
         "top_comutations": top_comutations,

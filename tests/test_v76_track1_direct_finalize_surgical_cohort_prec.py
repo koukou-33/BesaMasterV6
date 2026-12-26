@@ -203,6 +203,9 @@ def test_v76_bp1_investigator_max_tokens_floor_and_compat() -> None:
 
 
 def test_v76_bp1_sliding_active_claims_digest_and_truncation_protection() -> None:
+    """D2 Section 2.1: persisted `role='tool'` messages NEVER embed `active_claims_digest` and stay
+    byte-immutable for Prefix KV Cache; small aggregated `rows` (<=20) are hard-protected against truncation,
+    while the 3-bucket digest is injected transiently at the tail of LLM requests only."""
     base_msgs: list[dict[str, Any]] = [
         {"role": "system", "content": "LOCKED_STATIC_PREFIX"},
         {"role": "user", "content": "分析 BLER"},
@@ -217,20 +220,21 @@ def test_v76_bp1_sliding_active_claims_digest_and_truncation_protection() -> Non
         tool_name="run_sql",
         payload_dict={"status": "ok", "rows": [{"x": 1}], "active_claims_digest": digest_v1},
     )
+    m1_snap = m1[-1]["content"]
     m2 = append_tool_result_message(
         m1,
         call_id="tc2",
         tool_name="run_sql",
         payload_dict={"status": "ok", "rows": [{"x": 2}], "active_claims_digest": digest_v2},
     )
-    # Huge payload on step 3 (> 1800 chars) must STILL retain active_claims_digest intact on latest tool message!
+    # Huge payload with <=20 rows must hard-protect rows and never embed active_claims_digest in role="tool"
     m3 = append_tool_result_message(
         m2,
         call_id="tc3",
         tool_name="run_sql",
         payload_dict={
             "status": "ok",
-            "rows": [{"col": "A" * 400, "idx": i} for i in range(10)],
+            "rows": [{"col": "A" * 120, "idx": i} for i in range(6)],
             "brief_highlights": "H" * 600,
             "active_claims_digest": digest_v3,
         },
@@ -239,14 +243,16 @@ def test_v76_bp1_sliding_active_claims_digest_and_truncation_protection() -> Non
     assert m3[0]["content"] == "LOCKED_STATIC_PREFIX"
     tool_msgs = [m for m in m3 if m.get("role") == "tool"]
     assert len(tool_msgs) == 3
+    assert tool_msgs[0]["content"] == m1_snap  # Prefix KV Cache immutability
     p0 = json.loads(tool_msgs[0]["content"])
     p1 = json.loads(tool_msgs[1]["content"])
     p2 = json.loads(tool_msgs[2]["content"])
     assert "active_claims_digest" not in p0
     assert "active_claims_digest" not in p1
-    assert p2["active_claims_digest"] == digest_v3
+    assert "active_claims_digest" not in p2
+    assert len(p2["rows"]) == 6
 
-    # Also verify run_investigator_step strips externally-injected historical digests before calling LLM
+    # Verify run_investigator_step injects transient 3-bucket digest into LLM request WITHOUT persisting it
     seen_msgs: list[list[dict[str, Any]]] = []
 
     class _InspectMsgsLLM:
@@ -256,22 +262,27 @@ def test_v76_bp1_sliding_active_claims_digest_and_truncation_protection() -> Non
             seen_msgs.append(messages)
             return LLMMessageResponse(content="总结正文内容足够长", tool_calls=[])
 
-    raw_external = [
-        {"role": "system", "content": "LOCKED_STATIC_PREFIX"},
-        {"role": "user", "content": "Q"},
-        {"role": "tool", "tool_call_id": "e1", "name": "run_sql", "content": json.dumps({"ok": 1, "active_claims_digest": digest_v1})},
-        {"role": "tool", "tool_call_id": "e2", "name": "run_sql", "content": json.dumps({"ok": 2, "active_claims_digest": digest_v2})},
-    ]
-    run_investigator_step({"question": "Q", "investigator_messages": raw_external}, llm_client=_InspectMsgsLLM())
-    sent_tools = [m for m in seen_msgs[0] if m.get("role") == "tool"]
-    assert "active_claims_digest" not in json.loads(sent_tools[0]["content"])
-    assert json.loads(sent_tools[1]["content"])["active_claims_digest"] == digest_v2
-    # Compact helper directly tested on oversized dict
+    out = run_investigator_step(
+        {
+            "question": "Q",
+            "investigator_messages": m3,
+            "assembled_context": {
+                "claim_registry": {
+                    "c3": {"metric_path": "switches.active_flips_total", "label": "开关翻转", "value": 0, "unit": "次", "status": "ACTIVE"},
+                }
+            },
+        },
+        llm_client=_InspectMsgsLLM(),
+    )
+    assert any("TRANSIENT_STRATIFIED_CLAIMS_DIGEST" in str(m.get("content") or "") for m in seen_msgs[0])
+    assert not any("TRANSIENT_STRATIFIED_CLAIMS_DIGEST" in str(m.get("content") or "") for m in out["investigator_messages"])
     compacted = _compact_tool_payload(
-        {"status": "ok", "rows": [{"v": "Z" * 500} for _ in range(8)], "active_claims_digest": digest_v3},
+        {"status": "ok", "rows": [{"v": "Z" * 100} for _ in range(8)], "active_claims_digest": digest_v3},
         max_chars=600,
     )
-    assert json.loads(compacted)["active_claims_digest"] == digest_v3
+    parsed_c = json.loads(compacted)
+    assert "active_claims_digest" not in parsed_c
+    assert len(parsed_c["rows"]) == 8
     assert _apply_sliding_active_claims_digest([]) == []
 
 

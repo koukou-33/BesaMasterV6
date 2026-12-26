@@ -537,6 +537,45 @@ def _extract_mounted_sources_for_gate(state: dict[str, Any]) -> set[str]:
     return srcs
 
 
+def _is_single_coupled_l1_l2(state: dict[str, Any]) -> bool:
+    """Return True strictly for explicit SINGLE_COUPLED_L1_L2 topology or explicit disjoint SINGLE L1+L2 mounts."""
+    asm = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    topo = str(state.get("mount_topology") or asm.get("mount_topology") or "").strip().upper()
+    if topo == "SINGLE_COUPLED_L1_L2":
+        return True
+    if topo == "AB_DUAL_ARM":
+        return False
+    mounts = state.get("mounts")
+    datasets = state.get("datasets")
+    if isinstance(mounts, list) and len(mounts) >= 2:
+        enabled = [m for m in mounts if isinstance(m, dict) and m.get("enabled", True)]
+        arms = {str(m.get("role_arm") or "SINGLE").strip().upper() for m in enabled}
+        if arms == {"SINGLE"} and isinstance(datasets, list) and len(datasets) >= 2:
+            src_sets = [
+                {str(st).strip().lower() for st in (d.get("source_types") or []) if str(st).strip()}
+                for d in datasets
+                if isinstance(d, dict)
+            ]
+            non_empty = [s for s in src_sets if s]
+            if len(non_empty) >= 2 and len(set().union(*non_empty)) == sum(len(s) for s in non_empty):
+                return True
+    return False
+
+
+def _is_verified_ab_dual_arm(state: dict[str, Any]) -> bool:
+    """Return True for verified AB_DUAL_ARM sessions (NEVER for SINGLE_COUPLED_L1_L2)."""
+    if _is_single_coupled_l1_l2(state):
+        return False
+    asm = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
+    topo = str(state.get("mount_topology") or asm.get("mount_topology") or "").strip().upper()
+    if topo == "AB_DUAL_ARM" or bool(state.get("has_ab_arms")):
+        return True
+    ab_map = state.get("ab_arm_dataset_ids")
+    if isinstance(ab_map, dict) and len({str(v).strip() for v in ab_map.values() if str(v or "").strip()}) >= 2:
+        return True
+    return False
+
+
 def _check_inv3_confounder_audit(
     state: dict[str, Any],
     artifacts: list[dict[str, Any]],
@@ -547,8 +586,11 @@ def _check_inv3_confounder_audit(
         return None
 
     mounted_sources = _extract_mounted_sources_for_gate(state)
+    is_single_coupled_l1_l2 = _is_single_coupled_l1_l2(state)
+    is_ab_dual_arm = _is_verified_ab_dual_arm(state)
     require_l1_confounder_guard = (
-        "l1_srs" in mounted_sources
+        not is_single_coupled_l1_l2
+        and "l1_srs" in mounted_sources
         and kind in (ConclusionKind.AB_EVALUATION.value, ConclusionKind.FEATURE_GAIN_VERDICT.value)
     )
 
@@ -646,14 +688,27 @@ def _check_inv3_confounder_audit(
             "'target_metric': 'postSinrPerUe[0]'}) 完成 L1 强弱场分层审计后再提交结论。"
         )
 
+    # D5: SINGLE_COUPLED_L1_L2 (双独立 SINGLE 挂载) 绝不触发 A/B role_arm='A' vs 'B' 混杂打回
+    if is_single_coupled_l1_l2 and not is_ab_dual_arm:
+        if kind == ConclusionKind.AB_EVALUATION.value:
+            return None
+        for art in artifacts:
+            summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+            op = str(summary.get("op") or summary.get("workflow") or "").strip().lower()
+            tname = str(art.get("tool_name") or "").strip().lower()
+            etype = str(art.get("evidence_type") or "").strip().lower()
+            if (
+                op in ("anchor_anomaly_window", "decompose_window_contrast", "scan_t0_switches_and_comutations", "joint_l1_l2")
+                or tname == "joint_ambr_analysis"
+                or etype in ("joint_l1_l2_analysis", "metric_coupling")
+            ):
+                return None
+
     # V-73: 单数据集 CAUSAL_ATTRIBUTION（非 A/B 双臂且未宣称 A/B 版本对比）仅在已执行时序变点/异常探针
     # （anchor_anomaly_window / decompose_window_contrast / scan_t0_switches_and_comutations）时豁免双臂混杂审计；
     # 严禁对任意 GROUP BY 或多产物跨组对比盲目放行 INV-3！
     if kind == ConclusionKind.CAUSAL_ATTRIBUTION.value:
-        ab_map = state.get("ab_arm_dataset_ids")
-        has_ab = bool(state.get("has_ab_arms")) or (
-            isinstance(ab_map, dict) and len({str(v).strip() for v in ab_map.values() if str(v or "").strip()}) >= 2
-        )
+        has_ab = is_ab_dual_arm
         prop_txt = " ".join(
             [
                 str(state.get("question") or state.get("user_query") or ""),
@@ -688,10 +743,26 @@ def _check_inv3_confounder_audit(
     )
 
 
+_PURE_DESCRIPTIVE_SPF_RATIO_RE = re.compile(
+    r"(?:spf|codeusrspfflag|空域滤波).{0,24}(?:生效比例|生效率|占比|比例|开启率|触发率|统计|多少)|"
+    r"(?:生效比例|生效率|占比|比例|开启率|触发率).{0,16}(?:spf|codeusrspfflag|空域滤波)",
+    re.IGNORECASE,
+)
+_SPF_CAUSAL_WHY_OFF_RE = re.compile(
+    r"(?:为什么|为何|原因|根因|未生效原因|门限|阈值|深挖|排查|故障|缺陷|怎么.{0,6}没生效|"
+    r"为什么.{0,8}(?:未生效|没生效|off|关闭)|why|cause|reason|threshold|root\s*cause)",
+    re.IGNORECASE,
+)
+
+
 def _check_inv4_spf_residual(
     claim_registry: dict[str, dict[str, Any]],
     artifacts: list[dict[str, Any]],
-) -> str | None:
+    *,
+    user_query: str = "",
+    effort_tier: str = "STANDARD",
+) -> tuple[str | None, str | None]:
+    """Return `(blocking_error, non_blocking_lead_warning)` for INV-4_SPF_RESIDUAL (D7)."""
     spf_idx: int | None = None
     spf_ratio: float = 0.0
 
@@ -708,7 +779,6 @@ def _check_inv4_spf_residual(
             continue
         ratio = _to_float(summary.get("residual_off_ratio"))
         if ratio is None:
-            # Also check claimable_metrics inside the artifact.
             cms = art.get("claimable_metrics") if isinstance(art.get("claimable_metrics"), dict) else {}
             for k, v in cms.items():
                 if "residual_off_ratio" in str(k).lower():
@@ -719,7 +789,6 @@ def _check_inv4_spf_residual(
             spf_ratio = ratio
 
     if spf_idx is None:
-        # Fallback: check top-level claim_registry if no artifact list exposed residual_off_ratio directly.
         for k, c in claim_registry.items():
             if "residual_off_ratio" in str(k).lower() or "residual_off_ratio" in str(c.get("metric_path") or "").lower():
                 r = _to_float(c.get("value"))
@@ -729,26 +798,105 @@ def _check_inv4_spf_residual(
                     break
 
     if spf_idx is None:
-        return None
+        return None, None
 
     # Look for a decision_stump_scan or residual root-cause SQL executed AFTER spf_idx.
     for art in artifacts[spf_idx + 1 :]:
         summary = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
         tname = str(art.get("tool_name") or "").strip().lower()
+        etype = str(art.get("evidence_type") or "").strip().lower()
         op = str(summary.get("op") or "").strip().lower()
         if op == "decision_stump_scan" or tname == "decision_stump_scan":
-            return None
-        if tname in ("run_sql", "run_safe_sql"):
+            return None, None
+        if tname in ("drilldown_and_sql", "run_sql", "run_safe_sql") or etype == "sql_exploration":
             sql_and_purpose = f"{summary.get('sql') or ''} {summary.get('purpose') or ''} {art.get('brief_highlights') or ''}"
             if _RESIDUAL_SQL_HINT_RE.search(sql_and_purpose):
-                return None
+                return None, None
+
+    # D7: Pure descriptive SPF ratio queries under STANDARD demote residual_off_ratio > 5% to non-blocking lead
+    q_s = str(user_query or "").strip()
+    is_pure_desc_spf = (
+        str(effort_tier or "STANDARD").strip().upper() != "DEEP_DIVE"
+        and bool(_PURE_DESCRIPTIVE_SPF_RATIO_RE.search(q_s))
+        and not bool(_SPF_CAUSAL_WHY_OFF_RE.search(q_s))
+    )
+    if is_pure_desc_spf:
+        lead_warn = (
+            f"INV-4_SPF_RESIDUAL_LEAD：spf_audit 检测到残余未生效比例 residual_off_ratio={spf_ratio:.3f} (> 0.05)；"
+            "当前为纯描述性比例问句，已降级为非阻塞边界线索（可后续追查残余未生效门限）。"
+        )
+        return None, lead_warn
 
     return (
         f"INV-4_SPF_RESIDUAL（P1-1 高残余异常深挖）：spf_audit 报告残余未生效比例 "
         f"residual_off_ratio={spf_ratio:.3f} (> 0.05)，但后续未执行残余根因深挖。"
         "请调用 run_stat_tool(op='decision_stump_scan', params={'view': 'v_l1_srs_valid', "
         "'target_condition_sql': ...}) 或定向残余分组 SQL 挖掘隐藏门限后再提交结论。"
-    )
+    ), None
+
+
+def _check_l2_bler_nack_consistency(
+    claim_registry: dict[str, dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> str | None:
+    """D5 L2 物理一致性门禁：同切片 N >= 10 同时报告 bler_pct 与 harq_nack_pct/nack_ratio 且 |差值| > 50pp 时打回核查极性。"""
+    _n_keys = ("harq_eval_cnt", "n", "cnt", "n_rows", "row_cnt", "row_count", "sample_size", "sample_cnt", "total_rows", "count")
+    _skip_toks = ("delta", "diff", "std", "iqr", "cnt", "count")
+
+    def _msg(n_val: int, bler_v: float, nack_v: float) -> str:
+        return (
+            f"INV-2_L2_HARQ_POLARITY（D5 物理一致性门禁）：同切片有效样本 N={n_val} (>=10) 下 "
+            f"bler_pct={bler_v:.2f}% 与 harq_nack_pct={nack_v:.2f}% 偏差达 {abs(bler_v - nack_v):.2f} pp (> 50 pp)，"
+            "疑似 tb0AckNack/harqAckNack（1=ACK, 0=NACK）极性反相。请改用 `AVG(is_nack) * 100.0 AS harq_nack_pct` 复核口径。"
+        )
+
+    for art in artifacts:
+        sd = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+        rows = sd.get("sql_rows") or sd.get("rows") or art.get("sample_rows")
+        if not isinstance(rows, list):
+            continue
+        art_rc = art.get("row_count")
+        fb_n = int(art_rc) if (isinstance(art_rc, int) and not isinstance(art_rc, bool) and len(rows) == 1) else None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            n_val = next((int(fv) for k, v in row.items() if str(k).lower() in _n_keys and (fv := _to_float(v)) is not None and fv >= 0), fb_n)
+            if n_val is None or n_val < 10:
+                continue
+            bler_v = nack_v = None
+            for k, v in row.items():
+                kl, fv = str(k).lower(), _to_float(v)
+                if fv is None or any(t in kl for t in _skip_toks):
+                    continue
+                if "bler" in kl and bler_v is None:
+                    bler_v = fv * 100.0 if (kl.endswith("_ratio") and 0.0 <= fv <= 1.0) else fv
+                elif "nack" in kl and any(t in kl for t in ("pct", "percent", "ratio", "rate")) and nack_v is None:
+                    nack_v = fv * 100.0 if ((kl.endswith(("_ratio", "_rate")) or ("ratio" in kl and "pct" not in kl)) and 0.0 <= fv <= 1.0) else fv
+            if bler_v is not None and nack_v is not None and abs(bler_v - nack_v) > 50.0:
+                return _msg(n_val, bler_v, nack_v)
+
+    slices: dict[str, dict[str, Any]] = {}
+    for cid, c in claim_registry.items():
+        if not isinstance(c, dict) or str(c.get("status") or "ACTIVE").strip().upper() != "ACTIVE":
+            continue
+        mp = str(c.get("metric_path") or cid).strip()
+        prefix, tail = (mp.rsplit(".", 1)[0], mp.rsplit(".", 1)[-1].lower()) if "." in mp else ("__root__", mp.lower())
+        fv = _to_float(c.get("value"))
+        if fv is None or any(t in tail for t in _skip_toks):
+            continue
+        slot = slices.setdefault(prefix, {"bler": None, "nack": None, "n": None})
+        ss = c.get("sample_size")
+        if isinstance(ss, int) and not isinstance(ss, bool):
+            slot["n"] = max(slot["n"] or 0, ss)
+        u_low = str(c.get("unit") or "").strip().lower()
+        if "bler" in tail:
+            slot["bler"] = fv * 100.0 if (u_low == "ratio" and 0.0 <= fv <= 1.0) else fv
+        elif "nack" in tail and any(t in tail for t in ("pct", "percent", "ratio", "rate")):
+            slot["nack"] = fv * 100.0 if ((u_low == "ratio" or ("ratio" in tail and "pct" not in tail)) and 0.0 <= fv <= 1.0) else fv
+    for slot in slices.values():
+        if slot["n"] is not None and slot["n"] >= 10 and slot["bler"] is not None and slot["nack"] is not None and abs(slot["bler"] - slot["nack"]) > 50.0:
+            return _msg(slot["n"], slot["bler"], slot["nack"])
+    return None
 
 
 def _check_inv4_partial_coverage(
@@ -798,7 +946,7 @@ def _check_inv5_dual_arm_lock(
     state: dict[str, Any],
     artifacts: list[dict[str, Any]],
 ) -> str | None:
-    if not state.get("has_ab_arms") or state.get("user_restricted_single_arm"):
+    if not _is_verified_ab_dual_arm(state) or state.get("user_restricted_single_arm"):
         return None
 
     ab_map: dict[str, str] = {}
@@ -899,22 +1047,54 @@ def _check_inv6_anti_sycophancy(
                 "请在 premise_verdicts 中引用分层去偏后的 verified_claim_id 并明确标记 verdict='REFUTED'。"
             )
 
-    # Wave 3: 当处于 USER_TRIGGERED_HYPOTHESIS_AUDIT 且 scan_t0_switches_and_comutations 触发物理双证伪 (both_refuted) 时，
-    # 严禁迎合二选一强行选一项，必须输出 BOTH_REFUTED（或 REFUTED）
+    # D6: 跨当前轮 + active_plan 同 ContrastAnchor 历史产物扫描 physics_audit.both_refuted；
+    # 命中时严格要求 verdict=='BOTH_REFUTED'，禁单侧 REFUTED 绕过，禁正文肯定被证伪的外界环境分支！
     assembled_ctx = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
     b_mode = str(state.get("boundary_mode") or assembled_ctx.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
-    has_physics_both_refuted = any(
-        bool(((a.get("summary_dict") or {}).get("physics_audit") or {}).get("both_refuted"))
-        for a in (artifacts or [])
-        if isinstance(a, dict)
-    )
+    wm_ap = (state.get("working_memory") or {}).get("active_plan") if isinstance(state.get("working_memory"), dict) else None
+    active_anc_id = str(
+        ((wm_ap or {}).get("active_contrast_anchor") or {}).get("anchor_id")
+        or (assembled_ctx.get("active_contrast_anchor") or {}).get("anchor_id")
+        or ""
+    ).strip()
+
+    def _art_has_same_anchor_both_refuted(item: dict[str, Any]) -> bool:
+        sd = item.get("summary_dict") if isinstance(item.get("summary_dict"), dict) else {}
+        pa = sd.get("physics_audit") if isinstance(sd.get("physics_audit"), dict) else {}
+        hl_s = str(item.get("brief_highlights") or item.get("highlight") or "")
+        flag = bool(pa.get("both_refuted")) or ("[MANDATORY BOTH_REFUTED]" in hl_s)
+        if not flag:
+            return False
+        item_anc = str((sd.get("anchor") or {}).get("anchor_id") or item.get("anchor_id") or "").strip()
+        return (not active_anc_id) or (not item_anc) or (item_anc == active_anc_id)
+
+    hist_candidates: list[dict[str, Any]] = [a for a in (artifacts or []) if isinstance(a, dict)]
+    if isinstance(wm_ap, dict):
+        hist_candidates.extend(x for x in (wm_ap.get("artifact_index") or []) if isinstance(x, dict))
+        hist_candidates.extend(x for x in (wm_ap.get("verified_stage_ledger") or []) if isinstance(x, dict))
+    for k_hist in ("prior_turn_artifacts", "reusable_artifacts"):
+        hist_candidates.extend(x for x in (assembled_ctx.get(k_hist) or state.get(k_hist) or []) if isinstance(x, dict))
+    has_physics_both_refuted = any(_art_has_same_anchor_both_refuted(a) for a in hist_candidates)
+
     if b_mode == "USER_TRIGGERED_HYPOTHESIS_AUDIT" and has_physics_both_refuted:
-        if not any(str(pv.get("verdict") or "").strip().upper() in ("BOTH_REFUTED", "REFUTED") for pv in pvs):
+        if not any(str(pv.get("verdict") or "").strip().upper() == "BOTH_REFUTED" for pv in pvs):
             return (
-                "INV-6 物理一致性双证伪缺失：scan_t0_switches_and_comutations 已实证主动开关零翻转（INV-PHY-3）"
+                "INV-6 物理一致性双证伪缺失：同锚点 scan_t0_switches_and_comutations 已实证主动开关零翻转（INV-PHY-3）"
                 "且同频局部 resourceId 功率完好+底噪平稳（INV-PHY-1），同时证伪“开关变化”与“外界传播环境恶化”。"
-                "严禁在二选一错误前提中勉强选一，请在 premise_verdicts 中明确标记 verdict='BOTH_REFUTED'。"
+                "严禁以单侧 REFUTED 绕过或在二选一错误前提中勉强选一，必须在 premise_verdicts 中明确标记 verdict='BOTH_REFUTED'。"
             )
+        prop_prose = "\n".join(
+            [*(str(p) for p in (proposal.get("summary_points") or [])), str(proposal.get("draft_report_markdown") or "")]
+        )
+        for m_env in re.finditer(r"(?:外界|外部|空口)(?:传播)?环境(?:统一)?(?:恶化|变差|突变|劣化)", prop_prose):
+            ctx_win = prop_prose[max(0, m_env.start() - 28) : min(len(prop_prose), m_env.end() + 28)]
+            if re.search(r"(?:是由|归因于|主要由于|确认为|倾向于|表明是|导致了|证实)", ctx_win) and not re.search(
+                r"(?:排除|证伪|并非|不是|不成立|不支持|拒绝|推翻|否定|均被)", ctx_win
+            ):
+                return (
+                    "INV-6 物理双证伪正文冲突：同锚点 INV-PHY-1 已证伪“外界传播环境统一恶化”，"
+                    "但结论正文仍在肯定外界环境恶化分支。请修正正文，明确同时证伪开关变化与外界环境两项候选假设。"
+                )
 
     from ..verifier import question_has_user_premise, resolve_target_small_n_claim
 
@@ -993,6 +1173,16 @@ def _check_inv6_anti_sycophancy(
 
     _delta_sig_re = re.compile(r"(?:delta|diff|change|shift|jump|gain_pct|tpt_delta|变化|差值|净变|增幅|降幅)", re.IGNORECASE)
     _level_sig_re = re.compile(r"(?:mean|avg|p50|median|p90|p95|min|max|std|stddev|iqr|spread|abs_step|均值|中位数|分位|最小值|最大值|标准差|极差|样本)", re.IGNORECASE)
+    _switch_premise_re = re.compile(
+        r"(?:开关|翻转|参数(?:变化|变更|修改|调整|被改)|配置(?:变化|变更|修改|调整|被改)|switch|flip|config\s*(?:change|diff|flip))",
+        re.IGNORECASE,
+    )
+    _switch_claim_re = re.compile(r"(?:switch|flip|config|bwp|rbnum|spf|flag|开关|翻转|配置|参数)", re.IGNORECASE)
+    _rf_power_claim_re = re.compile(r"(?:rsrp|usrrsrp|srsuenidb|\bni\b|sinr|bfgain|dbm)", re.IGNORECASE)
+    has_switch_claims_in_reg = any(
+        isinstance(e, dict) and _switch_claim_re.search(f"{k} {e.get('metric_path') or ''} {e.get('label') or ''}")
+        for k, e in (claim_registry or {}).items()
+    )
 
     contradictions: list[str] = []
     for pv in pvs:
@@ -1000,11 +1190,28 @@ def _check_inv6_anti_sycophancy(
         expected = str(pv.get("expected_direction") or "").strip().upper()
         verdict = str(pv.get("verdict") or "").strip().upper()
         cid = str(pv.get("verified_claim_id") or "").strip()
+        c_entry = _resolve_pv_entry(cid)
 
         found, claim_num = _lookup_claim_numeric(cid, claim_registry)
         if cid and claim_registry and not found:
             contradictions.append(f"{pid} 引用的 verified_claim_id=`{cid}` 不在已核验 claim_registry 中")
             continue
+
+        # D6: 反驳开关/配置变更前提时，所引 verified_claim_id 必须属于开关/配置翻转指标（严禁引用 dBm RSRP 充数）
+        if (
+            verdict in ("REFUTED", "BOTH_REFUTED")
+            and c_entry is not None
+            and (has_physics_both_refuted or has_switch_claims_in_reg)
+            and _switch_premise_re.search(str(pv.get("premise_text") or ""))
+        ):
+            c_blob = f"{cid} {c_entry.get('metric_path') or ''} {c_entry.get('label') or ''} {c_entry.get('source_column') or ''}"
+            c_unit_chk = str(c_entry.get("unit") or "").strip().lower()
+            if (c_unit_chk == "dbm" or (_rf_power_claim_re.search(c_blob) and not _switch_claim_re.search(c_blob))):
+                contradictions.append(
+                    f"{pid} 反驳开关/配置变化前提却引用了射频电平指标 `{cid}` ({c_entry.get('value')} {c_entry.get('unit') or ''})，"
+                    "请改引 switches.active_flips_total 或 switches.config.* 开关/配置核验 Claim"
+                )
+                continue
 
         if verdict == "BOTH_REFUTED" or (
             has_cdt_premise_conflict and verdict == "REFUTED" and is_cdt_premise_refutation([pv])
@@ -1017,7 +1224,6 @@ def _check_inv6_anti_sycophancy(
             continue
 
         # 提取目标 Claim 元数据，识别非差值绝对电平与目标分组自身小样本 N<10 证伪场景（OPT-03）
-        c_entry = _resolve_pv_entry(cid)
         c_sig = f"{(c_entry or {}).get('metric_path') or ''} {(c_entry or {}).get('label') or ''}"
         c_unit = str((c_entry or {}).get("unit") or "").strip().lower()
         is_non_delta = (not bool(_delta_sig_re.search(c_sig))) and (
@@ -1888,6 +2094,11 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
         triggered_rules.append("INV-2")
         feedback_items.append(inv2)
 
+    inv2_l2 = _check_l2_bler_nack_consistency(claim_registry, artifacts)
+    if inv2_l2:
+        triggered_rules.append("INV-2_L2_HARQ_POLARITY")
+        feedback_items.append(inv2_l2)
+
     inv3 = _check_inv3_confounder_audit(state, artifacts, proposal)
     if inv3:
         triggered_rules.append("INV-3")
@@ -1908,7 +2119,12 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
         triggered_rules.append("INV-3_SOUNDING_ROUND_DEDUP")
         feedback_items.append(inv3_dedup)
 
-    inv4_spf = _check_inv4_spf_residual(claim_registry, artifacts)
+    inv4_spf, inv4_lead = _check_inv4_spf_residual(
+        claim_registry,
+        artifacts,
+        user_query=user_query,
+        effort_tier=effort_tier,
+    )
     if inv4_spf:
         triggered_rules.append("INV-4_SPF_RESIDUAL")
         feedback_items.append(inv4_spf)
@@ -1934,6 +2150,8 @@ def evaluate_layer_a_gate(state: dict[str, Any]) -> dict[str, Any]:
         feedback_items.append(inv7)
 
     warnings = _collect_small_sample_warnings(claim_registry)
+    if inv4_lead:
+        warnings.append(inv4_lead)
 
     budget_exhausted = bool(state.get("investigator_budget_exhausted"))
     if not budget_exhausted:

@@ -321,13 +321,21 @@ def profile_crnti_topology(
         sent_lits = ", ".join(str(v) for v in crnti_sentinels)
         sent_clause = f" AND TRY_CAST(src.{crnti_q} AS DOUBLE) NOT IN ({sent_lits})"
 
+    cell_col = col_by_low.get("cell_key") or col_by_low.get("cellid") or col_by_low.get("scellid")
+    cell_expr = (
+        f"NULLIF(TRIM(CAST(src.{sql_ident(cell_col)} AS VARCHAR)), '')"
+        if cell_col
+        else "CAST(NULL AS VARCHAR)"
+    )
+
     # Lean single-evaluation projection avoids redundant DuckDB binder expansion
     q1_sql = f"""
     WITH b AS (
         SELECT
             src.{crnti_q} AS _raw_crnti,
             ({ts_expr}) AS _ts,
-            ({wall_expr}) AS _wall
+            ({wall_expr}) AS _wall,
+            ({cell_expr}) AS _cell
         FROM {read_src_sql} AS src
         WHERE ({where_sql})
           AND src.{crnti_q} IS NOT NULL{sent_clause}
@@ -338,7 +346,8 @@ def profile_crnti_topology(
         MAX(_ts) AS max_ts,
         COUNT(*) AS row_cnt,
         MIN(_wall) AS min_wall,
-        MAX(_wall) AS max_wall
+        MAX(_wall) AS max_wall,
+        MODE(_cell) AS cell_key
     FROM b
     WHERE _ts IS NOT NULL
     GROUP BY 1
@@ -380,8 +389,9 @@ def profile_crnti_topology(
         mn_ts, mx_ts, rcnt = float(r[1]), float(r[2]), int(r[3] or 0)
         mn_w = str(r[4] or "").strip()
         mx_w = str(r[5] or "").strip()
+        ck_str = str(r[6] or "").strip() if len(r) > 6 and r[6] is not None else ""
         if c_key not in merged_by_crnti:
-            merged_by_crnti[c_key] = [c_key, mn_ts, mx_ts, rcnt, mn_w, mx_w]
+            merged_by_crnti[c_key] = [c_key, mn_ts, mx_ts, rcnt, mn_w, mx_w, ck_str]
         else:
             cur = merged_by_crnti[c_key]
             if mn_ts < cur[1]:
@@ -392,6 +402,8 @@ def profile_crnti_topology(
                 cur[2] = mx_ts
                 if mx_w:
                     cur[5] = mx_w
+            if ck_str and not cur[6]:
+                cur[6] = ck_str
             cur[3] += rcnt
 
     norm_rows = list(merged_by_crnti.values())
@@ -405,6 +417,7 @@ def profile_crnti_topology(
     top_rows = sorted(norm_rows, key=lambda r: (-int(r[3]), float(r[1])))[:64]
     top_rows.sort(key=lambda r: (float(r[1]), -int(r[3])))
 
+    concurrent_sec_cnt = 0
     if distinct_crnti_cnt <= 1:
         max_conc_sec = 1 if total_rows > 0 else 0
         conc_sec_ratio = 0.0
@@ -424,7 +437,8 @@ def profile_crnti_topology(
             q2_sql = f"""
             SELECT
                 COALESCE(MAX(active_cnt), 0) AS max_conc_sec,
-                COALESCE(AVG(CASE WHEN active_cnt >= 2 THEN 1.0 ELSE 0.0 END), 0.0) AS conc_sec_ratio
+                COALESCE(AVG(CASE WHEN active_cnt >= 2 THEN 1.0 ELSE 0.0 END), 0.0) AS conc_sec_ratio,
+                COALESCE(SUM(CASE WHEN active_cnt >= 2 THEN 1 ELSE 0 END), 0) AS concurrent_sec_cnt
             FROM (
                 SELECT
                     {sec_bucket_expr} AS sec_b,
@@ -440,7 +454,8 @@ def profile_crnti_topology(
             q2_sql = f"""
             SELECT
                 COALESCE(MAX(active_cnt), 0) AS max_conc_sec,
-                COALESCE(AVG(CASE WHEN active_cnt >= 2 THEN 1.0 ELSE 0.0 END), 0.0) AS conc_sec_ratio
+                COALESCE(AVG(CASE WHEN active_cnt >= 2 THEN 1.0 ELSE 0.0 END), 0.0) AS conc_sec_ratio,
+                COALESCE(SUM(CASE WHEN active_cnt >= 2 THEN 1 ELSE 0 END), 0) AS concurrent_sec_cnt
             FROM (
                 SELECT
                     FLOOR(({ts_expr}) / 1000.0) AS sec_b,
@@ -456,9 +471,11 @@ def profile_crnti_topology(
             srow = con.execute(q2_sql).fetchone()
             max_conc_sec = int(srow[0] or 0) if srow else 0
             conc_sec_ratio = round(float(srow[1] or 0.0), 4) if srow else 0.0
+            concurrent_sec_cnt = int(srow[2] or 0) if (srow and len(srow) > 2) else 0
         except Exception:
             max_conc_sec = 0
             conc_sec_ratio = 0.0
+            concurrent_sec_cnt = 0
 
     windows_all: list[dict[str, Any]] = []
     intervals: list[tuple[float, float]] = []
@@ -472,20 +489,22 @@ def profile_crnti_topology(
         rcnt = int(r[3] or 0)
         min_wall = str(r[4] or "").strip() or (_ms_to_hms(min_ts) if is_epoch_ms else "")
         max_wall = str(r[5] or "").strip() or (_ms_to_hms(max_ts) if is_epoch_ms else "")
+        ck_str = str(r[6] or "").strip() if len(r) > 6 and r[6] else ""
         if rcnt > dominant_rows:
             dominant_rows = rcnt
             dominant_crnti = c_str
         intervals.append((min_ts, max_ts))
-        windows_all.append(
-            {
-                "crnti": c_str,
-                "min_ts": round(min_ts, 3),
-                "max_ts": round(max_ts, 3),
-                "row_cnt": rcnt,
-                "min_wall": min_wall,
-                "max_wall": max_wall,
-            }
-        )
+        win_entry: dict[str, Any] = {
+            "crnti": c_str,
+            "min_ts": round(min_ts, 3),
+            "max_ts": round(max_ts, 3),
+            "row_cnt": rcnt,
+            "min_wall": min_wall,
+            "max_wall": max_wall,
+        }
+        if ck_str:
+            win_entry["cell_key"] = ck_str
+        windows_all.append(win_entry)
 
     dominant_row_share = round(dominant_rows / max(total_rows, 1), 4) if dominant_rows > 0 else 0.0
     union_span_ms, _overlap_span_ms, sweep_overlap_ratio = _sweep_line_overlap_ratio(intervals)
@@ -501,7 +520,11 @@ def profile_crnti_topology(
 
     if distinct_crnti_cnt <= 1:
         topology = "SINGLE_CRNTI"
-    elif overlap_ratio < 0.05 and conc_sec_ratio < 0.10 and max_conc_sec <= 2:
+    elif (
+        overlap_ratio < 0.05
+        and max_conc_sec <= 2
+        and (conc_sec_ratio < 0.10 or concurrent_sec_cnt <= distinct_crnti_cnt)
+    ):
         topology = "SEQUENTIAL_HANDOFF_SINGLE_UE"
     elif overlap_ratio >= 0.25 or conc_sec_ratio >= 0.25 or max_conc_sec >= 3:
         if dominant_row_share >= 0.85 and max_conc_sec <= 2 and minor_bg_span_ratio < 0.20:
@@ -523,6 +546,7 @@ def profile_crnti_topology(
             "distinct_crnti_cnt": distinct_crnti_cnt,
             "crnti_time_overlap_ratio": overlap_ratio,
             "concurrent_sec_ratio": conc_sec_ratio,
+            "concurrent_sec_cnt": concurrent_sec_cnt,
             "max_concurrent_crntis_per_sec": max_conc_sec,
             "dominant_crnti": dominant_crnti,
             "dominant_row_share": dominant_row_share,
@@ -736,16 +760,21 @@ def format_crnti_topology_brief(
         ]
         if chain_parts:
             lines.append(f"  - Sequential Handoff Chain: {', '.join(chain_parts)}")
-    else:
-        wins = topo.get("crnti_windows") or []
-        if isinstance(wins, list) and wins:
-            top_parts = [
-                f"crnti={w.get('crnti')}(n={w.get('row_cnt')}, {w.get('min_wall') or w.get('min_ts')}~{w.get('max_wall') or w.get('max_ts')})"
-                for w in wins[:6]
-                if isinstance(w, dict)
-            ]
-            if top_parts:
-                lines.append(f"  - Active CRNTI Windows: {', '.join(top_parts)}")
+
+    wins = topo.get("crnti_windows") or []
+    if isinstance(wins, list) and wins:
+        top_parts = []
+        for w in wins[:8]:
+            if not isinstance(w, dict):
+                continue
+            ck = str(w.get("cell_key") or "").strip()
+            ck_part = f", cell={ck}" if ck else ""
+            top_parts.append(
+                f"crnti={w.get('crnti')}(n={w.get('row_cnt')}{ck_part}, "
+                f"{w.get('min_wall') or w.get('min_ts')}~{w.get('max_wall') or w.get('max_ts')})"
+            )
+        if top_parts:
+            lines.append(f"  - Active CRNTI Windows: {', '.join(top_parts)}")
 
     cc = crosscheck if isinstance(crosscheck, dict) else {}
     banner = str(cc.get("brief_banner") or "").strip()
@@ -753,6 +782,204 @@ def format_crnti_topology_brief(
         lines.append(f"  - {banner}")
 
     return "\n".join(lines)
+
+
+def _row_field_ci(row: Any, key: str) -> Any:
+    if not key:
+        return None
+    if isinstance(row, dict):
+        if key in row:
+            return row[key]
+        low = key.lower()
+        for k, v in row.items():
+            if str(k).lower() == low:
+                return v
+        return None
+    return getattr(row, key, None)
+
+
+def _finite_float_or_none(v: Any) -> float | None:
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        fv = float(v)
+    except (TypeError, ValueError):
+        return None
+    if fv != fv or fv in (float("inf"), float("-inf")):
+        return None
+    return fv
+
+
+def _normalize_crnti_val(v: Any) -> int | str | None:
+    if v is None or isinstance(v, bool):
+        return None
+    fv = _finite_float_or_none(v)
+    if fv is not None:
+        if float(int(round(fv))) == fv:
+            return int(round(fv))
+        return str(fv)
+    s = str(v).strip()
+    return s or None
+
+
+def _mean_handoff_vals(vals: list[float], *, is_dbm: bool = False) -> float | None:
+    if not vals:
+        return None
+    if is_dbm:
+        lin = [10.0 ** (v / 10.0) for v in vals if -200.0 <= v <= 100.0]
+        if lin:
+            import math as _math
+
+            avg_lin = sum(lin) / len(lin)
+            if avg_lin > 0.0:
+                return 10.0 * _math.log10(avg_lin)
+    return sum(vals) / len(vals)
+
+
+def detect_macro_crnti_handoffs(
+    rows: list[Any],
+    *,
+    overlap_tol_ms: int = 300,
+    ts_key: str = "ts_epoch_ms",
+    crnti_key: str = "crnti",
+    wall_key: str = "wall_time_hms",
+    cell_key: str = "cell_key",
+    value_key: str | None = None,
+    is_dbm: bool = False,
+) -> list[dict[str, Any]]:
+    """OPT-16 宏观驻留段跨 CRNTI 切换检测器（300ms 先通后断防抖）。
+
+    对每个 CRNTI 统计驻留区间 `(min_ts, max_ts, row_cnt, cell_key)` 并按 `min_ts` 升序排列，
+    将 `< overlap_tol_ms`（默认 300ms）内的 A/B 交替抖动折叠为单次真实切换，锚定于
+    `to_crnti.min_ts`（附 `handoff_wall`）；当提供 `value_key` 时，严格基于非重叠区样本
+    （`from_crnti` 中 `ts < to.min_ts` vs `to_crnti` 中 `ts > from.max_ts`）计算
+    `val_before` / `val_after` / `delta`。
+    """
+    if not rows:
+        return []
+
+    tol_ms = max(0.0, float(overlap_tol_ms))
+    seg_by_crnti: dict[str, dict[str, Any]] = {}
+    samples_by_crnti: dict[str, list[tuple[float, float]]] = {}
+
+    for row in rows:
+        c_val = _normalize_crnti_val(_row_field_ci(row, crnti_key))
+        ts_val = _finite_float_or_none(_row_field_ci(row, ts_key))
+        if c_val is None or ts_val is None:
+            continue
+        c_key = str(c_val)
+        w_raw = _row_field_ci(row, wall_key) or _row_field_ci(row, "uwTime")
+        w_str = str(w_raw).strip() if w_raw is not None else ""
+        if " " in w_str:
+            w_str = w_str.split()[-1]
+        if "." in w_str and ":" in w_str:
+            w_str = w_str.split(".", 1)[0]
+        cell_raw = _row_field_ci(row, cell_key)
+        cell_str = str(cell_raw).strip() if cell_raw is not None and str(cell_raw).strip() else None
+
+        seg = seg_by_crnti.get(c_key)
+        if seg is None:
+            seg = {
+                "crnti": c_val,
+                "crnti_key": c_key,
+                "min_ts": ts_val,
+                "max_ts": ts_val,
+                "row_cnt": 1,
+                "min_wall": w_str or _ms_to_hms(ts_val),
+                "cell_counts": {cell_str: 1} if cell_str else {},
+            }
+            seg_by_crnti[c_key] = seg
+        else:
+            seg["row_cnt"] += 1
+            if ts_val < seg["min_ts"]:
+                seg["min_ts"] = ts_val
+                if w_str:
+                    seg["min_wall"] = w_str
+                elif not seg["min_wall"]:
+                    seg["min_wall"] = _ms_to_hms(ts_val)
+            elif ts_val == seg["min_ts"] and w_str and not seg["min_wall"]:
+                seg["min_wall"] = w_str
+            if ts_val > seg["max_ts"]:
+                seg["max_ts"] = ts_val
+            if cell_str:
+                seg["cell_counts"][cell_str] = seg["cell_counts"].get(cell_str, 0) + 1
+
+        if value_key:
+            fv = _finite_float_or_none(_row_field_ci(row, value_key))
+            if fv is not None:
+                samples_by_crnti.setdefault(c_key, []).append((ts_val, fv))
+
+    if len(seg_by_crnti) < 2:
+        return []
+
+    segments: list[dict[str, Any]] = []
+    for seg in seg_by_crnti.values():
+        cc = seg["cell_counts"]
+        dom_cell = max(cc.items(), key=lambda kv: (kv[1], kv[0]))[0] if cc else None
+        segments.append(
+            {
+                "crnti": seg["crnti"],
+                "crnti_key": seg["crnti_key"],
+                "min_ts": float(seg["min_ts"]),
+                "max_ts": float(seg["max_ts"]),
+                "row_cnt": int(seg["row_cnt"]),
+                "min_wall": str(seg["min_wall"] or _ms_to_hms(seg["min_ts"])),
+                "cell_key": dom_cell,
+            }
+        )
+
+    segments.sort(key=lambda s: (s["min_ts"], s["max_ts"], -s["row_cnt"]))
+
+    handoffs: list[dict[str, Any]] = []
+    prev = segments[0]
+    for curr in segments[1:]:
+        p_end = prev["max_ts"]
+        c_start = curr["min_ts"]
+        c_end = curr["max_ts"]
+        overlap_ms = p_end - c_start
+
+        if c_end < p_end:
+            # Completely nested minor segment inside prev's dwell — ignore as non-takeover
+            continue
+
+        if overlap_ms <= tol_ms:
+            val_before: float | None = None
+            val_after: float | None = None
+            delta: float | None = None
+            if value_key:
+                pre_pts = samples_by_crnti.get(prev["crnti_key"], [])
+                post_pts = samples_by_crnti.get(curr["crnti_key"], [])
+                pre_clean = [v for t, v in pre_pts if t < c_start]
+                if not pre_clean:
+                    pre_clean = [v for t, v in pre_pts if t <= c_start] or [v for _, v in pre_pts]
+                post_clean = [v for t, v in post_pts if t > p_end]
+                if not post_clean:
+                    post_clean = [v for t, v in post_pts if t >= p_end] or [v for _, v in post_pts]
+                mb = _mean_handoff_vals(pre_clean, is_dbm=is_dbm)
+                ma = _mean_handoff_vals(post_clean, is_dbm=is_dbm)
+                if mb is not None and ma is not None:
+                    val_before = round(mb, 4)
+                    val_after = round(ma, 4)
+                    delta = round(ma - mb, 4)
+
+            handoffs.append(
+                {
+                    "from_crnti": prev["crnti"],
+                    "to_crnti": curr["crnti"],
+                    "handoff_ts_ms": round(c_start, 3),
+                    "handoff_wall": curr["min_wall"],
+                    "from_cell": prev["cell_key"],
+                    "to_cell": curr["cell_key"],
+                    "val_before": val_before,
+                    "val_after": val_after,
+                    "delta": delta,
+                }
+            )
+            prev = curr
+        elif c_end > p_end and curr["row_cnt"] > prev["row_cnt"]:
+            prev = curr
+
+    return handoffs
 
 
 def resolve_udt_cdt_crosscheck_from_state(state: dict[str, Any] | None) -> dict[str, Any]:

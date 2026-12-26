@@ -125,6 +125,8 @@ def exec_decompose_window_contrast(
     anomalous_streams: list[int] = []
     anomalous_resource_ids: list[int] = []
     intact_resource_ids: list[int] = []
+    dtx_driven_resource_ids: list[int] = []
+    ni_any_degraded: bool = False
     stitched_crnti_set: set[int] = {int(c) for c in (anchor.crntis or []) if not isinstance(c, bool)}
 
     if _is_degenerate_anchor(anchor):
@@ -600,10 +602,13 @@ def exec_decompose_window_contrast(
                     ni_ref_lin = rf_linear_power_mean(b_ref["ni"]) if b_ref["ni"] else None
                     ni_anom_lin = rf_linear_power_mean(b_anom["ni"]) if b_anom["ni"] else None
                     ni_delta = round(ni_anom_lin - ni_ref_lin, 4) if (ni_ref_lin is not None and ni_anom_lin is not None) else None
+                    if ni_delta is not None and ni_delta >= 2.0:
+                        ni_any_degraded = True
                     sinr_ref_p50 = quantile_linear(sorted(b_ref["sinr"]), 0.5) if b_ref["sinr"] else None
                     sinr_anom_p50 = quantile_linear(sorted(b_anom["sinr"]), 0.5) if b_anom["sinr"] else None
                     dtx_ref = round((sum(1 for x in b_ref["dtx"] if x > 0) / len(b_ref["dtx"])) * 100.0, 2) if b_ref["dtx"] else None
-                    dtx_anom = round((sum(1 for x in b_anom["dtx"] if x > 0) / len(b_anom["dtx"])) * 100.0, 2) if b_anom["dtx"] else None
+                    dtx_anom_cnt = sum(1 for x in b_anom["dtx"] if x > 0) if b_anom["dtx"] else 0
+                    dtx_anom = round((dtx_anom_cnt / len(b_anom["dtx"])) * 100.0, 2) if b_anom["dtx"] else None
                     dtx_driven_low = bool(
                         dtx_anom is not None
                         and dtx_anom >= 20.0
@@ -612,6 +617,8 @@ def exec_decompose_window_contrast(
                             or (rsrp_anom_lin is not None and (rsrp_anom_non_dtx_lin - rsrp_anom_lin) >= 3.0)
                         )
                     )
+                    if dtx_driven_low and rid not in dtx_driven_resource_ids:
+                        dtx_driven_resource_ids.append(rid)
 
                     resource_contrasts.append(
                         {
@@ -729,6 +736,16 @@ def exec_decompose_window_contrast(
                             sample_size=len(b_anom["dtx"]),
                             coverage_status=cov_status,
                         )
+                        if len(claims) < _MAX_PROBE_CLAIMS:
+                            claims[f"l1.res{rid}.dtx_cnt"] = _make_claim(
+                                path=f"l1.res{rid}.dtx_cnt",
+                                value=int(dtx_anom_cnt),
+                                unit="条",
+                                label=f"L1 resourceId={rid} 异常窗 DTX 触发次数",
+                                digest=digest,
+                                sample_size=len(b_anom["dtx"]),
+                                coverage_status=cov_status,
+                            )
 
             # 3) 按 ueSymPos (回退 symIdx) x ktcIdx 对比底噪分布（若存在）
             tf_ni_contrast: list[dict[str, Any]] = []
@@ -882,6 +899,7 @@ def exec_decompose_window_contrast(
                 "anomalous_streams": sorted(anomalous_streams),
                 "anomalous_resource_ids": sorted(anomalous_resource_ids),
                 "intact_resource_ids": sorted(intact_resource_ids),
+                "dtx_driven_resource_ids": sorted(dtx_driven_resource_ids),
             }
         else:
             freq_bwp_skew_leads = []
@@ -993,15 +1011,27 @@ def exec_decompose_window_contrast(
                 )
 
     stitched_crntis_sorted = sorted(stitched_crnti_set)
+    dtx_rids_sorted = sorted(dtx_driven_resource_ids)
+    anom_rids_sorted = sorted(anomalous_resource_ids)
+    intact_rids_sorted = sorted(intact_resource_ids)
+    inv_phy_1_triggered = bool(anom_rids_sorted and intact_rids_sorted and not ni_any_degraded)
     active_sub_entities = {
         "cell_keys": list(anchor.cell_keys),
         "crntis": stitched_crntis_sorted if single_ue_stitch else list(anchor.crntis),
         "anomalous_streams": sorted(anomalous_streams),
-        "anomalous_resource_ids": sorted(anomalous_resource_ids),
-        "intact_resource_ids": sorted(intact_resource_ids),
+        "anomalous_resource_ids": anom_rids_sorted,
+        "intact_resource_ids": intact_rids_sorted,
+        "dtx_driven_resource_ids": dtx_rids_sorted,
     }
 
-    parts_hl: list[str] = [f"同锚点 [{anchor.ref_wall_range or 'W_ref'} vs {anchor.anom_wall_range or 'W_anom'}] 跨层拆解完成："]
+    parts_hl: list[str] = []
+    if dtx_rids_sorted:
+        parts_hl.append(f"[DTX先验] dtx_driven_resource_ids={dtx_rids_sorted}")
+    if inv_phy_1_triggered:
+        parts_hl.append(
+            f"[INV-PHY-1] 局部资源掉底 resourceId={anom_rids_sorted} 且同频完好={intact_rids_sorted}、底噪平稳（证伪外界环境统一恶化）"
+        )
+    parts_hl.append(f"同锚点 [{anchor.ref_wall_range or 'W_ref'} vs {anchor.anom_wall_range or 'W_anom'}] 跨层拆解完成：")
     if single_ue_stitch:
         parts_hl.append(
             f"单终端 UDT 串联时间轴口径（已将 {len(stitched_crntis_sorted)} 个接力 CRNTI 视为同一物理终端整体对比 W_ref vs W_anom）"
@@ -1011,8 +1041,8 @@ def exec_decompose_window_contrast(
         parts_hl.append("L2 劣化项=" + (", ".join(deg_l2) if deg_l2 else "无显著劣化"))
     if anomalous_streams:
         parts_hl.append(f"L1 异常空间流={anomalous_streams}")
-    if anomalous_resource_ids:
-        parts_hl.append(f"L1 掉底 resourceId={anomalous_resource_ids} (完好={intact_resource_ids})")
+    if anom_rids_sorted:
+        parts_hl.append(f"L1 掉底 resourceId={anom_rids_sorted} (完好={intact_rids_sorted})")
     dd_hl = format_drilldown_highlights(drilldown_candidates, max_items=3)
     if dd_hl:
         parts_hl.append(dd_hl)
@@ -1023,8 +1053,16 @@ def exec_decompose_window_contrast(
         "queried_entity_whitelist": _build_probe_entity_whitelist(
             anchor,
             extra_crntis=stitched_crntis_sorted if single_ue_stitch else None,
-            resource_ids=[*anomalous_resource_ids, *intact_resource_ids],
+            resource_ids=[*anom_rids_sorted, *intact_rids_sorted],
         ),
+        "dtx_driven_resource_ids": dtx_rids_sorted,
+        "inv_phy_1_partial_resource_split": {
+            "triggered": inv_phy_1_triggered,
+            "degraded_resource_ids": anom_rids_sorted,
+            "intact_resource_ids": intact_rids_sorted,
+            "dtx_driven_resource_ids": dtx_rids_sorted,
+            "ni_degraded": ni_any_degraded,
+        },
         "l2_decomposition": l2_section,
         "l1_decomposition": l1_section,
         "active_sub_entities": active_sub_entities,

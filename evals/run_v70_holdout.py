@@ -46,7 +46,7 @@ from evals.holdout_v70.datasets import (
 from srs_agent.agent.graph import SRSOrchestrator
 from srs_agent.config import load_settings
 from srs_agent.data.duckdb_session import open_session_duckdb
-from srs_agent.llm.client import InternalLLMClient
+from srs_agent.llm.client import CostBudgetExceededError, CostBudgetGuard, InternalLLMClient
 from srs_agent.schemas import SessionDatasetMount
 from srs_agent.tools.registry import ToolRuntime
 
@@ -118,19 +118,41 @@ def _run_oracle_for_case(
     return oracle, elapsed_ms
 
 
+def _extract_holdout_domain_fact_texts(rt: ToolRuntime | None, session_id: str) -> list[str]:
+    if rt is None:
+        return []
+    try:
+        mem = rt.db.load_session_working_memory(session_id)
+        facts = mem.background.active_facts() if mem and getattr(mem, "background", None) else []
+        out: list[str] = []
+        for f in facts:
+            txt = str(getattr(f, "fact_text", "") or "").strip()
+            if txt and txt not in out:
+                out.append(txt)
+        return out
+    except Exception:
+        return []
+
+
 def _run_agent_turns(
     orch: SRSOrchestrator,
     session_id: str,
     case: HoldoutCase,
     *,
     effort_tier: str = "STANDARD",
+    cost_guard: CostBudgetGuard | None = None,
+    rt: ToolRuntime | None = None,
 ) -> list[dict[str, Any]]:
     run_sig = inspect.signature(orch.run_turn)
     supports_effort = "effort_tier" in run_sig.parameters
+    eff_rt = rt if rt is not None else getattr(orch, "rt", None)
 
     outputs: list[dict[str, Any]] = []
     parent_id: str | None = None
     for q in case.turns:
+        if cost_guard is not None:
+            cost_guard.check_before_call()
+        spent_before = cost_guard.spent_rmb if cost_guard is not None else 0.0
         kwargs: dict[str, Any] = {
             "session_id": session_id,
             "question": q,
@@ -139,6 +161,23 @@ def _run_agent_turns(
         if supports_effort:
             kwargs["effort_tier"] = effort_tier
         res = orch.run_turn(**kwargs)
+        if not res.get("domain_fact_texts"):
+            df_texts = _extract_holdout_domain_fact_texts(eff_rt, session_id)
+            if df_texts:
+                res["domain_fact_texts"] = df_texts
+        if cost_guard is not None and cost_guard.spent_rmb <= spent_before and eff_rt is not None:
+            aid = str(res.get("analysis_id") or "").strip()
+            db_tm = eff_rt.db.get_turn_metrics(aid) if aid else None
+            ret_tm = res.get("turn_metrics") if isinstance(res.get("turn_metrics"), dict) else {}
+            src_tm = db_tm if isinstance(db_tm, dict) and (db_tm.get("llm_tokens_in") or db_tm.get("llm_tokens_out")) else ret_tm
+            if isinstance(src_tm, dict):
+                turn_est = estimate_cost_rmb(
+                    int(src_tm.get("llm_tokens_in") or 0),
+                    int(src_tm.get("llm_tokens_out") or 0),
+                    int(src_tm.get("prompt_cache_hit_tokens") or 0),
+                )
+                if turn_est > 0.0:
+                    cost_guard.record_cost_rmb(turn_est)
         outputs.append(res)
         if res.get("analysis_id"):
             parent_id = str(res["analysis_id"])
@@ -193,8 +232,14 @@ def run_holdout_benchmark(
         etl_ms = round((time.perf_counter() - t_etl_0) * 1000.0, 2)
 
         llm_client: InternalLLMClient | None = None
+        cost_guard: CostBudgetGuard | None = None
         if mode == "live":
+            cost_guard = CostBudgetGuard(max_cost_rmb)
             llm_client = InternalLLMClient(settings)
+            if hasattr(llm_client, "set_cost_guard"):
+                llm_client.set_cost_guard(cost_guard)
+            else:
+                setattr(llm_client, "cost_guard", cost_guard)
             if not llm_client.is_live:
                 raise RuntimeError(
                     "Live mode requires configured LLM credentials (SRS_LLM_BASE_URL / SRS_LLM_API_KEY in .env or env)."
@@ -207,7 +252,10 @@ def run_holdout_benchmark(
         budget_stopped = False
 
         for case in cases:
-            if mode == "live" and cumulative_cost_rmb >= max_cost_rmb:
+            if mode == "live" and (
+                cumulative_cost_rmb >= max_cost_rmb
+                or (cost_guard is not None and cost_guard.is_exceeded)
+            ):
                 budget_stopped = True
                 break
 
@@ -240,7 +288,20 @@ def run_holdout_benchmark(
             else:
                 assert orch is not None
                 t_run_0 = time.perf_counter()
-                turn_outputs = _run_agent_turns(orch, session_id, case, effort_tier=effort_tier)
+                try:
+                    turn_outputs = _run_agent_turns(
+                        orch,
+                        session_id,
+                        case,
+                        effort_tier=effort_tier,
+                        cost_guard=cost_guard,
+                        rt=rt,
+                    )
+                except CostBudgetExceededError:
+                    budget_stopped = True
+                    if cost_guard is not None:
+                        cumulative_cost_rmb = round(max(cumulative_cost_rmb, cost_guard.spent_rmb), 6)
+                    break
                 wall_ms = round((time.perf_counter() - t_run_0) * 1000.0, 2)
                 for tout in turn_outputs:
                     # 优先从 SQLite 持久化 turn_metrics 表与 run_turn 返回的 turn_metrics 合并真实遥测，避免 llm_calls/tokens/cost 误读为 0
@@ -283,6 +344,8 @@ def run_holdout_benchmark(
             cache_hit = sum(int((t.get("metrics") or {}).get("prompt_cache_hit_tokens") or 0) for t in turn_outputs)
             cost_rmb = 0.0 if mode != "live" else estimate_cost_rmb(tok_in, tok_out, cache_hit)
             cumulative_cost_rmb = round(cumulative_cost_rmb + cost_rmb, 6)
+            if cost_guard is not None:
+                cumulative_cost_rmb = round(max(cumulative_cost_rmb, cost_guard.spent_rmb), 6)
 
             results.append(
                 CaseEvalResult(

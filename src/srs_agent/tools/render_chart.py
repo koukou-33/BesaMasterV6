@@ -13,10 +13,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
+from ..agent.crnti_topology import detect_macro_crnti_handoffs
 from ..data.duckdb_session import bind_primary_metric_view, open_session_duckdb
 from ..data.header_norm import sql_ident
 from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM, is_linear_power_field
 from ..reporting.chart_html import render_chart_html
+from ..reporting.chart_provenance import PROVENANCE_COLS, build_missing_ycols_error_summary
 from ..reporting.chart_spec import (
     GLOBAL_MAX_POINTS,
     MAX_POINTS_PER_SERIES,
@@ -918,20 +920,7 @@ def _expand_sql_vector_wildcards(
     return _replace_outside_quotes(sql_text)
 
 
-_CSV_TIME_PROV_CANDIDATES: tuple[str, ...] = (
-    "uwDate",
-    "uwTime",
-    "frmNum",
-    "subFrmNum",
-    "slotId",
-    "slotNo",
-    "ueSymPos",
-    "symIdx",
-    "radio_slot",
-    "record_id",
-    "file_id",
-    "file_row_id",
-)
+_CSV_TIME_PROV_CANDIDATES: tuple[str, ...] = PROVENANCE_COLS
 
 _AGG_FUNC_NAMES_LOWER: frozenset[str] = frozenset(
     {
@@ -1817,7 +1806,7 @@ def _extract_crnti_handoff_markers(
     x_col: str,
     max_markers: int = 12,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, list[int]]:
-    """按数值时间轴稳定排序 rows 并扫描跨 CRNTI 切换边界，返回 (sorted_rows, capped_markers, total_handoffs, stitched_crntis)。"""
+    """按数值时间轴稳定排序 rows 并委托 `detect_macro_crnti_handoffs`（300ms 宏观驻留防抖）提取真实跨 CRNTI 切换边界。"""
     if not rows:
         return rows, [], 0, []
 
@@ -1841,12 +1830,9 @@ def _extract_crnti_handoff_markers(
             return None
         return fv if math.isfinite(fv) else None
 
-    # 优先选择数值时间列排序：ts_epoch_ms > radio_slot > x_col
     sort_col: str | None = None
     for cand in ("ts_epoch_ms", "radio_slot", x_col):
-        if not cand:
-            continue
-        if any(isinstance(r, dict) and _as_finite_float(_ci_get(r, cand)) is not None for r in rows[:50]):
+        if cand and any(isinstance(r, dict) and _as_finite_float(_ci_get(r, cand)) is not None for r in rows[:50]):
             sort_col = cand
             break
 
@@ -1855,7 +1841,7 @@ def _extract_crnti_handoff_markers(
         indexed.sort(
             key=lambda item: (
                 0 if (isinstance(item[1], dict) and _as_finite_float(_ci_get(item[1], sort_col)) is not None) else 1,
-                _as_finite_float(_ci_get(item[1], sort_col)) if isinstance(item[1], dict) and _as_finite_float(_ci_get(item[1], sort_col)) is not None else 0.0,
+                _as_finite_float(_ci_get(item[1], sort_col)) or 0.0 if isinstance(item[1], dict) else 0.0,
                 item[0],
             )
         )
@@ -1863,52 +1849,56 @@ def _extract_crnti_handoff_markers(
     else:
         ordered_rows = list(rows)
 
-    def _parse_crnti(v: Any) -> int | str | None:
-        if v is None or isinstance(v, bool):
-            return None
-        fv = _as_finite_float(v)
-        if fv is not None:
-            return int(round(fv))
-        sv = str(v).strip()
-        return sv or None
-
-    markers: list[dict[str, Any]] = []
-    total_handoffs = 0
     seen_crntis: set[int] = set()
-    prev_crnti: int | str | None = None
-
+    first_row_by_crnti: dict[str, dict[str, Any]] = {}
     for r in ordered_rows:
         if not isinstance(r, dict):
             continue
-        cur_crnti = _parse_crnti(_ci_get(r, "crnti"))
-        if cur_crnti is None:
+        raw_c = _ci_get(r, "crnti")
+        if raw_c is None or isinstance(raw_c, bool):
             continue
-        if isinstance(cur_crnti, int):
-            seen_crntis.add(cur_crnti)
-        if prev_crnti is not None and cur_crnti != prev_crnti:
-            total_handoffs += 1
-            if len(markers) < max_markers:
-                ts_ms = _as_finite_float(_ci_get(r, "ts_epoch_ms"))
-                raw_x = _ci_get(r, x_col)
-                fx = _as_finite_float(raw_x)
-                x_val: Any = fx if fx is not None else (raw_x if raw_x is not None else ts_ms)
-                wall_raw = _ci_get(r, "wall_time_hms") or _ci_get(r, "uwTime")
-                wall_hms = str(wall_raw).strip() if wall_raw is not None else ""
-                if not wall_hms and ts_ms is not None:
-                    wall_hms = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).strftime("%H:%M:%S")
-                markers.append(
-                    {
-                        "from_crnti": prev_crnti,
-                        "to_crnti": cur_crnti,
-                        "x_value": x_val,
-                        "ts_epoch_ms": ts_ms,
-                        "wall_time_hms": wall_hms or None,
-                        "label": f"切换 CRNTI {prev_crnti}→{cur_crnti}",
-                    }
-                )
-        prev_crnti = cur_crnti
+        fc = _as_finite_float(raw_c)
+        c_key = str(int(round(fc))) if fc is not None else str(raw_c).strip()
+        if not c_key:
+            continue
+        if fc is not None:
+            seen_crntis.add(int(round(fc)))
+        first_row_by_crnti.setdefault(c_key, r)
 
-    return ordered_rows, markers, total_handoffs, sorted(seen_crntis)
+    ts_key = sort_col or "ts_epoch_ms"
+    eff_tol = 300 if ts_key.lower() == "ts_epoch_ms" else 0
+    macro_events = detect_macro_crnti_handoffs(ordered_rows, overlap_tol_ms=eff_tol, ts_key=ts_key)
+
+    markers: list[dict[str, Any]] = []
+    for ev in macro_events[:max_markers]:
+        from_c = ev.get("from_crnti")
+        to_c = ev.get("to_crnti")
+        ts_val = ev.get("handoff_ts_ms")
+        to_row = first_row_by_crnti.get(str(to_c))
+        raw_x = _ci_get(to_row, x_col) if isinstance(to_row, dict) else None
+        fx = _as_finite_float(raw_x)
+        x_val: Any = (
+            ts_val
+            if (x_col and x_col.lower() == ts_key.lower() and ts_val is not None)
+            else (fx if fx is not None else (raw_x if raw_x is not None else ts_val))
+        )
+        ts_ms = (
+            float(ts_val)
+            if (ts_key.lower() == "ts_epoch_ms" and ts_val is not None)
+            else (_as_finite_float(_ci_get(to_row, "ts_epoch_ms")) if isinstance(to_row, dict) else None)
+        )
+        markers.append(
+            {
+                "from_crnti": from_c,
+                "to_crnti": to_c,
+                "x_value": x_val,
+                "ts_epoch_ms": ts_ms,
+                "wall_time_hms": ev.get("handoff_wall") or None,
+                "label": f"切换 CRNTI {from_c}→{to_c}",
+            }
+        )
+
+    return ordered_rows, markers, len(macro_events), sorted(seen_crntis)
 
 
 def _inject_crnti_handoff_marklines(
@@ -2111,6 +2101,37 @@ def run_emit_chart(
         row_cols_for_expand,
         active_vector_dims=active_vector_dims,
     )
+
+    # D8 / L1L2_3: 绘图前强校验 y_cols ⊆ rows[0].keys()；缺列直接返回可自修结构化错误，不落盘残图
+    if rows and isinstance(rows[0], dict):
+        avail_cols = [str(k) for k in rows[0].keys()]
+        avail_low = {c.lower() for c in avail_cols}
+        req_y_check: list[str] = list(y_cols_list)
+        if dual_panel_metrics:
+            for p_cfg in _normalize_dual_panel_metrics(dual_panel_metrics, default_facet_col=facet_col, primary_y_cols=y_cols_list) or []:
+                for pyc in expand_vector_y_cols(p_cfg.get("y_cols") or [], row_cols_for_expand, active_vector_dims=active_vector_dims):
+                    if pyc.lower() not in {x.lower() for x in req_y_check}:
+                        req_y_check.append(pyc)
+        missing_req_y = [c for c in req_y_check if c.lower() not in avail_low]
+        if missing_req_y:
+            err_msg, err_summary = build_missing_ycols_error_summary(
+                chart_type=req_ct.value, title=title, x_col=x_col, y_cols=y_cols_list,
+                missing_y_cols=missing_req_y, available_columns=avail_cols,
+                source_mode=source_mode, source_artifact_id=eff_source_id, row_count=len(rows),
+            )
+            return ToolArtifact(
+                artifact_id=f"art_err_{uuid.uuid4().hex[:10]}", tool_name="emit_chart",
+                evidence_type=CHART_TYPE_TO_EVIDENCE[req_ct], grain=DrillLevel.RECORD, coverage_status="partial",
+                query_fingerprint=compute_query_fingerprint({"tool": "emit_chart_err", "missing": missing_req_y, "title": title}),
+                semantic_fingerprint=compute_semantic_fingerprint(
+                    tool_name="emit_chart", op=f"emit_{req_ct.value}_missing_y_cols", dataset_ids=ds_list,
+                    metrics=missing_req_y, evidence_type=CHART_TYPE_TO_EVIDENCE[req_ct], drill_level=DrillLevel.RECORD, scope=scope,
+                ),
+                parquet_path=None, summary_json_path="", chart_spec_path=None, chart_html_path=None,
+                sha256=hashlib.sha256(safe_json_dumps(err_summary).encode("utf-8")).hexdigest()[:16],
+                row_count=len(rows), brief_highlights=err_msg, limitations=[*limitations, err_msg],
+                summary_dict=err_summary, claimable_metrics={}, sample_rows=rows[:5], units={},
+            )
 
     eff_facet_col = facet_col
     handoff_markers: list[dict[str, Any]] = []

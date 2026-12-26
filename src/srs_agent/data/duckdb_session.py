@@ -22,6 +22,11 @@ import duckdb
 
 from ..schemas import ScopeFilter, SessionDatasetMount
 from .header_norm import sql_ident
+from .l2_harq_exprs import (
+    L2_DERIVED_COLS,
+    build_l2_derived_exprs,
+    build_segment_window_view_sql,
+)
 from .metadata_db import MetadataDB
 from .time_align import build_time_quadruple_cte_sql
 
@@ -106,11 +111,7 @@ _L1_STREAM_SPREAD_COLS: tuple[str, ...] = (
     "bfgain_min_stream_val",
 )
 
-_L2_DERIVED_COLS: tuple[str, ...] = (
-    "tb_total_bytes",
-    "se_byte_per_rb",
-    "bler_pct",
-)
+_L2_DERIVED_COLS: tuple[str, ...] = L2_DERIVED_COLS
 
 
 def _get_default_catalog() -> Any | None:
@@ -1072,6 +1073,7 @@ def _build_l1_sounding_round_sql(
         "s.usrRsrp_res_spread_db",
         "a.active_resource_cnt",
         "a.dtx_resource_cnt",
+        "a.dtx_resource_ids",
         "a.dtx_ratio",
         "a.all_dtx_round",
         "a.recalc_row_present",
@@ -1131,6 +1133,7 @@ def _build_l1_sounding_round_sql(
             COALESCE(rf_dbm_mean(CASE WHEN __is_dtx_row = 0 THEN usrRsrp ELSE NULL END), rf_dbm_mean(usrRsrp)) AS usrRsrp_round_dbm,
             {active_res_expr} AS active_resource_cnt,
             CAST(SUM(__is_dtx_row) AS BIGINT) AS dtx_resource_cnt,
+            STRING_AGG(CASE WHEN __is_dtx_row = 1 AND resourceId IS NOT NULL THEN CAST(resourceId AS VARCHAR) END, ',' ORDER BY resourceId) AS dtx_resource_ids,
             ROUND(AVG(CAST(__is_dtx_row AS DOUBLE)), 4) AS dtx_ratio,
             CASE WHEN COUNT(*) > 0 AND SUM(__is_dtx_row) = COUNT(*) THEN 1 ELSE 0 END AS all_dtx_round,
             CAST(MAX(__bf_recalc_flag) AS BIGINT) AS recalc_row_present,
@@ -1166,6 +1169,7 @@ def _build_l1_sounding_round_sql(
         "usrRsrp_res_spread_db",
         "active_resource_cnt",
         "dtx_resource_cnt",
+        "dtx_resource_ids",
         "dtx_ratio",
         "all_dtx_round",
         "recalc_row_present",
@@ -1279,57 +1283,8 @@ def _build_l1_timefreq_ni_sql(
 
 
 def _build_l2_derived_exprs(l2_cols: list[str]) -> dict[str, str]:
-    """构造 L2 537 TTI 粒度派生指标：tb_total_bytes、se_byte_per_rb、归一化 bler_pct (0~100%)。"""
-    ci = {c.lower(): c for c in l2_cols}
-    tb0_c = ci.get("tb0tbbytelength")
-    tb1_c = ci.get("tb1tbbytelength")
-    rb_c = ci.get("allocrbnum") or ci.get("rbnum")
-    bler_c = ci.get("bler") or ci.get("dlbler") or ci.get("tb0bler") or ci.get("ulbler") or ci.get("ibler")
-    harq_c = ci.get("harqnackflag")
-    ack_c = ci.get("tb0acknack") or ci.get("acknack") or ci.get("harqacknack")
-
-    if tb0_c and tb1_c:
-        tb_total_expr = (
-            f"(COALESCE(TRY_CAST(src.{sql_ident(tb0_c)} AS DOUBLE), 0.0) "
-            f"+ COALESCE(TRY_CAST(src.{sql_ident(tb1_c)} AS DOUBLE), 0.0))"
-        )
-    elif tb0_c:
-        tb_total_expr = f"COALESCE(TRY_CAST(src.{sql_ident(tb0_c)} AS DOUBLE), 0.0)"
-    elif tb1_c:
-        tb_total_expr = f"COALESCE(TRY_CAST(src.{sql_ident(tb1_c)} AS DOUBLE), 0.0)"
-    else:
-        tb_total_expr = "CAST(NULL AS DOUBLE)"
-
-    if rb_c and (tb0_c or tb1_c):
-        se_expr = f"({tb_total_expr} / NULLIF(TRY_CAST(src.{sql_ident(rb_c)} AS DOUBLE), 0.0))"
-    else:
-        se_expr = "CAST(NULL AS DOUBLE)"
-
-    if bler_c:
-        bq = f"TRY_CAST(src.{sql_ident(bler_c)} AS DOUBLE)"
-        bler_pct_expr = (
-            f"CASE WHEN {bq} IS NULL THEN NULL "
-            f"WHEN MAX({bq}) OVER () <= 1.0 THEN ({bq} * 100.0) "
-            f"ELSE {bq} END"
-        )
-    elif harq_c:
-        hq = f"TRY_CAST(src.{sql_ident(harq_c)} AS DOUBLE)"
-        bler_pct_expr = f"CASE WHEN {hq} IS NULL THEN NULL ELSE ({hq} * 100.0) END"
-    elif ack_c:
-        aq = f"UPPER(TRIM(CAST(src.{sql_ident(ack_c)} AS VARCHAR)))"
-        bler_pct_expr = (
-            f"CASE WHEN {aq} IN ('1', '1.0', 'NACK', 'TRUE') THEN 100.0 "
-            f"WHEN {aq} IN ('0', '0.0', 'ACK', 'FALSE') THEN 0.0 "
-            f"ELSE NULL END"
-        )
-    else:
-        bler_pct_expr = "CAST(NULL AS DOUBLE)"
-
-    return {
-        "tb_total_bytes": tb_total_expr,
-        "se_byte_per_rb": se_expr,
-        "bler_pct": bler_pct_expr,
-    }
+    """构造 L2 537 TTI 粒度派生指标：tb_total_bytes、se_byte_per_rb、归一化 bler_pct (0~100%)、规范 is_nack (0/1/NULL)。"""
+    return build_l2_derived_exprs(l2_cols)
 
 
 def build_narrow_recipe_select_sql(
@@ -2151,202 +2106,13 @@ def open_session_duckdb(
         meta["scs_khz"] = session_scs
 
         if not defer_views and l1_main_paths and l2_main_paths:
-            # V-72: 跨源 ASOF LEFT JOIN 升级 — 当 L1 与 L2 均具备墙钟时间列时按 ts_epoch_ms 严格拉齐
-            # （免受 SFN-1024 周期翻转及起始周期偏置如 FD_J4 影响，并在 5000ms 容差与 L1 观测时间窗内防陈旧误配）；
-            # 当任一层缺失墙钟列时回退至 radio_slot ASOF JOIN 以保持向后兼容。
-            l1_cols_set_sw = set(meta["l1_columns"])
-            l2_cols_set_sw = set(meta["l2_columns"])
-            l1_ci_sw = {c.lower(): c for c in l1_cols_set_sw}
-            l2_ci_sw = {c.lower(): c for c in l2_cols_set_sw}
-
-            l1_has_wall = any(k in l1_ci_sw for k in ("uwtime", "time", "timestamp"))
-            l2_has_wall = any(k in l2_ci_sw for k in ("uwtime", "time", "timestamp"))
-            l1_has_date = any(k in l1_ci_sw for k in ("uwdate", "date"))
-            l2_has_date = any(k in l2_ci_sw for k in ("uwdate", "date"))
-            use_ts_asof = bool(
-                l1_has_wall
-                and l2_has_wall
-                and "ts_epoch_ms" in l1_cols_set_sw
-                and "ts_epoch_ms" in l2_cols_set_sw
-            )
-
-            if use_ts_asof:
-                if l1_has_date == l2_has_date:
-                    l1_jts_expr = "TRY_CAST(ts_epoch_ms AS DOUBLE)"
-                    l2_jts_expr = "TRY_CAST(ts_epoch_ms AS DOUBLE)"
-                else:
-                    l1_jts_expr = "(TRY_CAST(ts_epoch_ms AS DOUBLE) % 86400000.0)"
-                    l2_jts_expr = "(TRY_CAST(ts_epoch_ms AS DOUBLE) % 86400000.0)"
-                l1_valid_cond = (
-                    "(l1.__join_ts IS NOT NULL "
-                    "AND b.l1_min_ts IS NOT NULL AND b.l1_max_ts IS NOT NULL "
-                    "AND l2.__join_ts >= b.l1_min_ts AND l2.__join_ts <= b.l1_max_ts "
-                    "AND (l2.__join_ts - l1.__join_ts) >= 0.0 "
-                    "AND (l2.__join_ts - l1.__join_ts) <= 5000.0)"
-                )
-                overlap_expr = (
-                    "(b.l1_min_ts IS NOT NULL AND b.l1_max_ts IS NOT NULL "
-                    "AND l2.__join_ts IS NOT NULL "
-                    "AND l2.__join_ts >= b.l1_min_ts AND l2.__join_ts <= b.l1_max_ts)"
-                )
-                gap_expr = f"CASE WHEN {l1_valid_cond} THEN (l2.__join_ts - l1.__join_ts) ELSE NULL END"
-            else:
-                l1_jts_expr = "TRY_CAST(radio_slot AS DOUBLE)"
-                l2_jts_expr = "TRY_CAST(radio_slot AS DOUBLE)"
-                l1_valid_cond = "(l1.__join_ts IS NOT NULL)"
-                overlap_expr = "(l1.__join_ts IS NOT NULL)"
-                gap_expr = "CAST(NULL AS DOUBLE)"
-
-            l1_core_cols = (
-                "radio_slot",
-                "usrRsrp",
-                "srsUeNiDb",
-                "preSinr",
-                "postSinrPerUe[0]",
-                "postSinrPerUe[1]",
-                "postSinrPerUe[2]",
-                "postSinrPerUe[3]",
-                "instBfSinrGain[0]",
-                "instBfSinrGain[1]",
-                "instBfSinrGain[2]",
-                "instBfSinrGain[3]",
-                "bfgain_stream_spread_db",
-                "codeUsrSpfFlag",
-                "taValue",
-                "ueLayerNum",
-                "freqUserRbNum",
-                "bwpId",
-            )
-            l2_core_cols = (
-                "radio_slot",
-                "suRank",
-                "schRank",
-                "schedRank",
-                "cw0SuMcs",
-                "tb0SchMcs",
-                "ulMcs",
-                "dlMcs",
-                "tb0TbByteLength",
-                "tb1TbByteLength",
-                "tb_total_bytes",
-                "allocRbNum",
-                "rbNum",
-                "se_byte_per_rb",
-                "bler",
-                "bler_pct",
-                "schErrCode",
-                "schType",
-                "weightTypeDlsch",
-                "suOrMuFlag",
-                "harqNackFlag",
-                "tb0AckNack",
-                "taCmd",
-            )
-
-            l2_ambr_c = l2_ci_sw.get("ambr") or l2_ci_sw.get("ueambr") or l2_ci_sw.get("dlambr")
-            if l2_ambr_c:
-                ambr_proj_expr = f"CAST(l2.{sql_ident(l2_ambr_c)} AS VARCHAR) AS ambr"
-            elif "ambr" in l1_cols_set_sw:
-                ambr_proj_expr = f"CASE WHEN {l1_valid_cond} THEN CAST(l1.ambr AS VARCHAR) ELSE NULL END AS ambr"
-            else:
-                ambr_proj_expr = "CAST(NULL AS VARCHAR) AS ambr"
-
-            sw_selects: list[str] = [
-                "l2.dataset_id",
-                "l2.role_arm",
-                "l2.alias_label",
-                "l2.cell_key",
-                "l2.crnti",
-                ambr_proj_expr,
-                "l2.ts_epoch_ms" if "ts_epoch_ms" in l2_cols_set_sw else "CAST(NULL AS DOUBLE) AS ts_epoch_ms",
-                "l2.wall_time_hms" if "wall_time_hms" in l2_cols_set_sw else "CAST(NULL AS VARCHAR) AS wall_time_hms",
-                f"CASE WHEN {l1_valid_cond} THEN l1.ts_epoch_ms ELSE NULL END AS l1_ts_epoch_ms"
-                if "ts_epoch_ms" in l1_cols_set_sw
-                else "CAST(NULL AS DOUBLE) AS l1_ts_epoch_ms",
-                f"CASE WHEN {l1_valid_cond} THEN l1.wall_time_hms ELSE NULL END AS l1_wall_time_hms"
-                if "wall_time_hms" in l1_cols_set_sw
-                else "CAST(NULL AS VARCHAR) AS l1_wall_time_hms",
-                f"{gap_expr} AS l2_l1_gap_ms",
-                f"{overlap_expr} AS in_l1_l2_overlap",
-            ]
-            emitted_names: set[str] = {
-                "dataset_id",
-                "role_arm",
-                "alias_label",
-                "cell_key",
-                "crnti",
-                "ambr",
-                "ts_epoch_ms",
-                "wall_time_hms",
-                "l1_ts_epoch_ms",
-                "l1_wall_time_hms",
-                "l2_l1_gap_ms",
-                "in_l1_l2_overlap",
-            }
-
-            for c in l2_core_cols:
-                real_c = c if c in l2_cols_set_sw else l2_ci_sw.get(c.lower())
-                if not real_c:
-                    continue
-                pref_name = f"l2_537__{c}"
-                if pref_name.lower() not in emitted_names:
-                    sw_selects.append(f"l2.{sql_ident(real_c)} AS {sql_ident(pref_name)}")
-                    emitted_names.add(pref_name.lower())
-                if c != "radio_slot" and c.lower() not in emitted_names:
-                    sw_selects.append(f"l2.{sql_ident(real_c)} AS {sql_ident(c)}")
-                    emitted_names.add(c.lower())
-
-            for c in l1_core_cols:
-                real_c = c if c in l1_cols_set_sw else l1_ci_sw.get(c.lower())
-                if not real_c:
-                    continue
-                pref_name = f"l1_srs__{c}"
-                l1_val_expr = f"CASE WHEN {l1_valid_cond} THEN l1.{sql_ident(real_c)} ELSE NULL END"
-                if pref_name.lower() not in emitted_names:
-                    sw_selects.append(f"{l1_val_expr} AS {sql_ident(pref_name)}")
-                    emitted_names.add(pref_name.lower())
-                if c != "radio_slot" and c.lower() not in emitted_names:
-                    sw_selects.append(f"{l1_val_expr} AS {sql_ident(c)}")
-                    emitted_names.add(c.lower())
-
-            _sw_ds_key = "dataset_id" if (l1_ds_ids & l2_ds_ids) else "role_arm"
             con.execute(
-                f"""
-                CREATE TEMP VIEW v_segment_window AS
-                WITH __sw_l2 AS (
-                    SELECT
-                        *,
-                        TRIM(CAST(crnti AS VARCHAR)) AS __crnti_key,
-                        {l2_jts_expr} AS __join_ts
-                    FROM v_l2_537_valid
-                ),
-                __sw_l1 AS (
-                    SELECT
-                        *,
-                        TRIM(CAST(crnti AS VARCHAR)) AS __crnti_key,
-                        {l1_jts_expr} AS __join_ts
-                    FROM v_l1_srs_valid
-                    WHERE ({l1_jts_expr}) IS NOT NULL
-                ),
-                __sw_l1_bounds AS (
-                    SELECT
-                        {_sw_ds_key} AS __ds_key,
-                        MIN(__join_ts) AS l1_min_ts,
-                        MAX(__join_ts) AS l1_max_ts
-                    FROM __sw_l1
-                    GROUP BY 1
+                build_segment_window_view_sql(
+                    set(meta["l1_columns"]),
+                    set(meta["l2_columns"]),
+                    l1_ds_ids=l1_ds_ids,
+                    l2_ds_ids=l2_ds_ids,
                 )
-                SELECT
-                    {", ".join(sw_selects)}
-                FROM __sw_l2 l2
-                LEFT JOIN __sw_l1_bounds b
-                  ON l2.{_sw_ds_key} = b.__ds_key
-                ASOF LEFT JOIN __sw_l1 l1
-                  ON l2.{_sw_ds_key} = l1.{_sw_ds_key}
-                 AND l2.cell_key = l1.cell_key
-                 AND l2.__crnti_key = l1.__crnti_key
-                 AND l2.__join_ts >= l1.__join_ts;
-                """
             )
 
         if active_cohort_recipe is not None:

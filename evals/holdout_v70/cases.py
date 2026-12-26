@@ -1639,8 +1639,50 @@ def _values_match(actual: float, expected: float, rel_tol: float, abs_tol: float
     return False
 
 
+def _extract_domain_fact_strings_from_turn(tout: dict[str, Any]) -> list[str]:
+    """Extract active domain fact strings from turn output, working_memory, or assembled_context."""
+    out: list[str] = []
+
+    def _push(raw: Any) -> None:
+        if isinstance(raw, str):
+            s = raw.strip()
+        elif isinstance(raw, dict):
+            if str(raw.get("status", "ACTIVE") or "ACTIVE").upper() != "ACTIVE":
+                return
+            s = str(raw.get("fact_text") or raw.get("text") or raw.get("value") or "").strip()
+        else:
+            st = str(getattr(raw, "status", "ACTIVE") or "ACTIVE").upper()
+            if st != "ACTIVE":
+                return
+            s = str(getattr(raw, "fact_text", "") or getattr(raw, "text", "") or "").strip()
+        if s and s not in out:
+            out.append(s)
+
+    for item in tout.get("domain_fact_texts") or []:
+        _push(item)
+
+    asm = tout.get("assembled_context")
+    if isinstance(asm, dict):
+        for item in asm.get("active_domain_facts") or asm.get("domain_fact_texts") or []:
+            _push(item)
+
+    wm = tout.get("working_memory")
+    if wm is not None:
+        bg = wm.get("background") if isinstance(wm, dict) else getattr(wm, "background", None)
+        if bg is not None:
+            if callable(getattr(bg, "active_facts", None)):
+                for f in bg.active_facts():
+                    _push(f)
+            elif isinstance(bg, dict):
+                for f in bg.get("domain_facts") or []:
+                    _push(f)
+    return out
+
+
 def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Normalize single-turn or multi-turn orchestrator outputs into a unified view for scoring."""
+    """Normalize single-turn or multi-turn orchestrator outputs into unified + per-turn views for scoring."""
+    from srs_agent.tools.drilldown_and_sql import build_small_group_auto_deltas, extract_queried_entity_whitelist
+
     all_claims: list[VerifiedClaim] = []
     all_claim_values: list[tuple[float, str]] = []
     all_texts: list[str] = []
@@ -1650,6 +1692,10 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
     all_artifacts: list[dict[str, Any]] = []
     all_audit_events: list[dict[str, Any]] = []
     queried_ds_sets: list[set[str]] = []
+    queried_entities: dict[str, list[Any]] = {}
+    auto_derived_deltas: list[dict[str, Any]] = []
+    all_domain_fact_texts: list[str] = []
+    per_turn_ledgers: list[dict[str, Any]] = []
 
     total_latency_ms = 0.0
     total_llm_calls = 0
@@ -1658,15 +1704,66 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
     total_tokens_out = 0
     total_cache_hits = 0
 
+    def _merge_ent(target: dict[str, list[Any]], inc: dict[str, Any] | None) -> None:
+        if not isinstance(inc, dict):
+            return
+        for bk, vals in inc.items():
+            if not isinstance(vals, (list, tuple, set)):
+                continue
+            cur = target.setdefault(str(bk), [])
+            seen = {str(x) for x in cur}
+            for v in vals:
+                sv = str(v).strip()
+                if sv and sv not in seen and len(cur) < 1000:
+                    seen.add(sv)
+                    cur.append(v)
+
+    def _delta_key(d_item: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            d_item.get("signed_delta"),
+            d_item.get("abs_delta"),
+            d_item.get("delta"),
+            str(d_item.get("unit") or ""),
+            str(d_item.get("column") or d_item.get("metric") or ""),
+            str(d_item.get("label_a") or d_item.get("group_a") or ""),
+            str(d_item.get("label_b") or d_item.get("group_b") or ""),
+            str(d_item.get("label") or ""),
+        )
+
+    def _append_deltas(
+        target: list[dict[str, Any]],
+        seen_keys: set[tuple[Any, ...]],
+        inc: Any,
+    ) -> None:
+        if not isinstance(inc, list):
+            return
+        for d_item in inc:
+            if not isinstance(d_item, dict):
+                continue
+            dk = _delta_key(d_item)
+            if dk not in seen_keys:
+                seen_keys.add(dk)
+                target.append(d_item)
+
+    global_delta_seen: set[tuple[Any, ...]] = set()
+    cum_claims: list[VerifiedClaim] = []
+    cum_entities: dict[str, list[Any]] = {}
+    cum_deltas: list[dict[str, Any]] = []
+    cum_delta_seen: set[tuple[Any, ...]] = set()
+    cum_domain_facts: list[str] = []
+
     for tout in turn_outputs:
         rep = tout.get("report") or {}
         if hasattr(rep, "model_dump"):
             rep = rep.model_dump(mode="json")
 
+        turn_claims: list[VerifiedClaim] = []
         for raw_c in rep.get("verified_claims") or []:
             try:
                 vc = raw_c if isinstance(raw_c, VerifiedClaim) else VerifiedClaim.model_validate(raw_c)
+                turn_claims.append(vc)
                 all_claims.append(vc)
+                cum_claims.append(vc)
                 if isinstance(vc.value, (int, float)) and not isinstance(vc.value, bool):
                     all_claim_values.append((float(vc.value), str(vc.unit or "")))
             except Exception:
@@ -1688,6 +1785,58 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         all_artifacts.extend(arts)
         all_audit_events.extend(list(tout.get("audit_events") or []))
 
+        # Per-turn entity whitelist + untruncated auto_derived_deltas + domain_fact_texts
+        turn_entities: dict[str, list[Any]] = {}
+        turn_deltas: list[dict[str, Any]] = []
+        turn_delta_seen: set[tuple[Any, ...]] = set()
+
+        asm = tout.get("assembled_context") if isinstance(tout.get("assembled_context"), dict) else {}
+        for ent_src in (tout.get("queried_entity_whitelist"), asm.get("queried_entity_whitelist")):
+            if isinstance(ent_src, dict):
+                _merge_ent(turn_entities, ent_src)
+        for d_src in (tout.get("auto_derived_deltas"), asm.get("auto_derived_deltas")):
+            _append_deltas(turn_deltas, turn_delta_seen, d_src)
+
+        for art in arts:
+            if not isinstance(art, dict):
+                continue
+            sd = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
+            if isinstance(sd.get("queried_entity_whitelist"), dict):
+                _merge_ent(turn_entities, sd["queried_entity_whitelist"])
+            rows_src = sd.get("sql_rows") if isinstance(sd.get("sql_rows"), list) else art.get("sample_rows")
+            if isinstance(rows_src, list) and rows_src:
+                _merge_ent(turn_entities, extract_queried_entity_whitelist(rows_src))
+            if isinstance(sd.get("auto_derived_deltas"), list):
+                _append_deltas(turn_deltas, turn_delta_seen, sd["auto_derived_deltas"])
+            elif isinstance(rows_src, list) and 2 <= len(rows_src) <= 12:
+                _append_deltas(turn_deltas, turn_delta_seen, build_small_group_auto_deltas(rows_src))
+
+        _merge_ent(cum_entities, turn_entities)
+        _merge_ent(queried_entities, turn_entities)
+
+        # Put current turn's deltas first, followed by prior turns' deltas — zero cross-turn 256 truncation!
+        turn_plus_prior_deltas: list[dict[str, Any]] = list(turn_deltas)
+        tpp_seen = set(turn_delta_seen)
+        _append_deltas(turn_plus_prior_deltas, tpp_seen, cum_deltas)
+        _append_deltas(cum_deltas, cum_delta_seen, turn_deltas)
+        _append_deltas(auto_derived_deltas, global_delta_seen, turn_deltas)
+
+        for df_s in _extract_domain_fact_strings_from_turn(tout):
+            if df_s not in cum_domain_facts:
+                cum_domain_facts.append(df_s)
+            if df_s not in all_domain_fact_texts:
+                all_domain_fact_texts.append(df_s)
+
+        per_turn_ledgers.append(
+            {
+                "turn_claims": list(turn_claims),
+                "claims": list(cum_claims),
+                "queried_entities": {k: list(v) for k, v in cum_entities.items()},
+                "auto_derived_deltas": turn_plus_prior_deltas,
+                "domain_fact_texts": list(cum_domain_facts),
+            }
+        )
+
         ds_seen = set(str(d) for d in (tout.get("queried_dataset_ids") or []))
         if not ds_seen:
             # Infer arms referenced in turn text/claims if queried_dataset_ids not populated (v6.2 compat)
@@ -1706,50 +1855,6 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         total_tokens_out += int(met.get("llm_tokens_out") or 0)
         total_cache_hits += int(met.get("prompt_cache_hit_tokens") or 0)
 
-    queried_entities: dict[str, list[Any]] = {}
-    auto_derived_deltas: list[dict[str, Any]] = []
-    from srs_agent.tools.drilldown_and_sql import build_small_group_auto_deltas, extract_queried_entity_whitelist
-
-    def _merge_ent(inc: dict[str, Any] | None) -> None:
-        if not isinstance(inc, dict):
-            return
-        for bk, vals in inc.items():
-            if not isinstance(vals, list):
-                continue
-            cur = queried_entities.setdefault(str(bk), [])
-            seen = {str(x) for x in cur}
-            for v in vals:
-                sv = str(v).strip()
-                if sv and sv not in seen and len(cur) < 500:
-                    seen.add(sv)
-                    cur.append(v)
-
-    for tout in turn_outputs:
-        if isinstance(tout.get("queried_entity_whitelist"), dict):
-            _merge_ent(tout["queried_entity_whitelist"])
-        if isinstance(tout.get("auto_derived_deltas"), list):
-            for d_item in tout["auto_derived_deltas"]:
-                if isinstance(d_item, dict) and d_item not in auto_derived_deltas and len(auto_derived_deltas) < 256:
-                    auto_derived_deltas.append(d_item)
-
-    for art in all_artifacts:
-        if not isinstance(art, dict):
-            continue
-        sd = art.get("summary_dict") if isinstance(art.get("summary_dict"), dict) else {}
-        if isinstance(sd.get("queried_entity_whitelist"), dict):
-            _merge_ent(sd["queried_entity_whitelist"])
-        rows_src = sd.get("sql_rows") if isinstance(sd.get("sql_rows"), list) else art.get("sample_rows")
-        if isinstance(rows_src, list) and rows_src:
-            _merge_ent(extract_queried_entity_whitelist(rows_src))
-        if isinstance(sd.get("auto_derived_deltas"), list):
-            for d_item in sd["auto_derived_deltas"]:
-                if isinstance(d_item, dict) and d_item not in auto_derived_deltas and len(auto_derived_deltas) < 256:
-                    auto_derived_deltas.append(d_item)
-        elif isinstance(rows_src, list) and 2 <= len(rows_src) <= 12:
-            for d_item in build_small_group_auto_deltas(rows_src):
-                if d_item not in auto_derived_deltas and len(auto_derived_deltas) < 256:
-                    auto_derived_deltas.append(d_item)
-
     return {
         "claims": all_claims,
         "claim_values": all_claim_values,
@@ -1763,6 +1868,8 @@ def _extract_turn_bundle(turn_outputs: list[dict[str, Any]]) -> dict[str, Any]:
         "queried_ds_sets": queried_ds_sets,
         "queried_entities": queried_entities,
         "auto_derived_deltas": auto_derived_deltas,
+        "domain_fact_texts": all_domain_fact_texts,
+        "per_turn_ledgers": per_turn_ledgers,
         "latency_ms": total_latency_ms,
         "llm_calls": total_llm_calls,
         "verifier_repairs": total_repairs,
@@ -1964,24 +2071,32 @@ def score_case_result(
     bare_violations = 0
     invalid_tags = 0
     polarity_errs = 0
+    per_turn_ledgers = b.get("per_turn_ledgers") or []
     for idx_t, tmpl in enumerate(b["turn_templates"]):
         if not tmpl.strip():
             continue
         turn_q = case.turns[idx_t] if idx_t < len(case.turns) else (case.turns[-1] if case.turns else "")
+        t_ledger = per_turn_ledgers[idx_t] if idx_t < len(per_turn_ledgers) else {}
+        t_claims = t_ledger.get("claims") or b["claims"]
+        t_entities = t_ledger.get("queried_entities") if isinstance(t_ledger.get("queried_entities"), dict) else b["queried_entities"]
+        t_deltas = t_ledger.get("auto_derived_deltas") if isinstance(t_ledger.get("auto_derived_deltas"), list) else b["auto_derived_deltas"]
+        t_facts = t_ledger.get("domain_fact_texts") or b.get("domain_fact_texts") or None
         if "{{claim:" in tmpl:
             diag = diagnose_template_against_claims(
                 tmpl,
-                b["claims"],
+                t_claims,
                 strict_placeholder_only=True,
                 target_field=f"turn_{idx_t + 1}",
+                domain_fact_texts=t_facts,
                 question=turn_q,
             )
         else:
             diag = verify_natural_report_dual_ledger(
                 tmpl,
-                b["claims"],
-                queried_entities=b["queried_entities"],
-                auto_derived_deltas=b["auto_derived_deltas"],
+                t_claims,
+                queried_entities=t_entities,
+                auto_derived_deltas=t_deltas,
+                domain_fact_texts=t_facts,
                 question=turn_q,
                 target_field=f"turn_{idx_t + 1}",
             )

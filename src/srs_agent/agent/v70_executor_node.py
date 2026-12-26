@@ -486,19 +486,68 @@ def _format_digest_unit(raw_unit: Any) -> str:
     return u
 
 
-def _build_active_claims_digest(
+_BUCKET_A_CAUSAL_RE = re.compile(
+    r"(?:switches\.active_flips_total|switches\.config\.|active_switch_flips|changed_static_config|"
+    r"dtx_driven_resource_ids|dtx_anom_pct|dtx_cnt|resourcedtxstatus|"
+    r"changepoint|baseline_p50|burst_peak|burst_count|anchor\.(?:before|after|delta)|"
+    r"主动配置开关|静态配置|变点前后|变点前|变点后|瞬态脉冲|DTX)",
+    re.IGNORECASE,
+)
+_SQL_ROW_PATH_RE = re.compile(r"^\$\.sql_rows\[(\d+)\]\.(.+)$")
+_PROBE_RES_PATH_RE = re.compile(r"^l1\.res(\d+)\.(.+)$")
+_PROBE_STREAM_PATH_RE = re.compile(r"^l1\.stream\.([A-Za-z0-9_]+)\[(\d+)\]\.(.+)$")
+_PROBE_RANK_PATH_RE = re.compile(r"^l2\.rank(\d+)\.(.+)$")
+
+
+def _extract_claim_group_info(cid: str, c: dict[str, Any]) -> tuple[str, int, str]:
+    """Return `(group_key, natural_order_idx, artifact_id)` for Bucket B All-or-Nothing grouping."""
+    art_id = str(c.get("artifact_id") or "").strip()
+    mp = str(c.get("metric_path") or cid).strip()
+    if "::" in cid and not art_id:
+        art_id = cid.split("::", 1)[0].strip()
+    if "::" in mp:
+        mp_tail = mp.split("::", 1)[1].strip()
+    else:
+        mp_tail = mp
+
+    m_sql = _SQL_ROW_PATH_RE.match(mp_tail)
+    if m_sql:
+        return f"{art_id}::sql::{m_sql.group(2)}", int(m_sql.group(1)), art_id
+    m_res = _PROBE_RES_PATH_RE.match(mp_tail)
+    if m_res:
+        return f"{art_id}::l1_res::{m_res.group(2)}", int(m_res.group(1)), art_id
+    m_st = _PROBE_STREAM_PATH_RE.match(mp_tail)
+    if m_st:
+        return f"{art_id}::l1_stream::{m_st.group(1)}::{m_st.group(3)}", int(m_st.group(2)), art_id
+    m_rk = _PROBE_RANK_PATH_RE.match(mp_tail)
+    if m_rk:
+        return f"{art_id}::l2_rank::{m_rk.group(2)}", int(m_rk.group(1)), art_id
+    return f"{art_id}::single::{cid}", 0, art_id
+
+
+def _build_stratified_claims_digest(
     claim_registry: dict[str, dict[str, Any]] | None,
     auto_derived_deltas: list[dict[str, Any]] | None = None,
     *,
     registered_claims: dict[str, dict[str, Any]] | None = None,
-    limit: int = 25,
-) -> list[dict[str, Any]]:
-    """Build a compact ~25-entry prioritized `metric/value/unit` digest for Investigator grounding."""
+    recent_step_deltas: list[dict[str, Any]] | None = None,
+    bucket_b_limit: int = 36,
+    bucket_c_limit: int = 12,
+) -> dict[str, list[dict[str, Any]]]:
+    """D2 Section 2.1 瞬态三桶配额账本生成器（仅注入当步末尾瞬态提示，严禁落入持久 role='tool'）：
+    - Bucket A (Lossless Causal Anchor): 开关翻转（含 0 次）、静态配置变更（bwpId/freqUserRbNum）、DTX 资源/计数、主变点 before/after/delta；
+    - Bucket B (Group Completeness, All-or-Nothing): 同一 artifact_id 下 K <= 12 的分组按自然键序成套保留，绝不因 LIFO 截断丢弃 rid=2 或 105_1；
+    - Bucket C (Controlled Coaxial Auto-Deltas): 最近两步的同轴 auto_derived_deltas。
+    """
     reg = claim_registry if isinstance(claim_registry, dict) else {}
     recent_cids = set((registered_claims or {}).keys())
-    scored: list[tuple[int, int, dict[str, Any]]] = []
-    items = list(reg.items())
-    for order_idx, (cid, c) in enumerate(items):
+
+    bucket_a: list[dict[str, Any]] = []
+    bucket_a_cids: set[str] = set()
+    # group_key -> list of (natural_idx, order_idx, is_recent, is_count, entry)
+    groups: dict[str, list[tuple[int, int, bool, bool, dict[str, Any]]]] = {}
+
+    for order_idx, (cid, c) in enumerate(reg.items()):
         if not isinstance(c, dict):
             continue
         status = str(c.get("status") or "ACTIVE").strip().upper()
@@ -508,26 +557,54 @@ def _build_active_claims_digest(
         if val is None or isinstance(val, bool):
             continue
         raw_unit = str(c.get("unit") or "").strip()
-        is_count = raw_unit in ("条", "行", "次", "个")
-        # Priority: 0 = newly registered non-count, 1 = other non-count, 2 = newly registered count, 3 = older count
-        tier = (0 if not is_count else 2) + (0 if cid in recent_cids else 1)
-        metric_lbl = str(c.get("label") or c.get("metric_path") or cid).strip()[:64]
+        metric_lbl = str(c.get("label") or c.get("metric_path") or cid).strip()[:72]
         entry: dict[str, Any] = {
             "claim_id": str(cid),
             "metric": metric_lbl,
             "value": val,
             "unit": _format_digest_unit(raw_unit),
         }
-        scored.append((tier, -order_idx, entry))
+        sig_blob = f"{cid} {c.get('metric_path') or ''} {metric_lbl}"
+        if _BUCKET_A_CAUSAL_RE.search(sig_blob):
+            bucket_a.append(entry)
+            bucket_a_cids.add(str(cid))
+            continue
 
-    scored.sort(key=lambda t: (t[0], t[1]))
-    delta_cap = min(5, max(0, limit // 5)) if auto_derived_deltas else 0
-    claim_cap = max(1, limit - delta_cap)
-    digest: list[dict[str, Any]] = [e for _, _, e in scored[:claim_cap]]
+        gkey, nat_idx, _ = _extract_claim_group_info(str(cid), c)
+        is_count = raw_unit in ("条", "行", "次", "个")
+        groups.setdefault(gkey, []).append((nat_idx, order_idx, str(cid) in recent_cids, is_count, entry))
 
-    seen_deltas: set[tuple[str, Any]] = set()
-    for d in reversed(auto_derived_deltas or []):
-        if len(digest) >= limit:
+    # Bucket B: rank groups (recent & non-count first, then latest artifact order), emit K <= 12 atomically in natural key order
+    ranked_groups: list[tuple[int, int, int, str, list[dict[str, Any]]]] = []
+    for gkey, members in groups.items():
+        members.sort(key=lambda t: (t[0], t[1]))
+        k_len = len(members)
+        has_recent = any(m[2] for m in members)
+        all_count = all(m[3] for m in members)
+        max_order = max(m[1] for m in members)
+        tier = (0 if not all_count else 2) + (0 if has_recent else 1)
+        ranked_groups.append((tier, -max_order, k_len, gkey, [m[4] for m in members]))
+    ranked_groups.sort(key=lambda t: (t[0], t[1]))
+
+    bucket_b: list[dict[str, Any]] = []
+    for _, _, k_len, _, entries in ranked_groups:
+        if len(bucket_b) >= bucket_b_limit:
+            break
+        if 1 <= k_len <= 12:
+            # All-or-Nothing: either keep ALL K members together, or skip if it wouldn't fit (unless bucket_b is still empty)
+            if len(bucket_b) + k_len <= bucket_b_limit or not bucket_b:
+                bucket_b.extend(entries)
+        else:
+            rem = bucket_b_limit - len(bucket_b)
+            if rem > 0:
+                bucket_b.extend(entries[:rem])
+
+    # Bucket C: latest 2 steps' coaxial auto_derived_deltas
+    src_deltas = recent_step_deltas if recent_step_deltas is not None else (auto_derived_deltas or [])
+    bucket_c: list[dict[str, Any]] = []
+    seen_deltas: set[tuple[str, str, str, Any]] = set()
+    for d in src_deltas:
+        if len(bucket_c) >= bucket_c_limit:
             break
         if not isinstance(d, dict):
             continue
@@ -535,19 +612,123 @@ def _build_active_claims_digest(
         sdelta = d.get("signed_delta")
         if not col or sdelta is None:
             continue
-        dk = (col, sdelta)
+        ga = str(d.get("group_a") or "").strip()
+        gb = str(d.get("group_b") or "").strip()
+        dk = (col, ga, gb, sdelta)
         if dk in seen_deltas:
             continue
         seen_deltas.add(dk)
-        digest.append(
+        lbl = f"Δ{col} ({ga}→{gb})" if (ga and gb) else f"Δ{col}"
+        bucket_c.append(
             {
-                "metric": f"Δ{col}"[:64],
+                "metric": lbl[:72],
                 "value": sdelta,
                 "unit": _format_digest_unit(d.get("unit")),
                 "kind": "auto_delta",
             }
         )
-    return digest[:limit]
+
+    return {
+        "bucket_a_causal_anchors": bucket_a,
+        "bucket_b_group_complete": bucket_b,
+        "bucket_c_coaxial_deltas": bucket_c,
+    }
+
+
+def _build_active_claims_digest(
+    claim_registry: dict[str, dict[str, Any]] | None,
+    auto_derived_deltas: list[dict[str, Any]] | None = None,
+    *,
+    registered_claims: dict[str, dict[str, Any]] | None = None,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """Backward-compatible flattened view over 3-bucket `_build_stratified_claims_digest`."""
+    strat = _build_stratified_claims_digest(
+        claim_registry,
+        auto_derived_deltas,
+        registered_claims=registered_claims,
+        bucket_b_limit=max(12, limit - 8),
+        bucket_c_limit=min(10, max(4, limit // 4)),
+    )
+    out: list[dict[str, Any]] = []
+    out.extend(strat["bucket_a_causal_anchors"])
+    out.extend(strat["bucket_b_group_complete"])
+    out.extend(strat["bucket_c_coaxial_deltas"])
+    return out[: max(limit, len(strat["bucket_a_causal_anchors"]))]
+
+
+def _build_causal_probe_digest(op_label: str, sd: dict[str, Any]) -> dict[str, Any]:
+    """Build compact hard-protected `probe_digest` for causal probes (Section 2.1)."""
+    digest: dict[str, Any] = {"op": str(sd.get("op") or op_label)}
+    anc = sd.get("anchor")
+    if isinstance(anc, dict):
+        digest["anchor"] = {
+            k: anc.get(k)
+            for k in ("anchor_id", "trigger_metric", "changepoint_wall_hms", "ref_wall_range", "anom_wall_range")
+            if anc.get(k) is not None
+        }
+    if sd.get("mutation_regime") is not None:
+        digest["mutation_regime"] = sd.get("mutation_regime")
+    if isinstance(sd.get("physics_audit"), dict):
+        digest["physics_audit"] = sd["physics_audit"]
+    elif isinstance(sd.get("inv_phy_1_partial_resource_split"), dict):
+        digest["physics_audit"] = {"INV-PHY-1_partial_resource_split": sd["inv_phy_1_partial_resource_split"]}
+
+    l1_dec = sd.get("l1_decomposition") if isinstance(sd.get("l1_decomposition"), dict) else {}
+    dtx_rids = sd.get("dtx_driven_resource_ids")
+    if dtx_rids is None:
+        dtx_rids = l1_dec.get("dtx_driven_resource_ids")
+    if dtx_rids is None and isinstance(sd.get("physics_audit"), dict):
+        dtx_rids = (sd["physics_audit"].get("INV-PHY-1_partial_resource_split") or {}).get("dtx_driven_resource_ids")
+    if dtx_rids is not None:
+        digest["dtx_driven_resource_ids"] = list(dtx_rids)
+
+    if "active_switch_flips_total" in sd or "changed_static_switches" in sd:
+        digest["active_switch_flips"] = {
+            "total": sd.get("active_switch_flips_total"),
+            "changed_static_switches": list(sd.get("changed_static_switches") or []),
+            "changed_passive_flags": list(sd.get("changed_passive_flags") or []),
+        }
+    if "changed_static_configs" in sd:
+        digest["changed_static_configs"] = list(sd.get("changed_static_configs") or [])[:8]
+
+    res_c = l1_dec.get("resource_contrasts") if isinstance(l1_dec.get("resource_contrasts"), list) else sd.get("resource_contrasts")
+    if isinstance(res_c, list) and res_c:
+        digest["resource_contrasts"] = [
+            {
+                k: item.get(k)
+                for k in (
+                    "resourceId", "usrRsrp_ref_mean_dbm", "usrRsrp_anom_mean_dbm",
+                    "usrRsrp_delta_db", "usrRsrp_verdict", "resourceDtxStatus_anom_pct", "dtx_driven_low_rsrp",
+                )
+                if k in item and item.get(k) is not None
+            }
+            for item in res_c[:12]
+            if isinstance(item, dict)
+        ]
+
+    str_c = l1_dec.get("stream_contrasts") if isinstance(l1_dec.get("stream_contrasts"), dict) else sd.get("stream_contrasts")
+    if isinstance(str_c, dict) and str_c:
+        compact_streams: dict[str, list[dict[str, Any]]] = {}
+        for fam, items in str_c.items():
+            if isinstance(items, list):
+                compact_streams[str(fam)] = [
+                    {
+                        k: it.get(k)
+                        for k in ("column", "p50_ref", "p50_anom", "delta", "verdict")
+                        if k in it and it.get(k) is not None
+                    }
+                    for it in items[:8]
+                    if isinstance(it, dict)
+                ]
+        if compact_streams:
+            digest["stream_contrasts"] = compact_streams
+    return digest
+
+
+_CAUSAL_PROBE_OPS: frozenset[str] = frozenset(
+    {"anchor_anomaly_window", "decompose_window_contrast", "scan_t0_switches_and_comutations"}
+)
 
 
 def _build_compact_v70_tool_payload(
@@ -563,7 +744,8 @@ def _build_compact_v70_tool_payload(
     cohort_update_notice: str | None = None,
     udt_cdt_guard_warning: str | None = None,
 ) -> dict[str, Any]:
-    """构造回传给 investigator_messages 的紧凑工具结果载荷（<= 1800 chars，削减冗余字段控制单轮 Token）。"""
+    """构造写入持久 role='tool' 的不可变单步回执（上限 2,800 chars；不塞 active_claims_digest 与冗余 registered_claims）。"""
+    _ = (claim_registry, auto_derived_deltas)  # D2: 三桶账本改由当步末尾瞬态参考块注入，严禁塞入持久 role='tool'
     sd = artifact.summary_dict if isinstance(artifact.summary_dict, dict) else {}
     payload: dict[str, Any] = {
         "artifact_id": artifact.artifact_id,
@@ -571,7 +753,7 @@ def _build_compact_v70_tool_payload(
         "op": op_label,
         "row_count": artifact.row_count,
         "coverage_status": artifact.coverage_status,
-        "brief_highlights": str(artifact.brief_highlights or "")[:240],
+        "brief_highlights": str(artifact.brief_highlights or "")[:360],
     }
     if anti_dilution_warning:
         payload["anti_dilution_warning"] = anti_dilution_warning
@@ -580,7 +762,7 @@ def _build_compact_v70_tool_payload(
     if cohort_update_notice:
         payload["focus_cohort_status"] = cohort_update_notice
     if registered_claims:
-        payload["registered_claims"] = registered_claims
+        payload["registered_claims_count"] = len(registered_claims)
     if artifact.limitations:
         payload["limitations"] = list(artifact.limitations[:3])
 
@@ -594,14 +776,14 @@ def _build_compact_v70_tool_payload(
             if k in sd:
                 payload[k] = sd[k]
     elif tool_name == "load_skill":
-        # P0-4: 仅回传紧凑 sop_text 与缺列提醒，剔除与 sop_text 高度重复的原始大列表
         for k in ("skill_id", "title", "missing_columns_in_dataset", "sop_text"):
             if k in sd:
                 payload[k] = sd[k]
     elif tool_name == "run_sql":
         rows = sd.get("sql_rows") if "sql_rows" in sd else sd.get("rows")
         if isinstance(rows, list):
-            payload["rows"] = rows[:10]
+            # D2: 聚合小表（<= 20 行）完整无损保留，杜绝截断小区行或 min_wall/max_wall
+            payload["rows"] = list(rows) if len(rows) <= 20 else rows[:10]
             payload["total_rows"] = len(rows)
         if sd.get("truncation_hint"):
             payload["truncation_hint"] = sd["truncation_hint"]
@@ -611,6 +793,9 @@ def _build_compact_v70_tool_payload(
         if aud_n is not None:
             payload["audit_row_count"] = int(aud_n or 0)
     elif tool_name == "run_stat_tool":
+        eff_op = str(sd.get("op") or op_label or "").strip().lower()
+        if eff_op in _CAUSAL_PROBE_OPS:
+            payload["probe_digest"] = _build_causal_probe_digest(eff_op, sd)
         compact_sd = {
             k: v
             for k, v in sd.items()
@@ -628,6 +813,8 @@ def _build_compact_v70_tool_payload(
             ]
         payload["stat_summary"] = compact_sd
     elif tool_name == "emit_chart":
+        meta_d = sd.get("meta") if isinstance(sd.get("meta"), dict) else {}
+        warnings_list = sd.get("warnings") if isinstance(sd.get("warnings"), list) else meta_d.get("warnings")
         chart_info: dict[str, Any] = {
             "chart_type": sd.get("chart_type") or op_label,
             "title": sd.get("title"),
@@ -638,21 +825,31 @@ def _build_compact_v70_tool_payload(
         }
         if sd.get("regime_digest"):
             chart_info["regime_digest"] = sd["regime_digest"]
+        # D8: 透传缺失列/可用列/全空列告警/错误，供 Investigator 自主修复列名拼写错误
+        if sd.get("missing_y_cols"):
+            chart_info["missing_y_cols"] = list(sd["missing_y_cols"])
+            payload["missing_y_cols"] = list(sd["missing_y_cols"])
+        if sd.get("available_columns"):
+            chart_info["available_columns"] = list(sd["available_columns"])
+            payload["available_columns"] = list(sd["available_columns"])
+        if warnings_list:
+            chart_info["warnings"] = list(warnings_list)
+            payload["warnings"] = list(warnings_list)
+        if sd.get("error"):
+            chart_info["error"] = sd["error"]
+            payload["error"] = sd["error"]
         payload["chart"] = chart_info
     else:
         if sd:
             payload["summary"] = sd
 
-    if claim_registry is not None or auto_derived_deltas:
-        digest = _build_active_claims_digest(
-            claim_registry,
-            auto_derived_deltas,
-            registered_claims=registered_claims,
-            limit=25,
-        )
-        if digest:
-            payload["active_claims_digest"] = digest
     return sanitize_json_value(payload)
+
+
+_CAUSAL_OR_DEEP_QUERY_RE = re.compile(
+    r"(?:为什么|为何|原因|根因|定位|排查|突变|劣化|异常|掉坑|跳变|是否.{0,8}(?:开关|环境|导致)|why|cause|reason|anomal|root)",
+    re.IGNORECASE,
+)
 
 
 def build_v72_pacing_footer(
@@ -663,13 +860,11 @@ def build_v72_pacing_footer(
     assembled_context: dict[str, Any] | None = None,
     question: str = "",
 ) -> str:
-    """v7.2 OPT-06 异常驱动双态探索节奏引导（彻底移除第 2 步有图即强催收口紧箍咒）：
+    """v7.2 OPT-06 + v7.8 异常驱动双态探索节奏引导：
     - 仅当 `remaining_inv_rounds <= 1` 时注入软着陆收口提醒；
-    - 深挖通道（3~7 步）：当探针/SQL 暴露子实体分裂（per_crnti / spread）、局部用户或 RB 异常、
-      残余未解释 OFF 比例、或伴随跳变列需交叉验证时，注入正向追查引导；
-    - 快速通道（1~2 步）：当 `NO_SIGNIFICANT_MUTATION`、单维全局盘点或标准看家套图已完整覆答时，引导快速收口。
+    - 深挖通道（3~7 步）：当探针/SQL 暴露子实体分裂、局部异常或伴随跳变列需交叉验证时，注入正向追查引导；
+    - 快速通道（1~3 步）：当 `NO_SIGNIFICANT_MUTATION`、标准看家套图已覆答，或纯描述性/切片追问已有充分核验指标时，提前引导收敛收口。
     """
-    _ = question
     rem = max(0, int(remaining_inv_rounds))
     if rem <= 1:
         return (
@@ -687,8 +882,10 @@ def build_v72_pacing_footer(
     deep_reasons: list[str] = []
     has_no_sig_mutation = False
     has_complete_suite = False
+    data_artifact_cnt = 0
 
     asm = assembled_context if isinstance(assembled_context, dict) else {}
+    claim_cnt = len(asm.get("claim_registry") or {}) if isinstance(asm.get("claim_registry"), dict) else 0
     disp_sig = asm.get("subentity_dispersion_signal")
     if isinstance(disp_sig, dict) and disp_sig:
         res_t, stream_t = evaluate_dispersion_signal_flags(disp_sig)
@@ -701,12 +898,17 @@ def build_v72_pacing_footer(
             if hasattr(art, "summary_dict") and isinstance(art.summary_dict, dict)
             else (art.get("summary_dict") if isinstance(art, dict) and isinstance(art.get("summary_dict"), dict) else {})
         )
+        tname_a = str(
+            getattr(art, "tool_name", None) if hasattr(art, "tool_name") else (art.get("tool_name") if isinstance(art, dict) else "")
+        ).strip().lower()
+        if tname_a in ("drilldown_and_sql", "run_sql", "run_safe_sql", "stat_tool", "run_stat_tool", "joint_ambr_analysis"):
+            data_artifact_cnt += 1
         if not sd:
             continue
         regime_s = str(sd.get("mutation_regime") or sd.get("regime") or sd.get("status") or "").strip().upper()
         if regime_s == "NO_SIGNIFICANT_MUTATION" or sd.get("is_no_significant_mutation") is True:
             has_no_sig_mutation = True
-        if regime_s in ("PERIODIC_INTRA_FRAME_MUTATION", "STEP_CHANGE", "SINGLE_CHANGEPOINT", "MULTI_CHANGEPOINT"):
+        if regime_s in ("PERIODIC_INTRA_FRAME_MUTATION", "STEP_CHANGE", "SINGLE_CHANGEPOINT", "MULTI_CHANGEPOINT", "TRANSIENT_BURST"):
             deep_reasons.append("检测到显著突变/帧内周期分裂")
         if sd.get("changepoint_detected") is True or sd.get("co_splitting_dims"):
             deep_reasons.append("存在待交叉验证的突变/分裂维度")
@@ -714,13 +916,11 @@ def build_v72_pacing_footer(
             deep_reasons.append("子实体/局部用户异常切片")
         if sd.get("rb_anomalies") or sd.get("local_anomaly") or sd.get("top_anomalies"):
             deep_reasons.append("局部 RB/用户异常")
-        # 检查跨资源/流间 spread 指标
         for sp_k in ("usrRsrp_res_spread_db", "bfgain_stream_spread_db", "stream_spread_db", "res_spread_db"):
             sp_v = sd.get(sp_k)
             if isinstance(sp_v, (int, float)) and not isinstance(sp_v, bool) and abs(float(sp_v)) >= 3.0:
                 deep_reasons.append("跨资源/流间显著撕裂")
                 break
-        # 检查 SPF 残余未解释 OFF 比例
         res_off = sd.get("residual_off_ratio")
         res_off_pct = sd.get("residual_off_pct")
         if (
@@ -728,13 +928,11 @@ def build_v72_pacing_footer(
             or (isinstance(res_off_pct, (int, float)) and not isinstance(res_off_pct, bool) and float(res_off_pct) > 5.0)
         ):
             deep_reasons.append("残余未解释 OFF 比例 > 5%")
-        # 检查伴随跳变列
         for cm_k in ("verified_comutations", "unmapped_raw_leads", "top_comutations", "comutations"):
             cm_v = sd.get(cm_k)
             if isinstance(cm_v, list) and len(cm_v) > 0:
                 deep_reasons.append("伴随跳变列待交叉核验")
                 break
-        # 检查是否标准看家套图已运行完备
         wf_name = str(sd.get("workflow") or "").strip().lower()
         op_name = str(sd.get("op") or "").strip().lower()
         if wf_name in ("joint_l1_l2", "tdd_cli", "ta_causal", "changepoint", "spf_audit") or op_name == "domain_workflow":
@@ -750,11 +948,18 @@ def build_v72_pacing_footer(
             "确认因果闭环后调用 `propose_conclusion` 输出结构化因果骨架与报告草稿。]"
         )
 
-    if has_no_sig_mutation or has_complete_suite:
+    is_straightforward_desc = (
+        data_artifact_cnt >= 1
+        and claim_cnt >= 2
+        and bool(str(question or "").strip())
+        and not bool(_CAUSAL_OR_DEEP_QUERY_RE.search(str(question or "")))
+    )
+    if has_no_sig_mutation or has_complete_suite or is_straightforward_desc:
+        chart_note = "" if has_chart_now else "（若尚未出图可先补 1 张 `emit_chart` 或直接收口）"
         return (
             f"[快速通道 | 剩余可用轮次: {rem}；"
-            "当前平稳无突变扫描或标准看家套图已覆盖核心子问，可直接调用 `propose_conclusion`"
-            "（附四段因果骨架与报告草稿）快速收口。]"
+            f"当前查询核心核验指标已就绪{chart_note}，请勿重复拉取相同切片或冗余复跑混杂审计，"
+            "直接调用 `propose_conclusion`（附四段因果骨架与报告草稿）快速收口。]"
         )
 
     return (
@@ -1332,11 +1537,26 @@ def v70_tool_executor_node(
     mounts = [SessionDatasetMount.model_validate(m) for m in (state.get("mounts") or [])]
     eff_scope = ScopeFilter.model_validate(state.get("scope") or {})
     memory = SessionWorkingMemory.model_validate(state["working_memory"])
+    orig_plan_wall_time_range = (
+        memory.active_plan.focus.wall_time_range
+        if memory.active_plan is not None
+        else None
+    )
+    raw_turn_wtr = state.get("turn_wall_time_range") or (
+        (state.get("assembled_context") or {}).get("turn_wall_time_range")
+        if isinstance(state.get("assembled_context"), dict)
+        else None
+    )
+    has_turn_only_wtr = bool(isinstance(raw_turn_wtr, (list, tuple)) and len(raw_turn_wtr) == 2 and all(str(x or "").strip() for x in raw_turn_wtr))
+    if has_turn_only_wtr and eff_scope.wall_time_range is None:
+        eff_scope = eff_scope.model_copy(update={"wall_time_range": (str(raw_turn_wtr[0]).strip(), str(raw_turn_wtr[1]).strip())})
     mount_hash = str(state.get("mount_config_hash") or compute_mount_config_hash(mounts))
 
     assembled_ctx = dict(state.get("assembled_context") or {})
     claim_registry: dict[str, dict[str, Any]] = dict(assembled_ctx.get("claim_registry") or {})
     audit_row_count = int(assembled_ctx.get("audit_row_count") or 0)
+    step_new_deltas: list[dict[str, Any]] = []
+    step_registered_cids: list[str] = []
 
     has_ab_arms = bool(state.get("has_ab_arms"))
     ab_arm_dataset_ids: dict[str, str] = {
@@ -1964,6 +2184,12 @@ def v70_tool_executor_node(
             prior_loaded_arts=prior_loaded_arts,
             seen_prior_aids=seen_prior_aids,
         )
+        if merged_briefs:
+            step_registered_cids.extend(str(k) for k in merged_briefs.keys())
+        for _pa in produced_arts:
+            _pa_sd = _pa.summary_dict if isinstance(_pa.summary_dict, dict) else {}
+            if isinstance(_pa_sd.get("auto_derived_deltas"), list):
+                step_new_deltas.extend(d for d in _pa_sd["auto_derived_deltas"] if isinstance(d, dict))
 
         emit_turn_event(
             "sql_or_tool_step",
@@ -2005,12 +2231,6 @@ def v70_tool_executor_node(
             }
             try:
                 cp_sig = inspect.signature(compact_payload_fn).parameters
-                if idx_tc == last_tc_idx and "claim_registry" in cp_sig:
-                    compact_kwargs["claim_registry"] = claim_registry
-                if idx_tc == last_tc_idx and "auto_derived_deltas" in cp_sig:
-                    art_deltas = list((primary_art.summary_dict or {}).get("auto_derived_deltas") or [])
-                    prev_deltas = list(assembled_ctx.get("auto_derived_deltas") or [])
-                    compact_kwargs["auto_derived_deltas"] = prev_deltas + art_deltas
                 if cohort_notice and "cohort_update_notice" in cp_sig:
                     compact_kwargs["cohort_update_notice"] = cohort_notice
                 if tool_udt_cdt_guard_warn and "udt_cdt_guard_warning" in cp_sig:
@@ -2049,10 +2269,27 @@ def v70_tool_executor_node(
         assembled_ctx=assembled_ctx,
     )
 
+    # D3: 严禁将单轮观测窗 turn_wall_time_range 写回持久 memory.active_plan.focus.wall_time_range
+    if has_turn_only_wtr and memory.active_plan is not None:
+        memory.active_plan.focus.wall_time_range = orig_plan_wall_time_range
+
+    # D2 Bucket C: 保留最近 2 步产出的同轴 auto_derived_deltas 供瞬态三桶账本消费
+    raw_hist = assembled_ctx.get("recent_step_auto_deltas_history")
+    delta_hist: list[list[dict[str, Any]]] = (
+        [list(x) for x in raw_hist if isinstance(x, list)] if isinstance(raw_hist, list) else []
+    )
+    if step_new_deltas:
+        delta_hist.append(step_new_deltas[:24])
+        delta_hist = delta_hist[-2:]
+    recent_2step_deltas: list[dict[str, Any]] = [d for step_ds in reversed(delta_hist) for d in step_ds][:24]
+
     assembled_ctx["claim_registry"] = claim_registry
     assembled_ctx["audit_row_count"] = audit_row_count
     assembled_ctx["queried_entity_whitelist"] = merged_entities
     assembled_ctx["auto_derived_deltas"] = accum_deltas
+    assembled_ctx["recent_step_auto_deltas_history"] = delta_hist
+    assembled_ctx["recent_step_auto_deltas"] = recent_2step_deltas
+    assembled_ctx["last_step_registered_claim_ids"] = step_registered_cids[-40:]
     assembled_ctx["forbidden_tainted_values"] = tainted_blacklist
 
     updates: dict[str, Any] = {

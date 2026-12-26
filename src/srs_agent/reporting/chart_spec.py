@@ -17,6 +17,11 @@ from ..schemas import (
     ChartType,
     DrillLevel,
 )
+from .chart_provenance import (
+    NULL_POINTER,
+    normalize_series_provenance,
+    resolve_chart_file_map,
+)
 
 _INTEGER_AXIS_RE = re.compile(
     r"\b(schRank|schedRank|suRank|ueLayerNum|selLayerNum|bwpId|symIdx|ktcIdx|combIdx)\b",
@@ -837,6 +842,7 @@ def build_joint_timeseries_chart_spec(
     drill_level: DrillLevel = DrillLevel.SEGMENT,
     coverage_status: str = "complete",
     scs_khz: int = 30,
+    file_map: dict[Any, Any] | None = None,
 ) -> ChartSpec:
     """构建 L2 537 / L1 SRS 联合分析多面板纯散点时序图（横轴 HH:MM:SS epoch_ms，默认纯散点杜绝跨断块/跨小区飞线，
     支持特性标志位右轴阶梯叠加、bwpId 切换 / bwpReConfigFlag=1 竖虚线，以及分小区与 A/B 两组并列子图拉齐对比）。
@@ -846,7 +852,7 @@ def build_joint_timeseries_chart_spec(
         "facet_label": "AMBR 1000 · 小区 101_0 · Arm A",
         "y_axis_name": "Rank (Arm A)",
         "series": [
-          {"name": "suRank", "data": [[x_ms, y], ...], "role": "normal"},
+          {"name": "suRank", "data": [[x_ms, y], ...], "role": "normal", "csv_times": [...], "pointers": [...]},
           {"name": "codeUsrSpfFlag", "data": [[x_ms, 0/1], ...], "role": "flag_overlay"},
         ],
         "mark_lines": [{"x_ms": ..., "kind": "bwp_switch"|"bwp_reconfig", "label": "BWP 0→1"}],
@@ -879,17 +885,38 @@ def build_joint_timeseries_chart_spec(
             raw_pts = s_cfg.get("data") or []
             if not raw_pts:
                 continue
-            pts = sorted(raw_pts, key=lambda p: p[0])
+            n_raw = len(raw_pts)
+            raw_cts = s_cfg.get("csv_times") if isinstance(s_cfg.get("csv_times"), list) and len(s_cfg.get("csv_times")) == n_raw else None
+            raw_ptrs = s_cfg.get("pointers") if isinstance(s_cfg.get("pointers"), list) and len(s_cfg.get("pointers")) == n_raw else None
+            order = sorted(range(n_raw), key=lambda i: raw_pts[i][0])
+            pts = [raw_pts[i] for i in order]
+            cts_aligned: list[Any] | None = [raw_cts[i] for i in order] if raw_cts is not None else None
+            ptrs_aligned: list[Any] | None = [raw_ptrs[i] for i in order] if raw_ptrs is not None else None
             role = str(s_cfg.get("role") or "normal")
             if role == "flag_overlay" and len(pts) > 1:
-                # 特性标志位右轴阶梯覆层在 >30s 断档处主动插入 null 断开，绝不跨空白时段拉长横线
+                # 特性标志位右轴阶梯覆层在 >30s 断档处主动插入 null 断开，绝不跨空白时段拉长横线；同步对齐 csv_times/pointers
                 gapped: list[list[Any]] = [pts[0]]
-                for prev_p, cur_p in zip(pts, pts[1:]):
+                gapped_cts: list[Any] | None = [cts_aligned[0]] if cts_aligned is not None else None
+                gapped_ptrs: list[Any] | None = [ptrs_aligned[0]] if ptrs_aligned is not None else None
+                for k_idx in range(1, len(pts)):
+                    prev_p, cur_p = pts[k_idx - 1], pts[k_idx]
                     if isinstance(prev_p[0], (int, float)) and isinstance(cur_p[0], (int, float)):
                         if (cur_p[0] - prev_p[0]) > 30_000:
                             gapped.append([prev_p[0] + 1, None])
+                            if gapped_cts is not None:
+                                gapped_cts.append(None)
+                            if gapped_ptrs is not None:
+                                gapped_ptrs.append(list(NULL_POINTER))
                     gapped.append(cur_p)
+                    if gapped_cts is not None and cts_aligned is not None:
+                        gapped_cts.append(cts_aligned[k_idx])
+                    if gapped_ptrs is not None and ptrs_aligned is not None:
+                        gapped_ptrs.append(ptrs_aligned[k_idx])
                 pts = gapped
+                cts_aligned = gapped_cts
+                ptrs_aligned = gapped_ptrs
+
+            norm_cts, norm_ptrs = normalize_series_provenance(len(pts), cts_aligned, ptrs_aligned)
             is_scatter = role in ("normal", "extreme", "sentinel_top")
             all_series.append(
                 ChartSeriesSpec(
@@ -900,6 +927,8 @@ def build_joint_timeseries_chart_spec(
                     symbol="circle" if is_scatter else ("none" if len(pts) > 80 else "circle"),
                     large=bool(is_scatter and len(pts) > 500),
                     data=pts,
+                    pointers=norm_ptrs,
+                    csv_times=norm_cts,
                 )
             )
         for ml in fc.get("mark_lines") or []:
@@ -956,6 +985,7 @@ def build_joint_timeseries_chart_spec(
     if shared_y_bounds is not None:
         children_bd["shared_y_bounds"] = shared_y_bounds
 
+    resolved_fmap = resolve_chart_file_map(None, file_map) if file_map else {}
     return ChartSpec(
         artifact_id=artifact_id,
         chart_type=ChartType.SCATTER,
@@ -966,6 +996,7 @@ def build_joint_timeseries_chart_spec(
         scs_khz=max(15, int(scs_khz or 30)),
         x_unit="epoch_ms",
         dataset_labels=dataset_labels,
+        file_map=resolved_fmap,
         x_axis_name=x_axis_name,
         y_axes=y_axes,
         facet_cells=facet_cells or ["default"],
@@ -1396,6 +1427,122 @@ def _extract_cell_pair(
     )
 
 
+def _extract_xy_points_with_indices(
+    raw: Any,
+    shared_x: list[float] | None,
+    x_scale: float,
+) -> tuple[list[list[float]], list[int]]:
+    """提取 `[[x, y], ...]` 并返回保留的原始下标，确保过滤掉 None 帧后仍与 `csv_times`/`pointers` 1:1 对齐。"""
+    if raw is None:
+        return [], []
+    if isinstance(raw, dict):
+        for key in ("points", "data", "xy"):
+            if key in raw:
+                return _extract_xy_points_with_indices(raw[key], shared_x, x_scale)
+        ys_raw = raw.get("values") or raw.get("y") or raw.get("vals")
+        xs_raw = raw.get("x") or raw.get("frame_seq") or raw.get("radio_slots") or raw.get("epoch_ms")
+        if isinstance(ys_raw, (list, tuple)):
+            xs_use = (
+                [_to_finite_float(v) for v in xs_raw]
+                if isinstance(xs_raw, (list, tuple))
+                else shared_x
+            )
+            if xs_use is None:
+                return [], []
+            pts: list[list[float]] = []
+            idxs: list[int] = []
+            for idx_i, (x_v, y_v) in enumerate(zip(xs_use, ys_raw)):
+                xf = _to_finite_float(x_v)
+                yf = _to_finite_float(y_v)
+                if xf is not None and yf is not None:
+                    pts.append([round(xf * x_scale, 4), round(yf, 4)])
+                    idxs.append(idx_i)
+            return pts, idxs
+        return [], []
+
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        return [], []
+    first_non_none = next((item for item in raw if item is not None), None)
+    if first_non_none is None:
+        return [], []
+
+    pts_out: list[list[float]] = []
+    idxs_out: list[int] = []
+    if isinstance(first_non_none, (list, tuple)):
+        for idx_i, pair in enumerate(raw):
+            if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                continue
+            xf = _to_finite_float(pair[0])
+            yf = _to_finite_float(pair[1])
+            if xf is not None and yf is not None:
+                pts_out.append([round(xf * x_scale, 4), round(yf, 4)])
+                idxs_out.append(idx_i)
+        return pts_out, idxs_out
+
+    if isinstance(first_non_none, dict):
+        for idx_i, rec in enumerate(raw):
+            if not isinstance(rec, dict):
+                continue
+            x_raw = (
+                rec.get("x") if "x" in rec else rec.get("frame_seq") if "frame_seq" in rec else rec.get("radio_slot") if "radio_slot" in rec else rec.get("epoch_ms")
+            )
+            y_raw = rec.get("y") if "y" in rec else rec.get("value") if "value" in rec else rec.get("val")
+            xf = _to_finite_float(x_raw)
+            yf = _to_finite_float(y_raw)
+            if xf is not None and yf is not None:
+                pts_out.append([round(xf * x_scale, 4), round(yf, 4)])
+                idxs_out.append(idx_i)
+        return pts_out, idxs_out
+
+    if shared_x is None:
+        return [], []
+    for idx_i, (x_v, y_v) in enumerate(zip(shared_x, raw)):
+        xf = _to_finite_float(x_v)
+        yf = _to_finite_float(y_v)
+        if xf is not None and yf is not None:
+            pts_out.append([round(xf * x_scale, 4), round(yf, 4)])
+            idxs_out.append(idx_i)
+    return pts_out, idxs_out
+
+
+def _extract_cell_pair_with_indices(
+    entry: dict[str, Any],
+    *,
+    target_cell: str,
+    peer_cell: str | None,
+    shared_x: list[float] | None,
+    x_scale: float,
+) -> tuple[list[list[float]], list[int], list[list[float]], list[int]]:
+    entry_x = shared_x
+    for xk in ("frame_seq", "radio_slots", "radio_slot", "slots", "epoch_ms"):
+        if isinstance(entry.get(xk), (list, tuple)) and entry.get(xk):
+            parsed_x = [_to_finite_float(v) for v in entry[xk]]
+            if any(v is not None for v in parsed_x):
+                entry_x = [v if v is not None else float("nan") for v in parsed_x]
+                break
+    cells_map = entry.get("cells") if isinstance(entry.get("cells"), dict) else {}
+    target_raw = None
+    for tk in ("target_values", "target_cell_values", "target_points", "target_series", "target", target_cell):
+        if tk in entry and entry[tk] is not None:
+            target_raw = entry[tk]
+            break
+    if target_raw is None and target_cell in cells_map:
+        target_raw = cells_map[target_cell]
+    peer_raw = None
+    for pk in ("peer_values", "peer_cell_values", "peer_points", "peer_series", "peer"):
+        if pk in entry and entry[pk] is not None:
+            peer_raw = entry[pk]
+            break
+    if peer_raw is None and peer_cell:
+        if peer_cell in entry and entry[peer_cell] is not None:
+            peer_raw = entry[peer_cell]
+        elif peer_cell in cells_map:
+            peer_raw = cells_map[peer_cell]
+    t_pts, t_idxs = _extract_xy_points_with_indices(target_raw, entry_x, x_scale)
+    p_pts, p_idxs = _extract_xy_points_with_indices(peer_raw, entry_x, x_scale)
+    return t_pts, t_idxs, p_pts, p_idxs
+
+
 def _normalize_threshold_meta(
     item: dict[str, Any],
     bundle_thresholds: dict[str, Any],
@@ -1754,9 +1901,18 @@ def build_causal_coupling_chart_spec(
     series_meta: dict[str, dict[str, Any]] = {}
     all_x_vals: list[float] = []
 
+    def _align_prov_list(raw_list: Any, n_pts: int, kept_idxs: list[int]) -> list[Any] | None:
+        if not isinstance(raw_list, list) or n_pts <= 0:
+            return None
+        if len(raw_list) == n_pts:
+            return list(raw_list)
+        if kept_idxs and len(kept_idxs) == n_pts and max(kept_idxs) < len(raw_list):
+            return [raw_list[i] for i in kept_idxs]
+        return None
+
     for gi, (is_primary, p_cfg) in enumerate(panels_input):
         m_name = primary_metric if is_primary else str(p_cfg.get("metric") or p_cfg.get("name") or f"metric_{gi}")
-        t_pts, p_pts = _extract_cell_pair(
+        t_pts, t_idxs, p_pts, p_idxs = _extract_cell_pair_with_indices(
             p_cfg,
             target_cell=target_cell,
             peer_cell=peer_cell,
@@ -1765,7 +1921,7 @@ def build_causal_coupling_chart_spec(
         )
         # 若顶层直接挂了 target_values/peer_values 作为主指标兜底
         if is_primary and not t_pts and not p_pts:
-            t_pts, p_pts = _extract_cell_pair(
+            t_pts, t_idxs, p_pts, p_idxs = _extract_cell_pair_with_indices(
                 bundle,
                 target_cell=target_cell,
                 peer_cell=peer_cell,
@@ -1841,8 +1997,13 @@ def build_causal_coupling_chart_spec(
         # Target cell 曲线（高亮异常线）
         t_sid = f"causal_g{gi}_target_{m_name}"
         t_name = f"{m_name} · {target_cell} (异常小区)" if is_primary else f"{m_name} · {target_cell}"
-        t_csv_times = p_cfg.get("target_csv_times") or p_cfg.get("csv_times") or bundle.get("csv_times")
-        t_ptrs = p_cfg.get("target_pointers") or p_cfg.get("pointers") or bundle.get("pointers")
+        t_csv_raw = p_cfg.get("target_csv_times") or p_cfg.get("csv_times") or bundle.get("target_csv_times") or bundle.get("csv_times")
+        t_ptr_raw = p_cfg.get("target_pointers") or p_cfg.get("pointers") or bundle.get("target_pointers") or bundle.get("pointers")
+        t_cts, t_ptrs = normalize_series_provenance(
+            len(t_pts),
+            _align_prov_list(t_csv_raw, len(t_pts), t_idxs),
+            _align_prov_list(t_ptr_raw, len(t_pts), t_idxs),
+        )
         all_series.append(
             ChartSeriesSpec(
                 series_id=t_sid,
@@ -1852,8 +2013,8 @@ def build_causal_coupling_chart_spec(
                 symbol="circle" if len(t_pts) <= 45 else "none",
                 large=False,
                 data=t_pts,
-                pointers=list(t_ptrs) if isinstance(t_ptrs, list) and len(t_ptrs) == len(t_pts) else [],
-                csv_times=list(t_csv_times) if isinstance(t_csv_times, list) and len(t_csv_times) == len(t_pts) else [],
+                pointers=t_ptrs,
+                csv_times=t_cts,
             )
         )
         series_meta[t_sid] = {
@@ -1868,8 +2029,13 @@ def build_causal_coupling_chart_spec(
         if peer_cell and p_pts:
             p_sid = f"causal_g{gi}_peer_{m_name}"
             p_name = f"{m_name} · {peer_cell} (对照小区)" if is_primary else f"{m_name} · {peer_cell} (对照)"
-            p_csv_times = p_cfg.get("peer_csv_times") or (bundle.get("csv_times") if isinstance(bundle.get("csv_times"), list) and len(bundle.get("csv_times")) == len(p_pts) else None)
-            p_ptrs = p_cfg.get("peer_pointers")
+            p_csv_raw = p_cfg.get("peer_csv_times") or bundle.get("peer_csv_times") or bundle.get("csv_times")
+            p_ptr_raw = p_cfg.get("peer_pointers") or bundle.get("peer_pointers")
+            p_cts, p_ptrs = normalize_series_provenance(
+                len(p_pts),
+                _align_prov_list(p_csv_raw, len(p_pts), p_idxs),
+                _align_prov_list(p_ptr_raw, len(p_pts), p_idxs),
+            )
             all_series.append(
                 ChartSeriesSpec(
                     series_id=p_sid,
@@ -1879,8 +2045,8 @@ def build_causal_coupling_chart_spec(
                     symbol="none",
                     large=False,
                     data=p_pts,
-                    pointers=list(p_ptrs) if isinstance(p_ptrs, list) and len(p_ptrs) == len(p_pts) else [],
-                    csv_times=list(p_csv_times) if isinstance(p_csv_times, list) and len(p_csv_times) == len(p_pts) else [],
+                    pointers=p_ptrs,
+                    csv_times=p_cts,
                 )
             )
             series_meta[p_sid] = {
@@ -1964,6 +2130,11 @@ def build_causal_coupling_chart_spec(
         if (x_unit == "epoch_ms" or time_anchor_epoch_ms is not None)
         else "相对时间 (+s / SFN · 全子图帧级同步)"
     )
+    resolved_fmap = resolve_chart_file_map(
+        None,
+        bundle.get("file_map"),
+        file_idx_map=bundle.get("file_idx_map") if isinstance(bundle.get("file_idx_map"), dict) else None,
+    )
 
     return ChartSpec(
         artifact_id=artifact_id,
@@ -1975,6 +2146,7 @@ def build_causal_coupling_chart_spec(
         scs_khz=eff_scs,
         x_unit=x_unit,  # type: ignore[arg-type]
         dataset_labels=dataset_labels or {},
+        file_map=resolved_fmap,
         x_axis_name=x_axis_name,
         y_axes=y_axes,
         facet_cells=facet_cells or [primary_metric],

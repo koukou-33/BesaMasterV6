@@ -242,7 +242,8 @@ def test_v72_verifier3_pass3b_entity_bucket_targeted_formatting_hint() -> None:
     )
     assert not res["is_valid"]
     diags = {d["offending_token"]: d["fix_instruction"] for d in res["diagnostics"]}
-    assert "ueSymPos=12" in diags["12"]
+    assert "symIdx=12" in diags["12"]
+    assert "ueSymPos" not in diags["12"]
     assert "请删除该无据数值" not in diags["12"]
     assert "slot_in_frame=7" in diags["7"]
     assert "请删除该无据数值" in diags["43.7"]
@@ -602,10 +603,10 @@ def test_v72_w3_d1_step_alerts_suppress_contradictory_no_sig_chart_and_priority_
     assert sig_claim["has_genuine_mutation"] is True
     assert sig_claim["has_no_significant_mutation"] is False
 
-    # 5) Control: genuine flat window without step alerts or significant deltas keeps NO_SIGNIFICANT_MUTATION
+    # 5) Control: genuine flat window without step alerts or significant deltas keeps NO_SIGNIFICANT_MUTATION (without forced 全窗平稳 banner)
     sig_flat = _extract_mutation_regime_signals([art_no_sig])
     assert sig_flat["has_no_significant_mutation"] is True
-    assert any("平稳无突变结论前置" in pf for pf in sig_flat["priority_facts"])
+    assert not any("平稳无突变结论前置" in pf for pf in sig_flat["priority_facts"])
 
 
 def test_v72_prioritize_claims_demotes_degenerate_zero_window_contrast() -> None:

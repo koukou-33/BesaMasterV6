@@ -11,6 +11,7 @@ import math
 import re
 from typing import Any, Literal
 
+from .agent.crnti_topology import detect_user_single_ue_premise, is_cdt_premise_refutation
 from .schemas import ClaimableMetric, PremiseVerdict, VerifiedClaim
 from .verifier_legacy import (  # noqa: F401
     _CLAIM_ID_PAT,
@@ -137,7 +138,7 @@ _GROUP_TAG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "cell",
         re.compile(r"(?<![A-Za-z0-9_.+\-])((?:\d+_)?\d{1,6})\s*(?:号?小区|号?扇区)(?![A-Za-z0-9_])", re.IGNORECASE),
     ),
-    ("crnti", re.compile(r"(?:crnti|用户|ue)\s*[=:\s#_-]*(\d{3,7})\b", re.IGNORECASE)),
+    ("crnti", re.compile(r"(?:(?<![A-Za-z0-9_])(?:crnti|ue)(?![A-Za-z0-9_])|用户)\s*[=:\s#_-]*(\d{3,7})\b", re.IGNORECASE)),
     ("resource", re.compile(r"(?:resource(?:id)?|res_?id|资源)\s*[=:\s#_-]*(\d+)\b", re.IGNORECASE)),
     ("sym", re.compile(r"(?:ueSymPos|sym(?:idx|bol)?|符号)\s*[=:\s#_-]*(\d+)\b", re.IGNORECASE)),
     ("slot", re.compile(r"(?:slot(?:_in_frame|idx|id)?|radio_slot|时隙)\s*[=:\s#_-]*(\d+)\b", re.IGNORECASE)),
@@ -308,12 +309,13 @@ def validate_premise_verdicts(
     *,
     question: str | None = None,
     boundary_mode: str = "STRICT_OBSERVABLE_ONLY",
+    udt_cdt_crosscheck: dict[str, Any] | None = None,
 ) -> tuple[list[PremiseVerdict], list[str]]:
-    """v7.2 结构化用户前提核验（INV-4 / INV-6 / OPT-03）：
-    1. 若传入中性无前提问句（且非 USER_TRIGGERED_HYPOTHESIS_AUDIT / 非 BOTH_REFUTED），丢弃 LLM 自编断言，杜绝中性问句误弹反向纠偏横幅；
+    """v7.2 结构化用户前提核验（INV-4 / INV-6 / OPT-03 / OPT-16）：
+    1. 若传入中性无前提问句（且非 USER_TRIGGERED_HYPOTHESIS_AUDIT / 非 BOTH_REFUTED / 非 CDT 拓扑前提证伪），丢弃 LLM 自编断言，杜绝中性问句误弹反向纠偏横幅；
     2. 校验每条 PremiseVerdict.verified_claim_id 是否真实存在于 claim_registry（兼容 claim_id 与 metric_path 查找）；
     3. 当 actual_numeric_value 为 None 时自动从引擎 Claim 回填，不一致时以引擎实测值为准；
-    4. 仅对真实有符号差值列或 ZERO/EXISTS 计数执行 0-LLM 符号强制覆写，严禁对绝对均值/dBm 电平/离散度或小样本 N<10 证伪强行反判；
+    4. 仅对真实有符号差值列或 ZERO/EXISTS 计数执行 0-LLM 符号强制覆写，严禁对绝对均值/dBm 电平/离散度、小样本 N<10 证伪或 CDT 多用户拓扑证伪强行反判；
     5. OPT-03 目标分组精准绑定小样本保护：仅当 PremiseVerdict.verified_claim_id 所指向的被指控目标分组自身
        （或其同分组/同 SQL 行的显式样本计数伴随 Claim）满足 0 < N < 10 时，才强制锁定 REFUTED；
        大样本目标分组绝不因无关旁支分组存在 N < 10 而被误翻案。
@@ -331,11 +333,22 @@ def validate_premise_verdicts(
         or (isinstance(x, dict) and str(x.get("verdict") or "").upper() == "BOTH_REFUTED")
         for x in raw_list
     )
+    has_cdt_ref = is_cdt_premise_refutation(raw_list)
+    has_cdt_conflict = (
+        isinstance(udt_cdt_crosscheck, dict)
+        and str(udt_cdt_crosscheck.get("status") or "").strip().upper() == "PREMISE_CONFLICT_CDT"
+    )
+    single_ue_info = detect_user_single_ue_premise(str(question or "")) if question is not None else {}
+    has_explicit_udt_premise = bool(single_ue_info.get("explicit_udt_claim"))
+    has_single_ue_premise = bool(single_ue_info.get("has_single_ue_premise"))
     if (
         question is not None
         and str(question).strip()
         and b_mode != "USER_TRIGGERED_HYPOTHESIS_AUDIT"
         and not has_both_ref
+        and not has_cdt_ref
+        and not has_cdt_conflict
+        and not has_explicit_udt_premise
         and not has_defect_worst_premise
         and not question_has_user_premise(question)
     ):
@@ -484,6 +497,18 @@ def validate_premise_verdicts(
                 validated.append(pv)
                 continue
 
+            is_cdt_ref_pv = bool(
+                pv.verdict == "REFUTED"
+                and (
+                    is_cdt_premise_refutation([pv])
+                    or (has_cdt_conflict and (has_single_ue_premise or has_explicit_udt_premise))
+                )
+            )
+            if is_cdt_ref_pv:
+                # OPT-16: CDT 多用户并发前提证伪（REFUTED）锚定于并发/多 CRNTI 拓扑实测，严禁被标量 EXISTS 等规则反判为 CONFIRMED
+                validated.append(pv)
+                continue
+
             is_non_delta = _is_non_delta_level_claim(resolved_claim)
             is_small_n = _is_small_sample_claim(resolved_claim, actual_f)
             protect_small_n_refuted = is_small_n or pv_small_n_defect_guard
@@ -624,14 +649,17 @@ _V3_PREFIX_COUNT_FORM_RE = re.compile(
 
 # 显式 CRNTI / 用户编号上下文（支持单值、列举与括号附注，如 "高误码用户依次为 10001（BLER 34.2%）、10002（29.8%）与 10003（25.0%）" / "crnti=10088"）
 _V3_CRNTI_CTX_RE = re.compile(
-    r"(?:crnti|ue_crnti|user_crnti|高误码用户|异常用户|目标用户|故障用户|用户|UE|终端)"
+    r"(?:(?<![A-Za-z0-9_])(?:crnti|ue_crnti|user_crnti|ue)(?![A-Za-z0-9_])|高误码用户|异常用户|目标用户|故障用户|用户|终端)"
     r"\s*(?:号|编号|ID)?\s*(?:(?:依次|分别)?(?:为|是)|包括|含|[=:：#`])?\s*"
     r"(`?\d{3,7}`?(?:\s*(?:[（(][^）)\n]{1,36}[）)])?\s*[、,，/和及与]\s*`?\d{3,7}`?)*)",
     re.IGNORECASE,
 )
 
-# Markdown 表格中 CRNTI / 用户列头识别
-_V3_CRNTI_COL_HEADER_RE = re.compile(r"(?:crnti|用户|ue)", re.IGNORECASE)
+# Markdown 表格中 CRNTI / 用户列头识别（严格 ASCII 词边界，严禁命中 Value / taValue / suEigenValue）
+_V3_CRNTI_COL_HEADER_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])(?:crnti|ue_crnti|user_crnti|ue)(?![A-Za-z0-9_])|用户)",
+    re.IGNORECASE,
+)
 
 # 前置小区实体编号（101小区 / 101号小区 / 1_101小区），严格排除 "3个小区" 与 "影响 3 小区"
 _V3_CELL_PREFIX_ENTITY_RE = re.compile(
@@ -654,7 +682,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "cell_key",
         re.compile(
-            rf"(?:cell_key|logicCellId|l2PhyCellInst|cellId|小区|扇区){_V3_ENTITY_CONN}"
+            rf"(?:(?<![A-Za-z0-9_])(?:cell_key|logicCellId|l2PhyCellInst|cellId)(?![A-Za-z_])|小区|扇区){_V3_ENTITY_CONN}"
             rf"((?:\d+_)?\d{{1,6}}`?(?:\s*(?:[、,，/和及与或]|以及|vs\.?|对比)\s*`?(?:\d+_)?\d{{1,6}}`?)*)",
             re.IGNORECASE,
         ),
@@ -662,7 +690,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "resourceId",
         re.compile(
-            rf"(?:resourceId|res_id|res|资源|端口){_V3_ENTITY_CONN}"
+            rf"(?:(?<![A-Za-z0-9_])(?:resourceId|res_id|res)(?![A-Za-z_])|资源|端口){_V3_ENTITY_CONN}"
             rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
@@ -670,7 +698,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "frmNum",
         re.compile(
-            rf"(?:SFN|frmNum|帧号|无线帧){_V3_ENTITY_CONN}"
+            rf"(?:(?<![A-Za-z0-9_])(?:SFN|frmNum)(?![A-Za-z_])|帧号|无线帧){_V3_ENTITY_CONN}"
             rf"(\d{{1,5}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,5}}`?)*)",
             re.IGNORECASE,
         ),
@@ -678,7 +706,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "radio_slot",
         re.compile(
-            rf"(?:radio_slot|slot_in_frame|slot_coord|subFrmNum|Subframe|slotId|slotIdx|slot|时隙){_V3_ENTITY_CONN}"
+            rf"(?:(?<![A-Za-z0-9_])(?:radio_slot|slot_in_frame|slot_coord|subFrmNum|Subframe|slotId|slotIdx|slot)(?![A-Za-z_])|时隙){_V3_ENTITY_CONN}"
             rf"(\d{{1,8}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,8}}`?)*)",
             re.IGNORECASE,
         ),
@@ -686,7 +714,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "bwpId",
         re.compile(
-            rf"(?:bwpId|BWP){_V3_ENTITY_CONN}"
+            rf"(?<![A-Za-z0-9_])(?:bwpId|BWP)(?![A-Za-z_]){_V3_ENTITY_CONN}"
             rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
@@ -694,7 +722,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "symIdx",
         re.compile(
-            rf"(?:ueSymPos|symIdx|sym|符号){_V3_ENTITY_CONN}"
+            rf"(?:(?<![A-Za-z0-9_])(?:ueSymPos|symIdx|sym)(?![A-Za-z_])|符号){_V3_ENTITY_CONN}"
             rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
@@ -702,7 +730,7 @@ _V3_TYPED_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "ktcIdx",
         re.compile(
-            rf"(?:ktcIdx|ktcType|combIdx|ktc|梳齿){_V3_ENTITY_CONN}"
+            rf"(?:(?<![A-Za-z0-9_])(?:ktcIdx|ktcType|combIdx|ktc)(?![A-Za-z_])|梳齿){_V3_ENTITY_CONN}"
             rf"(\d{{1,3}}`?(?:\s*{_V3_ENTITY_SEP}\s*`?\d{{1,3}}`?)*)",
             re.IGNORECASE,
         ),
@@ -843,10 +871,32 @@ _V3_SAFE_PROTOCOL_PATTERNS: list[re.Pattern[str]] = [
         r"|(?:(?:3GPP(?:\s*NR)?|NR|常规\s*CP|单时隙|每(?:个)?时隙|标准时隙)\s*)?(?<![A-Za-z0-9_.+\-])14\s*(?:个\s*)?(?:OFDM\s*)?符号(?:\s*/\s*时隙)?(?![A-Za-z0-9_])",
         re.IGNORECASE,
     ),
-    re.compile(r"(?<![A-Za-z0-9_])[nN]\s*(?:<|<=|>|>=|＜|≤|＞|≥)\s*(?:10|20|30)(?![A-Za-z0-9_.])"),
     re.compile(r"产出\s*\d+\s*张(?:专向对比|联合对比|拉齐对比|标准时序|对比|时序)?图"),
     re.compile(r"(?:art_|ds_|ana_)[A-Za-z0-9_\-]+", re.IGNORECASE),
 ]
+
+# V-78 (TA2): 真值校验型样本量比较表达式（禁止盲目放行 `10 条（N<10）`，必须核对相邻声明样本量与活跃账本 sample_size）
+_V3_SAMPLE_N_CMP_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[nN]\s*(?P<op><=|>=|<|>|≤|≥|＜|＞)\s*(?P<thresh>10|20|30)(?![A-Za-z0-9_.])"
+)
+_V3_ADJ_SAMPLE_COUNT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])[nN]\s*[=＝]\s*(?P<n1>\d+)(?![0-9.])|"
+    r"(?<!\d)(?P<n2>\d+)\s*(?:条(?:记录|样本|数据)?|个样本|行记录|行|次样本|样本)(?![A-Za-z0-9_])|"
+    r"(?:有效样本(?:量|数)?|总样本(?:量|数)?|样本量|样本数|记录数)\s*(?:为|共|仅有|仅|达|约|最小\s*[nN]\s*=|=|:|：)?\s*(?P<n3>\d+)(?![0-9.]))",
+    re.IGNORECASE,
+)
+_V3_SAMPLE_N_FILTER_CTX_RE = re.compile(
+    r"(?:过滤|排除|剔除|门槛|阈值|门限|未满足|满足\s*[nN]\s*(?:>=|>|≥|＞)|仅保留|筛选|纳入)",
+    re.IGNORECASE,
+)
+
+# Pass 2f 严格离散实体分桶与后接实测统计数值检测（拦截如 `symIdx 0 均值 -96.0698 dBm` 落入 Pass 3b 碰瓷 0）
+_V3_STRICT_DISCRETE_ENTITY_BUCKETS: frozenset[str] = frozenset({"symIdx", "ueSymPos", "resourceId", "bwpId", "ktcIdx"})
+_V3_FOLLOWED_BY_STAT_METRIC_RE = re.compile(
+    r"(?:[+\-]?\d+(?:\.\d+)?\s*(?:%|pp|百分点|dBm|dB|Mbps|Gbps|Kbps|Ts|ms|us|μs|Byte/RB|B/RB|PRBs?|RBs?|MHz|kHz|Hz)(?![A-Za-z0-9_])"
+    r"|(?:均值|平均|中位数|P50|P90|P95|最大|最小|极差|波动|差值|占比|比例|BLER|RSRP|SINR|NI|MCS|吞吐|TA|样本)\s*(?:为|约|=|:|：|\||\s)*[+\-]?\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 
 # V-73: 真值校验型 p < alpha 显著性表达式（禁止盲目豁免，必须与 ActiveStatLedger 中真实 p_value/mw_p/ks_p 核对）
 _V3_PVALUE_CLAIM_KEY_RE = re.compile(
@@ -1028,7 +1078,7 @@ def _collect_table_crnti_spans(text: str) -> list[tuple[int, int, str]]:
                 cur_pos = offset
                 for raw_idx, cell in enumerate(raw_cells):
                     if 1 <= raw_idx <= len(raw_cells) - 2 and (raw_idx - 1) in crnti_col_idxs:
-                        for dm in re.finditer(r"\b(\d{3,7})\b", cell):
+                        for dm in re.finditer(r"(?<![.\-+\d])(\d{3,7})(?![.\d])", cell):
                             spans.append((cur_pos + dm.start(1), cur_pos + dm.end(1), dm.group(1)))
                     cur_pos += len(cell) + 1  # +1 for '|'
         else:
@@ -1522,6 +1572,71 @@ def verify_natural_report_dual_ledger(
             )
             _mask_span(mpv.start(), mpv.end())
 
+    # 2a-iii) V-78 (TA2): 真值校验型样本量比较表达式（N<10 / N>=20 等），严禁把 10 条误标为 N<10
+    ledger_sample_sizes: list[int] = []
+    for c in active_claims:
+        ss_c = getattr(c, "sample_size", None)
+        if isinstance(ss_c, int) and not isinstance(ss_c, bool) and ss_c > 0:
+            ledger_sample_sizes.append(int(ss_c))
+        elif _is_count_claim(c) and isinstance(c.value, (int, float)) and not isinstance(c.value, bool):
+            cv_f = float(c.value)
+            if cv_f > 0 and cv_f.is_integer():
+                ledger_sample_sizes.append(int(cv_f))
+
+    def _cmp_sample_n(val: int, op: str, thresh: int) -> bool:
+        if op in ("<", "＜"):
+            return val < thresh
+        if op in ("<=", "≤"):
+            return val <= thresh
+        if op in (">", "＞"):
+            return val > thresh
+        return val >= thresh
+
+    def _extract_adj_sample_ns(snippet: str) -> list[int]:
+        out_ns: list[int] = []
+        for ma in _V3_ADJ_SAMPLE_COUNT_RE.finditer(snippet):
+            raw_n = ma.group("n1") or ma.group("n2") or ma.group("n3")
+            if raw_n and raw_n.isdigit():
+                out_ns.append(int(raw_n))
+        return out_ns
+
+    for mn in _V3_SAMPLE_N_CMP_RE.finditer(text):
+        if not "".join(masked_chars[mn.start() : mn.end()]).strip():
+            continue
+        op_n = mn.group("op")
+        thresh_n = int(mn.group("thresh"))
+        sent_txt, sent_s, sent_e = _extract_sentence_span(text, mn.start(), mn.end())
+        tight_ctx = text[max(sent_s, mn.start() - 36) : min(sent_e, mn.end() + 24)]
+        adj_ns = _extract_adj_sample_ns(tight_ctx)
+        is_filter_ctx = bool(_V3_SAMPLE_N_FILTER_CTX_RE.search(sent_txt))
+        if not adj_ns and not is_filter_ctx:
+            adj_ns = _extract_adj_sample_ns(sent_txt)
+
+        n_truth_ok = True
+        contradict_desc = ""
+        if adj_ns:
+            if not any(_cmp_sample_n(nv, op_n, thresh_n) for nv in adj_ns):
+                n_truth_ok = False
+                contradict_desc = f"与相邻声明样本量 N={adj_ns[-1]} 矛盾（{adj_ns[-1]} 不满足 {op_n} {thresh_n}）"
+        elif not is_filter_ctx and op_n in ("<", "＜", "<=", "≤") and ledger_sample_sizes:
+            if not any(_cmp_sample_n(nv, op_n, thresh_n) for nv in ledger_sample_sizes):
+                n_truth_ok = False
+                contradict_desc = f"与活跃账本实测样本量不符（账本最小 N={min(ledger_sample_sizes)}，无分组满足 {op_n} {thresh_n}）"
+
+        if n_truth_ok:
+            _mask_span(mn.start(), mn.end())
+        else:
+            bare_number_tokens.append(mn.group("thresh"))
+            _add_diag(
+                "UNVERIFIED_STAT_NUMBER",
+                mn.group(0),
+                mn.start(),
+                mn.end(),
+                f"样本量不等式表述 {mn.group(0)!r} 数值矛盾：{contradict_desc}",
+                f"请删除或更正矛盾的样本量标签 {mn.group(0)!r}（{contradict_desc}），严格按真实样本量表述。",
+            )
+            _mask_span(mn.start(), mn.end())
+
     # 2b) 原生墙钟 HH:MM:SS（含亚秒 HH:MM:SS.mmm）与合法起止墙钟跨度放行（关闭空桶绕过）
     hms_bucket = entity_buckets.get("wall_time_hms") or set()
     hms_bucket_padded = {":".join(p.zfill(2) for p in h.split(":")) for h in hms_bucket}
@@ -1589,8 +1704,8 @@ def verify_natural_report_dual_ledger(
         seg_start = mc.start(1)
         # 屏蔽括号内指标附注（如 "（BLER 34.2%）"），确保括号内统计数值仍交由 Pass 3 ActiveStatLedger 核验
         seg_no_parens = _mask_with_spaces(re.compile(r"[（(][^）)\n]{1,36}[）)]"), seg)
-        for dm in re.finditer(r"\d{3,7}", seg_no_parens):
-            _verify_crnti_token(dm.group(0), seg_start + dm.start(), seg_start + dm.end())
+        for dm in re.finditer(r"(?<![.\-+\d])(\d{3,7})(?![.\d])", seg_no_parens):
+            _verify_crnti_token(dm.group(1), seg_start + dm.start(1), seg_start + dm.end(1))
 
     for s_pos, e_pos, num_s in _collect_table_crnti_spans(text):
         # 避免与正文正则重复报错
@@ -1670,28 +1785,78 @@ def verify_natural_report_dual_ledger(
             _mask_span(mck.start(), mck.end())
 
     # 2f) 其他分桶后置实体标识（resourceId / SFN / radio_slot / slot_in_frame / bwpId / symIdx / ktcIdx / AMBR / TTI / file_row_id）
-    # 严格要求命中非空实体桶或原问句显式复述，关闭空桶绕过；严禁放行携带统计单位或统计计数词的数字。
+    # 严格要求命中非空实体桶、原问句或工作区/账本元数据；对严格离散实体桶未命中时立即拒签 FABRICATED_ENTITY_ID 并掩码，防落入 Pass 3b 碰瓷 0。
+    meta_discrete_buckets: dict[str, set[str]] = {k: set() for k in _V3_STRICT_DISCRETE_ENTITY_BUCKETS}
+    _meta_texts: list[str] = [
+        f"{c.metric_path or ''} {c.claim_text or ''}" for c in active_claims
+    ]
+    _meta_texts.extend(_extract_active_domain_fact_strings(domain_fact_texts))
+    _tag_kind_to_bucket = {"sym": "symIdx", "resource": "resourceId", "bwp": "bwpId", "ktc": "ktcIdx"}
+    for _mt in _meta_texts:
+        if not _mt:
+            continue
+        for _tk, _tv in _extract_group_entity_tags(_mt):
+            _tb = _tag_kind_to_bucket.get(_tk)
+            if _tb:
+                meta_discrete_buckets[_tb].add(_tv)
+        for _mbn, _mpat in _V3_TYPED_ENTITY_PATTERNS:
+            if _mbn not in _V3_STRICT_DISCRETE_ENTITY_BUCKETS:
+                continue
+            for _mme in _mpat.finditer(_mt):
+                for _mdm in re.finditer(r"\d+", _mme.group(1)):
+                    meta_discrete_buckets[_mbn].add(_mdm.group(0))
+
+    def _is_followed_by_stat_metric(end_pos: int) -> bool:
+        nl = text.find("\n", end_pos)
+        lim = min(len(text), nl if nl >= 0 else len(text), end_pos + 48)
+        seg_after = re.split(r"[。；;]", text[end_pos:lim], maxsplit=1)[0]
+        return bool(_V3_FOLLOWED_BY_STAT_METRIC_RE.search(seg_after))
+
+    def _extract_orig_entity_label(full_match: re.Match[str], default_bucket: str) -> str:
+        head = full_match.group(0)[: max(0, full_match.start(1) - full_match.start())]
+        m_kw = re.search(r"(ueSymPos|symIdx|resourceId|res_id|bwpId|BWP|ktcIdx|ktcType|combIdx|符号|资源|端口|梳齿)", head, re.IGNORECASE)
+        return m_kw.group(1) if m_kw else default_bucket
+
     for bucket_name, pat in _V3_TYPED_ENTITY_PATTERNS:
         bset = _get_entity_bucket_values(entity_buckets, bucket_name)
+        meta_bset = meta_discrete_buckets.get(bucket_name, set())
+        is_strict_bucket = bucket_name in _V3_STRICT_DISCRETE_ENTITY_BUCKETS
         for me in pat.finditer(text):
             val_group = me.group(1)
             g_start = me.start(1)
+            orig_lbl = _extract_orig_entity_label(me, bucket_name) if is_strict_bucket else bucket_name
             for dm in re.finditer(r"(?:\d+_)?\d+(?:\.\d+)?", val_group):
                 d_s = g_start + dm.start()
                 d_e = g_start + dm.end()
+                if not "".join(masked_chars[d_s:d_e]).strip():
+                    continue
                 tok_val = dm.group(0)
                 tail_ctx = text[d_e : min(len(text), d_e + 10)]
                 # 严禁放行携带统计单位或统计计数词（如 "3 次" / "15 个用户" / "10 dB"）的数字！
                 if _STAT_METRIC_UNIT_GUARD_RE.match(tail_ctx) or _V3_STAT_COUNT_SUFFIX_RE.match(tail_ctx):
                     continue
-                if tok_val in bset or tok_val in question_nums:
+                if tok_val in bset or tok_val in question_nums or tok_val in meta_bset:
+                    _mask_span(d_s, d_e)
+                elif is_strict_bucket and (bool(bset) or _is_followed_by_stat_metric(d_e)):
+                    bare_number_tokens.append(tok_val)
+                    _add_diag(
+                        "FABRICATED_ENTITY_ID",
+                        tok_val,
+                        d_s,
+                        d_e,
+                        f"引用了未在本次查询结果集或问句中出现的离散实体标识 {orig_lbl}={tok_val!r}",
+                        f"实体标识 {orig_lbl}={tok_val!r} 不在本次查询结果集中（真实查出：{sorted(bset)[:8]}），请删除或替换为真实 {orig_lbl} 取值。",
+                        sorted(bset)[:8],
+                    )
                     _mask_span(d_s, d_e)
 
     # 2f-i) 前置序数型实体编号（第 12 符号 / 第 7 时隙 / 第 0 资源 / 第 151 帧）与 "分组取值=12, 13"：
     # 严格按对应实体桶（或问句字面量）核对，绝不盲目放行未查出的编造编号！
     for bucket_name, pat in _V3_PREFIX_ORDINAL_ENTITY_PATTERNS:
         bset = _get_entity_bucket_values(entity_buckets, bucket_name)
-        if not bset and not question_nums:
+        meta_bset = meta_discrete_buckets.get(bucket_name, set())
+        is_strict_bucket = bucket_name in _V3_STRICT_DISCRETE_ENTITY_BUCKETS
+        if not bset and not question_nums and not meta_bset and not is_strict_bucket:
             continue
         for me in pat.finditer(text):
             val_group = me.group(1)
@@ -1699,8 +1864,22 @@ def verify_natural_report_dual_ledger(
             for dm in re.finditer(r"\d+", val_group):
                 d_s = g_start + dm.start()
                 d_e = g_start + dm.end()
+                if not "".join(masked_chars[d_s:d_e]).strip():
+                    continue
                 tok_val = dm.group(0)
-                if tok_val in bset or tok_val in question_nums:
+                if tok_val in bset or tok_val in question_nums or tok_val in meta_bset:
+                    _mask_span(d_s, d_e)
+                elif is_strict_bucket and (bool(bset) or _is_followed_by_stat_metric(me.end())):
+                    bare_number_tokens.append(tok_val)
+                    _add_diag(
+                        "FABRICATED_ENTITY_ID",
+                        tok_val,
+                        d_s,
+                        d_e,
+                        f"引用了未在本次查询结果集或问句中出现的离散实体编号 {me.group(0)!r}",
+                        f"实体编号 {tok_val!r} 不在本次查询结果集中（真实查出：{sorted(bset)[:8]}），请删除或替换为真实 {bucket_name} 取值。",
+                        sorted(bset)[:8],
+                    )
                     _mask_span(d_s, d_e)
 
     _periodic_entity_union: set[str] = set()
@@ -1938,7 +2117,7 @@ def verify_natural_report_dual_ledger(
     _neg_mag_tail_re = re.compile(r"^\s*(?:的)?(?:损失|代价|降幅|跌幅|差值|净降|缩水|折损)")
     _pos_verb_guard_re = re.compile(r"(?:上升|提升|增加|增长|提高|抬升|升高|上涨)\s*(?:了|达|约|至)?\s*$")
     _entity_hint_bucket_order: tuple[tuple[str, str], ...] = (
-        ("symIdx", "ueSymPos"),
+        ("symIdx", "symIdx"),
         ("ueSymPos", "ueSymPos"),
         ("slot_in_frame", "slot_in_frame"),
         ("resourceId", "resourceId"),
@@ -1948,6 +2127,9 @@ def verify_natural_report_dual_ledger(
         ("cell_key", "cell_key"),
         ("crnti", "crnti"),
         ("radio_slot", "slot_in_frame"),
+    )
+    _draft_prefers_symidx = bool(re.search(r"\bsymIdx\b", f"{text} {q_str}", re.IGNORECASE)) and not bool(
+        re.search(r"\bueSymPos\b", f"{text} {q_str}", re.IGNORECASE)
     )
 
     _table_pct_unit_re = re.compile(r"[（(]\s*(?:%|pp|个?百分点)\s*[）)]", re.IGNORECASE)
@@ -2013,18 +2195,20 @@ def verify_natural_report_dual_ledger(
         )[:6]
         cand_preview = [f"{lbl}={lv:g}{lu}" for lv, lu, lbl in nearest_cands]
 
-        # V-72: 若未核验整数存在于 queried_entities 实体白名单桶中，给出格式纠偏提示（避免误导模型删除真实维度取值）
+        # V-72 / REG1: 若未核验整数存在于 queried_entities 实体白名单桶中，给出格式纠偏提示（保持原列名 symIdx，绝不改写为 ueSymPos）
         matched_entity_hints: list[str] = []
         if not is_pct_or_pp and not tok_unit and num_val >= 0 and float(num_val).is_integer():
             int_s = str(int(num_val))
             seen_canons: set[str] = set()
             for bk_nm, canon_nm in _entity_hint_bucket_order:
-                if canon_nm in seen_canons:
+                eff_canon = "symIdx" if (bk_nm == "ueSymPos" and _draft_prefers_symidx) else canon_nm
+                dedup_key = "sym_family" if eff_canon in ("symIdx", "ueSymPos") else eff_canon
+                if dedup_key in seen_canons:
                     continue
                 bvals = entity_buckets.get(bk_nm) or set()
                 if int_s in bvals:
-                    seen_canons.add(canon_nm)
-                    matched_entity_hints.append(f"{canon_nm}={int_s}")
+                    seen_canons.add(dedup_key)
+                    matched_entity_hints.append(f"{eff_canon}={int_s}")
                     if len(matched_entity_hints) >= 2:
                         break
         if matched_entity_hints:
@@ -2131,7 +2315,7 @@ def verify_natural_report_dual_ledger(
 
     # Pass 4d) 禁止泄露内部对齐时间坐标 ts_epoch_ms / ts_rel_sec 或 13 位毫秒级时间戳字面量
     _internal_ts_re = re.compile(
-        r"(?:\b(?:ts_epoch_ms|ts_rel_sec)\b(?:\s*[=:：]?\s*[+\-]?\d+(?:\.\d+)?)?|\b1[6-9]\d{11}\b)",
+        r"(?:\b(?:ts_epoch_ms|ts_rel_sec)\b(?:\s*[=:：]?\s*[+\-]?\d+(?:\.\d+)?)?|\b1[5-9]\d{11}\b)",
         re.IGNORECASE,
     )
     for mts in _internal_ts_re.finditer(text):

@@ -467,7 +467,7 @@ def test_v70_issue2_s0_neg_flat_no_mutation_end_to_end(tmp_path: Path) -> None:
     ]
     mut_sig = _extract_mutation_regime_signals([art], claims)
     assert mut_sig["has_no_significant_mutation"] is True
-    assert any("NO_SIGNIFICANT_MUTATION" in pf for pf in mut_sig["priority_facts"])
+    assert not any("全窗平稳，未检测到显著突变" in pf for pf in mut_sig["priority_facts"])
 
     fb = build_universal_deterministic_fallback_report(
         analysis_id="ana_s0_neg",

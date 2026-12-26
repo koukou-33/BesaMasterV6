@@ -1207,7 +1207,7 @@ fields:
     physical_role: PROPAGATION_DELAY
     data_level: resource
     zh_name: 时间提前量 TA
-    unit: raw
+    unit: Ts
     scale: null
     aliases:
     - TA

@@ -336,7 +336,7 @@ def test_v72_task3_dual_panel_single_entry_merge_missing_cols_and_grid_top(tmp_p
     norm2 = _normalize_dual_panel_metrics(["preSinr", "postSinr"], primary_y_cols=["bler_pct"])
     assert norm2 is not None and norm2[0]["y_cols"] == ["bler_pct"] and norm2[1]["y_cols"] == ["preSinr", "postSinr"]
 
-    # (c) Missing requested y_cols surfaced in spec meta, subtitle, AND run_emit_chart tool output
+    # (c) Missing requested y_cols surfaced in spec meta warnings (never polluting subtitle) AND run_emit_chart recoverable error
     spec_miss = build_custom_chart_spec(
         rows,
         chart_type="scatter",
@@ -347,7 +347,7 @@ def test_v72_task3_dual_panel_single_entry_merge_missing_cols_and_grid_top(tmp_p
     assert spec_miss["meta"]["missing_y_cols"] == ["srsUeNiDb_missing"]
     assert spec_miss["meta"]["rendered_y_cols"] == ["preSinr"]
     assert spec_miss["meta"]["warnings"]
-    assert "srsUeNiDb_missing" in spec_miss["subtitle"]
+    assert "srsUeNiDb_missing" not in spec_miss["subtitle"]
 
     rt = _make_runtime(tmp_path)
     src_art = SimpleNamespace(
@@ -368,6 +368,7 @@ def test_v72_task3_dual_panel_single_entry_merge_missing_cols_and_grid_top(tmp_p
         source_artifact_id="art_src_rows",
         prior_artifacts=[src_art],
     )
+    assert art_miss.chart_spec_path is None
     assert art_miss.summary_dict["missing_y_cols"] == ["srsUeNiDb_missing"]
     assert any("srsUeNiDb_missing" in lim for lim in art_miss.limitations)
     assert "srsUeNiDb_missing" in art_miss.brief_highlights

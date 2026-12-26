@@ -175,6 +175,16 @@ _TIME_BEFORE_RE = re.compile(rf"(?:到\s*|截至\s*|截止\s*)?({_CLOCK_TOKEN})\
 _TIME_AT_RE = re.compile(
     rf"(?:在\s*)?({_CLOCK_TOKEN})\s*(?:左右|附近|前后|时|时刻|这段|这个时间(?:内|段)?|该时间(?:内|段)?|这一分钟|分钟内|期间|内)"
 )
+_ANCHOR_NEIGHBORHOOD_TIME_RE = re.compile(
+    rf"(?:{_CLOCK_TOKEN})\s*(?:左右|附近|前后|突变前后|跳变前后|恶化前后|下降前后|上升前后|变化前后|时刻前后|点前后|附近\d+[秒分]?)"
+    r"|(?:突变|跳变|恶化|拐点|变点)\s*(?:前后|附近|左右)",
+    re.IGNORECASE,
+)
+_CLOSED_OBSERVATION_TIME_RE = re.compile(
+    rf"(?:{_CLOCK_TOKEN})\s*(?:~|～|\-|到|至)\s*(?:{_CLOCK_TOKEN})"
+    rf"|(?:{_CLOCK_TOKEN})\s*(?:内|以内|期间|这段(?:时间)?|这个时间(?:内|段)?|该时间(?:内|段)?|这[一1]?秒(?:钟)?(?:内|里)?|这一分钟(?:内|里)?|分钟内|秒内|之后|以后|开始|往后|起|之前|以前|为止)",
+    re.IGNORECASE,
+)
 _RAW_COLON_CLOCK_RE = re.compile(r"(?<!\d)(\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(?!\d)")
 _UNPARSED_REL_TIME_RE = re.compile(
     r"(前半段|后半段|前\s*\d+\s*(?:分钟|秒钟?)|后\s*\d+\s*(?:分钟|秒钟?)|第\s*\d+\s*(?:分钟|秒钟?)"
@@ -1335,17 +1345,14 @@ def _resolve_dataset_bindings(
     if not enabled_ids and primary != PrimaryIntent.EXPLORATORY_OR_OOS:
         ambiguity = "当前会话未挂载任何已启用数据集，请先入库或勾选数据集后再进行分析。"
     elif primary == PrimaryIntent.AB_COMPARISON:
-        arm_a = next((m.dataset_id for m in enabled_mounts if m.role_arm == "A"), None)
-        arm_b = next((m.dataset_id for m in enabled_mounts if m.role_arm == "B"), None)
+        topo = classify_session_mount_topology(list(ds_map.values()), mounts=enabled_mounts)
         if len(enabled_ids) < 2:
             ambiguity = (
                 "A/B 对比至少需要 2 份已启用数据集，当前仅挂载 1 份，"
                 "严禁静默降级为单份分析，请补充对照组数据集。"
             )
-        elif arm_a and arm_b:
-            bindings = {"A": arm_a, "B": arm_b}
-        elif len(enabled_ids) == 2:
-            bindings = {"A": enabled_ids[0], "B": enabled_ids[1]}
+        elif topo["has_ab_arms"]:
+            bindings = dict(topo["ab_arm_dataset_ids"])
         else:
             ambiguity = f"当前会话已启用 {len(enabled_ids)} 份数据集且未明确指定 A/B 配对，请勾选要对比的 2 份数据集。"
     elif primary == PrimaryIntent.MULTI_BENCHMARK:
@@ -1372,12 +1379,11 @@ def _resolve_dataset_bindings(
         if matched is not None:
             bindings = {"SINGLE": matched}
         elif (is_ambr_feature_focus or (has_prior_ab_focus and not is_intra_dataset_cell_comparison(q))) and len(enabled_ids) >= 2:
-            arm_a = next((m.dataset_id for m in enabled_mounts if m.role_arm == "A"), None)
-            arm_b = next((m.dataset_id for m in enabled_mounts if m.role_arm == "B"), None)
-            if arm_a and arm_b:
-                bindings = {"A": arm_a, "B": arm_b}
-            elif len(enabled_ids) == 2:
-                bindings = {"A": enabled_ids[0], "B": enabled_ids[1]}
+            topo = classify_session_mount_topology(list(ds_map.values()), mounts=enabled_mounts)
+            if topo["has_ab_arms"]:
+                bindings = dict(topo["ab_arm_dataset_ids"])
+            elif topo["topology"] == "SINGLE_COUPLED_L1_L2":
+                bindings = {f"D{i + 1}": did for i, did in enumerate(enabled_ids)}
             else:
                 bindings = {f"D{i + 1}": did for i, did in enumerate(enabled_ids)}
         else:
@@ -1597,6 +1603,184 @@ def detect_user_restricted_single_arm(
     return False, None
 
 
+def _extract_entry_source_types(item: Any) -> list[str]:
+    out: list[str] = []
+    raw_sts = _v70_attr(item, "source_types", None)
+    if isinstance(raw_sts, (list, tuple, set)):
+        for st in raw_sts:
+            s = str(st or "").strip().lower()
+            if s and s not in out:
+                out.append(s)
+    elif isinstance(raw_sts, str) and raw_sts.strip():
+        s = raw_sts.strip().lower()
+        if s not in out:
+            out.append(s)
+    single_st = _v70_attr(item, "source_type", None)
+    if isinstance(single_st, str) and single_st.strip():
+        s = single_st.strip().lower()
+        if s not in out:
+            out.append(s)
+    sources = _v70_attr(item, "sources", None)
+    if isinstance(sources, (list, tuple)):
+        for src in sources:
+            s = str(_v70_attr(src, "source_type", "") or "").strip().lower()
+            if s and s not in out:
+                out.append(s)
+    return out
+
+
+def classify_session_mount_topology(
+    datasets: list[Any],
+    *,
+    mounts: list[Any] | None = None,
+) -> dict[str, Any]:
+    """D5 统一数据集挂载拓扑分类器：区分 AB_DUAL_ARM / SINGLE_COUPLED_L1_L2 / SINGLE。
+
+    规则：
+    - AB_DUAL_ARM：显式存在 role_arm=='A' 与 'B'；或 >=2 份已启用数据集存在重叠 source_types
+      （例如两份 l1_srs 对比包）；或未提供 source_types 且均非 SINGLE 时恰好 2 份挂载。
+    - SINGLE_COUPLED_L1_L2：所有启用数据集 role_arm 为 'SINGLE'（或未指定 A/B）且 source_types
+      互补无交集（如 l1_srs vs l2_537），强制 has_ab_arms=False、ab_arm_dataset_ids={}。
+    - SINGLE：单份数据集或其他非双臂挂载。
+    """
+    ds_by_id: dict[str, Any] = {}
+    for d in datasets or []:
+        did = str(_v70_attr(d, "dataset_id", "") or _v70_attr(d, "id", "") or "").strip()
+        if did:
+            ds_by_id[did] = d
+
+    entries: list[dict[str, Any]] = []
+    if mounts is not None:
+        for m in mounts:
+            if not bool(_v70_attr(m, "enabled", True)):
+                continue
+            did = str(_v70_attr(m, "dataset_id", "") or _v70_attr(m, "id", "") or "").strip()
+            if not did:
+                continue
+            ds = ds_by_id.get(did)
+            arm = str(_v70_attr(m, "role_arm", "") or _v70_attr(ds, "role_arm", "") or "").strip().upper()
+            st_list = _extract_entry_source_types(ds) if ds is not None else []
+            if not st_list:
+                st_list = _extract_entry_source_types(m)
+            entries.append({"dataset_id": did, "role_arm": arm, "source_types": st_list})
+    else:
+        for d in datasets or []:
+            if not bool(_v70_attr(d, "enabled", True)):
+                continue
+            did = str(_v70_attr(d, "dataset_id", "") or _v70_attr(d, "id", "") or "").strip()
+            if not did:
+                continue
+            arm = str(_v70_attr(d, "role_arm", "") or "").strip().upper()
+            st_list = _extract_entry_source_types(d)
+            entries.append({"dataset_id": did, "role_arm": arm, "source_types": st_list})
+
+    l1_dataset_ids: list[str] = []
+    l2_dataset_ids: list[str] = []
+    st_to_dids: dict[str, list[str]] = {}
+    arm_a: str | None = None
+    arm_b: str | None = None
+
+    for e in entries:
+        did = e["dataset_id"]
+        arm = e["role_arm"]
+        if arm == "A" and arm_a is None:
+            arm_a = did
+        elif arm == "B" and arm_b is None:
+            arm_b = did
+        for st in e["source_types"]:
+            if (st == "l1_srs" or st.startswith("l1")) and did not in l1_dataset_ids:
+                l1_dataset_ids.append(did)
+            if (st == "l2_537" or st.startswith("l2")) and did not in l2_dataset_ids:
+                l2_dataset_ids.append(did)
+            bucket = st_to_dids.setdefault(st, [])
+            if did not in bucket:
+                bucket.append(did)
+
+    if arm_a and arm_b and arm_a != arm_b:
+        return {
+            "topology": "AB_DUAL_ARM",
+            "has_ab_arms": True,
+            "ab_arm_dataset_ids": {"A": arm_a, "B": arm_b},
+            "l1_dataset_ids": l1_dataset_ids,
+            "l2_dataset_ids": l2_dataset_ids,
+        }
+
+    overlap_pair: tuple[str, str] | None = None
+    if len(entries) == 2:
+        for dids in st_to_dids.values():
+            if len(dids) == 2:
+                overlap_pair = (dids[0], dids[1])
+                break
+
+    if overlap_pair is not None:
+        return {
+            "topology": "AB_DUAL_ARM",
+            "has_ab_arms": True,
+            "ab_arm_dataset_ids": {"A": overlap_pair[0], "B": overlap_pair[1]},
+            "l1_dataset_ids": l1_dataset_ids,
+            "l2_dataset_ids": l2_dataset_ids,
+        }
+
+    all_non_ab_arm = all(e["role_arm"] in ("", "SINGLE", "UNASSIGNED", "NONE") for e in entries)
+    if (
+        len(entries) >= 2
+        and all_non_ab_arm
+        and l1_dataset_ids
+        and l2_dataset_ids
+        and set(l1_dataset_ids).isdisjoint(set(l2_dataset_ids))
+    ):
+        return {
+            "topology": "SINGLE_COUPLED_L1_L2",
+            "has_ab_arms": False,
+            "ab_arm_dataset_ids": {},
+            "l1_dataset_ids": l1_dataset_ids,
+            "l2_dataset_ids": l2_dataset_ids,
+        }
+
+    if (
+        len(entries) == 2
+        and all(not e["source_types"] for e in entries)
+        and all(e["role_arm"] != "SINGLE" for e in entries)
+    ):
+        return {
+            "topology": "AB_DUAL_ARM",
+            "has_ab_arms": True,
+            "ab_arm_dataset_ids": {"A": entries[0]["dataset_id"], "B": entries[1]["dataset_id"]},
+            "l1_dataset_ids": l1_dataset_ids,
+            "l2_dataset_ids": l2_dataset_ids,
+        }
+
+    return {
+        "topology": "SINGLE",
+        "has_ab_arms": False,
+        "ab_arm_dataset_ids": {},
+        "l1_dataset_ids": l1_dataset_ids,
+        "l2_dataset_ids": l2_dataset_ids,
+    }
+
+
+def classify_wall_time_window_mode(
+    question: str,
+    wall_tr: tuple[str | None, str | None] | list[str | None] | None,
+    *,
+    resolved_event_anchor: dict[str, Any] | None = None,
+) -> Literal["closed_observation_window", "anchor_neighborhood", "none"]:
+    """D3 区分闭合观测时间窗（如 `01:34:56内`/`期间`/`A~B`）与锚点邻域问句（如 `01:33:10突变前后`/`附近`）。"""
+    q = str(question or "").strip().replace("：", ":")
+    if wall_tr is None or (not wall_tr[0] and not wall_tr[1]):
+        return "none"
+    if FULL_RANGE_RESET_RE.search(q) or EXPLICIT_SCOPE_RESET_CMD_RE.search(q):
+        return "none"
+    if resolved_event_anchor is not None:
+        return "anchor_neighborhood"
+    if _ANCHOR_NEIGHBORHOOD_TIME_RE.search(q):
+        return "anchor_neighborhood"
+    if _CLOSED_OBSERVATION_TIME_RE.search(q):
+        return "closed_observation_window"
+    # 明确起止区间（含不同起止点或单边开区间）也属于观测窗；裸单点无前后/附近修饰默认按单秒观测窗处理
+    return "closed_observation_window"
+
+
 def extract_preparsed_hints(
     question: str,
     available_cells: list[str] | None = None,
@@ -1610,10 +1794,16 @@ def extract_preparsed_hints(
     resolved_ev: dict[str, Any] | None = None
     explicit_reset = bool(EXPLICIT_SCOPE_RESET_CMD_RE.search(q))
 
+    q_norm_colon = q.replace("：", ":")
+    is_explicit_closed_obs = bool(
+        wall_tr is not None
+        and _CLOSED_OBSERVATION_TIME_RE.search(q_norm_colon)
+        and not _ANCHOR_NEIGHBORHOOD_TIME_RE.search(q_norm_colon)
+    )
     is_single_sec = bool(
         wall_tr is not None and wall_tr[0] and wall_tr[1] and wall_tr[0] == wall_tr[1]
     )
-    if (wall_tr is None or is_single_sec) and not FULL_RANGE_RESET_RE.search(q):
+    if (wall_tr is None or (is_single_sec and not is_explicit_closed_obs)) and not FULL_RANGE_RESET_RE.search(q):
         ev_anchor, ev_tr, ev_note = resolve_event_reference(
             q, inherited_context=inherited_context, memory=memory
         )
@@ -1623,6 +1813,10 @@ def extract_preparsed_hints(
                 wall_tr = ev_tr
                 time_note = ev_note
                 unparsed_warn = None
+
+    wall_time_window_mode = classify_wall_time_window_mode(
+        q, wall_tr, resolved_event_anchor=resolved_ev
+    )
 
     sfns: list[int] = []
     for m in _EVENT_SFN_REF_RE.finditer(q):
@@ -1682,6 +1876,8 @@ def extract_preparsed_hints(
 
     return {
         "wall_time_range": [wall_tr[0], wall_tr[1]] if wall_tr is not None else None,
+        "wall_time_window_mode": wall_time_window_mode,
+        "is_closed_observation_window": wall_time_window_mode == "closed_observation_window",
         "time_parse_note": time_note,
         "unparsed_time_warning": unparsed_warn,
         "sfn": sfns,
@@ -1740,27 +1936,22 @@ def check_v70_intake_redlines(
         if str(_v70_attr(d, "dataset_id", ""))
     }
 
-    # 2. SOL-01 双臂检测与跨轮继承
-    ab_arm_dataset_ids: dict[str, str] = {}
-    arm_a: str | None = None
-    arm_b: str | None = None
-    for m in enabled_mounts:
-        arm = str(_v70_attr(m, "role_arm", "") or "").strip().upper()
-        did = str(_v70_attr(m, "dataset_id", "") or "")
-        if arm == "A" and did and arm_a is None:
-            arm_a = did
-        elif arm == "B" and did and arm_b is None:
-            arm_b = did
+    # 2. SOL-01 / D5 统一数据集挂载拓扑分类与双臂跨轮继承
+    mount_topo = classify_session_mount_topology(datasets or [], mounts=mounts)
+    mount_topology = str(mount_topo["topology"])
+    ab_arm_dataset_ids: dict[str, str] = dict(mount_topo["ab_arm_dataset_ids"])
 
-    if arm_a and arm_b:
-        ab_arm_dataset_ids = {"A": arm_a, "B": arm_b}
-    elif len(enabled_ids) == 2:
-        ab_arm_dataset_ids = {"A": enabled_ids[0], "B": enabled_ids[1]}
-    elif prior_has_ab_arms and isinstance(prior_ab_arm_dataset_ids, dict):
+    if (
+        not ab_arm_dataset_ids
+        and mount_topology != "SINGLE_COUPLED_L1_L2"
+        and prior_has_ab_arms
+        and isinstance(prior_ab_arm_dataset_ids, dict)
+    ):
         pa = str(prior_ab_arm_dataset_ids.get("A") or "")
         pb = str(prior_ab_arm_dataset_ids.get("B") or "")
         if pa and pb and pa in enabled_ids and pb in enabled_ids:
             ab_arm_dataset_ids = {"A": pa, "B": pb}
+            mount_topology = "AB_DUAL_ARM"
 
     has_ab_arms = len(ab_arm_dataset_ids) >= 2
     user_restricted, restricted_arm = (
@@ -1880,8 +2071,11 @@ def check_v70_intake_redlines(
         "blocked": blocked,
         "block_reason": block_reason,
         "explicit_shortcut": norm_shortcut if norm_shortcut == "joint_5step" else None,
+        "mount_topology": mount_topology,
         "has_ab_arms": has_ab_arms,
         "ab_arm_dataset_ids": ab_arm_dataset_ids,
+        "l1_dataset_ids": list(mount_topo["l1_dataset_ids"]),
+        "l2_dataset_ids": list(mount_topo["l2_dataset_ids"]),
         "user_restricted_single_arm": user_restricted,
         "restricted_arm": restricted_arm,
         "target_dataset_ids": target_dataset_ids,

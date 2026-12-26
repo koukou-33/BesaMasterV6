@@ -35,7 +35,8 @@ from .input_resolver import compute_file_fingerprint, compute_file_id, is_unc_pa
 from .metadata_db import MetadataDB
 
 # L2 537 已知数值列类型映射（流式 TRY_CAST，其余列保留 VARCHAR 由 ZSTD 高压缩存储，无需 Pass1 全表正则扫描）
-# 注：ambr/ueambr/dlambr（实网常见 "1000M"/"500M"）与 tb0acknack/tb1acknack（常见 "ACK"/"NACK"）显式保留为 VARCHAR。
+# 注：ambr/ueambr/dlambr（实网常见 "1000M"/"500M"）与 ACK 极性列族 tb0acknack/tb1acknack/harqacknack/acknack
+# （严格口径 1=ACK, 0=NACK, 2=DTX 或 "ACK"/"NACK"）显式保留为 VARCHAR；NACK 标志列 harqnackflag（1=NACK, 0=ACK）按 BIGINT 入库。
 _L2_537_BIGINT_COLS: frozenset[str] = frozenset(
     {
         "tti",

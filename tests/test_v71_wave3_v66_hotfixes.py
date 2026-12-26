@@ -123,7 +123,10 @@ def test_v67_verifier_postfix_entity_ids_zero_repairs_and_anti_hallucination() -
             question="分析流 2/3 暴跌原因",
         )
         assert res_bad["is_valid"] is False, f"Expected rejection for: {bad_phrase}"
-        assert any(d["error_kind"] == "UNVERIFIED_STAT_NUMBER" for d in res_bad["diagnostics"]), res_bad["diagnostics"]
+        assert any(
+            d["error_kind"] in ("UNVERIFIED_STAT_NUMBER", "FABRICATED_ENTITY_ID")
+            for d in res_bad["diagnostics"]
+        ), res_bad["diagnostics"]
 
 
 def test_v67_bt09_small_n_refuted_lock_across_registry() -> None:

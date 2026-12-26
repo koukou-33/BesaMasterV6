@@ -539,7 +539,6 @@ def _record_missing_y_cols(
     if miss and state.clean_rows:
         w_msg = f"缺失或全空未绘制列: {', '.join(miss)}"
         state.spec_warnings.append(w_msg)
-        state.subtitle = _append_subtitle_note(state.subtitle, f"⚠️ {w_msg}")
 
 
 # ----------------------------------------------------------------------------

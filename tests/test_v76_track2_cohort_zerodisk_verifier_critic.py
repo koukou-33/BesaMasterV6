@@ -417,7 +417,10 @@ def test_bp2_executor_digest_cohort_notice_forwarding_and_contract_b(
         cohort_update_notice="已创建焦点子集视图 v_focus_cohort (N=20)",
     )
     assert "focus_cohort_status" in payload and "N=20" in payload["focus_cohort_status"]
-    digest = payload.get("active_claims_digest") or []
+    assert "active_claims_digest" not in payload
+    from srs_agent.agent.v70_executor_node import _build_active_claims_digest
+
+    digest = _build_active_claims_digest(reg, deltas, registered_claims={"c_raw": {"value": 128.0, "unit": ""}})
     assert len(digest) == 4  # 3 active claims + 1 delta (tainted excluded)
     raw_items = [d for d in digest if d.get("claim_id") in ("c_raw", "c_raw2")]
     assert len(raw_items) == 2

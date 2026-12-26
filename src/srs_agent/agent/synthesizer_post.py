@@ -39,6 +39,11 @@ from ..verifier import (
     validate_premise_verdicts,
 )
 from .crnti_topology import format_cdt_refutation_contrast, is_cdt_premise_refutation, resolve_anti_sycophancy_banner_tags
+from .synthesizer_boundaries import (
+    _WINDOW_TAG_RE,
+    build_aggregated_small_sample_boundaries as _build_aggregated_small_sample_boundaries,
+    detect_missing_layer_boundary_note as _detect_missing_layer_boundary_note,
+)
 
 _BLOCK_MD_START_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|>\s+|\d+\.\s+|\|)")
 
@@ -160,19 +165,25 @@ _EXPECTED_DIR_ZH: dict[str, str] = {
 }
 
 _INTERNAL_TIME_COORD_RE = re.compile(
-    r"(?:ts_epoch_ms|ts_rel_sec)\s*[=:：]?\s*[+\-]?\d+(?:\.\d+)?|\b1[6-9]\d{11}\b",
+    r"(?:ts_epoch_ms|ts_rel_sec)\s*(?:>=|<=|!=|<>|==|[=:：><])?\s*[+\-]?\d+(?:\.\d+)?|\b1[5-9]\d{11}\b",
     re.IGNORECASE,
 )
 
 
 def _redact_internal_time_coords(text: str) -> str:
-    """清除 next_mining_leads 或提示文本中可能残留的内部对齐坐标（ts_epoch_ms=1792... / ts_rel_sec=...）。"""
+    """清除报告/摘要/标签中可能残留的内部对齐坐标（ts_epoch_ms / ts_rel_sec / 13 位毫秒级时间戳）。"""
     s = str(text or "")
     if not s:
         return s
     s = re.sub(r"以\s*ts_epoch_ms\s*[=:：]?\s*\d{10,15}\s*为界", "以突变时刻为界", s, flags=re.IGNORECASE)
-    s = re.sub(r"(?:ts_epoch_ms|ts_rel_sec)\s*[=:：]?\s*[+\-]?\d+(?:\.\d+)?", "对应墙钟时刻", s, flags=re.IGNORECASE)
-    s = re.sub(r"\b1[6-9]\d{11}\b", "对应墙钟时刻", s)
+    s = re.sub(
+        r"(?:ts_epoch_ms|ts_rel_sec)\s*(?:>=|<=|!=|<>|==|[=:：><])?\s*[+\-]?\d+(?:\.\d+)?",
+        "对应墙钟时刻",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\b(?:ts_epoch_ms|ts_rel_sec)\b", "对应墙钟时刻", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b1[5-9]\d{11}\b", "对应墙钟时刻", s)
     return s
 
 
@@ -856,60 +867,6 @@ def _collect_v70_claims_and_registry(
     return claims, registry, list(dict.fromkeys(b for b in boundaries if b.strip())), art_refs
 
 
-_WINDOW_TAG_RE = re.compile(
-    r"(?:W_ref|W_anom|(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?\s*[~\-至到]\s*(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?)",
-    re.IGNORECASE,
-)
-
-
-def _build_aggregated_small_sample_boundaries(
-    claims: Sequence[VerifiedClaim],
-    *,
-    excluded_low_sample_groups: Sequence[dict[str, Any]] | None = None,
-    max_group_notices: int = 5,
-) -> list[str]:
-    """V-76 Breakpoint 5: 单源按 (artifact_id, window/cohort) 聚合小样本边界，被排除低样本分组仅输出匿名统计（禁印字面实体 ID）。"""
-    out: list[str] = []
-    grouped: dict[str, tuple[str, list[int]]] = {}
-    for c in claims:
-        if isinstance(c.sample_size, int) and not isinstance(c.sample_size, bool) and 0 < c.sample_size < 10:
-            aid = str(getattr(c, "artifact_id", "") or "v70_registry").strip()
-            m_win = _WINDOW_TAG_RE.search(f"{c.metric_path or ''} {c.claim_text or ''}")
-            if m_win:
-                w_lbl = re.sub(r"\s+", "", m_win.group(0))
-                gkey, disp = f"{aid}|{w_lbl}", f"窗口 `{w_lbl}` 内"
-            else:
-                gkey = f"{aid}|{str(getattr(c, 'population_scope', 'FULL_MOUNT') or 'FULL_MOUNT').strip()}"
-                disp = "当前统计窗/分组内"
-            grouped.setdefault(gkey, (disp, []))[1].append(int(c.sample_size))
-
-    items = list(grouped.items())
-    for _, (disp, ns) in items[:max_group_notices]:
-        min_n, cnt = min(ns), len(ns)
-        out.append(
-            f"小样本风险提示：{disp}存在 1 项小样本指标（有效样本量 N={min_n} < 10），结论仅供参考，严禁过度归因。"
-            if cnt == 1
-            else f"小样本风险汇总：{disp}共有 {cnt} 项指标有效样本量 N<10（最小 N={min_n}），已合并提示，相关明细均仅作参考，严禁过度归因。"
-        )
-    if len(items) > max_group_notices:
-        rem = items[max_group_notices:]
-        out.append(
-            f"小样本风险汇总：另有 {len(rem)} 个分析窗/分组共 {sum(len(ns) for _, (_, ns) in rem)} 项小样本指标"
-            f"（最小 N={min(min(ns) for _, (_, ns) in rem)}）已自动折叠汇总，仅作参考。"
-        )
-    for grp in excluded_low_sample_groups or []:
-        ex_cnt = int(grp.get("excluded_count") or 0) if isinstance(grp, dict) else 0
-        if ex_cnt <= 0:
-            continue
-        min_n_val = grp.get("min_n")
-        out.append(
-            f"低样本/阈值过滤边界：另有 {ex_cnt} 个低样本分组（最小 N={min_n_val}）未纳入阈值统计。"
-            if isinstance(min_n_val, int) and not isinstance(min_n_val, bool) and min_n_val > 0
-            else f"低样本/阈值过滤边界：另有 {ex_cnt} 个未满足门槛或排名限制的分组未纳入阈值统计。"
-        )
-    return list(dict.fromkeys(out))
-
-
 _TArtRef = TypeVar("_TArtRef")
 
 _TRAILING_T0_SUFFIX_RE = re.compile(
@@ -1039,9 +996,10 @@ def _inspect_chart_ref_meta(
         or ("NEGLIGIBLE_DRIFT" in comb and not has_cp_mark and not has_step_alert)
     )
     is_genuine_mut = (not is_no_sig_mut) and (
-        regime in ("SINGLE_CHANGEPOINT", "PERIODIC_INTRA_FRAME_MUTATION")
+        regime in ("SINGLE_CHANGEPOINT", "PERIODIC_INTRA_FRAME_MUTATION", "TRANSIENT_BURST")
         or "SINGLE_CHANGEPOINT" in comb
         or "PERIODIC_INTRA_FRAME_MUTATION" in comb
+        or "TRANSIENT_BURST" in comb
         or has_cp_mark
         or has_step_alert
         or ("周期性" in comb and "突变" in comb)
@@ -1271,7 +1229,12 @@ def _extract_mutation_regime_signals(
                         f"报告正文与摘要必须显式写出主维度名称 `{dom_dim}` 及其取值对比"
                         f"（例如 `{vals_expr or dom_dim}`），严禁仅提 resourceId 而遗漏符号/时隙维度！"
                     )
-        elif regime == "SINGLE_CHANGEPOINT" or "SINGLE_CHANGEPOINT" in hl or has_step_alert:
+        elif (
+            regime in ("SINGLE_CHANGEPOINT", "TRANSIENT_BURST")
+            or "SINGLE_CHANGEPOINT" in hl
+            or "TRANSIENT_BURST" in hl
+            or has_step_alert
+        ):
             saw_genuine = True
         elif (
             regime == "NO_SIGNIFICANT_MUTATION"
@@ -1281,11 +1244,11 @@ def _extract_mutation_regime_signals(
         ):
             saw_no_sig = True
 
-    # 若存在非退化且超出对应物理单位工程死区的 comut.*/l1.stream.*/l1.res.* 变点差值断言，也视为真实突变
+    # 若存在非退化且超出对应物理单位工程死区的 comut.*/l1.stream.*/l1.res.* 变点差值断言或瞬态脉冲断言，也视为真实突变
     for c in claims or []:
         mp = str(getattr(c, "metric_path", "") or "")
         mp_low = mp.lower()
-        if "periodic." in mp_low:
+        if "periodic." in mp_low or "burst_" in mp_low or "transient_burst" in mp_low:
             saw_genuine = True
         elif (
             ("comut." in mp_low or "l1.stream." in mp_low or "l1.res." in mp_low)
@@ -1310,12 +1273,8 @@ def _extract_mutation_regime_signals(
                     )
                     break
 
+    # D3 (TA2): 严禁再向草稿头部强行注入“全窗平稳，未检测到显著突变”横幅，避免与局部 SQL 或 TRANSIENT_BURST 瞬态尖峰结论正面冲突。
     has_no_sig_final = saw_no_sig and not saw_genuine
-    if has_no_sig_final:
-        _push_fact(
-            "【平稳无突变结论前置】经单变点及周期性帧内/时隙内双模扫描确认：全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变"
-            "（NO_SIGNIFICANT_MUTATION），核心指标波动未超出工程死区。请直接明确给出“全窗平稳，未检测到显著突变”结论，严禁编造变点。"
-        )
     return {
         "has_no_significant_mutation": has_no_sig_final,
         "has_genuine_mutation": saw_genuine,
@@ -1404,23 +1363,6 @@ def _humanize_claim_label_for_zh_fallback(claim: VerifiedClaim) -> str:
     col_use = col_tail or (raw.split()[-1] if raw.split() else claim.claim_id)
     cleaned = format_chinese_sql_claim_label(col_use, grp_lbl=grp_lbl)
     return cleaned or f"核验指标({claim.claim_id})"
-
-
-def _detect_missing_layer_boundary_note(question: str, mounted_sources: Sequence[str] | None) -> str | None:
-    """当用户显式追问未挂载物理层/调度层指标时（如仅挂载 L2 537 却追问 L1 RSRP/NI），生成置顶中文边界说明。"""
-    src_set = {str(s).strip().lower() for s in (mounted_sources or []) if str(s).strip()}
-    if not src_set:
-        return None
-    q = str(question or "")
-    has_l1 = "l1_srs" in src_set
-    has_l2 = "l2_537" in src_set
-    if has_l2 and not has_l1:
-        if re.search(r"(?:L1|SRS|usrRsrp|RSRP|srsUeNiDb|底噪|NI|preSinr|bfgain|instBfSinrGain|taValue|kFactor|cheReliaRho)", q, re.IGNORECASE):
-            return "观测边界：当前仅挂载 L2 537 调度数据，未挂载 L1 SRS 数据，无法直接观测或核实终端上行 RSRP、底噪 NI 等 L1 物理层指标。"
-    if has_l1 and not has_l2:
-        if re.search(r"(?:L2|537|BLER|HARQ|NACK|tb0SchMcs|allocRbNum|下行吞吐|调度误码|频谱效率)", q, re.IGNORECASE):
-            return "观测边界：当前仅挂载 L1 SRS 数据，未挂载 L2 537 调度数据，无法直接观测或核实下行 BLER、HARQ 或吞吐等 L2 调度层指标。"
-    return None
 
 
 def _build_deterministic_compact_chat_summary(
@@ -1633,6 +1575,7 @@ def build_universal_deterministic_fallback_report(
     collected_claims, registry, collected_bounds, art_refs = _collect_v70_claims_and_registry(
         claim_registry=claim_registry,
         artifacts=tool_arts,
+        include_small_sample_boundaries=False,
     )
     seen_cids = {c.claim_id for c in collected_claims}
     final_claims: list[VerifiedClaim] = list(collected_claims)
@@ -1651,6 +1594,10 @@ def build_universal_deterministic_fallback_report(
                     sql_or_op_digest=vc.sql_or_op_digest,
                     sample_size=vc.sample_size,
                 )
+
+    caller_has_small_n_bounds = any("小样本风险" in str(b or "") for b in (boundaries or []))
+    if not caller_has_small_n_bounds:
+        collected_bounds.extend(_build_aggregated_small_sample_boundaries(final_claims))
 
     final_claims = _prioritize_claims_for_display(final_claims)
     final_claims = _filter_claims_by_top_k_question(final_claims, question)
@@ -1833,7 +1780,7 @@ def build_universal_deterministic_fallback_report(
         premise_verdicts=validated_verdicts,
     )
     report.rendered_markdown = _strip_raw_pseudo_unit(
-        _redact_local_paths(render_final_report_markdown(report, art_refs))
+        _redact_internal_time_coords(_redact_local_paths(render_final_report_markdown(report, art_refs)))
     )
     return report
 
@@ -2014,11 +1961,12 @@ _SQL_SCOPE_INLINE_RE = re.compile(r"\b(?:WHERE|HAVING|LIMIT)\s*\([^)]*\)", re.IG
 
 
 def _sanitize_metric_table_label(claim: VerifiedClaim) -> str:
-    """共享 Metric 列标签净化：转规范中文并剥离 `[WHERE(...)]` / `[HAVING(...)]` / `[LIMIT(...)]` SQL 子句数字。"""
+    """共享 Metric 列标签净化：转规范中文、剥离 `[WHERE(...)]` / `[HAVING(...)]` / `[LIMIT(...)]` SQL 子句并脱敏内部时间坐标。"""
     zh_lbl = _humanize_claim_label_for_zh_fallback(claim)
     cleaned = _SQL_SCOPE_BRACKET_RE.sub("", zh_lbl)
     cleaned = _SQL_SCOPE_INLINE_RE.sub("", cleaned)
     cleaned = re.sub(r"\[\s*\|\s*\]|\[\s*\]", "", cleaned)
+    cleaned = _redact_internal_time_coords(cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     return _escape_md_cell(cleaned or f"核验指标({claim.claim_id})")
 

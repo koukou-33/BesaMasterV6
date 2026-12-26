@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from jinja2 import Template
 
 from ..schemas import ArtifactRef, FinalReport
@@ -26,10 +28,26 @@ def _build_report_sections(
     report: FinalReport,
     artifacts: list[ArtifactRef],
 ) -> list[dict[str, str]]:
+    from ..agent.synthesizer_post import (
+        _SQL_SCOPE_BRACKET_RE,
+        _SQL_SCOPE_INLINE_RE,
+        _escape_md_cell,
+        _redact_internal_time_coords,
+        _sanitize_metric_table_label,
+    )
+
+    def _clean_text(raw: str | None) -> str:
+        s = _redact_internal_time_coords(str(raw or ""))
+        s = _SQL_SCOPE_BRACKET_RE.sub("", s)
+        s = _SQL_SCOPE_INLINE_RE.sub("", s)
+        s = re.sub(r"\[\s*\|\s*\]|\[\s*\]", "", s)
+        s = re.sub(r"\s{2,}", " ", s)
+        return s.strip()
+
     raw_sections: list[tuple[str, str]] = []
 
     if report.direct_answer:
-        raw_sections.append(("核心结论", report.direct_answer.strip()))
+        raw_sections.append(("核心结论", _redact_internal_time_coords(report.direct_answer.strip())))
 
     if report.verified_claims:
         claim_lines = [
@@ -50,8 +68,14 @@ def _build_report_sections(
                 sep = "" if u_s in ("%", "pp", "x") else " "
                 v_str = f"{c.value:g}" if isinstance(c.value, float) else f"{c.value}"
                 val_s = f"{v_str}{sep}{u_s}"
+            safe_mp = _redact_internal_time_coords(str(c.metric_path or ""))
+            raw_lbl = str(c.claim_text or "").strip()
+            if raw_lbl and re.search(r"(?:crnti|cell_key|symIdx|ueSymPos|resourceId|bwpId)\s*=", raw_lbl, re.IGNORECASE):
+                safe_lbl = _escape_md_cell(_clean_text(raw_lbl))
+            else:
+                safe_lbl = _redact_internal_time_coords(_sanitize_metric_table_label(c))
             claim_lines.append(
-                f"| `{c.claim_id}` | `{c.evidence_kind}` | `{c.artifact_id}` | `{c.metric_path}` | `{val_s}` | {c.claim_text} |"
+                f"| `{c.claim_id}` | `{c.evidence_kind}` | `{c.artifact_id}` | `{safe_mp}` | `{val_s}` | {safe_lbl} |"
             )
         claims_body = "\n".join(claim_lines)
     else:
@@ -66,29 +90,30 @@ def _build_report_sections(
                 if a.chart_html_path
                 else ""
             )
+            safe_hl = _clean_text(a.brief_highlights)
             art_lines.append(
-                f"- **`{a.artifact_id}`**（`{a.tool_name}` / `{a.evidence_type.value}` / 粒度 `{a.grain.value}` / 覆盖 `{a.coverage_status}`）：{a.brief_highlights}{chart_link}"
+                f"- **`{a.artifact_id}`**（`{a.tool_name}` / `{a.evidence_type.value}` / 粒度 `{a.grain.value}` / 覆盖 `{a.coverage_status}`）：{safe_hl}{chart_link}"
             )
         raw_sections.append(("产物与交互图表清单", "\n".join(art_lines)))
 
     if report.boundary_and_gaps:
-        bg_body = "\n".join(f"- {b}" for b in report.boundary_and_gaps)
+        bg_body = "\n".join(f"- {_redact_internal_time_coords(b)}" for b in report.boundary_and_gaps)
         raw_sections.append(("边界与数据局限性", bg_body))
 
     if report.code_handoff_payload:
         ch = report.code_handoff_payload
         ch_lines = [
             f"- **触发原因**：`{ch.reason}`",
-            f"- **异常摘要**：{ch.anomaly_summary}",
+            f"- **异常摘要**：{_redact_internal_time_coords(ch.anomaly_summary)}",
         ]
         for chk in ch.requested_code_checks:
-            ch_lines.append(f"- 待查分支：{chk}")
+            ch_lines.append(f"- 待查分支：{_redact_internal_time_coords(chk)}")
         raw_sections.append(
             (f"Code Agent 源码核查交接包（`{ch.handoff_id}`）", "\n".join(ch_lines))
         )
 
     if report.suggested_expert_actions:
-        act_body = "\n".join(f"- {act}" for act in report.suggested_expert_actions)
+        act_body = "\n".join(f"- {_redact_internal_time_coords(act)}" for act in report.suggested_expert_actions)
         raw_sections.append(("下一步建议", act_body))
 
     numbered: list[dict[str, str]] = []

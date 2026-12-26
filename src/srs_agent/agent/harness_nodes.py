@@ -101,7 +101,7 @@ from .memory import (
     sync_focus_state_25_on_turn,
     sync_legacy_subject_assertion_into_memory,
 )
-from .redlines import check_v70_intake_redlines
+from .redlines import check_v70_intake_redlines, classify_session_mount_topology
 from .state import AgentGraphState, default_v70_state_fields
 from .synthesizer import synthesize_v70_report
 
@@ -888,23 +888,22 @@ def v70_intake_node(
             merged_scope[k] = v
     eff_scope = ScopeFilter.model_validate(merged_scope)
 
+    # D5: 先通过统一挂载拓扑分类器识别 SINGLE_COUPLED_L1_L2，避免双独立 SINGLE (L1+L2) 误继承为 A/B 双臂
+    pre_mount_topo = classify_session_mount_topology(datasets, mounts=mounts)
     # 从历史工作记忆/状态继承 SOL-01 / FocusState 2.5 双臂上下文
     prior_ab_map: dict[str, str] = dict(state.get("ab_arm_dataset_ids") or {})
     prior_has_ab = bool(state.get("has_ab_arms"))
-    if not prior_has_ab and memory.active_plan is not None:
+    if pre_mount_topo.get("topology") == "SINGLE_COUPLED_L1_L2":
+        prior_has_ab = False
+        prior_ab_map = {}
+    elif not prior_has_ab and memory.active_plan is not None:
         if getattr(memory.active_plan, "locked_arms", None):
             prior_ab_map = dict(memory.active_plan.locked_arms)
             if len(prior_ab_map) >= 2:
                 prior_has_ab = True
-        if not prior_has_ab:
-            plan_ds: list[str] = []
-            for entry in memory.active_plan.artifact_index:
-                for d in entry.dataset_ids or []:
-                    if d and str(d) not in plan_ds:
-                        plan_ds.append(str(d))
-            if len(plan_ds) >= 2:
-                prior_has_ab = True
-                prior_ab_map = {"A": plan_ds[0], "B": plan_ds[1]}
+        if not prior_has_ab and pre_mount_topo.get("has_ab_arms"):
+            prior_has_ab = True
+            prior_ab_map = dict(pre_mount_topo.get("ab_arm_dataset_ids") or {})
 
     intake = check_v70_intake_redlines(
         question,
@@ -940,6 +939,10 @@ def v70_intake_node(
         mounts = list(sess.mounted_datasets)
         mount_hash = compute_mount_config_hash(mounts)
         # 重新评估 SOL-01 双臂映射（防止 role_arm 指派后未同步）
+        post_mount_topo = classify_session_mount_topology(datasets, mounts=mounts)
+        if post_mount_topo.get("topology") == "SINGLE_COUPLED_L1_L2":
+            prior_has_ab = False
+            prior_ab_map = {}
         intake = check_v70_intake_redlines(
             question,
             datasets=datasets,
@@ -968,10 +971,25 @@ def v70_intake_node(
     if hints.get("detected_assertion") and hints["detected_assertion"] != sess.subject_assertion:
         rt.db.update_session(session_id, subject_assertion=str(hints["detected_assertion"]))
 
+    turn_wall_time_range: list[str] | None = None
     if hints.get("explicit_scope_reset"):
         eff_scope.wall_time_range = None
         eff_scope.slot_range = None
         eff_scope.rb_range = None
+    elif (
+        bool(hints.get("is_closed_observation_window"))
+        and isinstance(hints.get("wall_time_range"), (list, tuple))
+        and len(hints["wall_time_range"]) == 2
+        and (scope_override is None or scope_override.wall_time_range is None)
+    ):
+        # D3: 闭合时间窗问句（如 `01:34:56内`/`期间`）仅下沉至本轮 eff_scope 与 turn_wall_time_range，
+        # 严禁覆写持久 memory.active_plan.focus.wall_time_range 或 session.active_scope！
+        w0_raw, w1_raw = hints["wall_time_range"][0], hints["wall_time_range"][1]
+        w0 = str(w0_raw).strip() if w0_raw else None
+        w1 = str(w1_raw).strip() if w1_raw else None
+        if w0 or w1:
+            eff_scope.wall_time_range = (w0, w1)
+            turn_wall_time_range = [w0 or "", w1 or ""]
 
     post_active_facts = memory.background.active_facts()
     upserted_facts = [
@@ -999,6 +1017,7 @@ def v70_intake_node(
             },
         )
 
+    mount_topology = str(intake.get("mount_topology") or pre_mount_topo.get("topology") or "SINGLE")
     has_ab_arms = bool(intake["has_ab_arms"])
     ab_arm_dataset_ids = dict(intake["ab_arm_dataset_ids"])
     user_restricted = bool(intake["user_restricted_single_arm"])
@@ -1279,6 +1298,8 @@ def v70_intake_node(
         "fast_terminal_reason": fast_reason,
         "block_reason": intake.get("block_reason"),
         "tier0_reply": intake.get("tier0_reply"),
+        "mount_topology": mount_topology,
+        "turn_wall_time_range": turn_wall_time_range,
         "target_dataset_ids": target_ds_ids,
         "record_id": intake.get("record_id"),
         "has_brush": bool(intake.get("has_brush")),
@@ -1423,6 +1444,7 @@ def v70_intake_node(
         "known_cells": known_cells,
         "mount_config_hash": mount_hash,
         "scope": eff_scope.model_dump(mode="json"),
+        "turn_wall_time_range": turn_wall_time_range,
         "working_memory": memory.model_dump(mode="json"),
         "linked_plans": [],
         "plan_action": (
@@ -1562,31 +1584,103 @@ def v70_investigator_node(
     )
 
     prop_out = step_out.get("conclusion_proposal")
-    # Wave 3 兜底：当 scan_t0_switches_and_comutations 已在账本中实证 physics_audit.both_refuted == True 且提案遗漏 BOTH_REFUTED 时，
-    # 自动补齐经引擎核验的 BOTH_REFUTED 裁决，避免 W3-C1 T3 因遗漏双证伪跌入 PARTIAL_BUDGET
+    asm_ctx_out = dict(state.get("assembled_context") or {})
+    # Wave 3 / D6 兜底：当 scan_t0_switches_and_comutations（含当前轮与同锚点可复用历史轮）已实证
+    # physics_audit.both_refuted == True 且提案缺少严格 BOTH_REFUTED 时，自动补齐经引擎核验的
+    # BOTH_REFUTED 裁决（禁止单侧 REFUTED 绕过双证伪门禁！）
     if action != "EXECUTE_TOOLS" and isinstance(prop_out, dict):
-        asm_ctx = state.get("assembled_context") if isinstance(state.get("assembled_context"), dict) else {}
-        b_mode = str(state.get("boundary_mode") or asm_ctx.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
+        b_mode = str(state.get("boundary_mode") or asm_ctx_out.get("boundary_mode") or "STRICT_OBSERVABLE_ONLY").strip().upper()
         if b_mode == "USER_TRIGGERED_HYPOTHESIS_AUDIT":
             pvs_now = list(prop_out.get("premise_verdicts") or [])
-            has_dual_or_ref = any(
-                isinstance(pv, dict) and str(pv.get("verdict") or "").strip().upper() in ("BOTH_REFUTED", "REFUTED")
+            has_strict_both_refuted = any(
+                isinstance(pv, dict) and str(pv.get("verdict") or "").strip().upper() == "BOTH_REFUTED"
                 for pv in pvs_now
             )
-            if not has_dual_or_ref:
-                has_both_ref_art = False
+            if not has_strict_both_refuted:
+                matched_both_ref_art: ToolArtifact | None = None
+                cur_anchor_ids: set[str] = set()
+                cur_anchor_ts: list[float] = []
+                cur_anchor_walls: set[str] = set()
+                seen_aids: set[str] = set()
+
                 for t_ref in state.get("turn_artifacts") or []:
                     aid = t_ref.artifact_id if isinstance(t_ref, ArtifactRef) else (
                         str(t_ref.get("artifact_id") or "") if isinstance(t_ref, dict) else ""
                     )
-                    if not aid:
+                    if not aid or aid in seen_aids:
                         continue
+                    seen_aids.add(aid)
                     loaded_a = rt.load_artifact(aid)
-                    if loaded_a is not None and bool(((loaded_a.summary_dict or {}).get("physics_audit") or {}).get("both_refuted")):
-                        has_both_ref_art = True
+                    if loaded_a is None:
+                        continue
+                    sd_a = loaded_a.summary_dict if isinstance(loaded_a.summary_dict, dict) else {}
+                    anc_a = sd_a.get("anchor") if isinstance(sd_a.get("anchor"), dict) else None
+                    if anc_a:
+                        if anc_a.get("anchor_id"):
+                            cur_anchor_ids.add(str(anc_a["anchor_id"]))
+                        if anc_a.get("changepoint_ts_ms") is not None:
+                            try:
+                                cur_anchor_ts.append(float(anc_a["changepoint_ts_ms"]))
+                            except (TypeError, ValueError):
+                                pass
+                        if anc_a.get("changepoint_wall_hms"):
+                            cur_anchor_walls.add(str(anc_a["changepoint_wall_hms"]).strip())
+                    if bool((sd_a.get("physics_audit") or {}).get("both_refuted")):
+                        matched_both_ref_art = loaded_a
                         break
-                if has_both_ref_art:
-                    creg = asm_ctx.get("claim_registry") if isinstance(asm_ctx.get("claim_registry"), dict) else {}
+
+                if matched_both_ref_art is None:
+                    raw_mem = state.get("working_memory")
+                    mem_obj = None
+                    if isinstance(raw_mem, SessionWorkingMemory):
+                        mem_obj = raw_mem
+                    elif isinstance(raw_mem, dict) and raw_mem:
+                        try:
+                            mem_obj = SessionWorkingMemory.model_validate(raw_mem)
+                        except Exception:
+                            mem_obj = None
+                    cur_mhash = str(state.get("mount_config_hash") or "").strip()
+                    active_plan = getattr(mem_obj, "active_plan", None) if mem_obj is not None else None
+                    art_idx = list(getattr(active_plan, "artifact_index", None) or [])
+                    has_cur_anchor = bool(cur_anchor_ids or cur_anchor_ts or cur_anchor_walls)
+                    for a_entry in reversed(art_idx):
+                        if not getattr(a_entry, "reusable", True):
+                            continue
+                        e_mhash = str(getattr(a_entry, "mount_config_hash", "") or "").strip()
+                        if cur_mhash and e_mhash and e_mhash != cur_mhash:
+                            continue
+                        aid = str(getattr(a_entry, "artifact_id", "") or "").strip()
+                        if not aid or aid in seen_aids:
+                            continue
+                        seen_aids.add(aid)
+                        loaded_a = rt.load_artifact(aid)
+                        if loaded_a is None:
+                            continue
+                        sd_a = loaded_a.summary_dict if isinstance(loaded_a.summary_dict, dict) else {}
+                        if not bool((sd_a.get("physics_audit") or {}).get("both_refuted")):
+                            continue
+                        if has_cur_anchor:
+                            anc_h = sd_a.get("anchor") if isinstance(sd_a.get("anchor"), dict) else {}
+                            h_aid = str(anc_h.get("anchor_id") or "").strip()
+                            h_wall = str(anc_h.get("changepoint_wall_hms") or "").strip()
+                            h_ts = anc_h.get("changepoint_ts_ms")
+                            same_anchor = bool(
+                                (h_aid and h_aid in cur_anchor_ids)
+                                or (h_wall and h_wall in cur_anchor_walls)
+                            )
+                            if not same_anchor and h_ts is not None and cur_anchor_ts:
+                                try:
+                                    hf = float(h_ts)
+                                    same_anchor = any(abs(hf - ct) <= 2000.0 for ct in cur_anchor_ts)
+                                except (TypeError, ValueError):
+                                    same_anchor = False
+                            if not same_anchor:
+                                continue
+                        matched_both_ref_art = loaded_a
+                        break
+
+                if matched_both_ref_art is not None:
+                    creg = dict(asm_ctx_out.get("claim_registry") or {}) if isinstance(asm_ctx_out.get("claim_registry"), dict) else {}
                     flips_cid = next(
                         (
                             cid
@@ -1596,6 +1690,18 @@ def v70_investigator_node(
                         ),
                         None,
                     )
+                    if not flips_cid:
+                        _merge_artifact_claims_into_registry(creg, matched_both_ref_art)
+                        asm_ctx_out["claim_registry"] = creg
+                        flips_cid = next(
+                            (
+                                cid
+                                for cid, cdict in creg.items()
+                                if isinstance(cdict, dict)
+                                and "switches.active_flips_total" in str(cdict.get("metric_path") or "")
+                            ),
+                            None,
+                        )
                     if flips_cid:
                         prop_out = dict(prop_out)
                         pvs_now.append(
@@ -1640,7 +1746,7 @@ def v70_investigator_node(
                     simpson_aid = aid
                     break
             if simpson_ev is not None:
-                creg = asm_ctx.get("claim_registry") if isinstance(asm_ctx.get("claim_registry"), dict) else {}
+                creg = asm_ctx_out.get("claim_registry") if isinstance(asm_ctx_out.get("claim_registry"), dict) else {}
                 strat_cands: list[tuple[int, str, float]] = []
                 for cid, cdict in creg.items():
                     if not isinstance(cdict, dict):
@@ -1680,7 +1786,6 @@ def v70_investigator_node(
                     )
                     prop_out["premise_verdicts"] = pvs_simpson
 
-    asm_ctx_out = dict(state.get("assembled_context") or {})
     inv_llm_calls = int(
         step_out.get("investigator_llm_calls")
         if step_out.get("investigator_llm_calls") is not None

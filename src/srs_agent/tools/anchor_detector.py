@@ -19,6 +19,12 @@ import duckdb
 from ..data.header_norm import sql_ident
 from ..data.metrics import LINEAR_POWER_MAX_DBM, LINEAR_POWER_MIN_DBM
 from ..knowledge.catalog import fmt_col_zh, sql_col_ref
+from ..reporting.chart_provenance import (
+    build_provenance_select_exprs,
+    downsample_xy_with_provenance,
+    extract_provenance_from_tuple,
+    normalize_series_provenance,
+)
 from ..schemas import (
     CHART_TYPE_TO_EVIDENCE,
     ChartMarkLine,
@@ -41,7 +47,6 @@ from .causal_probes import (
     _detect_optimal_changepoint_idx,
     _emit_multi_series_anchor_chart,
     _extrema_preserving_indices,
-    _extrema_preserving_xy_points,
     _fast_cliffs_delta,
     _fmt_epoch_ms_hms,
     _format_t0_desc,
@@ -51,6 +56,7 @@ from .causal_probes import (
     _query_and_emit_resource_metric_chart,
     _resolve_anchor_wall_hms,
     _resolve_compatible_where_for_view,
+    _resolve_probe_file_map,
     _resolve_scs_khz_for_probe,
     _summarize_group,
     _utc_hms_from_epoch_ms,
@@ -73,6 +79,14 @@ from .stat_tools import (
     quantile_linear,
     validate_where_fragment,
 )
+from .transient_burst import (
+    _emit_periodic_mutation_chart,
+    _scan_anchor_subdim_skew,
+    adapt_macro_handoffs_for_anchor,
+    build_transient_burst_claims_and_highlight,
+    detect_transient_burst,
+)
+
 
 def _detect_crnti_handoff_events(
     ts_l: Sequence[float],
@@ -81,45 +95,16 @@ def _detect_crnti_handoff_events(
     crnti_l: Sequence[int | None],
     y_l: Sequence[float],
     *,
+    cell_l: Sequence[str] | None = None,
     is_dbm: bool = False,
     window: int = 5,
+    overlap_tol_ms: int = 300,
 ) -> list[dict[str, Any]]:
-    """扫描按全局 ts_epoch_ms 排序的单终端接力序列，记录所有跨 CRNTI 切换边界及局部阶跃。"""
-    n = min(len(ts_l), len(wall_l), len(radio_l), len(crnti_l), len(y_l))
-    if n < 2:
-        return []
-    events: list[dict[str, Any]] = []
-    prev_uid: int | None = crnti_l[0]
-    for i in range(1, n):
-        cur_uid = crnti_l[i]
-        if cur_uid is None:
-            continue
-        if prev_uid is not None and cur_uid != prev_uid:
-            pre_vals = list(y_l[max(0, i - window) : i])
-            post_vals = list(y_l[i : min(n, i + window)])
-            if pre_vals and post_vals:
-                if is_dbm:
-                    pre_mean = _summarize_group(pre_vals, is_dbm=True)[0]
-                    post_mean = _summarize_group(post_vals, is_dbm=True)[0]
-                else:
-                    pre_mean = sum(pre_vals) / len(pre_vals)
-                    post_mean = sum(post_vals) / len(post_vals)
-                ts_val = float(ts_l[i])
-                events.append(
-                    {
-                        "idx": i,
-                        "from_crnti": int(prev_uid),
-                        "to_crnti": int(cur_uid),
-                        "ts_epoch_ms": ts_val,
-                        "wall_time_hms": wall_l[i] or _utc_hms_from_epoch_ms(ts_val),
-                        "sfn_slot": radio_l[i] or None,
-                        "val_before_handoff": round(pre_mean, 4),
-                        "val_after_handoff": round(post_mean, 4),
-                        "jump_delta": round(post_mean - pre_mean, 4),
-                    }
-                )
-        prev_uid = cur_uid
-    return events
+    """OPT-16 宏观驻留段跨 CRNTI 切换检测（委托 `detect_macro_crnti_handoffs` 防抖 300ms 先通后断交替）。"""
+    _ = window  # kept for backward signature compatibility
+    return adapt_macro_handoffs_for_anchor(
+        ts_l, wall_l, radio_l, crnti_l, y_l, cell_l=cell_l, is_dbm=is_dbm, overlap_tol_ms=overlap_tol_ms
+    )
 
 
 def _emit_anchor_chart(
@@ -140,8 +125,12 @@ def _emit_anchor_chart(
     diff_unit: str = "",
     scs_khz: int | None = None,
     crnti_handoff_events: list[dict[str, Any]] | None = None,
+    csv_times: Sequence[Any] | None = None,
+    pointers: Sequence[Any] | None = None,
+    file_map: dict[int, str] | None = None,
+    transient_burst: dict[str, Any] | None = None,
 ) -> ToolArtifact | None:
-    """产出带有 [W_ref | t0 | W_anom] 变点竖线的原生 ECharts 时序图（无显著突变时输出无伪造变点线的稳定性扫描图）。"""
+    """产出带有 [W_ref | t0 | W_anom] 变点竖线与点级溯源的原生 ECharts 时序图（支持无突变与 TRANSIENT_BURST）。"""
     if (not xs_wall and not xs_ts_ms) or not ys:
         return None
     n = len(ys)
@@ -181,19 +170,17 @@ def _emit_anchor_chart(
         series_data: list[list[Any]] = [[float(parsed_ts[i]), round(ys[i], 4)] for i in idxs]
         x_unit = "epoch_ms"
         is_short_win = (max(parsed_ts) - min(parsed_ts)) < 5000.0
-        if valid_cp_ts is not None:
-            t0_x_slot = valid_cp_ts
-        else:
-            t0_x_slot = float(parsed_ts[n // 2])
+        t0_x_slot = valid_cp_ts if valid_cp_ts is not None else float(parsed_ts[n // 2])
         x_axis_name = "时间 (HH:MM:SS.mmm)" if is_short_win else "时间 (HH:MM:SS)"
     else:
         series_data = [[i, round(ys[i], 4)] for i in idxs]
         x_unit = "slot"
-        if clean_cp_wall and xs_wall and clean_cp_wall in xs_wall:
-            t0_x_slot = float(xs_wall.index(clean_cp_wall))
-        else:
-            t0_x_slot = float(n // 2)
+        t0_x_slot = float(xs_wall.index(clean_cp_wall)) if (clean_cp_wall and xs_wall and clean_cp_wall in xs_wall) else float(n // 2)
         x_axis_name = "样本序号"
+
+    sel_ct = [csv_times[i] for i in idxs] if (csv_times is not None and len(csv_times) == n) else None
+    sel_ptr = [pointers[i] for i in idxs] if (pointers is not None and len(pointers) == n) else None
+    out_ct, out_ptr = normalize_series_provenance(len(series_data), sel_ct, sel_ptr)
 
     t0_wall = _resolve_anchor_wall_hms(
         anchor,
@@ -206,8 +193,32 @@ def _emit_anchor_chart(
     clean_unit = _clean_display_unit(unit)
     labels = rt.get_dataset_labels(dataset_ids, mounts)
 
-    if no_mutation:
+    if transient_burst:
         mark_lines: list[ChartMarkLine] = []
+        if use_numeric_ts and parsed_ts:
+            ms_or_wall_range = f"{_fmt_epoch_ms_hms(min(parsed_ts))}~{_fmt_epoch_ms_hms(max(parsed_ts))}"
+        elif xs_wall:
+            ms_or_wall_range = f"{xs_wall[0]}~{xs_wall[-1]}"
+        else:
+            ms_or_wall_range = "全窗"
+        b_p50 = float(transient_burst.get("baseline_p50") or 0.0)
+        b_peak = float(transient_burst.get("burst_peak") or 0.0)
+        b_cnt = int(transient_burst.get("burst_count") or 0)
+        chart_title = f"{zh} 瞬态脉冲/毛刺簇时序图（基线 P50={b_p50:.2f}{clean_unit}，峰值={b_peak:.2f}{clean_unit}）"
+        chart_subtitle = f"TRANSIENT_BURST · {ms_or_wall_range} · 检出 {b_cnt} 次超死区瞬态脉冲（无持续阶跃变点）"
+        chart_brief = f"已生成 {zh} 瞬态脉冲扫描图（TRANSIENT_BURST，峰值={b_peak:.2f}{clean_unit}，共 {len(series_data)} 点）"
+        chart_summary: dict[str, Any] = {
+            "chart_mode": "anchor_transient_burst",
+            "mutation_regime": "TRANSIENT_BURST",
+            "metric": metric_name,
+            "anchor_id": anchor.anchor_id,
+            "changepoint_wall_hms": None,
+            "changepoint_sfn_slot": None,
+            "title": chart_title,
+        }
+        qfp_op = "anchor_transient_burst_chart"
+    elif no_mutation:
+        mark_lines = []
         if use_numeric_ts and parsed_ts and (is_short_win or not anchor.ref_wall_range or anchor.ref_wall_range[0] == anchor.ref_wall_range[1]):
             ms_or_wall_range = f"{_fmt_epoch_ms_hms(min(parsed_ts))}~{_fmt_epoch_ms_hms(max(parsed_ts))}"
         elif anchor.ref_wall_range and anchor.ref_wall_range[0] and anchor.ref_wall_range[1]:
@@ -223,7 +234,7 @@ def _emit_anchor_chart(
             f"全窗平稳 · {ms_or_wall_range} · Δ={d_val:+.2f}{du}（未超工程死区，无单变点或周期性帧内/时隙内突变）"
         )
         chart_brief = f"已生成 {zh} 时序稳定性扫描图（全窗平稳，无显著突变，共 {len(series_data)} 点）"
-        chart_summary: dict[str, Any] = {
+        chart_summary = {
             "chart_mode": "anchor_stability_scan",
             "mutation_regime": "NO_SIGNIFICANT_MUTATION",
             "metric": metric_name,
@@ -246,11 +257,8 @@ def _emit_anchor_chart(
         ref_lbl = f"{anchor.ref_wall_range[0]}~{anchor.ref_wall_range[1]}" if anchor.ref_wall_range else "W_ref"
         anom_lbl = f"{anchor.anom_wall_range[0]}~{anchor.anom_wall_range[1]}" if anchor.anom_wall_range else "W_anom"
         if (ref_lbl == anom_lbl or is_short_win) and anchor.ref_ts_ms and anchor.anom_ts_ms:
-            def _fmt_ms(v: float) -> str:
-                d = dt.datetime.fromtimestamp(v / 1000.0, tz=dt.timezone.utc)
-                return f"{d.strftime('%H:%M:%S')}.{int(round(v % 1000)) % 1000:03d}"
-            ref_lbl = f"{_fmt_ms(anchor.ref_ts_ms[0])}~{_fmt_ms(anchor.ref_ts_ms[1])}"
-            anom_lbl = f"{_fmt_ms(anchor.anom_ts_ms[0])}~{_fmt_ms(anchor.anom_ts_ms[1])}"
+            ref_lbl = f"{_fmt_epoch_ms_hms(anchor.ref_ts_ms[0])}~{_fmt_epoch_ms_hms(anchor.ref_ts_ms[1])}"
+            anom_lbl = f"{_fmt_epoch_ms_hms(anchor.anom_ts_ms[0])}~{_fmt_epoch_ms_hms(anchor.anom_ts_ms[1])}"
         chart_title = f"{zh} 变点定锚时序图（t0={t0_wall}）" if t0_wall else f"{zh} 变点定锚时序图"
         chart_subtitle = f"正常基线窗 {ref_lbl} vs 异常劣化窗 {anom_lbl} · {anchor.changepoint_sfn_slot or ''}".strip(" ·")
         chart_brief = (
@@ -304,6 +312,8 @@ def _emit_anchor_chart(
                 name=f"{zh} ({metric_name})",
                 channel_role="normal",
                 data=series_data,
+                csv_times=out_ct,
+                pointers=out_ptr,
             )
         ],
         mark_lines=mark_lines,
@@ -312,6 +322,7 @@ def _emit_anchor_chart(
         coverage_status="complete",
         x_unit=x_unit,
         scs_khz=eff_scs,
+        file_map=dict(file_map or {}),
     )
     qfp_payload: dict[str, Any] = {
         "tool": "render_chart",
@@ -343,138 +354,6 @@ def _emit_anchor_chart(
         row_count=len(series_data),
         brief_highlights=chart_brief,
         summary_dict=chart_summary,
-        chart_spec=spec,
-        latency_ms=1.0,
-    )
-
-
-def _emit_periodic_mutation_chart(
-    rt: ToolRuntime,
-    *,
-    dataset_ids: list[str],
-    mounts: list[SessionDatasetMount] | None,
-    scope: ScopeFilter | None,
-    metric_name: str,
-    unit: str,
-    dominant_dim: str,
-    dominant_dim_label: str,
-    pairing_level: str,
-    series_entries: Sequence[tuple[str, str, list[float], list[float]]],
-    sfn_range: tuple[int, int] | None,
-    ms_range: tuple[str, str] | None,
-    paired_count: int,
-    total_pairs: int,
-    persistence_ratio: float,
-    digest: str,
-    x_unit: Literal["slot", "epoch_ms"] = "epoch_ms",
-    scs_khz: int | None = None,
-) -> ToolArtifact | None:
-    """产出周期性帧内/时隙内结构性突变的多系列散点图（按主突变维度着色，不画伪造单变点 t0 竖线）。"""
-    max_pts_per_series = 1000
-    series_specs: list[ChartSeriesSpec] = []
-    all_xs: list[float] = []
-    total_pts = 0
-
-    for sid, sname, xs_raw, ys_raw in series_entries:
-        pts: list[list[float]] = []
-        for xv, yv in zip(xs_raw, ys_raw):
-            if isinstance(xv, bool) or isinstance(yv, bool):
-                continue
-            try:
-                fx = float(xv)
-                fy = float(yv)
-            except (TypeError, ValueError):
-                continue
-            if not (math.isfinite(fx) and math.isfinite(fy)):
-                continue
-            pts.append([fx, round(fy, 4)])
-        if not pts:
-            continue
-        if len(pts) > max_pts_per_series:
-            pts = _extrema_preserving_xy_points(pts, max_pts_per_series)
-        all_xs.extend(p[0] for p in pts)
-        total_pts += len(pts)
-        series_specs.append(
-            ChartSeriesSpec(
-                series_id=sid,
-                name=sname,
-                channel_role="normal",
-                data=pts,
-            )
-        )
-
-    if len(series_specs) < 2 or not all_xs:
-        return None
-
-    is_short_win = x_unit == "epoch_ms" and (max(all_xs) - min(all_xs)) < 5000.0
-    x_axis_name = "时间 (HH:MM:SS.mmm)" if is_short_win else ("时间 (HH:MM:SS)" if x_unit == "epoch_ms" else "空口帧-时隙 (SFN / Slot)")
-    zh = rt.catalog.get_semantic_card(metric_name, "l1_srs").get("zh_name") or metric_name
-    clean_unit = _clean_display_unit(unit)
-    eff_y_name = f"{zh} ({clean_unit})" if clean_unit else zh
-    pairing_zh = "时隙内" if pairing_level == "intra_slot" else "帧内"
-    sub_parts = [f"周期性{pairing_zh}结构性突变 · 主维度 {dominant_dim_label}"]
-    if ms_range:
-        sub_parts.append(f"{ms_range[0]}~{ms_range[1]}")
-    if sfn_range:
-        sub_parts.append(f"SFN {sfn_range[0]}~{sfn_range[1]}")
-    sub_parts.append(f"持续性 {paired_count}/{total_pairs} ({persistence_ratio * 100.0:.1f}%)")
-    subtitle = " · ".join(sub_parts)
-
-    labels = rt.get_dataset_labels(dataset_ids, mounts)
-    eff_scs = _resolve_scs_khz_for_probe(rt, dataset_ids=dataset_ids, explicit_scs=scs_khz)
-    spec = ChartSpec(
-        artifact_id="pending",
-        chart_type=ChartType.SCATTER,
-        title=f"{zh} ({metric_name}) 周期性{pairing_zh}突变分层时序图（按 {dominant_dim} 着色）",
-        subtitle=subtitle,
-        x_axis_name=x_axis_name,
-        y_axes=[{"name": eff_y_name}],
-        series=series_specs,
-        mark_lines=[],
-        dataset_labels=labels,
-        drill_level=DrillLevel.RESOURCE,
-        coverage_status="complete",
-        x_unit=x_unit,
-        scs_khz=eff_scs,
-    )
-    qfp = compute_query_fingerprint(
-        {
-            "tool": "render_chart",
-            "op": "anchor_periodic_mutation_chart",
-            "ds": sorted(dataset_ids),
-            "metric": metric_name,
-            "dim": dominant_dim,
-            "digest": digest,
-        }
-    )
-    if (cached := rt.get_cached(qfp)) is not None:
-        return cached
-    return rt.register_artifact(
-        tool_name="render_chart",
-        op="anchor_periodic_mutation",
-        evidence_type=CHART_TYPE_TO_EVIDENCE[spec.chart_type],
-        grain=DrillLevel.RESOURCE,
-        coverage_status="complete",
-        query_fingerprint=qfp,
-        semantic_fingerprint=compute_semantic_fingerprint(
-            tool_name="render_chart",
-            op="anchor_periodic_mutation",
-            dataset_ids=dataset_ids,
-            metrics=[metric_name],
-            evidence_type=CHART_TYPE_TO_EVIDENCE[spec.chart_type],
-            drill_level=DrillLevel.RESOURCE,
-            scope=scope,
-        ),
-        row_count=total_pts,
-        brief_highlights=f"已生成 {spec.title}（{len(series_specs)} 条分层曲线，共 {total_pts} 点，持续性 {persistence_ratio * 100.0:.1f}%）",
-        summary_dict={
-            "chart_mode": "anchor_periodic_mutation",
-            "metric": metric_name,
-            "dominant_dim": dominant_dim,
-            "pairing_level": pairing_level,
-            "series_count": len(series_specs),
-            "title": spec.title,
-        },
         chart_spec=spec,
         latency_ms=1.0,
     )
@@ -624,6 +503,7 @@ def _scan_periodic_intra_frame_mutation(
         return None
 
     m_selects = ", ".join(f"TRY_CAST({sql_ident(c)} AS DOUBLE)" for c in scan_metrics)
+    prov_sel = ", ".join(build_provenance_select_exprs(fine_cols.keys()))
     order_parts = [f"TRY_CAST({sql_ident(ts_col)} AS DOUBLE) ASC"]
     if slot_expr != "NULL":
         order_parts.append(f"{slot_expr} ASC NULLS LAST")
@@ -633,7 +513,7 @@ def _scan_periodic_intra_frame_mutation(
     rows = con.execute(
         f"""
         SELECT TRY_CAST({sql_ident(ts_col)} AS DOUBLE), {wall_expr}, {frm_key_expr}, {frm_mod_expr},
-               {slot_expr}, {sym_expr}, {res_expr}, {ktc_expr}, {m_selects}
+               {slot_expr}, {sym_expr}, {res_expr}, {ktc_expr}, {m_selects}, {prov_sel}
         FROM v_l1_srs_valid
         WHERE ({fine_where}) AND {sql_ident(ts_col)} IS NOT NULL
         ORDER BY {order_clause}
@@ -647,6 +527,8 @@ def _scan_periodic_intra_frame_mutation(
     parsed_rows: list[dict[str, Any]] = []
     sent_by_m = {mc: _get_sentinels_set(rt, mc, "v_l1_srs_valid") for mc in scan_metrics}
     dbm_by_m = {mc: _detect_is_dbm(rt, mc, "v_l1_srs_valid", None) for mc in scan_metrics}
+    prov_offset = 8 + len(scan_metrics)
+    file_idx_map: dict[str, int] = {}
     for row in rows:
         r_ts = row[0]
         if r_ts is None or isinstance(r_ts, bool) or not math.isfinite(float(r_ts)):
@@ -666,6 +548,7 @@ def _scan_periodic_intra_frame_mutation(
             m_vals[mc] = fv
         if not m_vals:
             continue
+        ct_row, ptr_row = extract_provenance_from_tuple(row[prov_offset:], file_idx_map)
         parsed_rows.append(
             {
                 "ts": float(r_ts),
@@ -677,6 +560,8 @@ def _scan_periodic_intra_frame_mutation(
                 "resourceId": int(row[6]) if row[6] is not None else None,
                 "ktcIdx": int(row[7]) if row[7] is not None else None,
                 "metrics": m_vals,
+                "csv_time": ct_row,
+                "pointer": ptr_row,
             }
         )
     if len(parsed_rows) < 8:
@@ -896,7 +781,7 @@ def _scan_periodic_intra_frame_mutation(
     pm = primary_hit["metric"]
     co_row_key = dim_meta[co_splitting_dims[0]][0] if co_splitting_dims else None
     co_dim_name = co_splitting_dims[0] if co_splitting_dims else None
-    by_dom_pts: dict[int, tuple[list[float], list[float], set[int]]] = {}
+    by_dom_pts: dict[int, tuple[list[float], list[float], set[int], list[Any], list[Any]]] = {}
     for pr in parsed_rows:
         gv = pr[dom_row_key]
         mv = pr["metrics"].get(pm)
@@ -904,22 +789,24 @@ def _scan_periodic_intra_frame_mutation(
             continue
         gi = int(gv)
         if gi not in by_dom_pts:
-            by_dom_pts[gi] = ([], [], set())
+            by_dom_pts[gi] = ([], [], set(), [], [])
         by_dom_pts[gi][0].append(pr["ts"])
         by_dom_pts[gi][1].append(mv)
         if co_row_key and pr[co_row_key] is not None:
             by_dom_pts[gi][2].add(int(pr[co_row_key]))
+        by_dom_pts[gi][3].append(pr.get("csv_time"))
+        by_dom_pts[gi][4].append(pr.get("pointer"))
 
-    series_entries: list[tuple[str, str, list[float], list[float]]] = []
+    series_entries: list[tuple[str, str, list[float], list[float], list[Any], list[Any]]] = []
     for gi in sorted(by_dom_pts.keys())[:8]:
-        xs_g, ys_g, co_vals = by_dom_pts[gi]
+        xs_g, ys_g, co_vals, ct_g, ptr_g = by_dom_pts[gi]
         if len(xs_g) < 2:
             continue
         lbl_base = f"Slot {gi}" if dominant_dim == "slot_in_frame" else f"{dominant_dim}={gi}"
         if co_dim_name and len(co_vals) == 1:
             co_v = next(iter(co_vals))
             lbl_base = f"{lbl_base} ({co_dim_name}={co_v})"
-        series_entries.append((f"periodic_{dominant_dim}_{gi}", lbl_base, xs_g, ys_g))
+        series_entries.append((f"periodic_{dominant_dim}_{gi}", lbl_base, xs_g, ys_g, ct_g, ptr_g))
 
     # 整理全部受影响指标（按归一化跳变排序）
     affected_metrics: list[dict[str, Any]] = []
@@ -967,6 +854,7 @@ def _scan_periodic_intra_frame_mutation(
         "ms_range": ms_range,
         "x_unit": x_unit,
         "series_entries": series_entries,
+        "file_idx_map": file_idx_map,
         "total_rows": len(parsed_rows),
         "distinct_slots": distinct_slots,
         "distinct_syms": distinct_syms,
@@ -974,119 +862,6 @@ def _scan_periodic_intra_frame_mutation(
         "distinct_res": distinct_res,
         "scs_khz": eff_scs,
     }
-
-
-# ---------------------------------------------------------------------------
-# OPT-07: Anchor sub-dimension skew scanner (Radar -> Free-SQL leads)
-# ---------------------------------------------------------------------------
-
-_ANCHOR_SUBDIM_CANDIDATES: tuple[str, ...] = (
-    "bwpId",
-    "ktcIdx",
-    "ueSymPos",
-    "symIdx",
-    "freqUserRbStart",
-    "resourceId",
-)
-
-
-def _scan_anchor_subdim_skew(
-    rt: ToolRuntime,
-    con: duckdb.DuckDBPyConnection,
-    *,
-    view: str,
-    col_types: dict[str, str],
-    metric_col: str,
-    ts_col: str,
-    t0_ms: float,
-    clean_where: str,
-    is_dbm: bool,
-    unit: str,
-    diff_unit: str,
-    source_type: str,
-    deadband: float,
-    max_items: int = 2,
-) -> list[dict[str, Any]]:
-    """轻量扫描异常窗内按 bwpId/ktcIdx/ueSymPos/freqUserRbStart/resourceId 的分桶偏斜，生成待 SQL 追查线索。"""
-    out: list[dict[str, Any]] = []
-    mq = sql_ident(metric_col)
-    tsq = sql_ident(ts_col)
-    pol = rt.catalog.get_metric_polarity_and_deadband(metric_col, source_type=source_type, mode="changepoint")
-    better_dir = str(pol.get("better_direction") or "")
-    min_spread = max(float(deadband or 0.0), 3.0 if (is_dbm or unit.lower() in ("db", "dbm")) else 0.0)
-    if min_spread <= 0.0:
-        min_spread = 1e-6
-
-    agg_expr = (
-        f"rf_dbm_mean(TRY_CAST({mq} AS DOUBLE))"
-        if is_dbm
-        else f"AVG(TRY_CAST({mq} AS DOUBLE))"
-    )
-    seen_sym = False
-    for cand in _ANCHOR_SUBDIM_CANDIDATES:
-        if len(out) >= max_items:
-            break
-        if cand == "symIdx" and seen_sym:
-            continue
-        real_dim = _resolve_col_name(cand, col_types)
-        if not real_dim or real_dim.lower() == metric_col.lower():
-            continue
-        if cand in ("ueSymPos", "symIdx"):
-            seen_sym = True
-        dq = sql_ident(real_dim)
-        try:
-            qrows = con.execute(
-                f"""
-                SELECT CAST({dq} AS VARCHAR) AS k, COUNT(*) AS n, {agg_expr} AS v
-                FROM {view}
-                WHERE ({clean_where}) AND TRY_CAST({tsq} AS DOUBLE) >= {float(t0_ms)}
-                  AND {dq} IS NOT NULL AND {mq} IS NOT NULL
-                GROUP BY 1
-                HAVING COUNT(*) >= 3
-                ORDER BY 2 DESC
-                LIMIT 12
-                """
-            ).fetchall()
-        except Exception:
-            continue
-        buckets = [
-            (str(k).strip(), int(n), float(v))
-            for k, n, v in qrows
-            if k is not None and v is not None and math.isfinite(float(v))
-        ]
-        if len(buckets) < 2:
-            continue
-        vals = [b[2] for b in buckets]
-        spread = max(vals) - min(vals)
-        if spread < min_spread:
-            continue
-        if better_dir == "LOWER_IS_BETTER":
-            worst = max(buckets, key=lambda b: b[2])
-            best = min(buckets, key=lambda b: b[2])
-        else:
-            worst = min(buckets, key=lambda b: b[2])
-            best = max(buckets, key=lambda b: b[2])
-        wk_raw = worst[0]
-        where_lit = wk_raw if re.fullmatch(r"-?\d+(?:\.\d+)?", wk_raw) else ("'" + wk_raw.replace("'", "''") + "'")
-        d_ref = sql_col_ref(real_dim)
-        m_ref = sql_col_ref(metric_col)
-        out.append(
-            build_drilldown_candidate(
-                kind="sub_entity_skew",
-                view=view,
-                dimension=real_dim,
-                metric=metric_col,
-                suggested_where=f"{d_ref} = {where_lit}",
-                reason=(
-                    f"异常窗内按 {real_dim} 显著偏斜：{real_dim}={wk_raw} 均值={worst[2]:.2f}{unit} (n={worst[1]}) "
-                    f"vs {best[0]}={best[2]:.2f}{unit} (跨度={spread:.2f}{diff_unit})，"
-                    f"建议用 run_sql 按 {real_dim} 分组核查局部异常"
-                ),
-                resource_id=int(wk_raw) if (real_dim.lower() == "resourceid" and re.fullmatch(r"-?\d+", wk_raw)) else None,
-                suggested_sql_hint=f"SELECT {d_ref}, COUNT(*), AVG({m_ref}) FROM {view} GROUP BY {d_ref}",
-            )
-        )
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1254,9 +1029,10 @@ def exec_anchor_anomaly_window(
 
             mq = sql_ident(cand_m)
             tsq = sql_ident(ts_col)
+            prov_sel_c = ", ".join(build_provenance_select_exprs(col_types.keys()))
             rows = con.execute(
                 f"""
-                SELECT TRY_CAST({tsq} AS DOUBLE), {wall_expr}, {radio_expr}, {cell_expr}, {crnti_expr}, {ambr_expr}, TRY_CAST({mq} AS DOUBLE)
+                SELECT TRY_CAST({tsq} AS DOUBLE), {wall_expr}, {radio_expr}, {cell_expr}, {crnti_expr}, {ambr_expr}, TRY_CAST({mq} AS DOUBLE), {prov_sel_c}
                 FROM {view}
                 WHERE ({clean_where}) AND {mq} IS NOT NULL AND {tsq} IS NOT NULL
                 ORDER BY TRY_CAST({tsq} AS DOUBLE) ASC
@@ -1266,12 +1042,17 @@ def exec_anchor_anomaly_window(
             ts_l: list[float] = []
             wall_l: list[str] = []
             radio_l: list[str] = []
+            cell_l: list[str] = []
             crnti_l: list[int | None] = []
+            ct_l: list[Any] = []
+            ptr_l: list[Any] = []
+            file_idx_map_c: dict[str, int] = {}
             cell_set: set[str] = set()
             crnti_set: set[int] = set()
             ambr_set: set[str] = set()
             y_l: list[float] = []
-            for r_ts, r_wall, r_rad, r_cell, r_crnti, r_ambr, r_y in rows:
+            for row in rows:
+                r_ts, r_wall, r_rad, r_cell, r_crnti, r_ambr, r_y = row[:7]
                 if r_ts is None or r_y is None:
                     continue
                 fy = float(r_y)
@@ -1282,8 +1063,10 @@ def exec_anchor_anomaly_window(
                 ts_l.append(float(r_ts))
                 wall_l.append(str(r_wall or "").strip())
                 radio_l.append(str(r_rad or "").strip())
-                if r_cell:
-                    cell_set.add(str(r_cell))
+                ck_s = str(r_cell or "").strip()
+                cell_l.append(ck_s)
+                if ck_s:
+                    cell_set.add(ck_s)
                 uid_val: int | None = None
                 if r_crnti is not None:
                     try:
@@ -1295,6 +1078,9 @@ def exec_anchor_anomaly_window(
                 if r_ambr and str(r_ambr).strip() and str(r_ambr).upper() != "UNKNOWN":
                     ambr_set.add(str(r_ambr).strip())
                 y_l.append(fy)
+                ct_r, ptr_r = extract_provenance_from_tuple(row[7:], file_idx_map_c)
+                ct_l.append(ct_r)
+                ptr_l.append(ptr_r)
 
             if len(y_l) < 4:
                 return None
@@ -1319,8 +1105,9 @@ def exec_anchor_anomaly_window(
             # OPT-16: 当 treat_crntis_as_single_ue=True 时，跳过按 CRNTI 拆分与 per_crnti_promoted，保留全局 ts_epoch_ms 串联时间轴并追踪跨 CRNTI 切换跳变。
             all_crntis_sorted = sorted(crnti_set)
             per_crnti_anomalies: list[dict[str, Any]] = []
-            per_crnti_series: list[tuple[str, str, list[float], list[float]]] = []
+            per_crnti_series: list[tuple[str, str, list[float], list[float], list[Any], list[Any]]] = []
             per_crnti_promoted = False
+            all_crntis_stable_override = False
             eff_crntis = all_crntis_sorted[:16] if single_ue_stitch else all_crntis_sorted[:8]
             crnti_handoff_events: list[dict[str, Any]] = []
             t0_coincides_with_crnti_handoff = False
@@ -1328,31 +1115,38 @@ def exec_anchor_anomaly_window(
 
             if single_ue_stitch:
                 crnti_handoff_events = _detect_crnti_handoff_events(
-                    ts_l, wall_l, radio_l, crnti_l, y_l, is_dbm=is_dbm_c, window=5
+                    ts_l, wall_l, radio_l, crnti_l, y_l, cell_l=cell_l, is_dbm=is_dbm_c, overlap_tol_ms=300
                 )
-                near_ho = [ev for ev in crnti_handoff_events if abs(int(ev["idx"]) - int(cp_i)) <= 2]
+                near_ho = [
+                    ev
+                    for ev in crnti_handoff_events
+                    if abs(int(ev["idx"]) - int(cp_i)) <= 2
+                    or abs(float(ev["ts_epoch_ms"]) - float(ts_l[cp_i])) <= 350.0
+                ]
                 if near_ho:
                     near_ho.sort(key=lambda e: (abs(int(e["idx"]) - int(cp_i)), -abs(float(e["jump_delta"]))))
                     t0_handoff_transition = dict(near_ho[0])
                     t0_coincides_with_crnti_handoff = True
             elif 2 <= len(all_crntis_sorted) <= 16:
-                by_ue: dict[int, tuple[list[float], list[str], list[str], list[float]]] = {}
-                for _ts, _w, _rad, _uid, _y in zip(ts_l, wall_l, radio_l, crnti_l, y_l):
+                by_ue: dict[int, tuple[list[float], list[str], list[str], list[float], list[Any], list[Any]]] = {}
+                for _ts, _w, _rad, _uid, _y, _ct, _ptr in zip(ts_l, wall_l, radio_l, crnti_l, y_l, ct_l, ptr_l):
                     if _uid is None:
                         continue
-                    b_u = by_ue.setdefault(_uid, ([], [], [], []))
+                    b_u = by_ue.setdefault(_uid, ([], [], [], [], [], []))
                     b_u[0].append(_ts)
                     b_u[1].append(_w)
                     b_u[2].append(_rad)
                     b_u[3].append(_y)
+                    b_u[4].append(_ct)
+                    b_u[5].append(_ptr)
 
                 ue_scan_all: list[dict[str, Any]] = []
                 for uid in all_crntis_sorted:
                     if uid not in by_ue:
                         continue
-                    u_ts, u_wall, u_rad, u_y = by_ue[uid]
+                    u_ts, u_wall, u_rad, u_y, u_ct, u_ptr = by_ue[uid]
                     if len(u_ts) >= 2 and len(per_crnti_series) < 8:
-                        per_crnti_series.append((f"crnti_{uid}_{cand_m}", f"CRNTI={uid}", u_ts, u_y))
+                        per_crnti_series.append((f"crnti_{uid}_{cand_m}", f"CRNTI={uid}", u_ts, u_y, u_ct, u_ptr))
                     if len(u_y) < 4:
                         continue
                     u_cp, u_sc = _detect_optimal_changepoint_idx(u_y, min_seg=min_seg, preferred_sign=pref_sign)
@@ -1402,6 +1196,8 @@ def exec_anchor_anomaly_window(
                                 "wall_list": u_wall,
                                 "radio_list": u_rad,
                                 "y_list": u_y,
+                                "csv_times": u_ct,
+                                "pointers": u_ptr,
                                 "cp_idx": u_cp,
                                 "cp_score": u_sc,
                                 "ref_y": u_ref_y,
@@ -1452,6 +1248,8 @@ def exec_anchor_anomaly_window(
                         wall_l = raw_u["wall_list"]
                         radio_l = raw_u["radio_list"]
                         y_l = raw_u["y_list"]
+                        ct_l = raw_u["csv_times"]
+                        ptr_l = raw_u["pointers"]
                         cp_i = raw_u["cp_idx"]
                         cp_sc = raw_u["cp_score"]
                         ref_y = raw_u["ref_y"]
@@ -1465,6 +1263,14 @@ def exec_anchor_anomaly_window(
                         cand_rank = best_ue["rank"]
                         eff_crntis = [int(best_ue["crnti"])]
                         per_crnti_promoted = True
+                elif len(ue_scan_all) >= 2:
+                    # OPT-16_3: 多用户并发 CDT 模式下逐 CRNTI 全部平稳 (NEGLIGIBLE_DRIFT)，
+                    # 强制覆盖混池伪变点为 NEGLIGIBLE_DRIFT / NO_SIGNIFICANT_MUTATION，严禁产出伪拐点图！
+                    ev_c = dict(ev_c)
+                    ev_c["verdict"] = "NEGLIGIBLE_DRIFT"
+                    ev_c["pooled_overridden_by_per_crnti_stability"] = True
+                    cand_rank = (0, 0.0, abs(va_c - vb_c), cp_sc)
+                    all_crntis_stable_override = True
 
             return {
                 "rank": cand_rank,
@@ -1473,6 +1279,9 @@ def exec_anchor_anomaly_window(
                 "ts_list": ts_l,
                 "wall_list": wall_l,
                 "radio_list": radio_l,
+                "csv_times": ct_l,
+                "pointers": ptr_l,
+                "file_idx_map": file_idx_map_c,
                 "cell_keys": sorted(cell_set)[:8],
                 "crntis": eff_crntis,
                 "all_crntis": all_crntis_sorted[:16],
@@ -1491,6 +1300,7 @@ def exec_anchor_anomaly_window(
                 "per_crnti_anomalies": per_crnti_anomalies,
                 "per_crnti_series": per_crnti_series,
                 "per_crnti_promoted": per_crnti_promoted,
+                "all_crntis_stable_override": all_crntis_stable_override,
                 "crnti_handoff_events": crnti_handoff_events,
                 "t0_coincides_with_crnti_handoff": t0_coincides_with_crnti_handoff,
                 "t0_handoff_transition": t0_handoff_transition,
@@ -1660,6 +1470,7 @@ def exec_anchor_anomaly_window(
                 digest=digest,
                 x_unit=periodic_res["x_unit"],
                 scs_khz=periodic_res.get("scs_khz") or eff_scs,
+                file_map=_resolve_probe_file_map(rt, dataset_ids, meta, periodic_res.get("file_idx_map")),
             )
             emitted_p_charts = [p_chart] if p_chart is not None else []
             child_refs, child_ids = _pack_child_chart_refs(emitted_p_charts)
@@ -1862,7 +1673,7 @@ def exec_anchor_anomaly_window(
         n_anom = len(best_bundle["anom_y"])
         n_tot = n_ref + n_anom
 
-        # ── Issue 2 (V-70): 第 3 种体制 NO_SIGNIFICANT_MUTATION（阴性对照 / 全窗平稳无显著突变）──
+        # ── Issue 2 (V-70) + D3 (TRANSIENT_BURST) + OPT16_3 (逐 CRNTI 平稳覆盖) ──
         ev_best = best_bundle["shift_eval"]
         ev_db = float(ev_best.get("deadband") or 0.0)
         ev_rel = bool(ev_best.get("relative_deadband"))
@@ -1870,11 +1681,15 @@ def exec_anchor_anomaly_window(
         exceeds_deadband = (eff_mag >= ev_db) if ev_db > 0.0 else (abs(delta) > 1e-12)
         below_half_deadband = ev_db > 0.0 and eff_mag < 0.5 * ev_db
         is_edge_split_nm = min(n_ref, n_anom) <= max(10, int(0.08 * n_tot))
-        is_no_significant_mutation = (
+        all_crntis_stable = bool(best_bundle.get("all_crntis_stable_override"))
+        is_no_significant_mutation = all_crntis_stable or (
             ev_best.get("verdict") == "NEGLIGIBLE_DRIFT"
             and not exceeds_deadband
             and (abs(float(best_bundle["cliffs_delta"])) < 0.45 or below_half_deadband or is_edge_split_nm)
         )
+        bundle_file_map = _resolve_probe_file_map(rt, dataset_ids, meta, best_bundle.get("file_idx_map"))
+        bundle_ct = best_bundle.get("csv_times")
+        bundle_ptr = best_bundle.get("pointers")
 
         if is_no_significant_mutation:
             full_wall_range = (wall_list[0], wall_list[-1]) if (wall_list and wall_list[0] and wall_list[-1]) else None
@@ -1892,28 +1707,6 @@ def exec_anchor_anomaly_window(
                 anom_wall_range=full_wall_range,
                 trigger_metric=m_best,
             )
-            chart_art = _emit_anchor_chart(
-                rt,
-                dataset_ids=dataset_ids,
-                mounts=mounts,
-                scope=scope,
-                metric_name=m_best,
-                unit=unit,
-                xs_wall=[w or f"#{i}" for i, w in enumerate(wall_list)],
-                ys=best_bundle["y_list"],
-                anchor=no_mut_anchor,
-                digest=digest,
-                xs_ts_ms=ts_list,
-                no_mutation=True,
-                delta_val=delta,
-                diff_unit=diff_unit,
-                scs_khz=eff_scs,
-                crnti_handoff_events=handoff_events if single_ue_stitch else None,
-            )
-            emitted_nm_charts: list[ToolArtifact] = [chart_art] if chart_art is not None else []
-            child_refs, child_ids = _pack_child_chart_refs(emitted_nm_charts)
-
-            overall_val, _ = _summarize_group(best_bundle["y_list"], is_dbm=best_bundle["is_dbm"])
             is_short_nm = ts_col == "ts_epoch_ms" and bool(ts_list) and (max(ts_list) - min(ts_list)) < 5000.0
             if ts_col == "ts_epoch_ms" and ts_list and (is_short_nm or not full_wall_range or full_wall_range[0] == full_wall_range[1]):
                 span_lbl = f"{_fmt_epoch_ms_hms(min(ts_list))}~{_fmt_epoch_ms_hms(max(ts_list))}"
@@ -1922,6 +1715,164 @@ def exec_anchor_anomaly_window(
             else:
                 span_lbl = "全窗"
 
+            # D3: 落入无持续阶跃时追加 O(N) 鲁棒脉冲扫描（多用户 CDT 全员平稳场景不按混池误判脉冲）
+            burst_res = (
+                None
+                if all_crntis_stable
+                else detect_transient_burst(
+                    ts_list,
+                    wall_list,
+                    best_bundle["y_list"],
+                    deadband=ev_db,
+                    relative_deadband=ev_rel,
+                    ts_is_epoch_ms=(ts_col == "ts_epoch_ms"),
+                )
+            )
+            if burst_res is not None:
+                burst_chart = _emit_anchor_chart(
+                    rt,
+                    dataset_ids=dataset_ids,
+                    mounts=mounts,
+                    scope=scope,
+                    metric_name=m_best,
+                    unit=unit,
+                    xs_wall=[w or f"#{i}" for i, w in enumerate(wall_list)],
+                    ys=best_bundle["y_list"],
+                    anchor=no_mut_anchor,
+                    digest=digest,
+                    xs_ts_ms=ts_list,
+                    no_mutation=True,
+                    delta_val=burst_res["burst_peak_delta"],
+                    diff_unit=diff_unit,
+                    scs_khz=eff_scs,
+                    crnti_handoff_events=handoff_events if single_ue_stitch else None,
+                    csv_times=bundle_ct,
+                    pointers=bundle_ptr,
+                    file_map=bundle_file_map,
+                    transient_burst=burst_res,
+                )
+                child_refs_b, child_ids_b = _pack_child_chart_refs([burst_chart] if burst_chart is not None else [])
+                tb_claims, hl_tb = build_transient_burst_claims_and_highlight(
+                    metric=m_best,
+                    zh_name=zh,
+                    unit=unit,
+                    diff_unit=diff_unit,
+                    span_lbl=span_lbl,
+                    n_tot=n_tot,
+                    digest=digest,
+                    cov_status=cov_status,
+                    burst_res=burst_res,
+                    single_ue_stitch=single_ue_stitch,
+                    stitched_crnti_cnt=len(stitched_crntis),
+                    handoff_cnt=len(handoff_events),
+                )
+                tb_wl = _build_probe_entity_whitelist(
+                    no_mut_anchor,
+                    extra_crntis=best_bundle.get("all_crntis"),
+                    extra_wall_hms=list(burst_res.get("burst_wall_hms_list") or []) + list(burst_res.get("burst_wall_times") or []),
+                )
+                summary_tb = {
+                    "op": "anchor_anomaly_window",
+                    "mutation_regime": "TRANSIENT_BURST",
+                    "view": view,
+                    "metric": m_best,
+                    "unit": unit,
+                    "diff_unit": diff_unit,
+                    "anchor": no_mut_anchor.model_dump(),
+                    "queried_entity_whitelist": tb_wl,
+                    "transient_burst": burst_res,
+                    "baseline_p50": burst_res["baseline_p50"],
+                    "burst_peak": burst_res["burst_peak"],
+                    "burst_count": burst_res["burst_count"],
+                    "burst_wall_times": burst_res["burst_wall_times"],
+                    "n_ref": n_ref,
+                    "n_anom": n_anom,
+                    "val_before": round(vb, 4),
+                    "val_after": round(va, 4),
+                    "delta": round(delta, 4),
+                    "cliffs_delta": round(best_bundle["cliffs_delta"], 4),
+                    "shift_eval": ev_best,
+                    "drilldown_candidates": [],
+                    "child_chart_refs": child_refs_b,
+                    "child_chart_artifact_ids": child_ids_b,
+                    "chart_artifact_ids": child_ids_b,
+                }
+                _attach_single_ue_meta(summary_tb, tb_claims, sample_n=n_tot, coincides=False, trans=None)
+                return rt.register_artifact(
+                    tool_name="stat_tool",
+                    op="anchor_anomaly_window",
+                    evidence_type=EvidenceType.CHANGEPOINT_SCAN,
+                    grain=DrillLevel.CELL,
+                    coverage_status=cov_status,
+                    query_fingerprint=qfp,
+                    semantic_fingerprint=compute_semantic_fingerprint(
+                        tool_name="stat_tool",
+                        op="anchor_anomaly_window",
+                        dataset_ids=dataset_ids,
+                        metrics=[m_best],
+                        evidence_type=EvidenceType.CHANGEPOINT_SCAN,
+                        drill_level=DrillLevel.CELL,
+                        scope=scope,
+                    ),
+                    row_count=n_tot,
+                    brief_highlights=hl_tb,
+                    summary_dict=summary_tb,
+                    claimable_metrics=tb_claims,
+                    limitations=limitations,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+
+            per_crnti_series_nm = list(best_bundle.get("per_crnti_series") or [])
+            emitted_nm_charts: list[ToolArtifact] = []
+            if all_crntis_stable and len(per_crnti_series_nm) >= 2:
+                x_unit_nm: Literal["slot", "epoch_ms"] = "epoch_ms" if ts_col == "ts_epoch_ms" else "slot"
+                ue_stab_chart = _emit_multi_series_anchor_chart(
+                    rt,
+                    dataset_ids=dataset_ids,
+                    mounts=mounts,
+                    scope=scope,
+                    op_tag=f"anchor_{m_best}_by_crnti_stability",
+                    title=f"分 CRNTI {zh} ({m_best}) 全窗平稳时序图（逐用户均无显著突变）",
+                    y_axis_name=zh,
+                    unit=unit,
+                    series_entries=per_crnti_series_nm,
+                    anchor=no_mut_anchor,
+                    digest=digest,
+                    metrics=[m_best],
+                    x_unit=x_unit_nm,
+                    drill_level=DrillLevel.SEGMENT,
+                    scs_khz=eff_scs,
+                    file_map=bundle_file_map,
+                )
+                if ue_stab_chart is not None:
+                    emitted_nm_charts.append(ue_stab_chart)
+            if not emitted_nm_charts:
+                chart_art = _emit_anchor_chart(
+                    rt,
+                    dataset_ids=dataset_ids,
+                    mounts=mounts,
+                    scope=scope,
+                    metric_name=m_best,
+                    unit=unit,
+                    xs_wall=[w or f"#{i}" for i, w in enumerate(wall_list)],
+                    ys=best_bundle["y_list"],
+                    anchor=no_mut_anchor,
+                    digest=digest,
+                    xs_ts_ms=ts_list,
+                    no_mutation=True,
+                    delta_val=delta,
+                    diff_unit=diff_unit,
+                    scs_khz=eff_scs,
+                    crnti_handoff_events=handoff_events if single_ue_stitch else None,
+                    csv_times=bundle_ct,
+                    pointers=bundle_ptr,
+                    file_map=bundle_file_map,
+                )
+                if chart_art is not None:
+                    emitted_nm_charts.append(chart_art)
+            child_refs, child_ids = _pack_child_chart_refs(emitted_nm_charts)
+
+            overall_val, _ = _summarize_group(best_bundle["y_list"], is_dbm=best_bundle["is_dbm"])
             ref_lbl_nm = f"{anchor.ref_wall_range[0]}~{anchor.ref_wall_range[1]}" if anchor.ref_wall_range else "前段"
             anom_lbl_nm = f"{anchor.anom_wall_range[0]}~{anchor.anom_wall_range[1]}" if anchor.anom_wall_range else "后段"
             nm_claims: dict[str, ClaimableMetric] = {
@@ -1993,7 +1944,10 @@ def exec_anchor_anomaly_window(
                 nm_wl["frmNum"] = sorted(set(sfn_nums_nm))
 
             hl_nm = (
-                f"经单变点及周期性帧内/时隙内双模扫描，全窗平稳无显著突变"
+                f"经逐 CRNTI 多用户独立扫描，所有并发用户均平稳无显著突变"
+                if all_crntis_stable
+                else "经单变点及周期性帧内/时隙内双模扫描，全窗平稳无显著突变"
+            ) + (
                 f"（NO_SIGNIFICANT_MUTATION / NEGLIGIBLE_DRIFT，{zh}({m_best}) 全窗={overall_val:.2f}{unit}，"
                 f"W_ref={vb:.2f}{unit} (n={n_ref}) → W_anom={va:.2f}{unit} (n={n_anom})，"
                 f"Δ={delta:+.2f}{diff_unit}，Cliff's δ={best_bundle['cliffs_delta']:+.3f}，未超工程死区）。"
@@ -2009,6 +1963,7 @@ def exec_anchor_anomaly_window(
                 "diff_unit": diff_unit,
                 "anchor": no_mut_anchor.model_dump(),
                 "queried_entity_whitelist": nm_wl,
+                "all_crntis_stable_override": all_crntis_stable,
                 "n_ref": n_ref,
                 "n_anom": n_anom,
                 "overall_val": round(overall_val, 4),
@@ -2061,12 +2016,15 @@ def exec_anchor_anomaly_window(
             xs_ts_ms=ts_list,
             scs_khz=eff_scs,
             crnti_handoff_events=handoff_events if single_ue_stitch else None,
+            csv_times=bundle_ct,
+            pointers=bundle_ptr,
+            file_map=bundle_file_map,
         )
         emitted_charts: list[ToolArtifact] = [chart_art] if chart_art is not None else []
 
         # V-72 (J4 多用户): 若检测到逐 CRNTI 异常且存在 ≥2 个 CRNTI 曲线，补发分 CRNTI 多曲线时序对比图
         per_crnti_anoms: list[dict[str, Any]] = list(best_bundle.get("per_crnti_anomalies") or [])
-        per_crnti_series: list[tuple[str, str, list[float], list[float]]] = list(best_bundle.get("per_crnti_series") or [])
+        per_crnti_series: list[tuple[Any, ...]] = list(best_bundle.get("per_crnti_series") or [])
         if per_crnti_anoms and len(per_crnti_series) >= 2:
             x_unit_ue: Literal["slot", "epoch_ms"] = "epoch_ms" if ts_col == "ts_epoch_ms" else "slot"
             t0_sfx_ue = f"（t0={t0_wall}）" if t0_wall else ""
@@ -2086,6 +2044,7 @@ def exec_anchor_anomaly_window(
                 x_unit=x_unit_ue,
                 drill_level=DrillLevel.SEGMENT,
                 scs_khz=eff_scs,
+                file_map=bundle_file_map,
             )
             if ue_chart is not None:
                 emitted_charts.append(ue_chart)
@@ -2126,6 +2085,7 @@ def exec_anchor_anomaly_window(
                 digest=digest,
                 op_tag="anchor_bfgain_streams",
                 scs_khz=eff_scs,
+                meta=meta,
             )
             if bf_multi_art is not None:
                 emitted_charts.append(bf_multi_art)
@@ -2154,6 +2114,7 @@ def exec_anchor_anomaly_window(
                 digest=digest,
                 op_tag=f"anchor_{res_base_metric}_by_resource",
                 scs_khz=eff_scs,
+                meta=meta,
             )
             if res_multi_art is not None:
                 emitted_charts.append(res_multi_art)

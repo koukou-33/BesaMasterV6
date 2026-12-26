@@ -683,6 +683,13 @@ class KnowledgeCatalog:
 
         mode_key = "ab_deadband" if str(mode).lower() in ("ab", "ab_compare", "ab_test") else "changepoint_deadband"
         deadband = float(cfg.get(mode_key, cfg.get("changepoint_deadband", 0.0)) or 0.0)
+        dimensionless_tokens = {"raw", "flag", "id", "enum", "index", "code", "bitmap", "none"}
+        raw_meta_unit = str((meta or {}).get("unit") or "").strip()
+        if raw_meta_unit:
+            resolved_unit = "" if raw_meta_unit.lower() in dimensionless_tokens else raw_meta_unit
+        else:
+            cfg_unit = str(cfg.get("unit") or "").strip()
+            resolved_unit = "" if cfg_unit.lower() in dimensionless_tokens else cfg_unit
         return {
             "better_direction": str(cfg.get("better_direction") or "NEUTRAL_STATE"),
             "deadband": deadband,
@@ -690,7 +697,7 @@ class KnowledgeCatalog:
             "changepoint_deadband": float(cfg.get("changepoint_deadband", deadband) or 0.0),
             "relative_deadband": bool(cfg.get("relative_deadband", False)),
             "min_cliffs_delta": float(cfg.get("min_cliffs_delta", 0.33) or 0.0),
-            "unit": str(cfg.get("unit") or (meta or {}).get("unit") or ""),
+            "unit": resolved_unit,
             "physical_role": phys_role or "UNKNOWN",
             "causal_role": self.get_metric_causal_role(raw, source_type),
         }
@@ -735,7 +742,9 @@ class KnowledgeCatalog:
             else:
                 verdict = "DEGRADED"
         elif bd == "NEUTRAL_STATE":
-            if (deadband > 0 and eff_mag < deadband) or abs_delta <= 1e-12:
+            below_db = (deadband > 0 and eff_mag < deadband) or abs_delta <= 1e-12
+            below_cd = cliffs_delta is not None and min_cd > 0 and abs(float(cliffs_delta)) < min_cd
+            if below_db or below_cd:
                 verdict = "NEGLIGIBLE_DRIFT"
             else:
                 verdict = "NEUTRAL_STATE_SHIFT"

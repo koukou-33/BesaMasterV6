@@ -87,10 +87,11 @@ fields:
     dtype: int8
     physical_role: FEATURE_FLAG
     data_level: ue
-    zh_name: HARQ NACK 错包标志
+    zh_name: HARQ NACK 错包标志（1=NACK, 0=ACK）
     unit: flag
     aliases: [HARQ NACK, NACK, 错包, 错包标志, 误码标志, 重传标志]
     sentinels: []
+    notes: "NACK 标志列族严格极性：1 = NACK（错包重传），0 = ACK（译码正确），其余值不计入有效分母。视图 v_l2_537_valid / v_l2_537_tti / v_segment_window 已统一物化规范列 is_nack（0/1/NULL），SQL 聚合建议直接用 AVG(is_nack) * 100.0 AS harq_nack_pct。"
   bler:
     status: VERIFIED
     dtype: float32
@@ -106,10 +107,21 @@ fields:
     dtype: int8
     physical_role: FEATURE_FLAG
     data_level: ue
-    zh_name: TB0 HARQ ACK/NACK 反馈标志
+    zh_name: TB0 HARQ ACK/NACK 反馈标志（1=ACK, 0=NACK, 2=DTX/无效）
     unit: flag
     aliases: [TB0 ACK/NACK, ACK/NACK, TB0 NACK]
     sentinels: []
+    notes: "ACK 极性列族严格基带编码：1 = ACK（译码正确），0 = NACK（错包重传），2 = DTX 或其他无效值（置 NULL 剔除有效分母）。与 harqNackFlag（1=NACK, 0=ACK）极性相反，严禁混用；SQL 统计 NACK 率请直接聚合视图物化列 AVG(is_nack) * 100.0 AS harq_nack_pct。"
+  harqAckNack:
+    status: VERIFIED
+    dtype: int8
+    physical_role: FEATURE_FLAG
+    data_level: ue
+    zh_name: HARQ ACK/NACK 反馈标志（1=ACK, 0=NACK, 2=DTX/无效）
+    unit: flag
+    aliases: [HARQ ACK/NACK, harq_ack_nack]
+    sentinels: []
+    notes: "ACK 极性列族严格基带编码：1 = ACK（译码正确），0 = NACK（错包重传），2 = DTX 或其他无效值（置 NULL 剔除有效分母）。SQL 统计 NACK 率请直接聚合视图物化列 AVG(is_nack) * 100.0 AS harq_nack_pct。"
   taCmd:
     status: VERIFIED
     dtype: int32

@@ -15,8 +15,9 @@ import re
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from ..llm.client import InternalLLMClient
+from ..llm.client import CostBudgetExceededError, InternalLLMClient
 from ..reporting.renderer import render_final_report_markdown
+from .crnti_topology import resolve_udt_cdt_crosscheck_from_state
 from ..reporting.templates_by_intent import (
     TDD_REMOTE_CLI_CONCEPT_ID,
     TDD_REMOTE_CLI_CONCEPT_NOTE,
@@ -1194,7 +1195,7 @@ def run_synthesis_superstep(
     )
     art_refs = [ArtifactRef.model_validate(a.model_dump()) for a in artifacts]
     art_refs = _filter_empty_placeholder_charts(art_refs, artifacts=artifacts)
-    report.rendered_markdown = render_final_report_markdown(report, art_refs)
+    report.rendered_markdown = _redact_internal_time_coords(render_final_report_markdown(report, art_refs))
 
     rt.logger.emit(
         "agent_trace",
@@ -1270,6 +1271,8 @@ def _invoke_v70_synth_llm(
                 return parsed, None
             return None, "llm_non_json_messages_response"
         return None, "llm_no_supported_method"
+    except CostBudgetExceededError:
+        raise
     except Exception as exc:
         return None, f"llm_call_error: {exc}"
 
@@ -1303,7 +1306,7 @@ def _build_v70_synth_prompts(
     ][:8]
     priority_facts_rule = (
         "10) 【核心扫描定性结论与主分裂维度必遵 (priority_facts)】输入 payload 中存在 priority_facts！"
-        "必须在 report_markdown 首段与 chat_summary 中严格落实：若为 NO_SIGNIFICANT_MUTATION，必须明确给出“全窗平稳，未检测到显著单变点或周期性帧内/时隙内突变”结论，严禁编造变点；"
+        "必须在 report_markdown 首段与 chat_summary 中严格落实：若存在局部 SQL 突变或 TRANSIENT_BURST 瞬态尖峰，严禁在首行矛盾地声明“全窗平稳”；"
         "若为 PERIODIC_INTRA_FRAME_MUTATION，必须显式写出主分裂维度 dominant_dim（如 ueSymPos/symIdx/slot_in_frame）及其分组取值与 co_splitting_dims，严禁遗漏符号或时隙维度！\n"
         if clean_priority_facts
         else ""
@@ -1936,6 +1939,7 @@ def synthesize_v70_report(
             registry or claims,
             question=question,
             boundary_mode=boundary_mode,
+            udt_cdt_crosscheck=resolve_udt_cdt_crosscheck_from_state(state),
         )
         boundaries.extend(_redact_local_paths(v) for v in pv_violations)
     boundaries = list(dict.fromkeys(_strip_raw_pseudo_unit(b) for b in boundaries if b.strip()))
@@ -2377,6 +2381,8 @@ def synthesize_v70_report(
         next_mining_leads=leads,
         premise_verdicts=validated_verdicts,
     )
-    rendered_md = _strip_raw_pseudo_unit(_redact_local_paths(render_final_report_markdown(report, art_refs)))
+    rendered_md = _strip_raw_pseudo_unit(
+        _redact_internal_time_coords(_redact_local_paths(render_final_report_markdown(report, art_refs)))
+    )
     report.rendered_markdown = rendered_md
     return report
